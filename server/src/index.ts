@@ -32,6 +32,7 @@ import { EphemeralVMManager } from './vmManager.js';
 const PORT = Number(process.env.PORT || 4310);
 
 const app = express();
+app.set('trust proxy', true);
 app.use(cors());
 app.use(express.json({ limit: '2mb' }));
 
@@ -85,7 +86,12 @@ function resolvePublicBaseUrl(req?: express.Request): string {
   }
   const hostHdr = req?.headers.host;
   if (typeof hostHdr === 'string' && hostHdr.trim() && !/^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(hostHdr.trim())) {
-    const proto = req?.protocol || 'https';
+    const proto =
+      typeof fwdProto === 'string' && fwdProto.trim()
+        ? fwdProto.split(',')[0].trim()
+        : hostHdr.includes('trycloudflare.com') || hostHdr.includes('ngrok')
+          ? 'https'
+          : req?.protocol || 'https';
     return `${proto}://${hostHdr.trim()}`;
   }
   return `http://localhost:${PORT}`;
