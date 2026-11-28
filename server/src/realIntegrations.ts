@@ -191,7 +191,7 @@ function plaidBaseUrl(): string {
   return 'https://sandbox.plaid.com';
 }
 
-export function buildGoogleOAuthUrl(baseUrl: string): string | null {
+export function buildGoogleOAuthUrl(baseUrl: string, state?: string): string | null {
   const clientId = process.env.GOOGLE_CLIENT_ID;
   if (!clientId) return null;
   const redirectUri = `${baseUrl.replace(/\/+$/, '')}/api/oauth/google/callback`;
@@ -211,6 +211,7 @@ export function buildGoogleOAuthUrl(baseUrl: string): string | null {
     include_granted_scopes: 'true',
     prompt: 'consent',
     scope: scopes,
+    ...(state ? { state } : {}),
   });
   return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
 }

@@ -13,11 +13,9 @@ import {
   ChevronDown,
   ChevronRight,
   RefreshCw,
-  ExternalLink,
   Trash2,
   ShieldCheck,
   Globe,
-  Copy,
 } from 'lucide-react';
 import type {
   ConnectorDefinition,
@@ -194,7 +192,6 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
   onClose,
   onConnectorsUpdated,
   onVaultUpdated,
-  onIntegrationsUpdated,
   onStartInteractiveBank,
   onConnectedSuccess,
 }) => {
@@ -206,13 +203,6 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
         : mode === 'apple'
           ? 'apple'
           : null;
-
-  // One-time Google OAuth activation (shown IN-PLACE only when server .env doesn't have Google OAuth keys yet)
-  const [showGoogleSetup, setShowGoogleSetup] = useState(false);
-  const [googleClientId, setGoogleClientId] = useState('');
-  const [googleClientSecret, setGoogleClientSecret] = useState('');
-  const [showGoogleSecret, setShowGoogleSecret] = useState(false);
-  const [copiedRedirect, setCopiedRedirect] = useState(false);
 
   // Bank picker & sign-in state (ZERO Plaid Client ID / Sandbox Secret in consumer UI!)
   const [selectedBank, setSelectedBank] = useState<BankOption | null>(null);
@@ -253,7 +243,6 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
       setBusy(false);
       if (data.ok) {
         setError(null);
-        setShowGoogleSetup(false);
         const who = data.email ? ` as ${data.email}` : '';
         setSuccessMsg(
           `Signed in with Google${who}! Synced ${data.events ?? 0} upcoming calendar events and ${data.emails ?? 0} recent emails.`
@@ -274,7 +263,6 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
     setCalPreview(null);
     setSelectedBank(null);
     setShowVaultLoginForm(false);
-    setShowGoogleSetup(false);
   }, [mode]);
 
   if (!normalizedMode) return null;
@@ -290,17 +278,24 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
   const launchGoogleOAuthPopup = () => {
     setError(null);
     setSuccessMsg(null);
+    const returnTo = `${window.location.origin}${window.location.pathname}`;
+    const startUrl = apiUrl(`/api/oauth/google/start?returnTo=${encodeURIComponent(returnTo)}`);
+    const isMobileSafari = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+    if (isMobileSafari) {
+      window.location.href = startUrl;
+      return;
+    }
     const width = 520;
     const height = 660;
     const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - width) / 2));
     const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - height) / 2));
     const popup = window.open(
-      apiUrl('/api/oauth/google/start'),
+      startUrl,
       'haven_google_oauth',
       `width=${width},height=${height},left=${left},top=${top},noopener=no`
     );
     if (!popup) {
-      window.location.href = apiUrl('/api/oauth/google/start');
+      window.location.href = startUrl;
     } else {
       setBusy(true);
       const poll = window.setInterval(() => {
@@ -370,42 +365,12 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
     setError(null);
     setSuccessMsg(null);
     if (!integrations.googleConfigured) {
-      setShowGoogleSetup(true);
+      setError(
+        'Google Sign-In isn’t activated on this Haven server yet. Add your app’s Google OAuth keys once in Menu → Privacy & How It Works → Advanced settings (or server/.env), and Continue with Google will open directly in 1 tap.'
+      );
       return;
     }
     launchGoogleOAuthPopup();
-  };
-
-  const handleSaveGoogleOAuthKeys = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!googleClientId.trim() || !googleClientSecret.trim() || busy) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const res = await apiFetch('/api/integrations/configure', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          googleClientId: googleClientId.trim(),
-          googleClientSecret: googleClientSecret.trim(),
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || 'Could not save Google OAuth keys.');
-        setBusy(false);
-        return;
-      }
-      if (data.integrations) onIntegrationsUpdated?.(data.integrations);
-      setGoogleClientId('');
-      setGoogleClientSecret('');
-      setShowGoogleSetup(false);
-      setBusy(false);
-      launchGoogleOAuthPopup();
-    } catch {
-      setError('Could not save settings right now. Please try again.');
-      setBusy(false);
-    }
   };
 
   const handleSyncGoogleNow = async () => {
@@ -428,17 +393,6 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
       setError('Could not sync Google right now.');
     } finally {
       setBusy(false);
-    }
-  };
-
-  const copyRedirectUri = async () => {
-    const uri = integrations.googleRedirectUri || 'http://localhost:4310/api/oauth/google/callback';
-    try {
-      await navigator.clipboard.writeText(uri);
-      setCopiedRedirect(true);
-      window.setTimeout(() => setCopiedRedirect(false), 1800);
-    } catch {
-      // ignore
     }
   };
 
@@ -603,8 +557,6 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
   const googleConnected =
     Boolean(calConnector?.connected && calConnector.sourceLabel?.includes('Google')) ||
     Boolean(gmailConnector?.connected);
-  const googleRedirectUri =
-    integrations.googleRedirectUri || 'http://localhost:4310/api/oauth/google/callback';
 
   const headerMeta =
     normalizedMode === 'google'
@@ -701,7 +653,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
           {/* ==================== MODE 1: OFFICIAL SIGN IN WITH GOOGLE (FULL CALENDAR + GMAIL READ & WRITE) ==================== */}
           {normalizedMode === 'google' && (
             <div className="space-y-4">
-              {googleConnected && !showGoogleSetup && (
+              {googleConnected && (
                 <div className="rounded-2xl bg-[#EEF6F1] border border-[#146C4B]/20 p-4 space-y-3">
                   <div className="min-w-0">
                     <div className="text-[14.5px] font-semibold text-[#0F4D36] flex items-center gap-1.5">
@@ -741,151 +693,39 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                 </div>
               )}
 
-              {!showGoogleSetup ? (
-                <>
-                  <div className="rounded-[22px] bg-[#F7F5F0] border border-black/[0.06] p-4 space-y-2.5 text-[14px] text-zinc-700">
-                    <div className="flex items-start gap-2.5">
-                      <ShieldCheck className="w-4.5 h-4.5 text-[#146C4B] shrink-0 mt-0.5" />
-                      <span>
-                        Signs in directly through <strong>Google’s official page</strong> — {assistantName} never asks for or sees your Google password.
-                      </span>
-                    </div>
-                    <div className="flex items-start gap-2.5">
-                      <CheckCircle2 className="w-4.5 h-4.5 text-[#146C4B] shrink-0 mt-0.5" />
-                      <span>
-                        <strong>Full Calendar &amp; Gmail help:</strong> {assistantName} can check or add calendar events, and read, reply, send, or delete emails — always asking <strong>Yes or No</strong> before making changes.
-                      </span>
-                    </div>
-                  </div>
+              <div className="rounded-[22px] bg-[#F7F5F0] border border-black/[0.06] p-4 space-y-2.5 text-[14px] text-zinc-700">
+                <div className="flex items-start gap-2.5">
+                  <ShieldCheck className="w-4.5 h-4.5 text-[#146C4B] shrink-0 mt-0.5" />
+                  <span>
+                    Signs in directly through <strong>Google’s official page</strong> — {assistantName} never asks for or sees your Google password.
+                  </span>
+                </div>
+                <div className="flex items-start gap-2.5">
+                  <CheckCircle2 className="w-4.5 h-4.5 text-[#146C4B] shrink-0 mt-0.5" />
+                  <span>
+                    <strong>Full Calendar &amp; Gmail help:</strong> {assistantName} can check or add calendar events, and read, reply, send, or delete emails — always asking <strong>Yes or No</strong> before making changes.
+                  </span>
+                </div>
+              </div>
 
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={handleContinueWithGoogle}
-                    className="w-full min-h-[54px] px-5 rounded-full bg-white hover:bg-[#FAF9F6] border-2 border-black/[0.14] hover:border-[#146C4B] text-[#17171A] text-[16px] font-semibold shadow-xs flex items-center justify-center gap-3 transition active:scale-[0.985]"
-                  >
-                    {busy ? (
-                      <>
-                        <Loader2 className="w-5 h-5 animate-spin text-[#146C4B]" />
-                        <span>Waiting for Google sign-in…</span>
-                      </>
-                    ) : (
-                      <>
-                        <GoogleLogoMark className="w-5 h-5" />
-                        <span>{googleConnected ? 'Reconnect with Google' : 'Continue with Google'}</span>
-                      </>
-                    )}
-                  </button>
-                </>
-              ) : (
-                <form
-                  onSubmit={handleSaveGoogleOAuthKeys}
-                  className="animate-scene-in rounded-[22px] bg-[#F7F5F0] border border-black/[0.06] p-4 space-y-3.5"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="font-bold text-[16px] text-[#17171A] leading-snug">
-                        One-time Google Sign-In activation
-                      </div>
-                      <p className="text-[13px] text-zinc-600 mt-0.5 leading-snug">
-                        Because {assistantName} runs privately on your computer, Google requires a free OAuth Client ID once — after that, <strong>Continue with Google</strong> works in 1 tap.
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowGoogleSetup(false);
-                        setError(null);
-                      }}
-                      className="min-h-[44px] px-3.5 rounded-full bg-white border border-black/[0.08] text-[13.5px] font-semibold text-zinc-700 shrink-0"
-                    >
-                      Back
-                    </button>
-                  </div>
-
-                  <ol className="rounded-xl bg-white border border-black/[0.06] p-3.5 space-y-2 list-decimal list-inside text-[13px] text-zinc-700 leading-relaxed">
-                    <li>
-                      Enable <strong>Google Calendar API</strong> &amp; <strong>Gmail API</strong> in Google Cloud, then create a <strong>Web application</strong> OAuth Client ID.
-                    </li>
-                    <li>
-                      Add this exact <strong>Authorized redirect URI</strong>:
-                      <div className="mt-1.5 flex items-center gap-1.5 bg-[#F5F4F0] rounded-lg border border-black/[0.07] pl-2.5 pr-1 py-1">
-                        <code className="font-mono text-[12px] text-[#17171A] truncate flex-1">
-                          {googleRedirectUri}
-                        </code>
-                        <button
-                          type="button"
-                          onClick={() => void copyRedirectUri()}
-                          className="min-h-[44px] px-3 rounded-md bg-white border border-black/[0.08] text-[12.5px] font-semibold text-[#146C4B] inline-flex items-center gap-1 shrink-0"
-                        >
-                          <Copy className="w-3.5 h-3.5" />
-                          <span>{copiedRedirect ? 'Copied' : 'Copy'}</span>
-                        </button>
-                      </div>
-                    </li>
-                    <li>Paste your Client ID &amp; Secret below — saved once on this device.</li>
-                  </ol>
-
-                  <a
-                    href="https://console.cloud.google.com/apis/credentials"
-                    target="_blank"
-                    rel="noreferrer"
-                    className="w-full min-h-[44px] px-4 rounded-xl bg-white hover:bg-[#FAF9F6] border border-black/[0.1] text-[#146C4B] text-[14px] font-semibold inline-flex items-center justify-center gap-2 transition"
-                  >
-                    <span>Open Google Cloud Credentials</span>
-                    <ExternalLink className="w-4 h-4 shrink-0" />
-                  </a>
-
-                  <div className="space-y-2">
-                    <input
-                      type="text"
-                      required
-                      value={googleClientId}
-                      onChange={(e) => setGoogleClientId(e.target.value)}
-                      placeholder="Google Client ID"
-                      className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-black/[0.14] focus:border-[#146C4B] text-[16px] text-[#17171A] placeholder:text-zinc-400 outline-none"
-                    />
-                    <div className="relative">
-                      <input
-                        type={showGoogleSecret ? 'text' : 'password'}
-                        required
-                        value={googleClientSecret}
-                        onChange={(e) => setGoogleClientSecret(e.target.value)}
-                        placeholder="Google Client Secret"
-                        className="w-full pl-3.5 pr-12 py-2.5 rounded-xl bg-white border border-black/[0.14] focus:border-[#146C4B] text-[16px] text-[#17171A] placeholder:text-zinc-400 outline-none"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowGoogleSecret((v) => !v)}
-                        className="absolute right-1 top-1/2 -translate-y-1/2 h-11 w-11 rounded-lg flex items-center justify-center text-zinc-600"
-                        aria-label={showGoogleSecret ? 'Hide secret' : 'Show secret'}
-                      >
-                        {showGoogleSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                      </button>
-                    </div>
-                  </div>
-
-                  <button
-                    type="submit"
-                    disabled={busy || !googleClientId.trim() || !googleClientSecret.trim()}
-                    className="w-full min-h-[52px] px-4 rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[15px] font-semibold flex items-center justify-center gap-2.5 whitespace-nowrap transition"
-                  >
-                    {busy ? (
-                      <>
-                        <Loader2 className="w-5 h-5 animate-spin shrink-0" />
-                        <span>Saving &amp; opening Google…</span>
-                      </>
-                    ) : (
-                      <>
-                        <span className="h-6 w-6 rounded-full bg-white flex items-center justify-center shrink-0">
-                          <GoogleLogoMark className="w-4 h-4" />
-                        </span>
-                        <span>Save &amp; Continue with Google</span>
-                      </>
-                    )}
-                  </button>
-                </form>
-              )}
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleContinueWithGoogle}
+                className="w-full min-h-[54px] px-5 rounded-full bg-white hover:bg-[#FAF9F6] border-2 border-black/[0.14] hover:border-[#146C4B] text-[#17171A] text-[16px] font-semibold shadow-xs flex items-center justify-center gap-3 transition active:scale-[0.985]"
+              >
+                {busy ? (
+                  <>
+                    <Loader2 className="w-5 h-5 animate-spin text-[#146C4B]" />
+                    <span>Waiting for Google sign-in…</span>
+                  </>
+                ) : (
+                  <>
+                    <GoogleLogoMark className="w-5 h-5" />
+                    <span>{googleConnected ? 'Reconnect with Google' : 'Continue with Google'}</span>
+                  </>
+                )}
+              </button>
             </div>
           )}
 

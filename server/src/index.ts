@@ -256,11 +256,28 @@ app.post('/api/integrations/configure', (req, res) => {
   }
 });
 
+function sanitizeReturnTo(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const s = raw.trim();
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    if (u.protocol === 'https:' || (u.protocol === 'http:' && /^(localhost|127\.0\.0\.1|192\.168\.|10\.)/.test(u.hostname))) {
+      return `${u.origin}${u.pathname}`;
+    }
+  } catch {
+    // ignore invalid URL
+  }
+  return '';
+}
+
 app.get('/api/oauth/google/start', (req, res) => {
   const baseUrl = resolvePublicBaseUrl(req);
-  const url = buildGoogleOAuthUrl(baseUrl);
+  const returnTo = sanitizeReturnTo(req.query.returnTo);
+  const state = returnTo ? Buffer.from(JSON.stringify({ returnTo }), 'utf8').toString('base64url') : undefined;
+  const url = buildGoogleOAuthUrl(baseUrl, state);
   if (!url) {
-    res.status(400).json({ error: 'Google Sign-In needs your Google OAuth Client ID and Secret first.' });
+    res.status(400).json({ error: 'Google Sign-In is not configured on this Haven server yet.' });
     return;
   }
   res.redirect(url);
@@ -269,11 +286,32 @@ app.get('/api/oauth/google/start', (req, res) => {
 app.get('/api/oauth/google/callback', async (req, res) => {
   const code = String(req.query.code || '');
   const oauthErr = String(req.query.error || '');
+  let returnTo = '/';
+  try {
+    const rawState = String(req.query.state || '');
+    if (rawState) {
+      const parsed = JSON.parse(Buffer.from(rawState, 'base64url').toString('utf8')) as { returnTo?: string };
+      const safe = sanitizeReturnTo(parsed.returnTo);
+      if (safe) returnTo = safe;
+    }
+  } catch {
+    // ignore malformed state
+  }
+  const redirectSuccess = returnTo.includes('?') ? `${returnTo}&connected=google` : `${returnTo}?connected=google`;
+  const redirectCancelled = returnTo.includes('?') ? `${returnTo}&google_error=cancelled` : `${returnTo}?google_error=cancelled`;
+
   if (oauthErr) {
     res.status(200).send(`<!doctype html><html><body style="font-family:-apple-system,sans-serif;padding:32px;text-align:center;">
       <h3>Google sign-in was cancelled</h3>
-      <p>You can close this window and return to Haven.</p>
-      <script>if(window.opener){window.opener.postMessage({type:'haven-google-connected',ok:false,error:${JSON.stringify(oauthErr)}},'*');window.close();}</script>
+      <p>Returning to Haven…</p>
+      <script>
+        if (window.opener) {
+          window.opener.postMessage({type:'haven-google-connected',ok:false,error:${JSON.stringify(oauthErr)}},'*');
+          window.close();
+        } else {
+          window.location.href = ${JSON.stringify(redirectCancelled)};
+        }
+      </script>
     </body></html>`);
     return;
   }
@@ -298,7 +336,7 @@ app.get('/api/oauth/google/callback', async (req, res) => {
           window.opener.postMessage({ type: 'haven-google-connected', ok: true, email: ${JSON.stringify(email || '')}, events: ${events.length}, emails: ${emails.length} }, '*');
           setTimeout(() => window.close(), 350);
         } else {
-          window.location.href = '/?connected=google';
+          window.location.href = ${JSON.stringify(redirectSuccess)};
         }
       </script>
     </body></html>`);

@@ -207,6 +207,23 @@ export default function App() {
       navigator.serviceWorker.register('./sw.js').catch(() => {});
     }
 
+    // Show confirmation toast if returning from full-tab Safari Google Sign-In
+    try {
+      const qs = new URLSearchParams(window.location.search);
+      if (qs.get('connected') === 'google') {
+        showBanner(assistantNameRef.current, 'Signed in with Google! Calendar & Gmail are now connected.');
+        qs.delete('connected');
+        const nextQ = qs.toString();
+        window.history.replaceState({}, '', `${window.location.pathname}${nextQ ? `?${nextQ}` : ''}${window.location.hash}`);
+      } else if (qs.get('google_error')) {
+        qs.delete('google_error');
+        const nextQ = qs.toString();
+        window.history.replaceState({}, '', `${window.location.pathname}${nextQ ? `?${nextQ}` : ''}${window.location.hash}`);
+      }
+    } catch {
+      // ignore
+    }
+
     const mode = window.innerWidth < 640 ? 'mobile' : 'desktop';
     apiFetch('/api/vm/viewport', {
       method: 'POST',
