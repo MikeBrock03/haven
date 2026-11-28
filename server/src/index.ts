@@ -582,6 +582,8 @@ app.post('/api/connect/bank/interactive-open', async (req, res) => {
   try {
     vm.setSilent(false);
     if (viewport === 'mobile' || viewport === 'desktop') {
+      // Ensure mobile/desktop User-Agent & touch context match the caller's actual device!
+      await vm.shred('Switching to fresh private sign-in window').catch(() => {});
       await vm.setViewportMode(viewport);
     }
     await vm.ensureBooted();

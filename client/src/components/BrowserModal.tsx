@@ -44,12 +44,13 @@ function formatCountdown(sec: number | null): string {
   return `${m}:${s.toString().padStart(2, '0')}`;
 }
 
-function displayDomain(url?: string): string {
+function displayDomain(url?: string, hostOnly = false): string {
   if (!url) return 'Private browser';
   try {
     const parsed = new URL(url);
     const host = parsed.hostname.replace(/^www\./, '');
     if (host.includes('search.brave.com') || host.includes('duckduckgo.com')) return 'Private web search';
+    if (hostOnly) return host;
     return `${host}${parsed.pathname === '/' ? '' : parsed.pathname}`;
   } catch {
     return url;
@@ -300,7 +301,8 @@ export const BrowserModal: React.FC<BrowserModalProps> = ({
                 className="w-full min-h-[44px] flex items-center justify-center gap-1.5 px-3.5 rounded-full bg-[#F4F3EE] hover:bg-[#ECEAE3] text-[13px] text-zinc-700 transition truncate"
               >
                 <Lock className="w-3.5 h-3.5 text-[#1D6F52] shrink-0" />
-                <span className="truncate font-medium">{displayDomain(activeFrame?.url)}</span>
+                <span className="truncate font-medium sm:hidden">{displayDomain(activeFrame?.url, true)}</span>
+                <span className="truncate font-medium hidden sm:inline">{displayDomain(activeFrame?.url)}</span>
               </button>
             )}
           </div>
@@ -417,7 +419,7 @@ export const BrowserModal: React.FC<BrowserModalProps> = ({
                   type={maskInput ? 'password' : 'text'}
                   value={typeInput}
                   onChange={(e) => setTypeInput(e.target.value)}
-                  placeholder={maskInput ? 'Type password privately…' : 'Tap field & type…'}
+                  placeholder={maskInput ? 'Password…' : 'Type here…'}
                   className="w-full min-h-[44px] pl-3.5 pr-12 rounded-full border border-[#1D6F52]/25 bg-white text-[#18181B] text-[16px] sm:text-[13.5px] focus:outline-none focus:border-[#1D6F52]"
                 />
                 <button
