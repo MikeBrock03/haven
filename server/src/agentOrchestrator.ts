@@ -885,6 +885,13 @@ export class AgentOrchestrator {
   private pendingConnects = new Map<string, PendingConnectPrompt>();
   private pendingCredentials = new Map<string, PendingCredentialPrompt>();
   private pendingTwoFactors = new Map<string, PendingTwoFactorPrompt>();
+  private pendingManualSignIn: {
+    site: SiteLoginTarget;
+    originalGoal: string;
+    progressMsgId: string;
+    steps: NonNullable<ChatMessage['browserSteps']>;
+    rememberSession: boolean;
+  } | null = null;
   private lastLoginAttempt: {
     site: SiteLoginTarget;
     vaultRef: string;
@@ -1141,6 +1148,27 @@ export class AgentOrchestrator {
           ...this.lastLoginAttempt,
           forceFreshCookies: true,
         });
+        return;
+      }
+
+      // 0.25 If the user finished signing in manually in the live browser and typed "I'm in" / "done" / "continue"!
+      if (
+        !options?.skipPushUser &&
+        this.pendingManualSignIn &&
+        this.vm.isRunning() &&
+        /^(i'?m (signed )?in|i signed in|signed in|logged in|i'?m logged in|done|ready|continue|go ahead|check now|check it|try now)\b/i.test(
+          text
+        )
+      ) {
+        applyReaction('👍');
+        const resumed = await this.resumeAfterManualSignIn();
+        if (!resumed.ok && resumed.error) {
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: resumed.error,
+          });
+        }
         return;
       }
 
@@ -1409,6 +1437,7 @@ export class AgentOrchestrator {
         savedUsernameMasked: existing ? this.vault.getMaskedUsername(existing) : undefined,
         vaultRef: existing?.vaultRef,
         hasSavedSession,
+        hasStoredPassword: hasSavedLogin,
         status: 'pending',
       },
     });
@@ -1596,11 +1625,16 @@ export class AgentOrchestrator {
         label: 'Waiting for quick human check',
         status: 'paused',
       });
-      syncCard();
+      this.pendingManualSignIn = { site, originalGoal, progressMsgId: progressMsg.id, steps, rememberSession };
+      this.vm.setStatus('takeover');
+      this.updateMessage(progressMsg.id, {
+        browserSteps: [...steps],
+        manualSignInSite: { siteName: site.siteName, domain: site.domain },
+      });
       this.pushMessage({
         sender: 'haven',
         kind: 'text',
-        text: `${site.siteName} is asking for a quick human check before signing in — tap **Watch live** above to finish that check once, and tell me when you’re ready.`,
+        text: `${site.siteName} is asking for a quick security check before signing in — tap **Sign in on ${site.siteName}** above, finish the check, and tap **I’m signed in — Check now**.`,
       });
       return;
     } else {
@@ -1609,16 +1643,20 @@ export class AgentOrchestrator {
       if (!hasStoredCreds) {
         steps.push({
           id: 'session-expired',
-          label: `Waiting for fresh ${site.siteName} sign-in`,
+          label: `Ready for ${site.siteName} sign-in`,
           status: 'paused',
           privacyTag: 'Private',
         });
+        this.pendingManualSignIn = { site, originalGoal, progressMsgId: progressMsg.id, steps, rememberSession };
         this.vm.setStatus('takeover');
-        syncCard();
+        this.updateMessage(progressMsg.id, {
+          browserSteps: [...steps],
+          manualSignInSite: { siteName: site.siteName, domain: site.domain },
+        });
         this.pushMessage({
           sender: 'haven',
           kind: 'text',
-          text: `Your saved ${site.siteName} session timed out, so ${site.siteName} is asking you to sign in again. Tap **Watch live** above to sign in directly on ${site.siteName}’s website, and tell me once you’re in.`,
+          text: `${site.siteName} automatically signs out after a short time for security. Tap **Sign in on ${site.siteName}** above to sign in directly on their website, then tap **I’m signed in — Check now** and I’ll pull up your answer right away.`,
         });
         return;
       }
@@ -1832,16 +1870,22 @@ export class AgentOrchestrator {
 
     if (authState.state === 'login_form') {
       steps.push({ id: 'still-login', label: `Still on ${site.siteName} sign-in`, status: 'paused' });
-      syncCard();
+      this.pendingManualSignIn = { site, originalGoal, progressMsgId, steps, rememberSession };
+      this.vm.setStatus('takeover');
+      this.updateMessage(progressMsgId, {
+        browserSteps: [...steps],
+        manualSignInSite: { siteName: site.siteName, domain: site.domain },
+      });
       this.pushMessage({
         sender: 'haven',
         kind: 'text',
-        text: `${site.siteName} kept me on the sign-in screen (it may need an extra confirmation or security step). Tap **Watch live** above to see what it’s showing, or tell me if you want to retry.`,
+        text: `${site.siteName} kept me on the sign-in screen (it may need an extra confirmation or security step). Tap **Sign in on ${site.siteName}** above to finish signing in directly, then tap **I’m signed in — Check now**.`,
       });
       return;
     }
 
     // Authenticated! Save encrypted site cookies if requested so future logins avoid repeat 2FA.
+    this.pendingManualSignIn = null;
     if (rememberSession) {
       await this.vm.persistSiteSession(site.domain);
     }
@@ -1860,6 +1904,61 @@ export class AgentOrchestrator {
       progressMsgId,
       steps,
     });
+  }
+
+  async resumeAfterManualSignIn(): Promise<{ ok: boolean; error?: string }> {
+    const pending = this.pendingManualSignIn;
+    if (!pending) {
+      return { ok: false, error: 'No pending website sign-in to resume.' };
+    }
+    if (!this.vm.isRunning()) {
+      this.pendingManualSignIn = null;
+      return { ok: false, error: `The private browser closed before finishing ${pending.site.siteName}. Ask me again and I’ll reopen it.` };
+    }
+    const authState = await this.vm.inspectAuthState();
+    if (authState.state === 'login_form' || authState.state === 'login_error') {
+      return {
+        ok: false,
+        error: `Looks like you’re still on ${pending.site.siteName}’s sign-in screen. Finish signing in first, then tap “I’m signed in — Check now”.`,
+      };
+    }
+
+    this.pendingManualSignIn = null;
+    this.vm.setStatus('active');
+    const last = pending.steps[pending.steps.length - 1];
+    if (last && last.status === 'paused') {
+      last.label = `Signed in to ${pending.site.siteName}`;
+      last.status = 'done';
+    }
+    this.updateMessage(pending.progressMsgId, {
+      browserSteps: [...pending.steps],
+      manualSignInSite: undefined,
+    });
+
+    this.isBusy = true;
+    this.setActivity(`Reading your ${pending.site.siteName} account…`);
+    try {
+      await this.handlePostAuthState({
+        authState,
+        site: pending.site,
+        originalGoal: pending.originalGoal,
+        rememberSession: pending.rememberSession,
+        progressMsgId: pending.progressMsgId,
+        steps: pending.steps,
+        twoFactorAttempts: 0,
+      });
+      return { ok: true };
+    } catch (err) {
+      this.pushMessage({
+        sender: 'haven',
+        kind: 'text',
+        text: `Hit a quick snag reading ${pending.site.siteName}: ${err instanceof Error ? err.message : String(err)}`,
+      });
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    } finally {
+      this.isBusy = false;
+      this.setActivity(null);
+    }
   }
 
   async resolveTwoFactorPrompt(

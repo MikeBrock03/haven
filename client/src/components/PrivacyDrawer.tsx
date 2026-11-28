@@ -912,7 +912,7 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                         type="url"
                         value={remoteBackendUrl}
                         onChange={(e) => setRemoteBackendUrl(e.target.value)}
-                        placeholder="Same device (default) or https://…ngrok-free.app"
+                        placeholder="Same device (default) or https://…trycloudflare.com"
                         className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-[#F5F4F0] border border-black/[0.08] text-[16px] sm:text-[12.5px] font-mono outline-none"
                       />
                       <button
@@ -1197,7 +1197,7 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                       <div className="flex items-start justify-between gap-2">
                         <div className="flex items-start gap-3 min-w-0 flex-1">
                           <div className="h-10 w-10 rounded-2xl bg-[#F4F3EE] text-[#18181B] flex items-center justify-center shrink-0">
-                            <KeyRound className="w-4.5 h-4.5" />
+                            <KeyRound className="w-[18px] h-[18px]" />
                           </div>
                           <div className="min-w-0 flex-1">
                             <div className="text-[15px] font-semibold text-[#18181B]">
@@ -1223,7 +1223,7 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                             title={`Remove ${entry.label}`}
                             aria-label={`Remove ${entry.label}`}
                           >
-                            <Trash2 className="w-4.5 h-4.5" />
+                            <Trash2 className="w-[18px] h-[18px]" />
                           </button>
                         ) : (
                           <div className="flex items-center gap-1.5 shrink-0">
@@ -1267,7 +1267,7 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                   onClick={() => setShowAddVault(true)}
                   className="w-full min-h-[48px] rounded-[18px] bg-white border border-black/[0.1] hover:border-black/[0.2] text-[14.5px] font-semibold text-[#18181B] inline-flex items-center justify-center gap-1.5 transition"
                 >
-                  <Plus className="w-4.5 h-4.5" />
+                  <Plus className="w-[18px] h-[18px]" />
                   Add Saved Info
                 </button>
               ) : (

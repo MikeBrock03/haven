@@ -118,13 +118,6 @@ export const BANK_OPTIONS: BankOption[] = [
     badge: 'Brokerage & Bank',
   },
   {
-    id: 'amex',
-    siteName: 'American Express',
-    domain: 'americanexpress.com',
-    loginUrl: 'https://global.americanexpress.com/login',
-    badge: 'Credit Cards',
-  },
-  {
     id: 'citi',
     siteName: 'Citi',
     domain: 'citi.com',
@@ -650,7 +643,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
         <div className="flex-1 overflow-y-auto px-5 sm:px-6 pt-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] space-y-4">
           {error && (
             <div className="rounded-2xl bg-rose-50 border border-rose-200 px-4 py-3 flex items-start gap-2.5 text-rose-800 text-[14px] leading-snug">
-              <AlertCircle className="w-4.5 h-4.5 shrink-0 mt-0.5 text-rose-600" />
+              <AlertCircle className="w-[18px] h-[18px] shrink-0 mt-0.5 text-rose-600" />
               <span>{error}</span>
             </div>
           )}
@@ -719,13 +712,13 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
 
               <div className="rounded-[22px] bg-[#F7F5F0] border border-black/[0.06] p-4 space-y-2.5 text-[14px] text-zinc-700">
                 <div className="flex items-start gap-2.5">
-                  <ShieldCheck className="w-4.5 h-4.5 text-[#146C4B] shrink-0 mt-0.5" />
+                  <ShieldCheck className="w-[18px] h-[18px] text-[#146C4B] shrink-0 mt-0.5" />
                   <span>
                     Signs in directly through <strong>Google’s official page</strong> — {assistantName} never asks for or sees your Google password.
                   </span>
                 </div>
                 <div className="flex items-start gap-2.5">
-                  <CheckCircle2 className="w-4.5 h-4.5 text-[#146C4B] shrink-0 mt-0.5" />
+                  <CheckCircle2 className="w-[18px] h-[18px] text-[#146C4B] shrink-0 mt-0.5" />
                   <span>
                     <strong>Full Calendar &amp; Gmail help:</strong> {assistantName} can check or add calendar events, and read, reply, send, or delete emails — always asking <strong>Yes or No</strong> before making changes.
                   </span>
@@ -782,13 +775,13 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                 <>
                   <div className="rounded-[22px] bg-[#F7F5F0] border border-black/[0.06] p-4 space-y-2.5 text-[14px] text-zinc-700">
                     <div className="flex items-start gap-2.5">
-                      <ShieldCheck className="w-4.5 h-4.5 text-[#146C4B] shrink-0 mt-0.5" />
+                      <ShieldCheck className="w-[18px] h-[18px] text-[#146C4B] shrink-0 mt-0.5" />
                       <span>
                         Links securely through <strong>Plaid</strong> (used by Chase, Bank of America, Capital One, Vanguard &amp; 12,000+ banks) — <strong>no bank password given to {assistantName}</strong>.
                       </span>
                     </div>
                     <div className="flex items-start gap-2.5">
-                      <Lock className="w-4.5 h-4.5 text-[#146C4B] shrink-0 mt-0.5" />
+                      <Lock className="w-[18px] h-[18px] text-[#146C4B] shrink-0 mt-0.5" />
                       <span>
                         <strong>Strictly view-only:</strong> spots bills, subscriptions, and duplicate charges — can never move or spend money.
                       </span>
@@ -817,7 +810,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
               ) : !selectedBank ? (
                 <>
                   <div className="rounded-[20px] bg-[#F7F5F0] border border-black/[0.06] px-4 py-3 flex items-start gap-2.5 text-[13.5px] text-zinc-700">
-                    <ShieldCheck className="w-4.5 h-4.5 text-[#146C4B] shrink-0 mt-0.5" />
+                    <ShieldCheck className="w-[18px] h-[18px] text-[#146C4B] shrink-0 mt-0.5" />
                     <span>
                       Choose your bank below to sign in directly on its official website —{' '}
                       <strong>{assistantName} always asks before opening your account</strong> and never moves money without your Yes.
@@ -837,6 +830,8 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                             setSelectedBank(bank);
                           }}
                           className={`min-h-[64px] p-3 rounded-[18px] text-left border-2 transition flex flex-col justify-between active:scale-[0.98] ${
+                            bank.id === 'other' ? 'col-span-2' : ''
+                          } ${
                             alreadySaved
                               ? 'bg-[#EEF6F1] border-[#146C4B]/60'
                               : 'bg-[#F7F5F0] hover:bg-white border-transparent hover:border-black/[0.14]'
@@ -964,12 +959,12 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                       >
                         {busy ? (
                           <>
-                            <Loader2 className="w-4.5 h-4.5 animate-spin" />
+                            <Loader2 className="w-[18px] h-[18px] animate-spin" />
                             <span>Opening official website…</span>
                           </>
                         ) : (
                           <>
-                            <Globe className="w-4.5 h-4.5 shrink-0" />
+                            <Globe className="w-[18px] h-[18px] shrink-0" />
                             <span>
                               Sign in on {selectedBank.id === 'other' ? 'bank’s' : `${selectedBank.siteName}’s`} website
                             </span>
@@ -995,6 +990,9 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
 
                     {showVaultLoginForm && (
                       <form onSubmit={handleSaveDirectBank} className="pt-2 space-y-2.5">
+                        <p className="text-[12.5px] text-zinc-600 leading-snug">
+                          Helpful for banks that automatically sign out every 15 minutes — {assistantName} signs back in only when you tap <strong>Yes</strong>.
+                        </p>
                         <input
                           type="text"
                           required
@@ -1125,7 +1123,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                 >
                   {busy ? (
                     <>
-                      <Loader2 className="w-4.5 h-4.5 animate-spin" />
+                      <Loader2 className="w-[18px] h-[18px] animate-spin" />
                       <span>Connecting calendar…</span>
                     </>
                   ) : (

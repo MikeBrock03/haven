@@ -61,6 +61,11 @@ export interface StoredSiteCookie {
   sameSite: 'Strict' | 'Lax' | 'None';
 }
 
+export interface StoredSiteOrigin {
+  origin: string;
+  localStorage: Array<{ name: string; value: string }>;
+}
+
 export interface PrivacyAuditEntry {
   id: string;
   timestamp: string;
@@ -133,6 +138,7 @@ export interface CredentialPromptCard {
   savedUsernameMasked?: string;
   vaultRef?: string;
   hasSavedSession?: boolean;
+  hasStoredPassword?: boolean;
   status: 'pending' | 'approved' | 'rejected';
 }
 
@@ -167,6 +173,7 @@ export interface ChatMessage {
     privacyTag?: string;
   }>;
   browserCompleted?: boolean;
+  manualSignInSite?: { siteName: string; domain: string };
   frame?: BrowserFrame;
   approval?: ApprovalRequest;
   connectPrompt?: ConnectPromptCard;

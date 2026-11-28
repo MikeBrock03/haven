@@ -39,6 +39,7 @@ interface MessageBubbleProps {
   assistantName?: string;
   largeText?: boolean;
   onOpenBrowser: (frame?: BrowserFrame, startTakeover?: boolean) => void;
+  onOpenManualSignIn?: (site: { siteName: string; domain: string }, frame?: BrowserFrame) => void;
   onResolveApproval: (approvalId: string, decision: 'approve' | 'reject') => void;
   onResolveCredential: (
     promptId: string,
@@ -126,7 +127,7 @@ const InlineCredentialCard: React.FC<{
                   className="absolute right-1.5 top-1/2 -translate-y-1/2 h-10 w-10 rounded-lg flex items-center justify-center text-zinc-600 hover:text-zinc-900 transition"
                   aria-label={showPassword ? 'Hide password' : 'Show password'}
                 >
-                  {showPassword ? <EyeOff className="w-4.5 h-4.5" /> : <Eye className="w-4.5 h-4.5" />}
+                  {showPassword ? <EyeOff className="w-[18px] h-[18px]" /> : <Eye className="w-[18px] h-[18px]" />}
                 </button>
               </div>
             </div>
@@ -163,11 +164,19 @@ const InlineCredentialCard: React.FC<{
             <div className="space-y-2 text-[14px]">
               <div className="flex items-baseline justify-between gap-3">
                 <span className="text-zinc-600 shrink-0">Account</span>
-                <span className="font-mono text-[#18181B] font-medium text-right truncate">{card.savedUsernameMasked || 'Saved'}</span>
+                <span className="font-mono text-[#18181B] font-medium text-right truncate">
+                  {card.hasStoredPassword === false && card.hasSavedSession
+                    ? `${card.siteName} session`
+                    : card.savedUsernameMasked || 'Saved'}
+                </span>
               </div>
               <div className="flex items-baseline justify-between gap-3">
                 <span className="text-zinc-600 shrink-0">Password</span>
-                <span className="font-mono text-zinc-700 text-right whitespace-nowrap">•••••••• (locked)</span>
+                <span className="font-mono text-zinc-700 text-right whitespace-nowrap">
+                  {card.hasStoredPassword === false && card.hasSavedSession
+                    ? 'Not stored (private)'
+                    : '•••••••• (locked)'}
+                </span>
               </div>
               <div className="flex items-baseline justify-between gap-3">
                 <span className="text-zinc-600 shrink-0">Protection</span>
@@ -191,7 +200,9 @@ const InlineCredentialCard: React.FC<{
                 className="min-h-[46px] px-3 rounded-full bg-[#18181B] hover:bg-[#1D6F52] text-white text-[14.5px] font-semibold whitespace-nowrap shadow-[0_4px_14px_rgba(24,24,27,0.18)] transition flex items-center justify-center gap-1.5"
               >
                 <Check className="w-4 h-4 stroke-[2.3] shrink-0" />
-                <span>Yes, sign in</span>
+                <span>
+                  {card.hasStoredPassword === false && card.hasSavedSession ? 'Yes, open' : 'Yes, sign in'}
+                </span>
               </button>
             </div>
           </div>
@@ -342,6 +353,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   assistantName = 'Haven',
   largeText = false,
   onOpenBrowser,
+  onOpenManualSignIn,
   onResolveApproval,
   onResolveCredential,
   onResolveTwoFactor,
@@ -630,6 +642,24 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                         )}
                       </div>
                     ))}
+                  </div>
+                )}
+                {message.manualSignInSite && !isFinished && (
+                  <div className="px-4 pb-3.5 pt-1 bg-white border-t border-black/[0.05]">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (onOpenManualSignIn && message.manualSignInSite) {
+                          onOpenManualSignIn(message.manualSignInSite, message.frame);
+                        } else {
+                          onOpenBrowser(message.frame, true);
+                        }
+                      }}
+                      className="w-full min-h-[48px] px-4 rounded-full bg-[#146C4B] hover:bg-[#0F553B] text-white text-[14.5px] font-semibold shadow-sm flex items-center justify-center gap-2 transition active:scale-[0.985]"
+                    >
+                      <Lock className="w-4 h-4 shrink-0" />
+                      <span>Sign in on {message.manualSignInSite.siteName}</span>
+                    </button>
                   </div>
                 )}
               </div>

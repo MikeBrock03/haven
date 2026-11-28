@@ -5,6 +5,7 @@ import { v4 as uuid } from 'uuid';
 import type {
   PrivacyAuditEntry,
   StoredSiteCookie,
+  StoredSiteOrigin,
   VaultEntryMeta,
   VaultEntrySecret,
 } from './types.js';
@@ -84,7 +85,10 @@ const DEFAULT_SECRETS: VaultEntrySecret[] = [];
 
 export class EncryptedVault {
   private entries: VaultEntrySecret[] = [];
-  private siteSessions: Record<string, { updatedAt: string; cookies: StoredSiteCookie[] }> = {};
+  private siteSessions: Record<
+    string,
+    { updatedAt: string; cookies: StoredSiteCookie[]; origins?: StoredSiteOrigin[] }
+  > = {};
   private auditLog: PrivacyAuditEntry[] = [];
   private listeners: Set<(entry: PrivacyAuditEntry) => void> = new Set();
   private changeListeners: Set<(entries: VaultEntryMeta[]) => void> = new Set();
@@ -127,7 +131,9 @@ export class EncryptedVault {
     try {
       if (fs.existsSync(SESSIONS_FILE)) {
         const raw = fs.readFileSync(SESSIONS_FILE, 'utf8');
-        this.siteSessions = decryptJson<Record<string, { updatedAt: string; cookies: StoredSiteCookie[] }>>(raw);
+        this.siteSessions = decryptJson<
+          Record<string, { updatedAt: string; cookies: StoredSiteCookie[]; origins?: StoredSiteOrigin[] }>
+        >(raw);
       }
     } catch {
       this.siteSessions = {};
@@ -243,7 +249,7 @@ export class EncryptedVault {
     return { meta, vaultRef };
   }
 
-  saveSiteSession(domainOrUrl: string, cookies: StoredSiteCookie[]) {
+  saveSiteSession(domainOrUrl: string, cookies: StoredSiteCookie[], origins: StoredSiteOrigin[] = []) {
     const base = normalizeBaseDomain(domainOrUrl);
     if (!base || !cookies.length) return;
     const filtered = cookies.filter((c) => {
@@ -251,9 +257,18 @@ export class EncryptedVault {
       return cd === base || cd.endsWith(`.${base}`);
     });
     if (!filtered.length) return;
+    const filteredOrigins = origins.filter((o) => {
+      try {
+        const host = new URL(o.origin).hostname.toLowerCase();
+        return host === base || host.endsWith(`.${base}`);
+      } catch {
+        return false;
+      }
+    });
     this.siteSessions[base] = {
       updatedAt: new Date().toISOString(),
       cookies: filtered,
+      ...(filteredOrigins.length ? { origins: filteredOrigins } : {}),
     };
     this.persistSessions();
     this.recordAudit({
@@ -266,6 +281,11 @@ export class EncryptedVault {
   loadSiteSession(domainOrUrl: string): StoredSiteCookie[] {
     const base = normalizeBaseDomain(domainOrUrl);
     return this.siteSessions[base]?.cookies || [];
+  }
+
+  loadSiteOrigins(domainOrUrl: string): StoredSiteOrigin[] {
+    const base = normalizeBaseDomain(domainOrUrl);
+    return this.siteSessions[base]?.origins || [];
   }
 
   hasSiteSession(domainOrUrl: string): boolean {

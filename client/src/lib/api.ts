@@ -1,5 +1,6 @@
 /// <reference types="vite/client" />
 const STORAGE_KEY = 'haven_api_base';
+const ENV_SEEN_KEY = 'haven_api_env_seen';
 
 function normalizeBase(raw: string | null | undefined): string {
   const s = (raw || '').trim().replace(/\/+$/, '');
@@ -8,11 +9,28 @@ function normalizeBase(raw: string | null | undefined): string {
   return `https://${s}`;
 }
 
-// Allow passing ?server=https://your-haven-server.ngrok-free.app once to bind a static GitHub Pages build!
+function isEphemeralTunnel(url: string): boolean {
+  return /\.(trycloudflare\.com|ngrok-free\.app|ngrok\.io|loca\.lt)$/i.test(
+    (() => {
+      try {
+        return new URL(url).hostname;
+      } catch {
+        return url;
+      }
+    })()
+  );
+}
+
+export function getEnvApiBase(): string {
+  return normalizeBase(import.meta.env.VITE_API_BASE_URL as string | undefined);
+}
+
+// Allow passing ?server=https://your-haven-server.trycloudflare.com once to bind a static GitHub Pages build!
 let cachedBase: string | null = null;
 
 export function getApiBase(): string {
   if (cachedBase !== null) return cachedBase;
+  const fromEnv = getEnvApiBase();
   if (typeof window !== 'undefined') {
     try {
       const params = new URLSearchParams(window.location.search);
@@ -20,6 +38,7 @@ export function getApiBase(): string {
       if (fromParam && fromParam.trim()) {
         const clean = normalizeBase(fromParam);
         window.localStorage.setItem(STORAGE_KEY, clean);
+        if (fromEnv) window.localStorage.setItem(ENV_SEEN_KEY, fromEnv);
         params.delete('server');
         const nextQuery = params.toString();
         const nextUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`;
@@ -28,6 +47,17 @@ export function getApiBase(): string {
         return cachedBase;
       }
       const fromStorage = normalizeBase(window.localStorage.getItem(STORAGE_KEY));
+      const lastSeenEnv = normalizeBase(window.localStorage.getItem(ENV_SEEN_KEY));
+      if (fromEnv && fromStorage && fromStorage !== fromEnv && (isEphemeralTunnel(fromStorage) || fromStorage === lastSeenEnv)) {
+        // Auto-upgrade stale ephemeral tunnel URLs whenever a fresh deployment ships a new built-in URL!
+        window.localStorage.removeItem(STORAGE_KEY);
+        window.localStorage.setItem(ENV_SEEN_KEY, fromEnv);
+        cachedBase = fromEnv;
+        return cachedBase;
+      }
+      if (fromEnv && lastSeenEnv !== fromEnv) {
+        window.localStorage.setItem(ENV_SEEN_KEY, fromEnv);
+      }
       if (fromStorage) {
         cachedBase = fromStorage;
         return cachedBase;
@@ -36,7 +66,6 @@ export function getApiBase(): string {
       // ignore storage restrictions
     }
   }
-  const fromEnv = normalizeBase(import.meta.env.VITE_API_BASE_URL as string | undefined);
   cachedBase = fromEnv;
   return cachedBase;
 }

@@ -213,7 +213,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
                       title="Remove this note"
                       aria-label={`Remove ${item.title}`}
                     >
-                      <Trash2 className="w-4.5 h-4.5" />
+                      <Trash2 className="w-[18px] h-[18px]" />
                     </button>
                   ) : (
                     <div className="flex items-center gap-1.5 shrink-0">

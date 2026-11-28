@@ -609,9 +609,34 @@ export class EphemeralVMManager {
     await this.ensureBooted();
     if (!this.context) return false;
     const saved = this.vault.loadSiteSession(domainOrUrl);
-    if (!saved.length) return false;
+    const savedOrigins = this.vault.loadSiteOrigins(domainOrUrl);
+    if (!saved.length && !savedOrigins.length) return false;
     try {
-      await this.context.addCookies(saved);
+      if (saved.length) {
+        await this.context.addCookies(saved);
+      }
+      if (savedOrigins.length) {
+        await this.context
+          .addInitScript((originsData: Array<{ origin: string; localStorage: Array<{ name: string; value: string }> }>) => {
+            try {
+              const cur = window.location.origin;
+              const match = originsData.find((o) => o.origin === cur);
+              if (!match) return;
+              for (const kv of match.localStorage) {
+                try {
+                  if (window.localStorage.getItem(kv.name) === null) {
+                    window.localStorage.setItem(kv.name, kv.value);
+                  }
+                } catch {
+                  // ignore quota/security errors
+                }
+              }
+            } catch {
+              // ignore
+            }
+          }, savedOrigins)
+          .catch(() => {});
+      }
       return true;
     } catch {
       return false;
@@ -639,10 +664,10 @@ export class EphemeralVMManager {
       ) {
         return;
       }
-      const cookies = await this.context.cookies();
+      const storage = await this.context.storageState();
       this.vault.saveSiteSession(
         domainOrUrl,
-        cookies.map((c) => ({
+        storage.cookies.map((c) => ({
           name: c.name,
           value: c.value,
           domain: c.domain,
@@ -651,7 +676,8 @@ export class EphemeralVMManager {
           httpOnly: c.httpOnly,
           secure: c.secure,
           sameSite: c.sameSite === 'Strict' || c.sameSite === 'None' ? c.sameSite : 'Lax',
-        }))
+        })),
+        storage.origins || []
       );
     } catch {
       // non-fatal
@@ -732,139 +758,161 @@ export class EphemeralVMManager {
         if (!url.startsWith('http://') && !url.startsWith('https://')) {
           return { state: 'login_form', promptHint: 'Session was reset before completing sign-in.', url };
         }
-        const result = await page.evaluate(() => {
-          // Collect inputs across document + open Shadow DOM roots (iterative, zero named helpers for tsx!)
-          const inputs: HTMLInputElement[] = [];
-          const roots: Array<Document | ShadowRoot> = [document];
-          while (roots.length > 0) {
-            const root = roots.pop()!;
-            root.querySelectorAll<HTMLInputElement>('input').forEach((el) => {
-              const st = window.getComputedStyle(el);
-              const r = el.getBoundingClientRect();
-              if (
-                st.display !== 'none' &&
-                st.visibility !== 'hidden' &&
-                r.width > 8 &&
-                r.height > 8 &&
-                el.type !== 'hidden' &&
-                el.type !== 'checkbox' &&
-                el.type !== 'radio' &&
-                el.type !== 'submit' &&
-                el.type !== 'button'
-              ) {
-                inputs.push(el);
-              }
+        const evalFrame = (frame: typeof page | ReturnType<Page['frames']>[number]) =>
+          frame.evaluate(() => {
+            // Collect inputs across document + open Shadow DOM roots (iterative, zero named helpers for tsx!)
+            const inputs: HTMLInputElement[] = [];
+            const roots: Array<Document | ShadowRoot> = [document];
+            while (roots.length > 0) {
+              const root = roots.pop()!;
+              root.querySelectorAll<HTMLInputElement>('input').forEach((el) => {
+                const st = window.getComputedStyle(el);
+                const r = el.getBoundingClientRect();
+                if (
+                  st.display !== 'none' &&
+                  st.visibility !== 'hidden' &&
+                  r.width > 8 &&
+                  r.height > 8 &&
+                  el.type !== 'hidden' &&
+                  el.type !== 'checkbox' &&
+                  el.type !== 'radio' &&
+                  el.type !== 'submit' &&
+                  el.type !== 'button'
+                ) {
+                  inputs.push(el);
+                }
+              });
+              root.querySelectorAll('*').forEach((el) => {
+                if (el.shadowRoot) roots.push(el.shadowRoot);
+              });
+            }
+
+            const text = (document.body?.innerText || '').replace(/\s+/g, ' ').trim();
+            const lower = text.toLowerCase();
+            const host = location.hostname.toLowerCase();
+            const path = location.pathname.toLowerCase();
+            const titleLower = (document.title || '').toLowerCase();
+
+            const isLoginUrl =
+              /^(login|logon|signin|auth|verified)\./i.test(host) ||
+              /(^|\/)(login|logon|signin|sign-in|auth|oauth|authorize)\b/i.test(path);
+
+            // 1. Detect human verification / CAPTCHA / anti-bot telemetry wall (never solve or bypass!)
+            const hasCaptchaFrame = Boolean(
+              document.querySelector(
+                'iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], iframe[title*="captcha" i], .g-recaptcha, .h-captcha, #cf-challenge-running'
+              )
+            );
+            if (
+              hasCaptchaFrame ||
+              host.includes('cdn-path.com') ||
+              lower.includes('collector_submission_success') ||
+              /(verify you are human|verifying you'?re not a bot|complete the captcha|security challenge|i'?m not a robot|access denied.*reference #|temporarily unavailable.*reference)/i.test(
+                lower.slice(0, 1400)
+              )
+            ) {
+              return {
+                state: 'captcha' as const,
+                promptHint: 'This website is asking for a quick security verification check.',
+              };
+            }
+
+            const hasPassword = inputs.some((el) => el.type === 'password');
+            const hasOtpInput = inputs.some((el) => {
+              const meta = `${el.autocomplete || ''} ${el.name || ''} ${el.id || ''} ${el.placeholder || ''} ${el.getAttribute('aria-label') || ''}`.toLowerCase();
+              return (
+                el.autocomplete === 'one-time-code' ||
+                /(otp|passcode|security.?code|verification.?code|auth.?code|mfa|2fa|token|pin|code)/i.test(meta) ||
+                (el.maxLength >= 4 && el.maxLength <= 8 && (el.inputMode === 'numeric' || el.type === 'tel' || el.type === 'number'))
+              );
             });
-            root.querySelectorAll('*').forEach((el) => {
-              if (el.shadowRoot) roots.push(el.shadowRoot);
+            const multiBoxOtp =
+              inputs.filter((el) => el.maxLength === 1 && (el.inputMode === 'numeric' || el.type === 'tel' || el.type === 'text')).length >= 4;
+
+            // 2. Detect post-login interstitials / upsells FIRST (passkey promo, paperless, trust-device, app promo)
+            const isInterstitialUrl = /(passkey-promotion|passkey-enroll|enroll-passkey|paperless|promo|upsell|trust-device|remember-device)/i.test(
+              path
+            );
+            const hasInterstitialCopy =
+              /(simplify login with passkeys|create a passkey|set up a passkey|go paperless|stay signed in\?|trust this device|remember this (device|browser)|download (the|our) app)/i.test(
+                lower.slice(0, 1800)
+              ) && /(maybe later|not now|skip|no thanks|remind me later|yes|continue)/i.test(lower.slice(0, 1800));
+
+            if (!hasPassword && !hasOtpInput && !multiBoxOtp && (isInterstitialUrl || hasInterstitialCopy)) {
+              return {
+                state: 'interstitial' as const,
+                promptHint: text.slice(0, 120),
+              };
+            }
+
+            // 3. Detect REAL 2FA / security code screens using on-screen evidence
+            const hasTwoFactorCopy =
+              /(we need to verify it'?s you|make sure it'?s really you|choose a verification method|choose how you want to authenticate|how would you like to verify|verify your identity|confirm your identity|verify with a code|verify with the app|text me a temporary code|temporary code|check your phone|we sent a code|enter (the )?(6[- ]digit |security |verification |one-time |temporary )?code|two[- ]factor|2[- ]step|authenticator app|approve (the |this )?(push|notification|sign-?in)|one-time passcode)/i.test(
+                lower.slice(0, 2400)
+              );
+
+            if (!hasPassword && (hasOtpInput || multiBoxOtp || hasTwoFactorCopy)) {
+              const hintMatch = text.match(
+                /([^.!?\n]{10,140}(?:code|passcode|authenticator|text message|sms|email|push|phone|authenticate|verify|verification)[^.!?\n]{0,80})/i
+              );
+              return {
+                state: 'two_factor' as const,
+                promptHint: hintMatch?.[1]?.trim() || 'Enter the security code sent to your phone or authenticator app.',
+              };
+            }
+
+            // 4. Detect explicit login error message while still on a login form
+            const hasLoginError =
+              /(invalid (username|email|password|credentials|user id)|incorrect (username|email|password)|your username is invalid|your password is invalid|unable to (sign|log) you in|didn'?t recognize|don'?t recognize|we couldn'?t verify|check your (username|password)|login failed|something went wrong.*try again)/i.test(
+                lower.slice(0, 2000)
+              );
+
+            const hasUsernameLike = inputs.some((el) => {
+              const meta = `${el.type || ''} ${el.name || ''} ${el.id || ''} ${el.placeholder || ''} ${el.autocomplete || ''} ${el.getAttribute('aria-label') || ''}`.toLowerCase();
+              if (/search|^q$/i.test(meta)) return false;
+              return /(user|email|login|account|member|uid|^oid$)/i.test(meta) || el.type === 'email';
             });
-          }
 
-          const text = (document.body?.innerText || '').replace(/\s+/g, ' ').trim();
-          const lower = text.toLowerCase();
-          const host = location.hostname.toLowerCase();
-          const path = location.pathname.toLowerCase();
-          const titleLower = (document.title || '').toLowerCase();
+            if (hasLoginError && (hasPassword || hasUsernameLike || isLoginUrl)) {
+              return {
+                state: 'login_error' as const,
+                promptHint: 'The site didn’t accept that username or password.',
+              };
+            }
 
-          const isLoginUrl =
-            /^(login|logon|signin|auth|verified)\./i.test(host) ||
-            /(^|\/)(login|logon|signin|sign-in|auth|oauth|authorize)\b/i.test(path);
+            const looksLikeAuthShell =
+              hasPassword ||
+              hasUsernameLike ||
+              isLoginUrl ||
+              (/(log on|log in|sign in)/i.test(titleLower) && text.length < 220);
+            if (looksLikeAuthShell) {
+              return { state: 'login_form' as const };
+            }
 
-          // 1. Detect human verification / CAPTCHA (never solve or bypass!)
-          const hasCaptchaFrame = Boolean(
-            document.querySelector(
-              'iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], iframe[title*="captcha" i], .g-recaptcha, .h-captcha, #cf-challenge-running'
-            )
-          );
-          if (
-            hasCaptchaFrame ||
-            /(verify you are human|verifying you'?re not a bot|complete the captcha|security challenge|i'?m not a robot|access denied.*reference #|temporarily unavailable.*reference)/i.test(
-              lower.slice(0, 1400)
-            )
-          ) {
-            return {
-              state: 'captcha' as const,
-              promptHint: 'This website is asking for a quick human verification check.',
-            };
-          }
-
-          const hasPassword = inputs.some((el) => el.type === 'password');
-          const hasOtpInput = inputs.some((el) => {
-            const meta = `${el.autocomplete || ''} ${el.name || ''} ${el.id || ''} ${el.placeholder || ''} ${el.getAttribute('aria-label') || ''}`.toLowerCase();
-            return (
-              el.autocomplete === 'one-time-code' ||
-              /(otp|passcode|security.?code|verification.?code|auth.?code|mfa|2fa|token|pin|code)/i.test(meta) ||
-              (el.maxLength >= 4 && el.maxLength <= 8 && (el.inputMode === 'numeric' || el.type === 'tel' || el.type === 'number'))
-            );
-          });
-          const multiBoxOtp =
-            inputs.filter((el) => el.maxLength === 1 && (el.inputMode === 'numeric' || el.type === 'tel' || el.type === 'text')).length >= 4;
-
-          // 2. Detect post-login interstitials / upsells FIRST (passkey promo, paperless, trust-device, app promo)
-          // Never misclassify a passkey promotion or "Maybe later" interstitial as a 2FA code prompt!
-          const isInterstitialUrl = /(passkey-promotion|passkey-enroll|enroll-passkey|paperless|promo|upsell|trust-device|remember-device)/i.test(
-            path
-          );
-          const hasInterstitialCopy =
-            /(simplify login with passkeys|create a passkey|set up a passkey|go paperless|stay signed in\?|trust this device|remember this (device|browser)|download (the|our) app)/i.test(
-              lower.slice(0, 1800)
-            ) && /(maybe later|not now|skip|no thanks|remind me later|yes|continue)/i.test(lower.slice(0, 1800));
-
-          if (!hasPassword && !hasOtpInput && !multiBoxOtp && (isInterstitialUrl || hasInterstitialCopy)) {
-            return {
-              state: 'interstitial' as const,
-              promptHint: text.slice(0, 120),
-            };
-          }
-
-          // 3. Detect REAL 2FA / security code screens using on-screen evidence (never bare URL guesses!)
-          const hasTwoFactorCopy =
-            /(we need to verify it'?s you|make sure it'?s really you|choose a verification method|choose how you want to authenticate|how would you like to verify|verify your identity|confirm your identity|verify with a code|verify with the app|text me a temporary code|temporary code|check your phone|we sent a code|enter (the )?(6[- ]digit |security |verification |one-time |temporary )?code|two[- ]factor|2[- ]step|authenticator app|approve (the |this )?(push|notification|sign-?in)|one-time passcode)/i.test(
-              lower.slice(0, 2400)
-            );
-
-          if (!hasPassword && (hasOtpInput || multiBoxOtp || hasTwoFactorCopy)) {
-            const hintMatch = text.match(
-              /([^.!?\n]{10,140}(?:code|passcode|authenticator|text message|sms|email|push|phone|authenticate|verify|verification)[^.!?\n]{0,80})/i
-            );
-            return {
-              state: 'two_factor' as const,
-              promptHint: hintMatch?.[1]?.trim() || 'Enter the security code sent to your phone or authenticator app.',
-            };
-          }
-
-          // 4. Detect explicit login error message while still on a login form
-          const hasLoginError =
-            /(invalid (username|email|password|credentials|user id)|incorrect (username|email|password)|your username is invalid|your password is invalid|unable to (sign|log) you in|didn'?t recognize|don'?t recognize|we couldn'?t verify|check your (username|password)|login failed|something went wrong.*try again)/i.test(
-              lower.slice(0, 2000)
-            );
-
-          const hasUsernameLike = inputs.some((el) => {
-            const meta = `${el.type || ''} ${el.name || ''} ${el.id || ''} ${el.placeholder || ''} ${el.autocomplete || ''} ${el.getAttribute('aria-label') || ''}`.toLowerCase();
-            return /(user|email|login|account|member|uid)/i.test(meta) || el.type === 'email';
+            return { state: 'authenticated' as const };
           });
 
-          if (hasLoginError && (hasPassword || hasUsernameLike || isLoginUrl)) {
-            return {
-              state: 'login_error' as const,
-              promptHint: 'The site didn’t accept that username or password.',
-            };
-          }
-
-          // NEVER falsely declare 'authenticated' if we are still on a login form/URL or empty loading spinner!
-          const looksLikeAuthShell =
-            hasPassword ||
-            hasUsernameLike ||
-            isLoginUrl ||
-            (/(log on|log in|sign in)/i.test(titleLower) && text.length < 220);
-          if (looksLikeAuthShell) {
-            return { state: 'login_form' as const };
-          }
-
-          return { state: 'authenticated' as const };
-        });
-
-        return { ...result, url };
+        const frameResults: Array<{
+          state: 'authenticated' | 'login_form' | 'two_factor' | 'interstitial' | 'captcha' | 'login_error';
+          promptHint?: string;
+        }> = [];
+        for (const f of page.frames()) {
+          const r = await evalFrame(f).catch(() => null);
+          if (r) frameResults.push(r);
+        }
+        // Priority order across main + child iframes (catches Chase/Schwab iframe login boxes!)
+        const priority: Array<'captcha' | 'login_error' | 'two_factor' | 'interstitial' | 'login_form'> = [
+          'captcha',
+          'login_error',
+          'two_factor',
+          'interstitial',
+          'login_form',
+        ];
+        for (const st of priority) {
+          const hit = frameResults.find((r) => r.state === st);
+          if (hit) return { ...hit, url };
+        }
+        return { state: 'authenticated' as const, url };
       } catch {
         // Retry cleanly if a redirect destroyed execution context mid-evaluation
         await page.waitForTimeout(700);
@@ -985,8 +1033,12 @@ export class EphemeralVMManager {
         'input[autocomplete*="username" i]',
         'input#usernameInputField',
         'input#userId-input-field-input',
+        'input#oid',
+        'input#dom-username-input',
+        'input#loginIdInput',
         'input#j_username',
         'input#USER',
+        'input#username',
         'input[id*="onlineId" i]',
         'input[type="email"]',
         'input[name*="user" i]',

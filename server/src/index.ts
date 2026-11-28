@@ -558,10 +558,11 @@ app.post('/api/connect/bank', (req, res) => {
 });
 
 app.post('/api/connect/bank/interactive-open', async (req, res) => {
-  const { siteName, domain, loginUrl } = req.body as {
+  const { siteName, domain, loginUrl, viewport } = req.body as {
     siteName?: string;
     domain?: string;
     loginUrl?: string;
+    viewport?: 'mobile' | 'desktop';
   };
   const cleanDomain = (domain || '')
     .trim()
@@ -580,11 +581,15 @@ app.post('/api/connect/bank/interactive-open', async (req, res) => {
   }
   try {
     vm.setSilent(false);
+    if (viewport === 'mobile' || viewport === 'desktop') {
+      await vm.setViewportMode(viewport);
+    }
     await vm.ensureBooted();
-    await vm.restoreSiteSession(cleanDomain).catch(() => {});
+    // Start fresh when explicitly launching interactive website sign-in so stale expired cookies never block sign-in!
+    await vm.clearContextCookies();
     await vm.navigate(targetUrl, `Opening ${siteName.trim()}`);
     vm.setStatus('takeover');
-    const frame = await vm.waitForLoginPageReady(7000);
+    const frame = await vm.waitForLoginPageReady(10000);
     vm.setStatus('takeover');
     res.json({ ok: true, frame, vm: vm.getState() });
   } catch (err) {
@@ -825,6 +830,19 @@ app.post('/api/vm/viewport', async (req, res) => {
 app.post('/api/vm/shred', async (_req, res) => {
   await vm.shred('Erased by user');
   res.json({ ok: true, vm: vm.getState() });
+});
+
+app.post('/api/vm/resume-after-signin', async (_req, res) => {
+  try {
+    const result = await agent.resumeAfterManualSignIn();
+    if (!result.ok) {
+      res.status(400).json({ error: result.error || 'Finish signing in first, then tap again.' });
+      return;
+    }
+    res.json({ ok: true, vm: vm.getState(), entries: vault.listMasked() });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
 });
 
 app.post('/api/vm/takeover', async (req, res) => {

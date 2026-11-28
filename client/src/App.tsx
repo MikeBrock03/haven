@@ -36,7 +36,7 @@ import {
   type InteractiveBankTarget,
   type RealConnectMode,
 } from './components/RealConnectModal';
-import { apiFetch, getApiBase, setApiBase, wsUrl } from './lib/api';
+import { apiFetch, getApiBase, getEnvApiBase, setApiBase, wsUrl } from './lib/api';
 
 const DEFAULT_STARTERS = [
   {
@@ -236,7 +236,7 @@ export default function App() {
     let reconnectTimer: number | null = null;
     let retryDelay = 1500;
 
-    const refreshBootstrap = () => {
+    const refreshBootstrap = (triedFallback = false) => {
       apiFetch('/api/bootstrap')
         .then((r) => {
           if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -259,6 +259,14 @@ export default function App() {
         })
         .catch((err) => {
           if (disposed) return;
+          // If a custom saved localStorage URL failed while a fresh built-in URL exists, auto-recover once!
+          const envBase = getEnvApiBase();
+          if (!triedFallback && envBase && getApiBase() !== envBase) {
+            setApiBase('');
+            setServerUrlInput(envBase);
+            refreshBootstrap(true);
+            return;
+          }
           console.error('Bootstrap failed:', err);
           setServerOffline(true);
           setBootstrapped(true);
@@ -575,10 +583,11 @@ export default function App() {
   };
 
   const handleStartInteractiveBank = async (bank: InteractiveBankTarget) => {
+    const viewport = window.innerWidth < 640 ? 'mobile' : 'desktop';
     const res = await apiFetch('/api/connect/bank/interactive-open', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(bank),
+      body: JSON.stringify({ ...bank, viewport }),
     });
     const data = await res.json();
     if (!res.ok) {
@@ -587,17 +596,29 @@ export default function App() {
     if (data.vm) setVm(data.vm);
     if (data.frame) setModalFrame(data.frame);
     setConnectModalMode(null);
-    setInteractiveConnectSession({ siteName: bank.siteName, domain: bank.domain });
+    setInteractiveConnectSession({ siteName: bank.siteName, domain: bank.domain, mode: 'connect' });
     setBrowserModalOpen(true);
   };
 
   const handleCompleteInteractiveBank = async (): Promise<string | null> => {
     if (!interactiveConnectSession) return null;
     const target = interactiveConnectSession;
+    if (target.mode === 'resume') {
+      const res = await apiFetch('/api/vm/resume-after-signin', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        return data.error || `Finish signing in to ${target.siteName} first, then tap again.`;
+      }
+      if (data.entries) setVault(data.entries);
+      if (data.vm) setVm(data.vm);
+      setInteractiveConnectSession(null);
+      setBrowserModalOpen(false);
+      return null;
+    }
     const res = await apiFetch('/api/connect/bank/interactive-save', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(target),
+      body: JSON.stringify({ siteName: target.siteName, domain: target.domain }),
     });
     const data = await res.json();
     if (!res.ok) {
@@ -612,6 +633,16 @@ export default function App() {
       `${target.siteName} connected privately on this device — zero password stored.`
     );
     return null;
+  };
+
+  const handleOpenManualSignIn = async (
+    site: { siteName: string; domain: string },
+    frame?: BrowserFrame
+  ) => {
+    if (frame) setModalFrame(frame);
+    setInteractiveConnectSession({ siteName: site.siteName, domain: site.domain, mode: 'resume' });
+    setBrowserModalOpen(true);
+    await handleToggleTakeover(true);
   };
 
   const handleOpenBrowser = async (frame?: BrowserFrame, startTakeover = false) => {
@@ -1009,7 +1040,7 @@ export default function App() {
                     Connect to your live Haven server
                   </div>
                   <p className="text-[13px] text-zinc-600 leading-snug">
-                    This static site connects to your Mac’s Haven backend (via ngrok or local URL) for live chat, Google Sign-In, and private browsing.
+                    This site connects to your Mac’s Haven backend for live chat, Google Sign-In, and private browsing.
                   </p>
                   <div className="flex gap-2">
                     <input
@@ -1017,7 +1048,7 @@ export default function App() {
                       required
                       value={serverUrlInput}
                       onChange={(e) => setServerUrlInput(e.target.value)}
-                      placeholder="https://your-haven.ngrok-free.app"
+                      placeholder="https://your-haven-server.trycloudflare.com"
                       className="flex-1 min-w-0 px-3.5 py-2.5 rounded-xl bg-white border border-black/[0.14] text-[16px] text-[#18181B] outline-none"
                     />
                     <button
@@ -1052,6 +1083,7 @@ export default function App() {
                       assistantName={assistantName}
                       largeText={isLarge}
                       onOpenBrowser={handleOpenBrowser}
+                      onOpenManualSignIn={handleOpenManualSignIn}
                       onResolveApproval={handleResolveApproval}
                       onResolveCredential={handleResolveCredential}
                       onResolveTwoFactor={handleResolveTwoFactor}

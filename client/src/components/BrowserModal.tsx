@@ -22,6 +22,7 @@ import type { BrowserFrame, VMState } from '../types';
 export interface InteractiveConnectSession {
   siteName: string;
   domain: string;
+  mode?: 'connect' | 'resume';
 }
 
 interface BrowserModalProps {
@@ -105,7 +106,16 @@ export const BrowserModal: React.FC<BrowserModalProps> = ({
       }
       if (e.metaKey || e.ctrlKey || e.altKey) return;
 
-      if (e.key === 'Backspace' || e.key === 'Enter' || e.key === 'Tab' || e.key === 'Escape') {
+      if (
+        e.key === 'Backspace' ||
+        e.key === 'Enter' ||
+        e.key === 'Tab' ||
+        e.key === 'Escape' ||
+        e.key === 'ArrowLeft' ||
+        e.key === 'ArrowRight' ||
+        e.key === 'ArrowUp' ||
+        e.key === 'ArrowDown'
+      ) {
         e.preventDefault();
         flushBuffer();
         void sendInputRef.current({ type: 'key', key: e.key });
@@ -119,9 +129,25 @@ export const BrowserModal: React.FC<BrowserModalProps> = ({
       }
     };
 
+    // Allow pasting usernames/passwords directly from 1Password / iCloud Keychain on desktop!
+    const onPaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+        return;
+      }
+      const pasted = e.clipboardData?.getData('text');
+      if (pasted) {
+        e.preventDefault();
+        flushBuffer();
+        void sendInputRef.current({ type: 'type', text: pasted });
+      }
+    };
+
     window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('paste', onPaste);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('paste', onPaste);
       if (keyFlushTimerRef.current) window.clearTimeout(keyFlushTimerRef.current);
     };
   }, [open, isTakeover]);
@@ -291,12 +317,12 @@ export const BrowserModal: React.FC<BrowserModalProps> = ({
                 {savingConnect ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Saving…</span>
+                    <span>{connectSession.mode === 'resume' ? 'Checking…' : 'Saving…'}</span>
                   </>
                 ) : (
                   <>
                     <Check className="w-4 h-4 stroke-[2.6]" />
-                    <span>I’m signed in — Save</span>
+                    <span>{connectSession.mode === 'resume' ? 'I’m signed in — Check now' : 'I’m signed in — Save'}</span>
                   </>
                 )}
               </button>
@@ -335,7 +361,7 @@ export const BrowserModal: React.FC<BrowserModalProps> = ({
               title="Close & erase browser"
               aria-label="Close and erase browser"
             >
-              <Trash2 className="w-4.5 h-4.5" />
+              <Trash2 className="w-[18px] h-[18px]" />
             </button>
           </div>
         </div>
@@ -355,7 +381,9 @@ export const BrowserModal: React.FC<BrowserModalProps> = ({
               <span className="h-2 w-2 rounded-full bg-[#1D6F52] animate-pulse shrink-0" />
               <span>
                 {connectSession
-                  ? `Sign in directly on ${connectSession.siteName}’s website (Haven never sees your password). Once your account loads, tap “I’m signed in — Save”.`
+                  ? connectSession.mode === 'resume'
+                    ? `Sign in directly on ${connectSession.siteName}’s website (Haven never sees your password). Once your account loads, tap “I’m signed in — Check now”.`
+                    : `Sign in directly on ${connectSession.siteName}’s website (Haven never sees your password). Once your account loads, tap “I’m signed in — Save”.`
                   : 'Tap or swipe the screen directly — Haven pauses while you’re in control.'}
               </span>
             </div>
@@ -449,6 +477,12 @@ export const BrowserModal: React.FC<BrowserModalProps> = ({
                   style={{ left: `${tapDot.xPct}%`, top: `${tapDot.yPct}%` }}
                   className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 h-7 w-7 rounded-full border-2 border-[#146C4B] bg-[#146C4B]/25 animate-ping"
                 />
+              )}
+              {busy && (
+                <div className="pointer-events-none absolute top-2.5 right-2.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#18181B]/80 text-white text-[11.5px] font-medium backdrop-blur-sm">
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  <span>Updating…</span>
+                </div>
               )}
             </div>
           ) : (

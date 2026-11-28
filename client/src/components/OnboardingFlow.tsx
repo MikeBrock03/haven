@@ -340,9 +340,9 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   };
 
   const storyTileIcon = (id: DemoId) => {
-    if (id === 'appointments') return <Calendar className="w-4.5 h-4.5 text-[#146C4B]" />;
-    if (id === 'reminders') return <Bell className="w-4.5 h-4.5 text-[#B45309]" />;
-    return <Receipt className="w-4.5 h-4.5 text-[#0F766E]" />;
+    if (id === 'appointments') return <Calendar className="w-[18px] h-[18px] text-[#146C4B]" />;
+    if (id === 'reminders') return <Bell className="w-[18px] h-[18px] text-[#B45309]" />;
+    return <Receipt className="w-[18px] h-[18px] text-[#0F766E]" />;
   };
 
   return (
