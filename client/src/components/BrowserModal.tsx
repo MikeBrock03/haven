@@ -250,13 +250,13 @@ export const BrowserModal: React.FC<BrowserModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#141416]/50 backdrop-blur-md sm:p-6"
+      className="fixed inset-0 z-[80] flex items-center justify-center bg-[#141416]/50 backdrop-blur-md sm:p-6"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
       <div className="animate-modal flex flex-col w-full h-full sm:h-auto sm:max-w-[960px] sm:max-h-[90vh] bg-[#FAF9F6] sm:rounded-[26px] shadow-[0_32px_90px_-20px_rgba(0,0,0,0.4)] border-0 sm:border sm:border-white/60 overflow-hidden pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
-        {/* Top Bar */}
+        {/* Top Bar — Full Readable Bank Domain on Both Mobile & Desktop (Zero "ve..." Truncation!) */}
         <div className="flex items-center justify-between gap-2 px-3 sm:px-4 py-2.5 bg-white/95 border-b border-black/[0.06]">
           <button
             type="button"
@@ -305,14 +305,14 @@ export const BrowserModal: React.FC<BrowserModalProps> = ({
             )}
           </div>
 
-          {/* Right Controls */}
+          {/* Right Controls (Desktop shows Save/Done inline; Mobile puts Save cleanly full-width below!) */}
           <div className="flex items-center gap-1.5 shrink-0">
             {connectSession && onCompleteConnectSession ? (
               <button
                 type="button"
                 disabled={savingConnect}
                 onClick={() => void handleFinishConnect()}
-                className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:opacity-60 text-white text-[13.5px] font-semibold shadow-xs transition whitespace-nowrap"
+                className="hidden sm:inline-flex items-center gap-1.5 min-h-[44px] px-3.5 rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:opacity-60 text-white text-[13.5px] font-semibold shadow-xs transition whitespace-nowrap"
               >
                 {savingConnect ? (
                   <>
@@ -366,6 +366,30 @@ export const BrowserModal: React.FC<BrowserModalProps> = ({
           </div>
         </div>
 
+        {/* Mobile Full-Width Primary Save/Check CTA (gives verified.capitalone.com full readable width above!) */}
+        {connectSession && onCompleteConnectSession && (
+          <div className="sm:hidden px-3 py-2 bg-white border-b border-black/[0.06]">
+            <button
+              type="button"
+              disabled={savingConnect}
+              onClick={() => void handleFinishConnect()}
+              className="w-full min-h-[46px] px-4 rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:opacity-60 text-white text-[14.5px] font-semibold shadow-xs flex items-center justify-center gap-2 transition"
+            >
+              {savingConnect ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>{connectSession.mode === 'resume' ? 'Checking…' : 'Saving…'}</span>
+                </>
+              ) : (
+                <>
+                  <Check className="w-4 h-4 stroke-[2.6]" />
+                  <span>{connectSession.mode === 'resume' ? 'I’m signed in — Check now' : 'I’m signed in — Save'}</span>
+                </>
+              )}
+            </button>
+          </div>
+        )}
+
         {/* Connect Session Feedback Error */}
         {connectErr && (
           <div className="px-4 py-2.5 bg-rose-50 border-b border-rose-200 text-rose-800 text-[13px] flex items-center gap-2">
@@ -393,13 +417,13 @@ export const BrowserModal: React.FC<BrowserModalProps> = ({
                   type={maskInput ? 'password' : 'text'}
                   value={typeInput}
                   onChange={(e) => setTypeInput(e.target.value)}
-                  placeholder={maskInput ? 'Type password privately…' : 'Tap field & type (or type here)…'}
-                  className="w-full min-h-[44px] pl-3.5 pr-10 rounded-full border border-[#1D6F52]/25 bg-white text-[#18181B] text-[16px] sm:text-[13.5px] focus:outline-none focus:border-[#1D6F52]"
+                  placeholder={maskInput ? 'Type password privately…' : 'Tap field & type…'}
+                  className="w-full min-h-[44px] pl-3.5 pr-12 rounded-full border border-[#1D6F52]/25 bg-white text-[#18181B] text-[16px] sm:text-[13.5px] focus:outline-none focus:border-[#1D6F52]"
                 />
                 <button
                   type="button"
                   onClick={() => setMaskInput((v) => !v)}
-                  className="absolute right-1 top-1/2 -translate-y-1/2 h-9 w-9 rounded-full flex items-center justify-center text-zinc-500 hover:text-zinc-800"
+                  className="absolute right-0 top-1/2 -translate-y-1/2 h-11 w-11 rounded-full flex items-center justify-center text-zinc-500 hover:text-zinc-800"
                   title={maskInput ? 'Show typed text' : 'Hide password while typing'}
                   aria-label={maskInput ? 'Show typed text' : 'Hide password while typing'}
                 >
@@ -435,18 +459,20 @@ export const BrowserModal: React.FC<BrowserModalProps> = ({
               <button
                 type="button"
                 onClick={() => onSendInput({ type: 'scroll', deltaY: -360 })}
-                className="hidden sm:inline-flex p-1.5 rounded-full bg-white border border-black/[0.08] text-zinc-600"
+                className="hidden sm:inline-flex h-11 w-11 items-center justify-center rounded-full bg-white border border-black/[0.08] text-zinc-600 hover:text-zinc-900 shrink-0"
                 title="Scroll up"
+                aria-label="Scroll up"
               >
-                <ArrowUp className="w-3.5 h-3.5" />
+                <ArrowUp className="w-4 h-4" />
               </button>
               <button
                 type="button"
                 onClick={() => onSendInput({ type: 'scroll', deltaY: 360 })}
-                className="hidden sm:inline-flex p-1.5 rounded-full bg-white border border-black/[0.08] text-zinc-600"
+                className="hidden sm:inline-flex h-11 w-11 items-center justify-center rounded-full bg-white border border-black/[0.08] text-zinc-600 hover:text-zinc-900 shrink-0"
                 title="Scroll down"
+                aria-label="Scroll down"
               >
-                <ArrowDown className="w-3.5 h-3.5" />
+                <ArrowDown className="w-4 h-4" />
               </button>
             </form>
           </div>

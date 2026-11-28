@@ -596,6 +596,7 @@ export default function App() {
     if (data.vm) setVm(data.vm);
     if (data.frame) setModalFrame(data.frame);
     setConnectModalMode(null);
+    setDrawerOpen(false);
     setInteractiveConnectSession({ siteName: bank.siteName, domain: bank.domain, mode: 'connect' });
     setBrowserModalOpen(true);
   };
@@ -640,6 +641,7 @@ export default function App() {
     frame?: BrowserFrame
   ) => {
     if (frame) setModalFrame(frame);
+    setDrawerOpen(false);
     setInteractiveConnectSession({ siteName: site.siteName, domain: site.domain, mode: 'resume' });
     setBrowserModalOpen(true);
     await handleToggleTakeover(true);
@@ -647,6 +649,7 @@ export default function App() {
 
   const handleOpenBrowser = async (frame?: BrowserFrame, startTakeover = false) => {
     if (frame) setModalFrame(frame);
+    setDrawerOpen(false);
     setBrowserModalOpen(true);
     if (startTakeover) {
       await handleToggleTakeover(true);

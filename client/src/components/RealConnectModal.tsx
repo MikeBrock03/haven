@@ -898,10 +898,10 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                               <CheckCircle2 className="w-4 h-4 text-[#146C4B] shrink-0" />
                               <span>Connected on this device</span>
                             </div>
-                            <div className="text-[12.5px] text-[#174A38] mt-0.5 truncate">
+                            <div className="text-[12.5px] text-[#174A38] mt-0.5 leading-snug">
                               {savedEntry.hasSavedSession
-                                ? 'Saved sign-in session locked · Ready in chat'
-                                : 'Login locked safely on this device'}
+                                ? 'Saved session · Ready in chat'
+                                : 'Login locked on this device'}
                             </div>
                           </div>
                           {onDeleteVaultEntry && (

@@ -1139,7 +1139,7 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                           <div className="text-[15px] font-semibold text-[#18181B]">{c.name}</div>
                           <div className="text-[13px] text-zinc-600 leading-snug mt-0.5">
                             {bankLive
-                              ? `${savedBankCount} saved on this device · View only`
+                              ? `${savedBankCount} saved on this device · Always asks first`
                               : c.connected
                                 ? `${c.sourceLabel || c.providerLabel}${c.itemCount > 0 ? ` · ${c.itemCount} synced` : ''}`
                                 : c.shortDesc}
@@ -1176,6 +1176,20 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                   );
                 })}
               </div>
+
+              <button
+                type="button"
+                onClick={() => onOpenRealConnect('apple')}
+                className="w-full min-h-[46px] px-4 rounded-[18px] bg-white border border-black/[0.07] hover:border-black/[0.16] text-[13.5px] font-semibold text-[#18181B] flex items-center justify-between gap-2 transition"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <span className="h-7 w-7 rounded-xl bg-[#FFF0EE] text-[#C9483B] flex items-center justify-center shrink-0">
+                    <ConnectorIcon id="calendar" className="w-4 h-4" />
+                  </span>
+                  <span>Use Apple iCloud Calendar instead</span>
+                </span>
+                <ChevronRight className="w-4 h-4 text-zinc-400 shrink-0" />
+              </button>
             </div>
           )}
 
