@@ -29,6 +29,7 @@ export interface CalendarEvent {
   id: string;
   title: string;
   start: string;
+  startIso?: string;
   end: string;
   location?: string;
   notes?: string;
@@ -560,7 +561,7 @@ export class LocalConnectorsStore {
         if (/\b(observance|public holiday|holidays in|national holiday)\b/i.test(ev.notes || '')) continue;
         const key = `real-cal-${ev.id}`;
         if (this.data.nudgedKeys.includes(key)) continue;
-        const startMs = new Date(ev.start).getTime();
+        const startMs = new Date(ev.startIso || ev.start).getTime();
         if (!Number.isNaN(startMs)) {
           // Only proactively nudge events happening within the next 24 hours (not weeks away!)
           if (startMs < nowMs - 60 * 60_000 || startMs > nowMs + 24 * 60 * 60_000) continue;

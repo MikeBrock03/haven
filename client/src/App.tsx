@@ -189,6 +189,7 @@ export default function App() {
   const [pinInput, setPinInput] = useState('');
   const [pinError, setPinError] = useState<string | null>(null);
   const [pinBusy, setPinBusy] = useState(false);
+  const [serverAccessPin, setServerAccessPin] = useState('');
   const [serverUrlInput, setServerUrlInput] = useState(() => getApiBase());
   const [bootstrapTick, setBootstrapTick] = useState(0);
 
@@ -368,6 +369,7 @@ export default function App() {
           if (data.profile) setProfile(data.profile);
           if (data.connectors) setConnectors(data.connectors);
           if (data.integrations) setIntegrations(data.integrations);
+          if (typeof data.accessPin === 'string') setServerAccessPin(data.accessPin);
           if (data.push?.publicKey) setVapidPublicKey(data.push.publicKey);
           if (data.config) setConfig(data.config);
           setBootstrapped(true);
@@ -658,7 +660,9 @@ export default function App() {
     setBrowserModalOpen(false);
   };
 
-  const handleStartInteractiveBank = async (bank: InteractiveBankTarget) => {
+  const handleStartInteractiveBank = async (
+    bank: InteractiveBankTarget & { credentialPromptId?: string }
+  ) => {
     const viewport = window.innerWidth < 640 ? 'mobile' : 'desktop';
     const res = await apiFetch('/api/connect/bank/interactive-open', {
       method: 'POST',
@@ -673,7 +677,11 @@ export default function App() {
     if (data.frame) setModalFrame(data.frame);
     setConnectModalMode(null);
     setDrawerOpen(false);
-    setInteractiveConnectSession({ siteName: bank.siteName, domain: bank.domain, mode: 'connect' });
+    setInteractiveConnectSession({
+      siteName: bank.siteName,
+      domain: bank.domain,
+      mode: data.resumeMode ? 'resume' : 'connect',
+    });
     setBrowserModalOpen(true);
   };
 
@@ -1456,6 +1464,11 @@ export default function App() {
         audit={audit}
         connectors={connectors}
         integrations={integrations}
+        accessPin={serverAccessPin}
+        onAccessPinChanged={(nextPin) => {
+          setServerAccessPin(nextPin);
+          setAccessPin(nextPin);
+        }}
         onIntegrationsUpdated={setIntegrations}
         notificationsEnabled={notificationsEnabled}
         onEnableNotifications={handleEnableNotifications}

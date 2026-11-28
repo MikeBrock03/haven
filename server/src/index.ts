@@ -104,13 +104,47 @@ app.get('/api/auth/status', (req, res) => {
   res.json({ ok: true, pinRequired: !local && Boolean(accessPin), unlocked });
 });
 
+// Rate limiter for POST /api/auth/verify (prevents brute-forcing 6-digit PIN over public tunnel!)
+const pinFailures = new Map<string, { count: number; lockedUntil: number }>();
+
+function getClientIp(req: express.Request): string {
+  const cfIp = req.headers['cf-connecting-ip'];
+  if (typeof cfIp === 'string' && cfIp.trim()) return cfIp.trim();
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) return xff.split(',')[0].trim();
+  return req.socket?.remoteAddress || 'unknown';
+}
+
 app.post('/api/auth/verify', (req, res) => {
+  const ip = getClientIp(req);
+  const now = Date.now();
+  const rec = pinFailures.get(ip);
+  if (rec && rec.lockedUntil > now) {
+    const waitSec = Math.ceil((rec.lockedUntil - now) / 1000);
+    res.status(429).json({
+      ok: false,
+      error: `Too many wrong passcodes — please wait ${waitSec} seconds and try again.`,
+    });
+    return;
+  }
+
   const { pin } = req.body as { pin?: string };
   if (isAuthorizedRequest(req, String(pin || ''))) {
+    pinFailures.delete(ip);
     res.json({ ok: true, unlocked: true });
     return;
   }
-  res.status(401).json({ ok: false, error: 'That passcode didn’t match. Double-check your 6-digit Haven PIN and try again.' });
+
+  const nextCount = (rec?.count || 0) + 1;
+  const lockedUntil = nextCount >= 5 ? now + 60_000 : 0;
+  pinFailures.set(ip, { count: nextCount >= 5 ? 0 : nextCount, lockedUntil });
+  res.status(401).json({
+    ok: false,
+    error:
+      nextCount >= 5
+        ? 'Too many wrong passcodes — please wait 60 seconds and try again.'
+        : 'That passcode didn’t match. Double-check your 6-digit Haven PIN and try again.',
+  });
 });
 
 app.post('/api/auth/pin', (req, res) => {
@@ -221,6 +255,7 @@ app.get('/api/bootstrap', async (req, res) => {
     profile: profileStore.get(),
     connectors: connectors.getSnapshot(),
     integrations: getIntegrationReadiness(PORT, isPublic ? publicBase : undefined),
+    accessPin,
     push: {
       publicKey: push.getPublicKey(),
       subscribers: push.getSubscriptionCount(),
@@ -702,11 +737,12 @@ app.post('/api/connect/bank', (req, res) => {
 });
 
 app.post('/api/connect/bank/interactive-open', async (req, res) => {
-  const { siteName, domain, loginUrl, viewport } = req.body as {
+  const { siteName, domain, loginUrl, viewport, credentialPromptId } = req.body as {
     siteName?: string;
     domain?: string;
     loginUrl?: string;
     viewport?: 'mobile' | 'desktop';
+    credentialPromptId?: string;
   };
   const cleanDomain = (domain || '')
     .trim()
@@ -737,7 +773,11 @@ app.post('/api/connect/bank/interactive-open', async (req, res) => {
     vm.setStatus('takeover');
     const frame = await vm.waitForLoginPageReady(10000);
     vm.setStatus('takeover');
-    res.json({ ok: true, frame, vm: vm.getState() });
+    let resumeMode = false;
+    if (credentialPromptId) {
+      resumeMode = Boolean(agent.prepareManualSignInFromCredentialPrompt(credentialPromptId));
+    }
+    res.json({ ok: true, frame, vm: vm.getState(), resumeMode });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
   }
@@ -1157,6 +1197,9 @@ connectors.onChange((snap) => broadcastWS('connectors_update', snap));
 server.listen(PORT, '0.0.0.0', () => {
   const info = getIntegrationReadiness(PORT);
   console.log(`\nHaven server listening on http://127.0.0.1:${PORT}`);
+  if (accessPin) {
+    console.log(`Remote / iPhone Haven Passcode: ${accessPin}`);
+  }
   if (info.lanUrls.length) {
     console.log(`Open on your iPhone (same Wi-Fi): ${info.lanUrls[0]}`);
   }

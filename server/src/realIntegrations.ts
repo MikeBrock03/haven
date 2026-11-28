@@ -261,10 +261,12 @@ async function fetchGoogleCalendarAndGmailWithToken(
         }>;
       };
       for (const ev of calJson.items || []) {
+        const rawStart = ev.start?.dateTime || ev.start?.date || '';
         events.push({
           id: ev.id,
           title: ev.summary || 'Untitled event',
-          start: ev.start?.dateTime || ev.start?.date || '',
+          start: rawStart,
+          startIso: rawStart || undefined,
           end: ev.end?.dateTime || ev.end?.date || '',
           location: ev.location,
           notes: ev.description?.slice(0, 140),
@@ -779,6 +781,7 @@ export async function fetchRealIcsCalendar(rawUrl: string): Promise<{
         id: uid.slice(0, 64),
         title: summary,
         start: effectiveStartLabel,
+        ...(effectiveStart ? { startIso: effectiveStart.toISOString() } : {}),
         end: effectiveEndLabel,
         ...(location ? { location } : {}),
         ...(description ? { notes: description } : {}),

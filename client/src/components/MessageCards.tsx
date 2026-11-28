@@ -40,7 +40,7 @@ interface MessageBubbleProps {
   largeText?: boolean;
   onOpenBrowser: (frame?: BrowserFrame, startTakeover?: boolean) => void;
   onOpenManualSignIn?: (site: { siteName: string; domain: string }, frame?: BrowserFrame) => void;
-  onLaunchInteractiveSite?: (site: { siteName: string; domain: string; loginUrl: string }) => void;
+  onLaunchInteractiveSite?: (site: { siteName: string; domain: string; loginUrl: string; credentialPromptId?: string }) => void;
   onResolveApproval: (approvalId: string, decision: 'approve' | 'reject') => void;
   onResolveCredential: (
     promptId: string,
@@ -168,6 +168,7 @@ const InlineCredentialCard: React.FC<{
                     siteName: card.siteName,
                     domain: card.domain,
                     loginUrl: card.loginUrl,
+                    credentialPromptId: card.id,
                   })
                 }
                 className="w-full min-h-[44px] px-3 rounded-full bg-[#EEF6F1] hover:bg-[#DFEFE5] text-[#0F4D36] text-[13.5px] font-semibold transition"
@@ -605,7 +606,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                               e.stopPropagation();
                               setExpandedCard(false);
                             }}
-                            className="text-[11.5px] font-medium text-zinc-400 hover:text-zinc-800 transition"
+                            className="min-h-[44px] px-2.5 text-[13px] font-medium text-zinc-500 hover:text-zinc-900 transition"
                           >
                             Hide
                           </button>
@@ -848,7 +849,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                 <button
                   type="button"
                   onClick={onOpenPrivacy}
-                  className="w-full pt-3 border-t border-black/[0.06] flex items-center justify-between text-[12px] text-zinc-500 hover:text-zinc-800 transition text-left"
+                  className="w-full min-h-[44px] pt-3 border-t border-black/[0.06] flex items-center justify-between text-[13px] text-zinc-600 hover:text-zinc-900 transition text-left"
                 >
                   <span className="inline-flex items-center gap-1.5">
                     <Lock className="w-3 h-3 text-[#1D6F52]" />

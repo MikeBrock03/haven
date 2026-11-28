@@ -1148,6 +1148,28 @@ export class AgentOrchestrator {
     );
   }
 
+  private findSavedBankTarget(actionSummary: string): SiteLoginTarget | null {
+    const entries = [...this.vault.listMasked()].sort((a, b) =>
+      String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))
+    );
+    for (const entry of entries) {
+      for (const domain of entry.pinnedDomains) {
+        const known = KNOWN_LOGIN_SITES.find((k) => normalizeBaseDomain(domain) === normalizeBaseDomain(k.domain));
+        if (known) {
+          return {
+            siteName: known.siteName,
+            domain: known.domain,
+            loginUrl: known.loginUrl,
+            dashboardUrl: known.dashboardUrl,
+            actionSummary: actionSummary.slice(0, 120),
+            isActionIntent: false,
+          };
+        }
+      }
+    }
+    return null;
+  }
+
   private detectHelpfulConnector(text: string): ConnectorId | null {
     const lower = text.toLowerCase();
     const isPublicLookup = this.isPublicWebInfoQuery(lower);
@@ -1162,6 +1184,7 @@ export class AgentOrchestrator {
       !isPublicLookup &&
       hasPersonalCue &&
       !this.connectors.isConnected('plaid') &&
+      !this.findSavedBankTarget(text) &&
       /\b(my bank|bank account|my card|my credit card|double[- ]?charge|charged me|my spending|my balance|my subscriptions?|my bills?|bill paid|cuenta|banco|cobro|银行|扣费)\b/i.test(lower)
     ) {
       return 'plaid';
@@ -1278,6 +1301,25 @@ export class AgentOrchestrator {
         return;
       }
 
+      // 1.25 If the user already saved a bank via passwordless website sign-in (vault session) and asks a generic
+      // bank/card question ("check my credit card charges", "what's my bank balance?"), route directly to their saved
+      // bank instead of looping back into "Connect Banks & Cards"!
+      const genericPersonalBankQuery =
+        !this.isPublicWebInfoQuery(text) &&
+        !this.connectors.isConnected('plaid') &&
+        /\b(my|mine|did i|was i|check my|show my)\b/i.test(text) &&
+        /\b(my bank|bank account|my card|my credit card|double[- ]?charge|charged me|my spending|my balance|my subscriptions?|my bills?)\b/i.test(
+          text
+        );
+      if (genericPersonalBankQuery) {
+        const savedBank = this.findSavedBankTarget(text);
+        if (savedBank) {
+          applyReaction('👍');
+          this.presentSiteCredentialPrompt(savedBank, text);
+          return;
+        }
+      }
+
       // 1.5 If Google is signed in via official OAuth and the user mentions calendar or email,
       // silently refresh live Google Calendar & Gmail so Haven always works with up-to-date events & inbox!
       const mentionsGoogleData =
@@ -1361,6 +1403,7 @@ export class AgentOrchestrator {
         decision.suggestConnector &&
         REAL_CONNECTOR_SET.has(decision.suggestConnector) &&
         !this.connectors.isConnected(decision.suggestConnector) &&
+        !(decision.suggestConnector === 'plaid' && Boolean(this.findSavedBankTarget(text))) &&
         !(isPublicLookup && decision.suggestConnector === 'plaid')
           ? decision.suggestConnector
           : null;
@@ -1564,6 +1607,44 @@ export class AgentOrchestrator {
       vaultRef: existing?.vaultRef,
       originalGoal,
     });
+  }
+
+  prepareManualSignInFromCredentialPrompt(promptId: string): { siteName: string; domain: string } | null {
+    const pending = this.pendingCredentials.get(promptId);
+    if (!pending) return null;
+    this.pendingCredentials.delete(promptId);
+
+    const msg = this.messages.find((m) => m.id === pending.messageId);
+    if (msg?.credentialPrompt) {
+      this.updateMessage(pending.messageId, {
+        credentialPrompt: { ...msg.credentialPrompt, status: 'approved' },
+      });
+    }
+
+    const steps: NonNullable<ChatMessage['browserSteps']> = [
+      {
+        id: 'manual-open',
+        label: `Signing into ${pending.site.siteName} directly`,
+        status: 'paused',
+        privacyTag: 'Private',
+      },
+    ];
+    const progressMsg = this.pushMessage({
+      sender: 'haven',
+      kind: 'browser_progress',
+      text: '',
+      browserSteps: [...steps],
+      manualSignInSite: { siteName: pending.site.siteName, domain: pending.site.domain },
+    });
+
+    this.pendingManualSignIn = {
+      site: pending.site,
+      originalGoal: pending.originalGoal,
+      progressMsgId: progressMsg.id,
+      steps,
+      rememberSession: true,
+    };
+    return { siteName: pending.site.siteName, domain: pending.site.domain };
   }
 
   async resolveCredentialPrompt(

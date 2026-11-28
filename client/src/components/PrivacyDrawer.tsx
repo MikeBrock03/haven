@@ -47,6 +47,8 @@ interface PrivacyDrawerProps {
   audit: PrivacyAuditEntry[];
   connectors: ConnectorsSnapshot;
   integrations: IntegrationReadiness;
+  accessPin?: string;
+  onAccessPinChanged?: (pin: string) => void;
   onIntegrationsUpdated?: (info: IntegrationReadiness) => void;
   notificationsEnabled: boolean;
   onEnableNotifications: () => Promise<void>;
@@ -104,6 +106,8 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
   audit,
   connectors,
   integrations,
+  accessPin = '',
+  onAccessPinChanged,
   onIntegrationsUpdated,
   notificationsEnabled,
   onEnableNotifications,
@@ -123,6 +127,8 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
   const [showPhoneSteps, setShowPhoneSteps] = useState(false);
   const [showDevPanel, setShowDevPanel] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [newPinInput, setNewPinInput] = useState('');
+  const [pinSavedMsg, setPinSavedMsg] = useState<string | null>(null);
   const devPanelRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -258,7 +264,13 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
     }
   };
   const modelChoices = detectedModels.length ? detectedModels : config.availableModels || [];
-  const phoneUrl = integrations.publicUrl || integrations.lanUrls[0] || window.location.origin;
+  const basePhoneUrl =
+    typeof window !== 'undefined' && window.location.hostname.endsWith('github.io')
+      ? `${window.location.origin}${window.location.pathname}`
+      : integrations.publicUrl || integrations.lanUrls[0] || window.location.origin;
+  const phoneUrl = accessPin
+    ? `${basePhoneUrl}${basePhoneUrl.includes('?') ? '&' : '?'}pin=${encodeURIComponent(accessPin)}`
+    : basePhoneUrl;
 
   const copyPhoneUrl = async () => {
     try {
@@ -593,6 +605,59 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                         {copiedUrl ? 'Copied' : 'Copy'}
                       </button>
                     </div>
+                    {accessPin && (
+                      <div className="rounded-xl bg-white border border-black/[0.07] p-3 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[12.5px] font-semibold text-[#18181B]">Your private passcode</span>
+                          <span className="font-mono text-[15px] font-bold tracking-[0.14em] text-[#146C4B]">
+                            {accessPin}
+                          </span>
+                        </div>
+                        <form
+                          onSubmit={async (e) => {
+                            e.preventDefault();
+                            const clean = newPinInput.trim();
+                            if (clean.length < 4) return;
+                            setPinSavedMsg(null);
+                            const res = await apiFetch('/api/auth/pin', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ newPin: clean }),
+                            });
+                            const d = await res.json().catch(() => ({}));
+                            if (res.ok) {
+                              onAccessPinChanged?.(clean);
+                              setNewPinInput('');
+                              setPinSavedMsg('Passcode updated!');
+                            } else {
+                              setPinSavedMsg(d.error || 'Could not update passcode.');
+                            }
+                          }}
+                          className="flex gap-2"
+                        >
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            minLength={4}
+                            maxLength={24}
+                            value={newPinInput}
+                            onChange={(e) => setNewPinInput(e.target.value)}
+                            placeholder="Change passcode (4+ digits)"
+                            className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-[#F5F4F0] text-[16px] sm:text-[13px] outline-none"
+                          />
+                          <button
+                            type="submit"
+                            disabled={newPinInput.trim().length < 4}
+                            className="min-h-[44px] px-3.5 rounded-lg bg-[#18181B] hover:bg-[#146C4B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[13px] font-semibold shrink-0"
+                          >
+                            Save
+                          </button>
+                        </form>
+                        {pinSavedMsg && (
+                          <div className="text-[12px] font-medium text-[#146C4B]">{pinSavedMsg}</div>
+                        )}
+                      </div>
+                    )}
                     <ol start={2} className="space-y-1.5 list-decimal list-inside leading-relaxed">
                       <li>
                         Tap Safari’s <strong>Share</strong> button &rarr; <strong>Add to Home Screen</strong>.
