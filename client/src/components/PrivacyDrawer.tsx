@@ -590,7 +590,11 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                   <div className="rounded-2xl bg-[#F5F4F0] p-4 space-y-2.5 text-[12.5px] text-zinc-600">
                     <div className="font-semibold text-[#18181B]">Add Haven to your iPhone Home Screen</div>
                     <ol className="space-y-1.5 list-decimal list-inside leading-relaxed">
-                      <li>Open this link in Safari on your iPhone (same Wi-Fi):</li>
+                      <li>
+                        {basePhoneUrl.startsWith('https://')
+                          ? 'Open this link in Safari on your iPhone (works on Wi-Fi or cellular):'
+                          : 'Open this link in Safari on your iPhone (same Wi-Fi):'}
+                      </li>
                     </ol>
                     <div className="flex items-center gap-2 bg-white rounded-xl border border-black/[0.07] pl-3 pr-1.5 py-1">
                       <span className="font-mono text-[12px] text-[#18181B] truncate flex-1">
@@ -617,20 +621,24 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                           onSubmit={async (e) => {
                             e.preventDefault();
                             const clean = newPinInput.trim();
-                            if (clean.length < 4) return;
+                            if (clean.length < 6) return;
                             setPinSavedMsg(null);
-                            const res = await apiFetch('/api/auth/pin', {
-                              method: 'POST',
-                              headers: { 'Content-Type': 'application/json' },
-                              body: JSON.stringify({ newPin: clean }),
-                            });
-                            const d = await res.json().catch(() => ({}));
-                            if (res.ok) {
-                              onAccessPinChanged?.(clean);
-                              setNewPinInput('');
-                              setPinSavedMsg('Passcode updated!');
-                            } else {
-                              setPinSavedMsg(d.error || 'Could not update passcode.');
+                            try {
+                              const res = await apiFetch('/api/auth/pin', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ newPin: clean }),
+                              });
+                              const d = await res.json().catch(() => ({}));
+                              if (res.ok) {
+                                onAccessPinChanged?.(clean);
+                                setNewPinInput('');
+                                setPinSavedMsg('Passcode updated!');
+                              } else {
+                                setPinSavedMsg(d.error || 'Could not update passcode.');
+                              }
+                            } catch {
+                              setPinSavedMsg('Could not reach Haven right now — try again.');
                             }
                           }}
                           className="flex gap-2"
@@ -638,16 +646,16 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                           <input
                             type="text"
                             inputMode="numeric"
-                            minLength={4}
+                            minLength={6}
                             maxLength={24}
                             value={newPinInput}
                             onChange={(e) => setNewPinInput(e.target.value)}
-                            placeholder="Change passcode (4+ digits)"
+                            placeholder="Change passcode (6+ characters)"
                             className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-[#F5F4F0] text-[16px] sm:text-[13px] outline-none"
                           />
                           <button
                             type="submit"
-                            disabled={newPinInput.trim().length < 4}
+                            disabled={newPinInput.trim().length < 6}
                             className="min-h-[44px] px-3.5 rounded-lg bg-[#18181B] hover:bg-[#146C4B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[13px] font-semibold shrink-0"
                           >
                             Save
@@ -1115,7 +1123,7 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                               key={env}
                               type="button"
                               onClick={() => setDevPEnv(env)}
-                              className={`py-1 rounded-full text-[11.5px] font-semibold capitalize ${
+                              className={`min-h-[44px] py-1 rounded-full text-[13px] font-semibold capitalize ${
                                 devPEnv === env ? 'bg-[#18181B] text-white' : 'text-zinc-600'
                               }`}
                             >
@@ -1129,7 +1137,7 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                           value={devPClientId}
                           onChange={(e) => setDevPClientId(e.target.value)}
                           placeholder="Plaid Client ID"
-                          className="w-full px-3 py-2 rounded-lg bg-white border border-black/[0.1] text-[12px] outline-none"
+                          className="w-full px-3 py-2 rounded-lg bg-white border border-black/[0.1] text-[16px] sm:text-[13px] outline-none"
                         />
                         <input
                           type="password"
@@ -1137,11 +1145,11 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                           value={devPSecret}
                           onChange={(e) => setDevPSecret(e.target.value)}
                           placeholder={`Plaid ${devPEnv} Secret`}
-                          className="w-full px-3 py-2 rounded-lg bg-white border border-black/[0.1] text-[12px] outline-none"
+                          className="w-full px-3 py-2 rounded-lg bg-white border border-black/[0.1] text-[16px] sm:text-[13px] outline-none"
                         />
                         <button
                           type="submit"
-                          className="w-full py-2 rounded-full bg-[#146C4B] text-white text-[12px] font-semibold"
+                          className="w-full min-h-[44px] py-2 rounded-full bg-[#146C4B] text-white text-[13.5px] font-semibold"
                         >
                           Save Plaid Keys
                         </button>
@@ -1359,27 +1367,27 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                   onSubmit={handleCreateVault}
                   className="rounded-[20px] bg-white border border-black/[0.07] p-4 space-y-2.5"
                 >
-                  <div className="text-[13px] font-semibold text-[#18181B]">New Saved Info</div>
+                  <div className="text-[13.5px] font-semibold text-[#18181B]">New Saved Info</div>
                   <input
                     required
                     value={vLabel}
                     onChange={(e) => setVLabel(e.target.value)}
                     placeholder="What is this for? (e.g. United Airlines)"
-                    className="w-full px-3 py-2 text-[13px] rounded-xl bg-[#F5F4F0] outline-none"
+                    className="w-full px-3.5 py-2.5 text-[16px] sm:text-[13.5px] rounded-xl bg-[#F5F4F0] outline-none"
                   />
                   <input
                     required
                     value={vDomains}
                     onChange={(e) => setVDomains(e.target.value)}
                     placeholder="Approved website (e.g. united.com)"
-                    className="w-full px-3 py-2 text-[12.5px] rounded-xl bg-[#F5F4F0] outline-none"
+                    className="w-full px-3.5 py-2.5 text-[16px] sm:text-[13.5px] rounded-xl bg-[#F5F4F0] outline-none"
                   />
                   <div className="flex gap-2">
                     <input
                       value={vFieldKey}
                       onChange={(e) => setVFieldKey(e.target.value)}
                       placeholder="Field"
-                      className="w-1/3 px-3 py-2 text-[12.5px] rounded-xl bg-[#F5F4F0] outline-none"
+                      className="w-1/3 px-3.5 py-2.5 text-[16px] sm:text-[13.5px] rounded-xl bg-[#F5F4F0] outline-none"
                     />
                     <input
                       required
@@ -1387,7 +1395,7 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                       value={vFieldVal}
                       onChange={(e) => setVFieldVal(e.target.value)}
                       placeholder="Value (locked on device)"
-                      className="flex-1 px-3 py-2 text-[12.5px] rounded-xl bg-[#F5F4F0] outline-none"
+                      className="flex-1 px-3.5 py-2.5 text-[16px] sm:text-[13.5px] rounded-xl bg-[#F5F4F0] outline-none"
                     />
                   </div>
                   <div className="flex gap-2 pt-1">

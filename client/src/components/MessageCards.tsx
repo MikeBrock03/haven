@@ -134,7 +134,7 @@ const InlineCredentialCard: React.FC<{
               </div>
             </div>
 
-            <label className="flex items-center gap-2.5 text-[13.5px] text-zinc-700 cursor-pointer select-none pt-0.5 min-h-[40px]">
+            <label className="flex items-center gap-2.5 text-[13.5px] text-zinc-700 cursor-pointer select-none pt-0.5 min-h-[44px]">
               <input
                 type="checkbox"
                 checked={rememberSession}

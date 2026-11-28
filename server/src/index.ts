@@ -97,17 +97,10 @@ app.use(
 );
 app.use(express.json({ limit: '2mb' }));
 
-// Public auth check endpoints (never leak personal data before PIN is verified!)
-app.get('/api/auth/status', (req, res) => {
-  const local = isDirectLocalRequest(req);
-  const unlocked = isAuthorizedRequest(req, String(req.query.pin || ''));
-  res.json({ ok: true, pinRequired: !local && Boolean(accessPin), unlocked });
-});
-
-// Rate limiter for POST /api/auth/verify (prevents brute-forcing 6-digit PIN over public tunnel!)
+// Unified rate limiter across ALL remote PIN-checking endpoints (/api/auth/verify, /api/auth/status, /api/*, /ws)!
 const pinFailures = new Map<string, { count: number; lockedUntil: number }>();
 
-function getClientIp(req: express.Request): string {
+function getClientIp(req: http.IncomingMessage): string {
   const cfIp = req.headers['cf-connecting-ip'];
   if (typeof cfIp === 'string' && cfIp.trim()) return cfIp.trim();
   const xff = req.headers['x-forwarded-for'];
@@ -115,12 +108,63 @@ function getClientIp(req: express.Request): string {
   return req.socket?.remoteAddress || 'unknown';
 }
 
-app.post('/api/auth/verify', (req, res) => {
-  const ip = getClientIp(req);
+function getPinLockoutRemainingSec(ip: string): number {
+  const rec = pinFailures.get(ip);
+  if (!rec || rec.lockedUntil <= Date.now()) return 0;
+  return Math.ceil((rec.lockedUntil - Date.now()) / 1000);
+}
+
+function recordPinFailure(ip: string): boolean {
   const now = Date.now();
   const rec = pinFailures.get(ip);
-  if (rec && rec.lockedUntil > now) {
-    const waitSec = Math.ceil((rec.lockedUntil - now) / 1000);
+  const nextCount = (rec?.count || 0) + 1;
+  const locked = nextCount >= 5;
+  pinFailures.set(ip, { count: locked ? 0 : nextCount, lockedUntil: locked ? now + 60_000 : 0 });
+  return locked;
+}
+
+function pinMatchesExact(provided: string): boolean {
+  if (!accessPin) return true;
+  const clean = provided.trim();
+  if (!clean || clean.length !== accessPin.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(clean), Buffer.from(accessPin));
+  } catch {
+    return false;
+  }
+}
+
+// Public auth check endpoints (never leak personal data or act as an un-throttled PIN oracle!)
+app.get('/api/auth/status', (req, res) => {
+  const local = isDirectLocalRequest(req);
+  if (local) {
+    res.json({ ok: true, pinRequired: false, unlocked: true });
+    return;
+  }
+  const ip = getClientIp(req);
+  const waitSec = getPinLockoutRemainingSec(ip);
+  if (waitSec > 0) {
+    res.status(429).json({ ok: false, pinRequired: true, unlocked: false, error: `Please wait ${waitSec} seconds.` });
+    return;
+  }
+  const headerPin = String(req.headers['x-haven-pin'] || '').trim();
+  if (!headerPin) {
+    res.json({ ok: true, pinRequired: Boolean(accessPin), unlocked: !accessPin });
+    return;
+  }
+  if (pinMatchesExact(headerPin)) {
+    pinFailures.delete(ip);
+    res.json({ ok: true, pinRequired: Boolean(accessPin), unlocked: true });
+    return;
+  }
+  recordPinFailure(ip);
+  res.status(401).json({ ok: true, pinRequired: true, unlocked: false });
+});
+
+app.post('/api/auth/verify', (req, res) => {
+  const ip = getClientIp(req);
+  const waitSec = getPinLockoutRemainingSec(ip);
+  if (waitSec > 0) {
     res.status(429).json({
       ok: false,
       error: `Too many wrong passcodes — please wait ${waitSec} seconds and try again.`,
@@ -129,32 +173,18 @@ app.post('/api/auth/verify', (req, res) => {
   }
 
   const { pin } = req.body as { pin?: string };
-  const provided = String(pin || '').trim();
-  const pinMatches =
-    !accessPin ||
-    (provided.length === accessPin.length &&
-      (() => {
-        try {
-          return crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(accessPin));
-        } catch {
-          return false;
-        }
-      })());
-  if (pinMatches) {
+  if (pinMatchesExact(String(pin || ''))) {
     pinFailures.delete(ip);
     res.json({ ok: true, unlocked: true });
     return;
   }
 
-  const nextCount = (rec?.count || 0) + 1;
-  const lockedUntil = nextCount >= 5 ? now + 60_000 : 0;
-  pinFailures.set(ip, { count: nextCount >= 5 ? 0 : nextCount, lockedUntil });
+  const locked = recordPinFailure(ip);
   res.status(401).json({
     ok: false,
-    error:
-      nextCount >= 5
-        ? 'Too many wrong passcodes — please wait 60 seconds and try again.'
-        : 'That passcode didn’t match. Double-check your 6-digit Haven PIN and try again.',
+    error: locked
+      ? 'Too many wrong passcodes — please wait 60 seconds and try again.'
+      : 'That passcode didn’t match. Double-check your Haven passcode and try again.',
   });
 });
 
@@ -165,8 +195,8 @@ app.post('/api/auth/pin', (req, res) => {
   }
   const { newPin } = req.body as { newPin?: string };
   const clean = String(newPin || '').trim();
-  if (clean.length < 4 || clean.length > 24) {
-    res.status(400).json({ error: 'Passcode must be between 4 and 24 characters.' });
+  if (clean.length < 6 || clean.length > 24) {
+    res.status(400).json({ error: 'Passcode must be at least 6 characters long.' });
     return;
   }
   saveEnvVarsLocally({ HAVEN_ACCESS_PIN: clean });
@@ -174,7 +204,7 @@ app.post('/api/auth/pin', (req, res) => {
   res.json({ ok: true });
 });
 
-// Require Private Access PIN on ALL remote /api/* endpoints (except OAuth redirect callbacks & auth status)
+// Require Private Access PIN on ALL remote /api/* endpoints (with unified rate-limit protection!)
 app.use('/api', (req, res, next) => {
   if (
     req.path === '/auth/status' ||
@@ -184,12 +214,28 @@ app.use('/api', (req, res, next) => {
     next();
     return;
   }
-  const qPin = typeof req.query.pin === 'string' ? req.query.pin : '';
-  if (!isAuthorizedRequest(req, qPin)) {
-    res.status(401).json({ error: 'pin_required', pinRequired: true });
+  if (isDirectLocalRequest(req)) {
+    next();
     return;
   }
-  next();
+  const ip = getClientIp(req);
+  const waitSec = getPinLockoutRemainingSec(ip);
+  if (waitSec > 0) {
+    res.status(429).json({ error: 'rate_limited', pinRequired: true, retryAfterSec: waitSec });
+    return;
+  }
+  const headerPin = String(req.headers['x-haven-pin'] || '').trim();
+  const qPin = typeof req.query.pin === 'string' ? req.query.pin.trim() : '';
+  const provided = headerPin || qPin;
+  if (!accessPin || pinMatchesExact(provided)) {
+    if (provided) pinFailures.delete(ip);
+    next();
+    return;
+  }
+  if (provided) {
+    recordPinFailure(ip);
+  }
+  res.status(401).json({ error: 'pin_required', pinRequired: true });
 });
 
 let engineConfig: EngineConfig = {
@@ -1182,11 +1228,20 @@ function broadcastWS(type: string, payload: unknown) {
 
 wss.on('connection', (ws, req) => {
   try {
-    const parsed = new URL(req.url || '/ws', 'http://localhost');
-    const pin = parsed.searchParams.get('pin') || '';
-    if (!isAuthorizedRequest(req, pin)) {
-      ws.close(4401, 'Passcode required');
-      return;
+    if (!isDirectLocalRequest(req)) {
+      const ip = getClientIp(req);
+      if (getPinLockoutRemainingSec(ip) > 0) {
+        ws.close(4429, 'Too many attempts');
+        return;
+      }
+      const parsed = new URL(req.url || '/ws', 'http://localhost');
+      const pin = (parsed.searchParams.get('pin') || '').trim();
+      if (!pinMatchesExact(pin)) {
+        if (pin) recordPinFailure(ip);
+        ws.close(4401, 'Passcode required');
+        return;
+      }
+      if (pin) pinFailures.delete(ip);
     }
   } catch {
     ws.close(4401, 'Passcode required');

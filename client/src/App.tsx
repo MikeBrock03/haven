@@ -971,6 +971,9 @@ export default function App() {
             <p className="text-[14.5px] text-[#57534E] leading-relaxed">
               This keeps your calendar, emails, and saved accounts private when opening Haven online. You’ll only enter it once on this browser.
             </p>
+            <p className="text-[13px] text-[#78716C] leading-snug">
+              Find it on your Mac under <strong>Menu → Privacy &amp; How It Works → On iPhone</strong>, or open your 1-tap iPhone link.
+            </p>
           </div>
           <form onSubmit={handleUnlockPin} className="space-y-3 text-left">
             {pinError && (
@@ -985,7 +988,7 @@ export default function App() {
               required
               value={pinInput}
               onChange={(e) => setPinInput(e.target.value)}
-              placeholder="6-digit passcode"
+              placeholder="Haven passcode"
               className="w-full text-center tracking-[0.22em] font-mono px-4 py-3.5 rounded-2xl bg-[#F6F4EE] focus:bg-white border-2 border-black/[0.1] focus:border-[#146C4B] text-[20px] text-[#1C1917] outline-none transition"
             />
             <button
@@ -1278,7 +1281,16 @@ export default function App() {
                       largeText={isLarge}
                       onOpenBrowser={handleOpenBrowser}
                       onOpenManualSignIn={handleOpenManualSignIn}
-                      onLaunchInteractiveSite={(site) => void handleStartInteractiveBank(site)}
+                      onLaunchInteractiveSite={(site) => {
+                        void handleStartInteractiveBank(site).catch((err) => {
+                          showBanner(
+                            assistantNameRef.current,
+                            err instanceof Error
+                              ? err.message
+                              : `Could not open ${site.siteName} right now — please try again.`
+                          );
+                        });
+                      }}
                       onResolveApproval={handleResolveApproval}
                       onResolveCredential={handleResolveCredential}
                       onResolveTwoFactor={handleResolveTwoFactor}

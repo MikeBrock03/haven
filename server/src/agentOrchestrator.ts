@@ -1148,6 +1148,26 @@ export class AgentOrchestrator {
     );
   }
 
+  private getSavedBankNames(): string[] {
+    const knownDomains = KNOWN_LOGIN_SITES.map((k) => normalizeBaseDomain(k.domain));
+    return this.vault
+      .listMasked()
+      .filter((entry) =>
+        entry.pinnedDomains.some((d) => {
+          const base = normalizeBaseDomain(d);
+          return (
+            knownDomains.includes(base) ||
+            /\b(bank|credit|vanguard|fidelity|schwab|chase|amex|citi|capitalone|wells|usbank|pnc|ally|sofi|usaa|discover|robinhood|card)\b/i.test(
+              `${entry.label} ${base}`
+            ) ||
+            Boolean(entry.fields?.signIn)
+          );
+        })
+      )
+      .map((e) => e.label.replace(/\s+Login$/i, '').trim())
+      .filter(Boolean);
+  }
+
   private findSavedBankTarget(actionSummary: string): SiteLoginTarget | null {
     const entries = [...this.vault.listMasked()].sort((a, b) =>
       String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))
@@ -1165,6 +1185,24 @@ export class AgentOrchestrator {
             isActionIntent: false,
           };
         }
+      }
+    }
+    // Also support custom banks added via "Other Bank" (SoFi, Ally, USAA, Discover, local credit unions, etc.)!
+    for (const entry of entries) {
+      const domain = entry.pinnedDomains[0];
+      if (!domain) continue;
+      const looksLikeBank =
+        /\b(bank|credit|vanguard|fidelity|schwab|chase|amex|citi|capitalone|wells|usbank|pnc|ally|sofi|usaa|discover|robinhood|card)\b/i.test(
+          `${entry.label} ${domain}`
+        ) || Boolean(entry.fields?.signIn);
+      if (looksLikeBank) {
+        return {
+          siteName: entry.label.replace(/\s+Login$/i, '').trim() || domain,
+          domain,
+          loginUrl: `https://${domain}`,
+          actionSummary: actionSummary.slice(0, 120),
+          isActionIntent: false,
+        };
       }
     }
     return null;
@@ -1302,13 +1340,13 @@ export class AgentOrchestrator {
       }
 
       // 1.25 If the user already saved a bank via passwordless website sign-in (vault session) and asks a generic
-      // bank/card question ("check my credit card charges", "what's my bank balance?"), route directly to their saved
-      // bank instead of looping back into "Connect Banks & Cards"!
+      // bank/card question ("check my transactions", "what's in my checking account?", "did I get charged twice?"),
+      // route directly to their saved bank instead of looping back into "Connect Banks & Cards"!
       const genericPersonalBankQuery =
         !this.isPublicWebInfoQuery(text) &&
         !this.connectors.isConnected('plaid') &&
-        /\b(my|mine|did i|was i|check my|show my)\b/i.test(text) &&
-        /\b(my bank|bank account|my card|my credit card|double[- ]?charge|charged me|my spending|my balance|my subscriptions?|my bills?)\b/i.test(
+        /\b(my|mine|did i|was i|check my|show my|what'?s in my|whats in my|how much is in my)\b/i.test(text) &&
+        /\b(bank|bank account|checking|savings|card|credit card|debit card|transactions?|statement|statements|double[- ]?charge|charged twice|charged me|spending|balance|balances|subscriptions?|bills?)\b/i.test(
           text
         );
       if (genericPersonalBankQuery) {
@@ -1364,7 +1402,7 @@ export class AgentOrchestrator {
       const currentUrl = this.vm.isRunning() ? this.vm.getState().currentUrl : null;
       const profileContext = this.profile.toPromptContext();
       const memoryContext = `${profileContext}\n${this.memory.toPromptContext()}`;
-      const connectorsContext = this.connectors.toPromptContext();
+      const connectorsContext = this.connectors.toPromptContext(this.getSavedBankNames());
 
       const decision = await routeUserTurn(config, {
         history: options?.skipPushUser ? historyBefore.slice(0, -1) : historyBefore,
@@ -2078,10 +2116,19 @@ export class AgentOrchestrator {
       return;
     }
 
-    // Authenticated! Save encrypted site cookies if requested so future logins avoid repeat 2FA.
+    // Authenticated! Save encrypted site cookies + ensure vault entry exists so Saved Info & Apps stay in sync!
     this.pendingManualSignIn = null;
     if (rememberSession) {
-      await this.vm.persistSiteSession(site.domain);
+      const savedSession = await this.vm.persistSiteSession(site.domain);
+      if (savedSession && !this.vault.findByDomain(site.domain)) {
+        const slug = site.siteName.toLowerCase().replace(/[^a-z0-9]+/g, '_');
+        this.vault.upsertEntry({
+          label: `${site.siteName} Login`,
+          vaultRef: `vault://site_${slug}`,
+          pinnedDomains: [site.domain],
+          fields: { signIn: 'Signed in directly (no password stored)' },
+        });
+      }
     }
 
     steps.push({

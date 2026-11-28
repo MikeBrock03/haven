@@ -562,10 +562,9 @@ export class LocalConnectorsStore {
         const key = `real-cal-${ev.id}`;
         if (this.data.nudgedKeys.includes(key)) continue;
         const startMs = new Date(ev.startIso || ev.start).getTime();
-        if (!Number.isNaN(startMs)) {
-          // Only proactively nudge events happening within the next 24 hours (not weeks away!)
-          if (startMs < nowMs - 60 * 60_000 || startMs > nowMs + 24 * 60 * 60_000) continue;
-        }
+        if (Number.isNaN(startMs)) continue;
+        // Only proactively nudge events happening within the next 24 hours (not weeks away!)
+        if (startMs < nowMs - 60 * 60_000 || startMs > nowMs + 24 * 60 * 60_000) continue;
         return {
           key,
           summary: `Your connected calendar has an upcoming event: "${ev.title}" on ${ev.start}${ev.location ? ` at ${ev.location}` : ''}.`,
@@ -583,7 +582,7 @@ export class LocalConnectorsStore {
     }
   }
 
-  toPromptContext(): string {
+  toPromptContext(savedBankNames: string[] = []): string {
     const sections: string[] = [];
 
     if (this.data.enabled.calendar) {
@@ -634,8 +633,14 @@ export class LocalConnectorsStore {
       );
     }
 
+    if (savedBankNames.length > 0 && !this.data.enabled.plaid) {
+      sections.push(
+        `SAVED BANKS ON THIS DEVICE (connected privately via browser session/vault — ready to check when asked):\n- ${savedBankNames.join('\n- ')}`
+      );
+    }
+
     const disconnected = (['calendar', 'gmail', 'plaid'] as ConnectorId[])
-      .filter((id) => !this.data.enabled[id])
+      .filter((id) => !this.data.enabled[id] && !(id === 'plaid' && savedBankNames.length > 0))
       .map((id) => `${id} (${CONNECTOR_META[id].name}: ${CONNECTOR_META[id].shortDesc})`);
 
     const connectedBlock = sections.length ? sections.join('\n\n') : '(No external apps connected yet)';
