@@ -129,7 +129,18 @@ app.post('/api/auth/verify', (req, res) => {
   }
 
   const { pin } = req.body as { pin?: string };
-  if (isAuthorizedRequest(req, String(pin || ''))) {
+  const provided = String(pin || '').trim();
+  const pinMatches =
+    !accessPin ||
+    (provided.length === accessPin.length &&
+      (() => {
+        try {
+          return crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(accessPin));
+        } catch {
+          return false;
+        }
+      })());
+  if (pinMatches) {
     pinFailures.delete(ip);
     res.json({ ok: true, unlocked: true });
     return;
