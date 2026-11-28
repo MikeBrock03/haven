@@ -339,24 +339,56 @@ function isSearchEngineUrl(url: string): boolean {
   return /(google\.com\/search|search\.brave\.com|duckduckgo\.com)/i.test(url);
 }
 
+const VERIFIED_OFFICIAL_DOMAINS = new Set([
+  'usps.com',
+  'fedex.com',
+  'ups.com',
+  'dhl.com',
+  'irs.gov',
+  'medicare.gov',
+  'ssa.gov',
+  'chase.com',
+  'capitalone.com',
+  'vanguard.com',
+  'bankofamerica.com',
+  'wellsfargo.com',
+  'fidelity.com',
+  'schwab.com',
+  'citi.com',
+  'americanexpress.com',
+  'amazon.com',
+  'apple.com',
+  'google.com',
+  'netflix.com',
+]);
+
 export function isScamVerificationQuestion(text: string): boolean {
   const asksLegit =
     /\b(is (?:this|that|it)[^?!]{0,60}\b(real|legit|legitimate|a scam|scam|fake|phishing|safe|trustworthy)|is\s+(?:https?:\/\/)?[a-z0-9-]+(?:\.[a-z0-9-]+)+\s+(?:real|legit|legitimate|a scam|scam|fake|safe|trustworthy)|check if (?:this|that|it)[^?!]{0,60}\b(real|legit|legitimate|a scam|scam|fake|safe)|should i (?:click|tap|open|pay|reply)|scam\?|real or (?:fake|scam)|phishing|smishing|got a (?:text|email|message|call|voicemail) saying|received a (?:text|email|message) saying|suspicious (?:text|email|link|message))\b/i.test(
       text
     );
-  const hasScamSignals =
-    /\b(customs|held at|unpaid|toll|delivery fee|redelivery|gift card|wire money|zelle|crypto|suspended|locked|verify your account|confirm your identity|benefit|claim|click (?:this|the) link|tap (?:this|the) link|http:\/\/|https:\/\/|\.xyz\b|\.top\b|\.click\b|\.ru\b|\.info\b|\.cc\b|bit\.ly|tinyurl|irs|medicare|social security|usps|fedex|ups|dhl|hoa|bank|amazon|apple|netflix)\b/i.test(
+  const hasExplicitPhishContext =
+    /\b(customs|held at|unpaid|toll|delivery fee|redelivery|gift card|wire money|zelle|crypto|suspended|locked|verify your account|confirm your identity|claim|click (?:this|the) link|tap (?:this|the) link|got a (?:text|email|message|call|voicemail) saying|received a (?:text|email|message) saying|suspicious)\b/i.test(
       text
     );
-  const hasAnyUrlOrDomain =
-    /https?:\/\/[^\s]+|\b[a-z0-9-]+(?:\.[a-z0-9-]+)+\.(?:com|net|org|xyz|top|click|ru|info|cc|co|us|io|tk|ml|work|zip)\b/i.test(
-      text
-    ) || /\b[a-z0-9-]+\.(?:xyz|top|click|ru|info|cc|com|net|org)\b/i.test(text);
-  return (asksLegit && hasScamSignals) || (asksLegit && hasAnyUrlOrDomain);
+  const urlMatches =
+    text.match(/https?:\/\/[^\s)]+|\b[a-z0-9-]+(?:\.[a-z0-9-]+)+\.(?:com|net|org|gov|edu|xyz|top|click|ru|info|cc|co|us|io|tk|ml|work|zip)\b/gi) ||
+    [];
+  // NEVER call an official verified domain (like https://www.usps.com or chase.com) a scam when asked "Is X real?"!
+  if (urlMatches.length > 0 && !hasExplicitPhishContext) {
+    const allOfficial = urlMatches.every((u) => {
+      const base = normalizeBaseDomain(u);
+      return VERIFIED_OFFICIAL_DOMAINS.has(base);
+    });
+    if (allOfficial) return false;
+  }
+  const hasSuspiciousTld = /\.[a-z0-9-]*\b(xyz|top|click|ru|info|cc|tk|ml|work|zip)\b/i.test(text);
+  const hasAnyUrlOrDomain = urlMatches.length > 0 || hasSuspiciousTld;
+  return (asksLegit && hasExplicitPhishContext) || (asksLegit && hasAnyUrlOrDomain);
 }
 
 /**
- * Resolves relative reminder dates ("tomorrow 4pm", "this Sunday at 3pm", "in 2 hours")
+ * Resolves relative & calendar reminder/event dates ("tomorrow 4pm", "Dec 12 at 7pm", "this Sunday at noon", "in 2 hours")
  * into BOTH an absolute ISO-8601 timestamp (`dueAt`) and a clean human label (`due`).
  */
 export function resolveReminderDue(
@@ -378,7 +410,55 @@ export function resolveReminderDue(
     target.setHours(target.getHours() + Number(relHr[1]));
     matchedDate = true;
   } else {
-    if (/\btomorrow\b|\bmañana\b/.test(combined)) {
+    // 1. Explicit calendar date ("Dec 12", "December 12th", "Jan 5, 2027", "12/12")
+    const monthNames = [
+      'jan(?:uary)?',
+      'feb(?:ruary)?',
+      'mar(?:ch)?',
+      'apr(?:il)?',
+      'may',
+      'jun(?:e)?',
+      'jul(?:y)?',
+      'aug(?:ust)?',
+      'sep(?:t(?:ember)?)?',
+      'oct(?:ober)?',
+      'nov(?:ember)?',
+      'dec(?:ember)?',
+    ];
+    const monthDateRe = new RegExp(
+      `\\b(${monthNames.join('|')})\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(\\d{4}))?\\b`,
+      'i'
+    );
+    const mdMatch = combined.match(monthDateRe);
+    const slashMatch = !mdMatch ? combined.match(/\b(1[0-2]|0?[1-9])\/([0-3]?\d)(?:\/(\d{2,4}))?\b/) : null;
+
+    if (mdMatch) {
+      const mStr = mdMatch[1].toLowerCase().slice(0, 3);
+      const mIdx = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'].indexOf(mStr);
+      const dayNum = Number(mdMatch[2]);
+      const explicitYear = mdMatch[3] ? Number(mdMatch[3]) : null;
+      if (mIdx >= 0 && dayNum >= 1 && dayNum <= 31) {
+        let yr = explicitYear || now.getFullYear();
+        target.setFullYear(yr, mIdx, dayNum);
+        if (!explicitYear && target.getTime() < now.getTime() - 12 * 60 * 60 * 1000) {
+          target.setFullYear(yr + 1, mIdx, dayNum);
+        }
+        matchedDate = true;
+      }
+    } else if (slashMatch) {
+      const mIdx = Number(slashMatch[1]) - 1;
+      const dayNum = Number(slashMatch[2]);
+      const rawYr = slashMatch[3] ? Number(slashMatch[3]) : null;
+      const explicitYear = rawYr ? (rawYr < 100 ? 2000 + rawYr : rawYr) : null;
+      if (mIdx >= 0 && mIdx <= 11 && dayNum >= 1 && dayNum <= 31) {
+        const yr = explicitYear || now.getFullYear();
+        target.setFullYear(yr, mIdx, dayNum);
+        if (!explicitYear && target.getTime() < now.getTime() - 12 * 60 * 60 * 1000) {
+          target.setFullYear(yr + 1, mIdx, dayNum);
+        }
+        matchedDate = true;
+      }
+    } else if (/\btomorrow\b|\bmañana\b/.test(combined)) {
       target.setDate(target.getDate() + 1);
       matchedDate = true;
     } else if (/\btoday\b|\btonight\b|\bhoy\b/.test(combined)) {
@@ -389,7 +469,8 @@ export function resolveReminderDue(
         if (new RegExp(`\\b${weekdays[i]}\\b`).test(combined)) {
           const curDay = target.getDay();
           let delta = (i - curDay + 7) % 7;
-          if (delta === 0) delta = 7;
+          const saidNext = new RegExp(`\\bnext\\s+${weekdays[i]}\\b`).test(combined);
+          if (delta === 0 && (saidNext || !/\bthis\b/.test(combined))) delta = 7;
           target.setDate(target.getDate() + delta);
           matchedDate = true;
           break;
@@ -397,7 +478,7 @@ export function resolveReminderDue(
       }
     }
 
-    // Parse explicit clock time (e.g. "4pm", "4:30 pm", "16:00", "9 am")
+    // Parse explicit clock time (e.g. "4pm", "4:30 pm", "noon", "midnight")
     const timeMatch = combined.match(/\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b/i);
     if (timeMatch) {
       let hr = Number(timeMatch[1]);
@@ -409,6 +490,14 @@ export function resolveReminderDue(
       if (!matchedDate && target.getTime() <= now.getTime()) {
         target.setDate(target.getDate() + 1);
       }
+      matchedDate = true;
+    } else if (/\bnoon\b|\bmidday\b/.test(combined)) {
+      target.setHours(12, 0, 0, 0);
+      if (!matchedDate && target.getTime() <= now.getTime()) target.setDate(target.getDate() + 1);
+      matchedDate = true;
+    } else if (/\bmidnight\b/.test(combined)) {
+      target.setHours(0, 0, 0, 0);
+      if (!matchedDate && target.getTime() <= now.getTime()) target.setDate(target.getDate() + 1);
       matchedDate = true;
     } else if (/\bmorning\b/.test(combined)) {
       target.setHours(9, 0, 0, 0);
@@ -443,18 +532,10 @@ export function resolveReminderDue(
 }
 
 export function cleanReminderTitle(rawTitle: string): string {
-  const s = (rawTitle || '').trim();
+  const s = (rawTitle || '').replace(/\s+/g, ' ').trim();
   if (!s) return 'Reminder';
-  // Normalize over-eager Title Case ("Pick up Dry Cleaning" -> "Pick up dry cleaning") while keeping proper nouns/acronyms intact
-  const words = s.split(/\s+/);
-  return words
-    .map((w, i) => {
-      if (i === 0) return w.charAt(0).toUpperCase() + w.slice(1);
-      if (/^(Mom|Dad|Dr\.?|TV|USPS|IRS|DMV|HOA|VA|AARP|DNA|ID)$/i.test(w)) return w;
-      if (w.length >= 2 && w === w.toUpperCase()) return w;
-      return w.toLowerCase();
-    })
-    .join(' ');
+  // Preserve proper names like "Sarah" or "Dr. Patel" — only capitalize first character cleanly!
+  return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
 function buildFriendlyStatus(goal: string, routerStatusLabel?: string, isPreRoute = false): string {
@@ -1073,22 +1154,27 @@ export class AgentOrchestrator {
     const isMemoryRecall = /\b(what do you remember|do you remember|what did i tell you|what'?s my name)\b/i.test(lower);
     if (isMemoryRecall) return null;
 
+    // Require personal possessive context so general questions ("How do credit cards work?", "What does Netflix cost?") are NEVER hijacked!
+    const hasPersonalCue =
+      /\b(my|mine|i |i'm|i've|did i|do i|am i|was i|for me|check my|show my|upcoming|due)\b/i.test(lower);
+
     if (
       !isPublicLookup &&
+      hasPersonalCue &&
       !this.connectors.isConnected('plaid') &&
-      /\b(my bank|bank account|charge|charged|double[- ]?charge|netflix|subscription|spending|groceries|credit card|my balance|bill paid|plaid|cuenta|banco|cobro|银行|扣费)\b/i.test(lower)
+      /\b(my bank|bank account|my card|my credit card|double[- ]?charge|charged me|my spending|my balance|my subscriptions?|my bills?|bill paid|cuenta|banco|cobro|银行|扣费)\b/i.test(lower)
     ) {
       return 'plaid';
     }
     if (
       !this.connectors.isConnected('gmail') &&
-      /\b(gmail|my email|inbox|send an email|send email|delete .* email|trash .* email|bills due|pg&e|electric bill|confirmation email|receipt email|correo|邮件)\b/i.test(lower)
+      /\b(gmail|my email|my inbox|check (?:my )?inbox|send an email|send email|delete .* email|trash .* email|confirmation email|receipt email|correo|邮件)\b/i.test(lower)
     ) {
       return 'gmail';
     }
     if (
       !this.connectors.isConnected('calendar') &&
-      /\b(my flight|my trip|my schedule|my calendar|on my calendar|to my calendar|from my calendar|when do i fly|dentist|appointment|parking for my (flight|trip)|vuelo|calendario|航班|日历)\b/i.test(lower)
+      /\b(my flight|my trip|my schedule|my calendar|on my calendar|to my calendar|from my calendar|when do i fly|my dentist|my appointment|my appointments|parking for my (flight|trip)|vuelo|calendario|航班|日历)\b/i.test(lower)
     ) {
       return 'calendar';
     }
@@ -1200,8 +1286,36 @@ export class AgentOrchestrator {
         try {
           const synced = await syncGoogleCalendarAndGmail();
           this.connectors.replaceRealGoogleData(synced.events, synced.emails, synced.email);
-        } catch {
-          // Keep cached data if transient refresh fails
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          // Surface expired Testing-mode / revoked tokens honestly instead of silently serving stale mail!
+          if (/\b(400|401|403|invalid_grant|expired|refresh)\b/i.test(errMsg)) {
+            const connectorId: ConnectorId = /\b(calendar|schedule|appointment|event)\b/i.test(text) ? 'calendar' : 'gmail';
+            const meta = CONNECTOR_META[connectorId];
+            const promptId = uuid();
+            const msg = this.pushMessage({
+              sender: 'haven',
+              kind: 'connect_prompt',
+              text: 'Your Google sign-in expired — tap below to sign in with Google again so I can read your latest calendar and Gmail.',
+              connectPrompt: {
+                id: promptId,
+                connectorId,
+                name: meta.name,
+                providerLabel: meta.providerLabel,
+                reason: meta.shortDesc,
+                permissionSummary: meta.permissionSummary,
+                accessLevel: meta.accessLevel,
+                status: 'pending',
+              },
+            });
+            this.pendingConnects.set(promptId, {
+              promptId,
+              messageId: msg.id,
+              connectorId,
+              originalUserMessage: text,
+            });
+            return;
+          }
         }
       }
 
@@ -1626,7 +1740,7 @@ export class AgentOrchestrator {
         status: 'paused',
       });
       this.pendingManualSignIn = { site, originalGoal, progressMsgId: progressMsg.id, steps, rememberSession };
-      this.vm.setStatus('takeover');
+      this.vm.setStatus('waiting_approval');
       this.updateMessage(progressMsg.id, {
         browserSteps: [...steps],
         manualSignInSite: { siteName: site.siteName, domain: site.domain },
@@ -1648,7 +1762,7 @@ export class AgentOrchestrator {
           privacyTag: 'Private',
         });
         this.pendingManualSignIn = { site, originalGoal, progressMsgId: progressMsg.id, steps, rememberSession };
-        this.vm.setStatus('takeover');
+        this.vm.setStatus('waiting_approval');
         this.updateMessage(progressMsg.id, {
           browserSteps: [...steps],
           manualSignInSite: { siteName: site.siteName, domain: site.domain },
@@ -1706,9 +1820,8 @@ export class AgentOrchestrator {
         strictPinning: config.strictDomainPinning,
       });
 
-      // PROACTIVE SELF-HEALING RETRY: if an OAuth site bounced back or stalled on the login screen
-      // (commonly due to stale cookies or slow script init), start a completely fresh private context and retry once!
-      if (!loginResult.ok && loginResult.authState.state === 'login_form') {
+      // Self-healing retry ONLY when stale cookies were restored (avoids double-submitting fresh bank logins!)
+      if (!loginResult.ok && restored && loginResult.authState.state === 'login_form') {
         steps[steps.length - 1] = {
           id: 'vault-login',
           label: `Refreshing ${site.siteName} session & retrying`,
@@ -1871,7 +1984,7 @@ export class AgentOrchestrator {
     if (authState.state === 'login_form') {
       steps.push({ id: 'still-login', label: `Still on ${site.siteName} sign-in`, status: 'paused' });
       this.pendingManualSignIn = { site, originalGoal, progressMsgId, steps, rememberSession };
-      this.vm.setStatus('takeover');
+      this.vm.setStatus('waiting_approval');
       this.updateMessage(progressMsgId, {
         browserSteps: [...steps],
         manualSignInSite: { siteName: site.siteName, domain: site.domain },
@@ -2438,7 +2551,7 @@ export class AgentOrchestrator {
           details: [
             { label: 'To', value: resolvedTo },
             { label: 'Subject', value: resolvedSubject },
-            { label: 'Message', value: resolvedBody.slice(0, 260) },
+            { label: 'Message', value: resolvedBody.slice(0, 1200) },
           ],
           riskLevel: 'submission',
           status: 'pending',

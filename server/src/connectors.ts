@@ -466,15 +466,29 @@ export class LocalConnectorsStore {
     return [...this.data.emails];
   }
 
-  replaceRealGoogleData(events: CalendarEvent[], emails: EmailSnippet[], accountEmail?: string) {
+  replaceRealGoogleData(
+    events: CalendarEvent[],
+    emails: EmailSnippet[],
+    accountEmail?: string,
+    options?: { forceCalendar?: boolean }
+  ) {
     const labelSuffix = accountEmail ? ` (${accountEmail})` : '';
-    this.data.events = events;
-    this.data.enabled.calendar = true;
-    this.data.connectedAt.calendar = this.data.connectedAt.calendar || new Date().toISOString();
-    this.data.sourceLabels = {
-      ...(this.data.sourceLabels || {}),
-      calendar: `Google Calendar${labelSuffix}`,
-    };
+    const hasAppleIcs = Boolean(
+      this.data.calendarIcsUrl &&
+        this.data.sourceLabels?.calendar &&
+        !this.data.sourceLabels.calendar.includes('Google')
+    );
+    // Preserve user's Apple iCloud Calendar during routine Gmail/Google background syncs unless explicitly connecting Google Calendar!
+    if (!hasAppleIcs || options?.forceCalendar) {
+      this.data.events = events;
+      this.data.enabled.calendar = true;
+      this.data.connectedAt.calendar = this.data.connectedAt.calendar || new Date().toISOString();
+      this.data.sourceLabels = {
+        ...(this.data.sourceLabels || {}),
+        calendar: `Google Calendar${labelSuffix}`,
+      };
+      if (options?.forceCalendar) delete this.data.calendarIcsUrl;
+    }
 
     this.data.emails = emails;
     this.data.enabled.gmail = true;
@@ -514,22 +528,47 @@ export class LocalConnectorsStore {
   }
 
   /**
-   * Finds concrete un-nudged proactive opportunities STRICTLY from REAL personal user data.
-   * Skips public holiday observances (e.g. Black Friday / US Holidays) and zero fabricated demo trips!
+   * Finds concrete un-nudged proactive opportunities STRICTLY from REAL personal user data:
+   * 1. Due Reminders saved on this device (fires within 15 minutes of dueAt or when overdue)
+   * 2. Upcoming personal calendar events (within next 24h, skipping public holiday observances)
    */
   findNextProactiveTrigger(): { key: string; summary: string } | null {
-    if (this.data.enabled.calendar && this.data.events.length > 0) {
-      const personalEvent = this.data.events.find(
-        (ev) => !/\b(observance|public holiday|holidays in|national holiday)\b/i.test(ev.notes || '')
-      );
-      if (personalEvent) {
-        const key = `real-cal-${personalEvent.id}`;
-        if (!this.data.nudgedKeys.includes(key)) {
-          return {
-            key,
-            summary: `Your connected calendar has an upcoming event: "${personalEvent.title}" on ${personalEvent.start}${personalEvent.location ? ` at ${personalEvent.location}` : ''}.`,
-          };
+    const nowMs = Date.now();
+
+    // 1. Check user-set Reminders first so every reminder actually notifies when due!
+    if (this.data.enabled.reminders && this.data.reminders.length > 0) {
+      for (const rem of this.data.reminders) {
+        if (rem.done || !rem.dueAt) continue;
+        const dueMs = new Date(rem.dueAt).getTime();
+        if (Number.isNaN(dueMs)) continue;
+        // Trigger from 15 minutes before due time up to 12 hours after (if device was asleep)
+        if (dueMs <= nowMs + 15 * 60_000 && dueMs >= nowMs - 12 * 60 * 60_000) {
+          const key = `real-rem-${rem.id}`;
+          if (!this.data.nudgedKeys.includes(key)) {
+            return {
+              key,
+              summary: `Reminder due now: "${rem.title}" (scheduled for ${rem.due}).`,
+            };
+          }
         }
+      }
+    }
+
+    // 2. Check ALL real upcoming personal calendar events (within next 24 hours, skip observances)
+    if (this.data.enabled.calendar && this.data.events.length > 0) {
+      for (const ev of this.data.events) {
+        if (/\b(observance|public holiday|holidays in|national holiday)\b/i.test(ev.notes || '')) continue;
+        const key = `real-cal-${ev.id}`;
+        if (this.data.nudgedKeys.includes(key)) continue;
+        const startMs = new Date(ev.start).getTime();
+        if (!Number.isNaN(startMs)) {
+          // Only proactively nudge events happening within the next 24 hours (not weeks away!)
+          if (startMs < nowMs - 60 * 60_000 || startMs > nowMs + 24 * 60 * 60_000) continue;
+        }
+        return {
+          key,
+          summary: `Your connected calendar has an upcoming event: "${ev.title}" on ${ev.start}${ev.location ? ` at ${ev.location}` : ''}.`,
+        };
       }
     }
     return null;

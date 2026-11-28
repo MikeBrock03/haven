@@ -36,7 +36,15 @@ import {
   type InteractiveBankTarget,
   type RealConnectMode,
 } from './components/RealConnectModal';
-import { apiFetch, getApiBase, getEnvApiBase, setApiBase, wsUrl } from './lib/api';
+import {
+  apiFetch,
+  getAccessPin,
+  getApiBase,
+  getEnvApiBase,
+  setAccessPin,
+  setApiBase,
+  wsUrl,
+} from './lib/api';
 
 const DEFAULT_STARTERS = [
   {
@@ -177,7 +185,12 @@ export default function App() {
   const [connectModalMode, setConnectModalMode] = useState<RealConnectMode | null>(null);
   const [pendingConnectPrompt, setPendingConnectPrompt] = useState<ConnectPromptCard | null>(null);
   const [serverOffline, setServerOffline] = useState(false);
+  const [pinRequired, setPinRequired] = useState(false);
+  const [pinInput, setPinInput] = useState('');
+  const [pinError, setPinError] = useState<string | null>(null);
+  const [pinBusy, setPinBusy] = useState(false);
   const [serverUrlInput, setServerUrlInput] = useState(() => getApiBase());
+  const [bootstrapTick, setBootstrapTick] = useState(0);
 
   const activeViewRef = useRef<MainView>(activeView);
   activeViewRef.current = activeView;
@@ -207,15 +220,24 @@ export default function App() {
       navigator.serviceWorker.register('./sw.js').catch(() => {});
     }
 
-    // Show confirmation toast if returning from full-tab Safari Google Sign-In
+    // Show confirmation or error toast if returning from full-tab Safari Google Sign-In
+    let returnedGoogleSuccess = false;
     try {
       const qs = new URLSearchParams(window.location.search);
       if (qs.get('connected') === 'google') {
+        returnedGoogleSuccess = true;
         showBanner(assistantNameRef.current, 'Signed in with Google! Calendar & Gmail are now connected.');
         qs.delete('connected');
         const nextQ = qs.toString();
         window.history.replaceState({}, '', `${window.location.pathname}${nextQ ? `?${nextQ}` : ''}${window.location.hash}`);
       } else if (qs.get('google_error')) {
+        const errVal = qs.get('google_error') || '';
+        showBanner(
+          assistantNameRef.current,
+          errVal === 'cancelled' || errVal === 'access_denied'
+            ? 'Google sign-in was cancelled — tap Connect anytime to try again.'
+            : 'Google sign-in didn’t finish — tap Connect to try again.'
+        );
         qs.delete('google_error');
         const nextQ = qs.toString();
         window.history.replaceState({}, '', `${window.location.pathname}${nextQ ? `?${nextQ}` : ''}${window.location.hash}`);
@@ -224,59 +246,17 @@ export default function App() {
       // ignore
     }
 
-    const mode = window.innerWidth < 640 ? 'mobile' : 'desktop';
-    apiFetch('/api/vm/viewport', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mode }),
-    }).catch(() => {});
+    // Consume ?pin= immediately if present in URL before bootstrapping!
+    getAccessPin();
 
     let disposed = false;
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
     let retryDelay = 1500;
-
-    const refreshBootstrap = (triedFallback = false) => {
-      apiFetch('/api/bootstrap')
-        .then((r) => {
-          if (!r.ok) throw new Error(`HTTP ${r.status}`);
-          return r.json();
-        })
-        .then((data) => {
-          if (disposed) return;
-          setServerOffline(false);
-          setMessages(data.messages || []);
-          if (data.vm) setVm(data.vm);
-          setVault(data.vault || []);
-          setAudit(data.audit || []);
-          setMemory(data.memory || []);
-          if (data.profile) setProfile(data.profile);
-          if (data.connectors) setConnectors(data.connectors);
-          if (data.integrations) setIntegrations(data.integrations);
-          if (data.push?.publicKey) setVapidPublicKey(data.push.publicKey);
-          if (data.config) setConfig(data.config);
-          setBootstrapped(true);
-        })
-        .catch((err) => {
-          if (disposed) return;
-          // If a custom saved localStorage URL failed while a fresh built-in URL exists, auto-recover once!
-          const envBase = getEnvApiBase();
-          if (!triedFallback && envBase && getApiBase() !== envBase) {
-            setApiBase('');
-            setServerUrlInput(envBase);
-            refreshBootstrap(true);
-            return;
-          }
-          console.error('Bootstrap failed:', err);
-          setServerOffline(true);
-          setBootstrapped(true);
-        });
-    };
-
-    refreshBootstrap();
+    let authorizedForWs = false;
 
     const connectWs = () => {
-      if (disposed) return;
+      if (disposed || !authorizedForWs) return;
       try {
         if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
           return;
@@ -291,8 +271,14 @@ export default function App() {
         setServerOffline(false);
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         if (disposed) return;
+        setWaitingReply(false);
+        if (ev.code === 4401) {
+          authorizedForWs = false;
+          setPinRequired(true);
+          return;
+        }
         if (reconnectTimer) window.clearTimeout(reconnectTimer);
         reconnectTimer = window.setTimeout(() => {
           retryDelay = Math.min(8000, Math.round(retryDelay * 1.6));
@@ -354,7 +340,81 @@ export default function App() {
       };
     };
 
-    connectWs();
+    const refreshBootstrap = (triedFallback = false) => {
+      apiFetch('/api/bootstrap')
+        .then(async (r) => {
+          if (r.status === 401) {
+            if (!disposed) {
+              authorizedForWs = false;
+              setServerOffline(false);
+              setPinRequired(true);
+              setBootstrapped(true);
+            }
+            return null;
+          }
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return r.json();
+        })
+        .then((data) => {
+          if (disposed || !data) return;
+          authorizedForWs = true;
+          setPinRequired(false);
+          setServerOffline(false);
+          setMessages(data.messages || []);
+          if (data.vm) setVm(data.vm);
+          setVault(data.vault || []);
+          setAudit(data.audit || []);
+          setMemory(data.memory || []);
+          if (data.profile) setProfile(data.profile);
+          if (data.connectors) setConnectors(data.connectors);
+          if (data.integrations) setIntegrations(data.integrations);
+          if (data.push?.publicKey) setVapidPublicKey(data.push.publicKey);
+          if (data.config) setConfig(data.config);
+          setBootstrapped(true);
+          connectWs();
+
+          const mode = window.innerWidth < 640 ? 'mobile' : 'desktop';
+          apiFetch('/api/vm/viewport', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mode }),
+          }).catch(() => {});
+
+          // If returning from full-tab iOS Safari Google OAuth triggered from an in-chat connect card, resume it automatically!
+          if (returnedGoogleSuccess) {
+            returnedGoogleSuccess = false;
+            try {
+              const savedPromptId = window.sessionStorage.getItem('haven_pending_connect_prompt');
+              if (savedPromptId) {
+                window.sessionStorage.removeItem('haven_pending_connect_prompt');
+                setWaitingReply(true);
+                void apiFetch(`/api/connect-prompt/${savedPromptId}`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ decision: 'allow' }),
+                });
+              }
+            } catch {
+              // ignore storage restrictions
+            }
+          }
+        })
+        .catch((err) => {
+          if (disposed) return;
+          const envBase = getEnvApiBase();
+          if (!triedFallback && envBase && getApiBase() !== envBase) {
+            setApiBase('');
+            setServerUrlInput(envBase);
+            refreshBootstrap(true);
+            return;
+          }
+          console.error('Bootstrap failed:', err);
+          setServerOffline(true);
+          setBootstrapped(true);
+        });
+    };
+
+    refreshBootstrap();
 
     // Auto-resync state & reconnect WebSocket whenever Safari wakes from background or returns from OAuth popup!
     const handleResume = () => {
@@ -372,7 +432,7 @@ export default function App() {
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       ws?.close();
     };
-  }, []);
+  }, [bootstrapTick]);
 
   useEffect(() => {
     if (activeView !== 'chat') return;
@@ -445,7 +505,6 @@ export default function App() {
   const sendMessage = async (textOverride?: string) => {
     const body = (textOverride ?? input).trim();
     if (!body || waitingReply) return;
-    setInput('');
     setWaitingReply(true);
     setActiveView('chat');
     const viewport = window.innerWidth < 640 ? 'mobile' : 'desktop';
@@ -455,9 +514,21 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text: body, viewport }),
       });
-      if (!res.ok) setWaitingReply(false);
+      if (res.status === 401) {
+        setWaitingReply(false);
+        setPinRequired(true);
+        return;
+      }
+      if (!res.ok) {
+        setWaitingReply(false);
+        showBanner(assistantNameRef.current, 'Could not send that message right now — please try again.');
+        return;
+      }
+      if (textOverride === undefined) setInput('');
     } catch {
       setWaitingReply(false);
+      setServerOffline(true);
+      showBanner(assistantNameRef.current, 'Connection paused — your message is still in the box.');
     }
   };
 
@@ -502,6 +573,11 @@ export default function App() {
   const handleOpenRealConnectFromCard = (card: ConnectPromptCard) => {
     if (card.connectorId === 'calendar' || card.connectorId === 'gmail' || card.connectorId === 'plaid') {
       setPendingConnectPrompt(card);
+      try {
+        window.sessionStorage.setItem('haven_pending_connect_prompt', card.id);
+      } catch {
+        // ignore
+      }
       setConnectModalMode(card.connectorId);
     } else {
       void handleResolveConnect(card.id, 'allow');
@@ -633,7 +709,35 @@ export default function App() {
       assistantNameRef.current,
       `${target.siteName} connected privately on this device — zero password stored.`
     );
+    // If interactive bank connect was opened from an in-chat connect card, automatically resolve it & resume!
+    const pendingId =
+      pendingConnectPrompt?.connectorId === 'plaid'
+        ? pendingConnectPrompt.id
+        : (() => {
+            try {
+              return window.sessionStorage.getItem('haven_pending_connect_prompt');
+            } catch {
+              return null;
+            }
+          })();
+    if (pendingId) {
+      try {
+        window.sessionStorage.removeItem('haven_pending_connect_prompt');
+      } catch {
+        // ignore
+      }
+      void handleResolveConnect(pendingId, 'allow');
+    }
     return null;
+  };
+
+  const handleCloseBrowserModal = () => {
+    const wasTakeover = vm.status === 'takeover';
+    setBrowserModalOpen(false);
+    setInteractiveConnectSession(null);
+    if (wasTakeover) {
+      void handleToggleTakeover(false).catch(() => {});
+    }
   };
 
   const handleOpenManualSignIn = async (
@@ -809,9 +913,85 @@ export default function App() {
     );
   }
 
+  const handleUnlockPin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pinInput.trim() || pinBusy) return;
+    setPinBusy(true);
+    setPinError(null);
+    try {
+      const res = await apiFetch('/api/auth/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: pinInput.trim() }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setPinError(data.error || 'That passcode didn’t match. Try again.');
+        return;
+      }
+      setAccessPin(pinInput.trim());
+      setPinInput('');
+      setPinRequired(false);
+      setBootstrapTick((t) => t + 1);
+    } catch {
+      setPinError('Could not reach your Haven server right now.');
+    } finally {
+      setPinBusy(false);
+    }
+  };
+
   const previewOnboarding =
     typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('onboarding') === '1';
+
+  // Private Device Lock Gate for remote/public web access (zero friction on localhost; remembered once entered!)
+  if (pinRequired) {
+    return (
+      <div className="h-[100dvh] w-full bg-[#FAF8F4] flex items-center justify-center p-5">
+        <div className="w-full max-w-[420px] rounded-[28px] bg-white border border-black/[0.08] shadow-[0_24px_60px_-20px_rgba(24,24,27,0.14)] p-6 sm:p-7 space-y-5 text-center">
+          <div className="flex justify-center">
+            <HavenAvatar size="lg" styleVariant={profile.avatarStyle} mood="idle" />
+          </div>
+          <div className="space-y-1.5">
+            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#EEF6F1] text-[#146C4B] text-[12.5px] font-semibold">
+              <Lock className="w-3.5 h-3.5" />
+              <span>Private Haven</span>
+            </div>
+            <h1 className="font-display font-bold text-[24px] text-[#1C1917] leading-tight">
+              Enter your Haven passcode
+            </h1>
+            <p className="text-[14.5px] text-[#57534E] leading-relaxed">
+              This keeps your calendar, emails, and saved accounts private when opening Haven online. You’ll only enter it once on this browser.
+            </p>
+          </div>
+          <form onSubmit={handleUnlockPin} className="space-y-3 text-left">
+            {pinError && (
+              <div className="rounded-xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-[13.5px] text-rose-700">
+                {pinError}
+              </div>
+            )}
+            <input
+              type="password"
+              inputMode="numeric"
+              autoComplete="current-password"
+              required
+              value={pinInput}
+              onChange={(e) => setPinInput(e.target.value)}
+              placeholder="6-digit passcode"
+              className="w-full text-center tracking-[0.22em] font-mono px-4 py-3.5 rounded-2xl bg-[#F6F4EE] focus:bg-white border-2 border-black/[0.1] focus:border-[#146C4B] text-[20px] text-[#1C1917] outline-none transition"
+            />
+            <button
+              type="submit"
+              disabled={pinBusy || !pinInput.trim()}
+              className="w-full min-h-[52px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[16px] font-semibold shadow-sm transition"
+            >
+              {pinBusy ? 'Unlocking…' : 'Unlock Haven'}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
 
   // If the remote Haven server tunnel is offline, show a clear reconnect screen instead of dumping
   // the user back into onboarding where every button silently fails!
@@ -881,6 +1061,15 @@ export default function App() {
   if (!profile.onboardingCompleted || previewOnboarding) {
     return (
       <>
+        {toast && (
+          <div className="animate-msg fixed top-3 sm:top-5 left-1/2 -translate-x-1/2 z-[90] w-[calc(100%-24px)] max-w-[390px] rounded-[22px] bg-[#18181B]/95 backdrop-blur-xl text-white px-4 py-3 shadow-[0_20px_50px_rgba(0,0,0,0.34)] border border-white/10 flex items-start gap-3 text-left">
+            <HavenAvatar size="sm" styleVariant={profile.avatarStyle} />
+            <div className="min-w-0 flex-1">
+              <div className="text-[12px] font-semibold">{toast.title}</div>
+              <p className="text-[13px] text-white/90 leading-snug mt-0.5">{toast.body}</p>
+            </div>
+          </div>
+        )}
         <OnboardingFlow
           profile={profile}
           connectors={connectors.connectors}
@@ -895,10 +1084,7 @@ export default function App() {
         />
         <BrowserModal
           open={browserModalOpen}
-          onClose={() => {
-            setBrowserModalOpen(false);
-            setInteractiveConnectSession(null);
-          }}
+          onClose={handleCloseBrowserModal}
           vm={vm}
           frame={modalFrame}
           connectSession={interactiveConnectSession}
@@ -1015,6 +1201,37 @@ export default function App() {
         {/* Main Screen: Messages, Personalize, or Memory */}
         {activeView === 'chat' ? (
           <>
+            {serverOffline && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  setApiBase(serverUrlInput);
+                  window.location.reload();
+                }}
+                className="shrink-0 mx-3.5 sm:mx-5 mt-2.5 rounded-[20px] bg-[#FAF8F4] border border-amber-300/70 p-3.5 space-y-2 shadow-xs"
+              >
+                <div className="text-[14px] font-semibold text-[#18181B]">
+                  Reconnecting to your Haven server…
+                </div>
+                <div className="flex gap-2">
+                  <input
+                    type="url"
+                    required
+                    value={serverUrlInput}
+                    onChange={(e) => setServerUrlInput(e.target.value)}
+                    placeholder="https://your-haven-server.trycloudflare.com"
+                    className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-white border border-black/[0.14] text-[16px] text-[#18181B] outline-none"
+                  />
+                  <button
+                    type="submit"
+                    className="min-h-[44px] px-4 rounded-xl bg-[#146C4B] hover:bg-[#0F553B] text-white text-[14px] font-semibold shrink-0"
+                  >
+                    Connect
+                  </button>
+                </div>
+              </form>
+            )}
+
             <main ref={chatScrollRef} className="flex-1 overflow-y-auto px-4 sm:px-6 pt-4 pb-5">
               {/* Quiet Trust Strip — Name & Look live cleanly inside Menu after onboarding! */}
               <div className="flex flex-col items-center text-center pb-3 mb-2">
@@ -1029,40 +1246,6 @@ export default function App() {
                   <span>Private on your device</span>
                 </button>
               </div>
-
-              {serverOffline && (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    setApiBase(serverUrlInput);
-                    window.location.reload();
-                  }}
-                  className="mb-4 rounded-[22px] bg-[#FAF8F4] border border-black/[0.08] p-4 space-y-2.5"
-                >
-                  <div className="text-[14.5px] font-semibold text-[#18181B]">
-                    Connect to your live Haven server
-                  </div>
-                  <p className="text-[13px] text-zinc-600 leading-snug">
-                    This site connects to your Mac’s Haven backend for live chat, Google Sign-In, and private browsing.
-                  </p>
-                  <div className="flex gap-2">
-                    <input
-                      type="url"
-                      required
-                      value={serverUrlInput}
-                      onChange={(e) => setServerUrlInput(e.target.value)}
-                      placeholder="https://your-haven-server.trycloudflare.com"
-                      className="flex-1 min-w-0 px-3.5 py-2.5 rounded-xl bg-white border border-black/[0.14] text-[16px] text-[#18181B] outline-none"
-                    />
-                    <button
-                      type="submit"
-                      className="min-h-[44px] px-4 rounded-xl bg-[#146C4B] hover:bg-[#0F553B] text-white text-[14px] font-semibold shrink-0"
-                    >
-                      Connect
-                    </button>
-                  </div>
-                </form>
-              )}
 
               <div className="flex justify-center mb-3">
                 <span className={`font-medium text-zinc-600 ${isLarge ? 'text-[14px]' : 'text-[12.5px]'}`}>
@@ -1087,6 +1270,7 @@ export default function App() {
                       largeText={isLarge}
                       onOpenBrowser={handleOpenBrowser}
                       onOpenManualSignIn={handleOpenManualSignIn}
+                      onLaunchInteractiveSite={(site) => void handleStartInteractiveBank(site)}
                       onResolveApproval={handleResolveApproval}
                       onResolveCredential={handleResolveCredential}
                       onResolveTwoFactor={handleResolveTwoFactor}
@@ -1251,10 +1435,7 @@ export default function App() {
       {/* Touch-Friendly Mobile & Desktop Remote Browser Modal */}
       <BrowserModal
         open={browserModalOpen}
-        onClose={() => {
-          setBrowserModalOpen(false);
-          setInteractiveConnectSession(null);
-        }}
+        onClose={handleCloseBrowserModal}
         vm={vm}
         frame={modalFrame}
         connectSession={interactiveConnectSession}

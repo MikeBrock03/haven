@@ -208,7 +208,8 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
       document.body.appendChild(a);
       a.click();
       a.remove();
-      URL.revokeObjectURL(url);
+      // Delay revoke so iOS Safari / PWA download handler finishes reading the blob cleanly!
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
       setBackupPhrase('');
       setBackupFeedback({
         ok: true,
@@ -746,7 +747,7 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                   <button
                     type="button"
                     onClick={onShredVm}
-                    className="px-3.5 py-1.5 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 text-[12.5px] font-medium transition"
+                    className="min-h-[44px] px-4 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 text-[13px] font-semibold transition shrink-0"
                   >
                     Close &amp; erase
                   </button>
@@ -1136,7 +1137,11 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                           <ConnectorIcon id={c.id} className="w-5 h-5" />
                         </div>
                         <div className="min-w-0 flex-1">
-                          <div className="text-[15px] font-semibold text-[#18181B]">{c.name}</div>
+                          <div className="text-[15px] font-semibold text-[#18181B]">
+                            {c.id === 'calendar' && c.connected && c.sourceLabel && !c.sourceLabel.includes('Google')
+                              ? 'Apple Calendar'
+                              : c.name}
+                          </div>
                           <div className="text-[13px] text-zinc-600 leading-snug mt-0.5">
                             {bankLive
                               ? `${savedBankCount} saved on this device · Always asks first`
@@ -1324,13 +1329,13 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                     <button
                       type="button"
                       onClick={() => setShowAddVault(false)}
-                      className="flex-1 py-2 rounded-full bg-[#F5F4F0] text-[12.5px] font-medium text-zinc-600"
+                      className="flex-1 min-h-[46px] rounded-full bg-[#F5F4F0] text-[14px] font-semibold text-zinc-700"
                     >
                       Cancel
                     </button>
                     <button
                       type="submit"
-                      className="flex-1 py-2 rounded-full bg-[#18181B] text-white text-[12.5px] font-medium"
+                      className="flex-1 min-h-[46px] rounded-full bg-[#18181B] hover:bg-[#146C4B] text-white text-[14px] font-semibold"
                     >
                       Save Privately
                     </button>

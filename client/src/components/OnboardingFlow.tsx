@@ -168,13 +168,26 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   onStartInteractiveBank,
   onBackupRestored,
 }) => {
-  const [step, setStep] = useState<number>(1);
+  const resumingStep4 = (() => {
+    try {
+      const saved = window.sessionStorage.getItem('haven_onboarding_step');
+      if (saved === '4') {
+        window.sessionStorage.removeItem('haven_onboarding_step');
+        return true;
+      }
+    } catch {
+      // ignore
+    }
+    return false;
+  })();
+
+  const [step, setStep] = useState<number>(resumingStep4 ? 4 : 1);
   const [storyIdx, setStoryIdx] = useState<number>(0);
   const [demoStage, setDemoStage] = useState<'prompt' | 'working' | 'done' | 'dismissed'>('prompt');
   const [userTookOver, setUserTookOver] = useState<boolean>(false);
 
-  // ALWAYS starts blank — Haven never assumes or pre-fills a user's name!
-  const [userName, setUserName] = useState('');
+  // Starts blank on fresh onboarding; restores typed name if returning from iOS Safari Google OAuth on Step 4!
+  const [userName, setUserName] = useState(resumingStep4 ? profile.userName || '' : '');
   const [assistantName, setAssistantName] = useState(profile.assistantName || 'Haven');
   const [avatarStyle, setAvatarStyle] = useState<AvatarStyle>(profile.avatarStyle || 'doorway');
   const [textSize, setTextSize] = useState<'normal' | 'large'>(profile.textSize || 'normal');
@@ -1098,6 +1111,19 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
         onStartInteractiveBank={async (bank) => {
           setConnectModal(null);
           await onStartInteractiveBank?.(bank);
+        }}
+        onBeforeExternalRedirect={async () => {
+          try {
+            window.sessionStorage.setItem('haven_onboarding_step', '4');
+          } catch {
+            // ignore
+          }
+          await onSaveProfile({
+            userName: cleanUser,
+            assistantName: cleanAssistant,
+            avatarStyle,
+            textSize,
+          });
         }}
       />
 

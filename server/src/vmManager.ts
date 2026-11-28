@@ -116,14 +116,17 @@ export class EphemeralVMManager {
         !this.context ||
         this.state.status === 'sleeping' ||
         this.state.status === 'booting' ||
-        this.state.status === 'waiting_approval' ||
-        this.state.status === 'takeover' ||
         this.state.status === 'shredding'
       ) {
         return;
       }
+      // Give generous 10-minute inactivity safety ceiling during waiting_approval/takeover so rooms NEVER leak forever!
+      const effectiveTimeout =
+        this.state.status === 'takeover' || this.state.status === 'waiting_approval'
+          ? Math.max(this.idleTimeoutSec, 600)
+          : this.idleTimeoutSec;
       const elapsedSec = Math.floor((Date.now() - this.lastActivityMs) / 1000);
-      const remaining = Math.max(0, this.idleTimeoutSec - elapsedSec);
+      const remaining = Math.max(0, effectiveTimeout - elapsedSec);
       this.state.idleSecondsRemaining = remaining;
       this.emitState();
 
@@ -652,19 +655,29 @@ export class EphemeralVMManager {
     }
   }
 
-  async persistSiteSession(domainOrUrl: string): Promise<void> {
-    if (!this.context || !this.page || this.page.isClosed()) return;
+  async persistSiteSession(domainOrUrl: string): Promise<boolean> {
+    if (!this.context || !this.page || this.page.isClosed()) return false;
     try {
       const curUrl = this.page.url();
       const parsed = new URL(curUrl);
+      const isChaseDashboard =
+        parsed.hostname.toLowerCase().endsWith('chase.com') &&
+        (/\/dashboard/i.test(parsed.pathname) || /#\/dashboard/i.test(parsed.hash));
       // NEVER save pre-login OAuth state cookies from login/logon/signin pages (causes Auth0 CSRF bounces!)
       if (
-        /^(login|logon|signin|auth|verified)\./i.test(parsed.hostname) ||
-        /(^|\/)(login|logon|signin|sign-in|challenge-me)\b/i.test(parsed.pathname)
+        !isChaseDashboard &&
+        (/^(login|logon|signin|auth|verified)\./i.test(parsed.hostname) ||
+          /(^|\/)(login|logon|signin|sign-in|challenge-me)\b/i.test(parsed.pathname))
       ) {
-        return;
+        return false;
       }
       const storage = await this.context.storageState();
+      const base = domainOrUrl.toLowerCase().replace(/^www\./, '').split('.').slice(-2).join('.');
+      const matchingCookies = storage.cookies.filter((c) => {
+        const cd = c.domain.replace(/^\./, '').toLowerCase();
+        return cd === base || cd.endsWith(`.${base}`);
+      });
+      if (!matchingCookies.length) return false;
       this.vault.saveSiteSession(
         domainOrUrl,
         storage.cookies.map((c) => ({
@@ -679,8 +692,9 @@ export class EphemeralVMManager {
         })),
         storage.origins || []
       );
+      return true;
     } catch {
-      // non-fatal
+      return false;
     }
   }
 
@@ -793,9 +807,15 @@ export class EphemeralVMManager {
             const path = location.pathname.toLowerCase();
             const titleLower = (document.title || '').toLowerCase();
 
+            const hashLower = (location.hash || '').toLowerCase();
+            // Chase authenticated dashboard lives at /web/auth/dashboard#/dashboard/... — never trap Chase as login_form!
+            const isDashboardPath =
+              /(^|\/)(dashboard|accountsummary|accounts|portfolio|overview|home)\b/i.test(path) ||
+              /#\/(dashboard|account|overview|home)/i.test(hashLower);
             const isLoginUrl =
-              /^(login|logon|signin|auth|verified)\./i.test(host) ||
-              /(^|\/)(login|logon|signin|sign-in|auth|oauth|authorize)\b/i.test(path);
+              !isDashboardPath &&
+              (/^(login|logon|signin|auth|verified)\./i.test(host) ||
+                /(^|\/)(login|logon|signin|sign-in|auth|oauth|authorize)\b/i.test(path));
 
             // 1. Detect human verification / CAPTCHA / anti-bot telemetry wall (never solve or bypass!)
             const hasCaptchaFrame = Boolean(
@@ -880,10 +900,23 @@ export class EphemeralVMManager {
               };
             }
 
+            const hasSignedInMarkers =
+              /\b(sign out|log out|log off|account summary|available balance|current balance|total balance|total value|welcome back|pay bill|transfer money|my accounts|recent transactions)\b/i.test(
+                lower.slice(0, 3000)
+              );
+            const looksLikePublicMarketingHome =
+              window === window.top &&
+              (path === '/' || path === '' || /^\/(en|us|en-us)\/?$/i.test(path)) &&
+              !hasSignedInMarkers &&
+              /\b(sign in|log in|log on|open an account|enroll|credit cards|checking|savings|mortgages)\b/i.test(
+                lower.slice(0, 2200)
+              );
+
             const looksLikeAuthShell =
               hasPassword ||
               hasUsernameLike ||
               isLoginUrl ||
+              looksLikePublicMarketingHome ||
               (/(log on|log in|sign in)/i.test(titleLower) && text.length < 220);
             if (looksLikeAuthShell) {
               return { state: 'login_form' as const };

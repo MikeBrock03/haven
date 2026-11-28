@@ -456,10 +456,16 @@ export async function sendGoogleEmail(params: {
 }): Promise<{ id: string }> {
   const token = await getValidGoogleAccessToken();
   const fromEmail = getConnectedGoogleEmail();
+  const safeTo = params.to.replace(/[\r\n]+/g, ' ').trim();
+  const safeSubjectRaw = params.subject.replace(/[\r\n]+/g, ' ').trim() || '(No subject)';
+  // RFC 2047 Base64 UTF-8 subject encoding so emojis & accents never garble in Gmail
+  const encodedSubject = /[^\x20-\x7E]/.test(safeSubjectRaw)
+    ? `=?UTF-8?B?${Buffer.from(safeSubjectRaw, 'utf8').toString('base64')}?=`
+    : safeSubjectRaw;
   const lines = [
-    ...(fromEmail ? [`From: ${fromEmail}`] : []),
-    `To: ${params.to}`,
-    `Subject: ${params.subject}`,
+    ...(fromEmail ? [`From: ${fromEmail.replace(/[\r\n]+/g, '')}`] : []),
+    `To: ${safeTo}`,
+    `Subject: ${encodedSubject}`,
     'MIME-Version: 1.0',
     'Content-Type: text/plain; charset="UTF-8"',
     '',
@@ -570,30 +576,84 @@ export async function exchangePlaidPublicToken(public_token: string): Promise<Ba
   }));
 }
 
-function parseIcsDate(raw: string): { date: Date | null; label: string } {
-  const clean = raw.trim();
-  const m = clean.match(/^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})?(Z)?)?/);
-  if (!m) return { date: null, label: clean };
-  const [, y, mo, d, hh, mm, ss, z] = m;
-  const iso = hh
-    ? `${y}-${mo}-${d}T${hh}:${mm}:${ss || '00'}${z ? 'Z' : ''}`
-    : `${y}-${mo}-${d}T12:00:00`;
-  const dt = new Date(iso);
-  if (Number.isNaN(dt.getTime())) return { date: null, label: clean };
-  const label = hh
-    ? dt.toLocaleString('en-US', {
+function formatEventDateLabel(dt: Date, hasTime: boolean, tzid?: string): string {
+  const opts: Intl.DateTimeFormatOptions = hasTime
+    ? {
         weekday: 'short',
         month: 'short',
         day: 'numeric',
         hour: 'numeric',
         minute: '2-digit',
-      })
-    : dt.toLocaleDateString('en-US', {
+      }
+    : {
         weekday: 'short',
         month: 'short',
         day: 'numeric',
-      });
-  return { date: dt, label };
+      };
+  if (tzid) {
+    try {
+      return dt.toLocaleString('en-US', { ...opts, timeZone: tzid });
+    } catch {
+      // Fallback to local timezone if TZID is non-IANA (e.g. Windows zone name)
+    }
+  }
+  return hasTime ? dt.toLocaleString('en-US', opts) : dt.toLocaleDateString('en-US', opts);
+}
+
+function parseIcsDate(raw: string, tzid?: string): { date: Date | null; hasTime: boolean; label: string } {
+  const clean = raw.trim();
+  const m = clean.match(/^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})?(Z)?)?/);
+  if (!m) return { date: null, hasTime: false, label: clean };
+  const [, y, mo, d, hh, mm, ss, z] = m;
+  const hasTime = Boolean(hh);
+  const iso = hasTime
+    ? `${y}-${mo}-${d}T${hh}:${mm}:${ss || '00'}${z ? 'Z' : ''}`
+    : `${y}-${mo}-${d}T12:00:00`;
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return { date: null, hasTime, label: clean };
+  // If an explicit non-UTC TZID was provided on a floating local wall-clock time, display in that TZID or preserve wall time
+  const label = formatEventDateLabel(dt, hasTime, z ? tzid : undefined);
+  return { date: dt, hasTime, label };
+}
+
+/**
+ * Advances a recurring RFC 5545 VEVENT (RRULE: FREQ=DAILY|WEEKLY|MONTHLY|YEARLY)
+ * forward to its next upcoming occurrence >= cutoffMs so annual birthdays, weekly appointments,
+ * and monthly bills in Apple iCloud Calendar are NEVER dropped as "in the past"!
+ */
+function advanceRecurringDate(baseDate: Date, rruleRaw: string, cutoffMs: number): Date | null {
+  const parts: Record<string, string> = {};
+  for (const seg of rruleRaw.split(';')) {
+    const [k, v] = seg.split('=');
+    if (k && v) parts[k.toUpperCase().trim()] = v.toUpperCase().trim();
+  }
+  const freq = parts.FREQ;
+  if (!freq) return baseDate;
+  const interval = Math.max(1, parseInt(parts.INTERVAL || '1', 10) || 1);
+  const maxCount = parts.COUNT ? parseInt(parts.COUNT, 10) : 0;
+  let untilMs = Infinity;
+  if (parts.UNTIL) {
+    const u = parseIcsDate(parts.UNTIL);
+    if (u.date) untilMs = u.date.getTime();
+  }
+  if (untilMs < cutoffMs) return null;
+
+  const cursor = new Date(baseDate.getTime());
+  let stepCount = 1;
+  const MAX_ITERS = 2500;
+  let iter = 0;
+  while (cursor.getTime() < cutoffMs && iter < MAX_ITERS) {
+    iter++;
+    if (maxCount > 0 && stepCount >= maxCount) return null;
+    if (freq === 'DAILY') cursor.setDate(cursor.getDate() + interval);
+    else if (freq === 'WEEKLY') cursor.setDate(cursor.getDate() + 7 * interval);
+    else if (freq === 'MONTHLY') cursor.setMonth(cursor.getMonth() + interval);
+    else if (freq === 'YEARLY') cursor.setFullYear(cursor.getFullYear() + interval);
+    else break;
+    stepCount++;
+    if (cursor.getTime() > untilMs) return null;
+  }
+  return cursor.getTime() >= cutoffMs && cursor.getTime() <= untilMs ? cursor : null;
 }
 
 function unescapeIcsText(s: string): string {
@@ -657,47 +717,75 @@ export async function fetchRealIcsCalendar(rawUrl: string): Promise<{
   const blocks = unfolded.split('BEGIN:VEVENT').slice(1);
   const parsedEvents: Array<{ sortMs: number; event: CalendarEvent }> = [];
 
+  const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
+
   for (let i = 0; i < blocks.length; i++) {
     const body = blocks[i].split('END:VEVENT')[0] || '';
     const lines = body.split(/\r?\n/);
     let uid = `ics-${i}`;
     let summary = '';
     let dtStart = '';
+    let dtStartTz: string | undefined;
     let dtEnd = '';
+    let dtEndTz: string | undefined;
+    let rrule = '';
     let location = '';
     let description = '';
 
     for (const line of lines) {
       const colonIdx = line.indexOf(':');
       if (colonIdx === -1) continue;
-      const keyPart = line.slice(0, colonIdx).toUpperCase();
+      const keyPartRaw = line.slice(0, colonIdx);
+      const keyPart = keyPartRaw.toUpperCase();
       const val = line.slice(colonIdx + 1).trim();
       const baseKey = keyPart.split(';')[0];
+      const tzMatch = keyPartRaw.match(/;TZID=([^;:]+)/i);
       if (baseKey === 'UID') uid = val;
       else if (baseKey === 'SUMMARY') summary = unescapeIcsText(val);
-      else if (baseKey === 'DTSTART') dtStart = val;
-      else if (baseKey === 'DTEND') dtEnd = val;
+      else if (baseKey === 'DTSTART') {
+        dtStart = val;
+        if (tzMatch?.[1]) dtStartTz = tzMatch[1].replace(/^"|"$/g, '').trim();
+      } else if (baseKey === 'DTEND') {
+        dtEnd = val;
+        if (tzMatch?.[1]) dtEndTz = tzMatch[1].replace(/^"|"$/g, '').trim();
+      } else if (baseKey === 'RRULE') rrule = val;
       else if (baseKey === 'LOCATION') location = unescapeIcsText(val);
       else if (baseKey === 'DESCRIPTION') description = unescapeIcsText(val).slice(0, 140);
     }
 
     if (!summary || !dtStart) continue;
-    const startInfo = parseIcsDate(dtStart);
-    const endInfo = dtEnd ? parseIcsDate(dtEnd) : { date: null, label: '' };
+    const startInfo = parseIcsDate(dtStart, dtStartTz);
+    const endInfo = dtEnd ? parseIcsDate(dtEnd, dtEndTz) : { date: null, hasTime: false, label: '' };
+    let effectiveStart = startInfo.date;
+    let effectiveStartLabel = startInfo.label;
+    let effectiveEndLabel = endInfo.label;
+
+    if (rrule && effectiveStart && effectiveStart.getTime() < cutoffMs) {
+      const durationMs =
+        endInfo.date && effectiveStart ? Math.max(0, endInfo.date.getTime() - effectiveStart.getTime()) : 0;
+      const nextDate = advanceRecurringDate(effectiveStart, rrule, cutoffMs);
+      if (nextDate) {
+        effectiveStart = nextDate;
+        effectiveStartLabel = formatEventDateLabel(nextDate, startInfo.hasTime);
+        if (durationMs > 0) {
+          effectiveEndLabel = formatEventDateLabel(new Date(nextDate.getTime() + durationMs), endInfo.hasTime);
+        }
+      }
+    }
+
     parsedEvents.push({
-      sortMs: startInfo.date ? startInfo.date.getTime() : 0,
+      sortMs: effectiveStart ? effectiveStart.getTime() : 0,
       event: {
         id: uid.slice(0, 64),
         title: summary,
-        start: startInfo.label,
-        end: endInfo.label,
+        start: effectiveStartLabel,
+        end: effectiveEndLabel,
         ...(location ? { location } : {}),
         ...(description ? { notes: description } : {}),
       },
     });
   }
 
-  const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
   const upcoming = parsedEvents
     .filter((e) => e.sortMs >= cutoffMs)
     .sort((a, b) => a.sortMs - b.sortMs)

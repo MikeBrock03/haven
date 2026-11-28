@@ -23,7 +23,7 @@ import type {
   IntegrationReadiness,
   VaultEntryMeta,
 } from '../types';
-import { apiFetch, apiUrl } from '../lib/api';
+import { apiFetch, apiUrl, withPinParam } from '../lib/api';
 
 export type RealConnectMode = 'google' | 'calendar' | 'gmail' | 'plaid' | 'apple';
 
@@ -63,6 +63,7 @@ interface RealConnectModalProps {
   onDeleteVaultEntry?: (id: string) => Promise<void>;
   onIntegrationsUpdated?: (info: IntegrationReadiness) => void;
   onStartInteractiveBank?: (bank: InteractiveBankTarget) => Promise<void>;
+  onBeforeExternalRedirect?: () => Promise<void> | void;
   onConnectedSuccess?: (mode: RealConnectMode) => void;
 }
 
@@ -188,6 +189,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
   onVaultUpdated,
   onDeleteVaultEntry,
   onStartInteractiveBank,
+  onBeforeExternalRedirect,
   onConnectedSuccess,
 }) => {
   const normalizedMode: 'google' | 'plaid' | 'apple' | null =
@@ -270,27 +272,37 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
         )
     );
 
-  const launchGoogleOAuthPopup = () => {
+  const launchGoogleOAuthPopup = async () => {
     setError(null);
     setSuccessMsg(null);
+    try {
+      await onBeforeExternalRedirect?.();
+    } catch {
+      // non-fatal
+    }
     const returnTo = `${window.location.origin}${window.location.pathname}`;
-    const startUrl = apiUrl(`/api/oauth/google/start?returnTo=${encodeURIComponent(returnTo)}`);
     const isMobileSafari = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+    const fullTabUrl = withPinParam(
+      apiUrl(`/api/oauth/google/start?returnTo=${encodeURIComponent(returnTo)}`)
+    );
     if (isMobileSafari) {
-      window.location.href = startUrl;
+      window.location.href = fullTabUrl;
       return;
     }
+    const popupUrl = withPinParam(
+      apiUrl(`/api/oauth/google/start?popup=1&returnTo=${encodeURIComponent(returnTo)}`)
+    );
     const width = 520;
     const height = 660;
     const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - width) / 2));
     const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - height) / 2));
     const popup = window.open(
-      startUrl,
+      popupUrl,
       'haven_google_oauth',
       `width=${width},height=${height},left=${left},top=${top},noopener=no`
     );
     if (!popup) {
-      window.location.href = startUrl;
+      window.location.href = fullTabUrl;
     } else {
       setBusy(true);
       const poll = window.setInterval(async () => {
@@ -382,12 +394,10 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
     setError(null);
     setSuccessMsg(null);
     if (!integrations.googleConfigured) {
-      setError(
-        'Google Sign-In isn’t activated on this Haven server yet. Add your app’s Google OAuth keys once in Menu → Privacy & How It Works → Advanced settings (or server/.env), and Continue with Google will open directly in 1 tap.'
-      );
+      setError('Google Sign-In is temporarily unavailable on this server. Please check back in a moment.');
       return;
     }
-    launchGoogleOAuthPopup();
+    void launchGoogleOAuthPopup();
   };
 
   const handleSyncGoogleNow = async () => {
@@ -1111,8 +1121,8 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
 
                 {showAppleHelp && (
                   <ol className="rounded-xl bg-white border border-black/[0.06] p-3.5 space-y-1.5 list-decimal list-inside text-[13.5px] text-zinc-700 leading-relaxed">
-                    <li>Open the <strong>Calendar</strong> app on your iPhone or Mac and tap the share icon next to your calendar.</li>
-                    <li>Turn on <strong>Public Calendar</strong>, tap <strong>Copy Link</strong>, and paste it above.</li>
+                    <li>Open the <strong>Calendar</strong> app on your iPhone, tap <strong>Calendars</strong> at the bottom, and tap the <strong>(i)</strong> info button next to your calendar.</li>
+                    <li>Turn on <strong>Public Calendar</strong>, tap <strong>Share Link</strong> → <strong>Copy</strong>, and paste it above.</li>
                   </ol>
                 )}
 

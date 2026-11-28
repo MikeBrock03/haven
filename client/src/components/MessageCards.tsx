@@ -40,6 +40,7 @@ interface MessageBubbleProps {
   largeText?: boolean;
   onOpenBrowser: (frame?: BrowserFrame, startTakeover?: boolean) => void;
   onOpenManualSignIn?: (site: { siteName: string; domain: string }, frame?: BrowserFrame) => void;
+  onLaunchInteractiveSite?: (site: { siteName: string; domain: string; loginUrl: string }) => void;
   onResolveApproval: (approvalId: string, decision: 'approve' | 'reject') => void;
   onResolveCredential: (
     promptId: string,
@@ -57,7 +58,8 @@ interface MessageBubbleProps {
 const InlineCredentialCard: React.FC<{
   card: CredentialPromptCard;
   onResolve: MessageBubbleProps['onResolveCredential'];
-}> = ({ card, onResolve }) => {
+  onLaunchInteractiveSite?: MessageBubbleProps['onLaunchInteractiveSite'];
+}> = ({ card, onResolve, onLaunchInteractiveSite }) => {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -158,6 +160,21 @@ const InlineCredentialCard: React.FC<{
                 Yes, sign in
               </button>
             </div>
+            {onLaunchInteractiveSite && (
+              <button
+                type="button"
+                onClick={() =>
+                  onLaunchInteractiveSite({
+                    siteName: card.siteName,
+                    domain: card.domain,
+                    loginUrl: card.loginUrl,
+                  })
+                }
+                className="w-full min-h-[44px] px-3 rounded-full bg-[#EEF6F1] hover:bg-[#DFEFE5] text-[#0F4D36] text-[13.5px] font-semibold transition"
+              >
+                Or sign in on {card.siteName}’s website (no password in Haven)
+              </button>
+            )}
           </form>
         ) : !isSaveMode && card.status === 'pending' ? (
           <div className="space-y-3">
@@ -256,7 +273,7 @@ const InlineTwoFactorCard: React.FC<{
             }}
             className="space-y-3"
           >
-            <p className="text-[12.5px] text-zinc-500 leading-relaxed">{card.promptText}</p>
+            <p className="text-[13.5px] text-zinc-600 leading-relaxed">{card.promptText}</p>
             <input
               type="text"
               inputMode="numeric"
@@ -266,27 +283,27 @@ const InlineTwoFactorCard: React.FC<{
               placeholder="123456"
               className="w-full px-4 py-3 rounded-xl bg-[#F5F4F0] focus:bg-white border border-transparent focus:border-black/[0.18] text-center font-mono text-[19px] tracking-[0.26em] text-[#18181B] placeholder:text-zinc-300 outline-none transition"
             />
-            <label className="flex items-center gap-2 text-[12px] text-zinc-500 cursor-pointer select-none">
+            <label className="flex items-center gap-2.5 min-h-[44px] text-[13.5px] text-zinc-700 cursor-pointer select-none">
               <input
                 type="checkbox"
                 checked={trustDevice}
                 onChange={(e) => setTrustDevice(e.target.checked)}
-                className="h-3.5 w-3.5 accent-[#1D6F52]"
+                className="h-5 w-5 accent-[#1D6F52] shrink-0"
               />
               <span>Remember this private browser on {card.siteName}</span>
             </label>
-            <div className="grid grid-cols-2 gap-2 pt-1">
+            <div className="grid grid-cols-2 gap-2.5 pt-1">
               <button
                 type="button"
                 onClick={() => onResolve(card.id, { decision: 'cancel', trustDevice: false })}
-                className="py-2.5 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] text-zinc-700 text-[13.5px] font-medium transition"
+                className="min-h-[46px] px-3 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] text-[#18181B] text-[14.5px] font-semibold transition"
               >
                 No, cancel
               </button>
               <button
                 type="submit"
                 disabled={!code.trim()}
-                className="py-2.5 rounded-full bg-[#18181B] hover:bg-[#1D6F52] disabled:bg-black/[0.1] disabled:text-zinc-400 text-white text-[13.5px] font-medium transition"
+                className="min-h-[46px] px-3 rounded-full bg-[#18181B] hover:bg-[#1D6F52] disabled:bg-black/[0.1] disabled:text-zinc-500 text-white text-[14.5px] font-semibold transition"
               >
                 Yes, submit code
               </button>
@@ -354,6 +371,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   largeText = false,
   onOpenBrowser,
   onOpenManualSignIn,
+  onLaunchInteractiveSite,
   onResolveApproval,
   onResolveCredential,
   onResolveTwoFactor,
@@ -470,6 +488,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
             <InlineCredentialCard
               card={message.credentialPrompt}
               onResolve={onResolveCredential}
+              onLaunchInteractiveSite={onLaunchInteractiveSite}
             />
           )}
 
@@ -512,14 +531,14 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                     <button
                       type="button"
                       onClick={() => onRequestPermissionSheet(card)}
-                      className="w-full py-2.5 rounded-full bg-[#18181B] hover:bg-[#27272A] active:scale-[0.99] text-white text-[14px] font-medium shadow-[0_4px_14px_rgba(24,24,27,0.16)] transition"
+                      className="w-full min-h-[46px] px-4 rounded-full bg-[#18181B] hover:bg-[#146C4B] active:scale-[0.99] text-white text-[14.5px] font-semibold shadow-[0_4px_14px_rgba(24,24,27,0.16)] transition"
                     >
                       Connect {card.name}
                     </button>
                     <button
                       type="button"
                       onClick={() => onDismissConnect(card.id)}
-                      className="w-full py-1 text-[12.5px] text-zinc-400 hover:text-zinc-700 transition"
+                      className="w-full min-h-[44px] rounded-full text-[13.5px] font-medium text-zinc-600 hover:text-zinc-900 hover:bg-[#F5F4F0] transition"
                     >
                       Not now
                     </button>
@@ -552,7 +571,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                 <button
                   type="button"
                   onClick={() => setExpandedCard(true)}
-                  className="inline-flex items-center gap-1.5 max-w-full px-3 py-1.5 rounded-full bg-[#F5F4F0] hover:bg-[#ECEAE3] text-[12px] text-zinc-500 hover:text-zinc-800 transition"
+                  className="inline-flex items-center gap-1.5 max-w-full min-h-[44px] px-3.5 rounded-full bg-[#F5F4F0] hover:bg-[#ECEAE3] text-[13px] text-zinc-600 hover:text-zinc-900 transition"
                 >
                   <Lock className="w-3 h-3 text-[#1D6F52] shrink-0" />
                   <span className="truncate">
@@ -754,7 +773,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                           <button
                             type="button"
                             onClick={() => onOpenBrowser(undefined, true)}
-                            className="min-h-[40px] px-3 hover:text-[#18181B] transition font-medium"
+                            className="min-h-[44px] px-3 hover:text-[#18181B] transition font-medium"
                           >
                             Open browser instead
                           </button>

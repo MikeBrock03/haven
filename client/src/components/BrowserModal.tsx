@@ -481,7 +481,7 @@ export const BrowserModal: React.FC<BrowserModalProps> = ({
         )}
 
         {/* Responsive Touch-Enabled Remote Browser Canvas */}
-        <div className="relative flex-1 bg-[#ECEBE6] overflow-auto flex items-center justify-center p-2.5 sm:p-4 touch-none">
+        <div className="relative flex-1 bg-[#ECEBE6] overflow-auto flex items-start sm:items-center justify-center p-2.5 sm:p-4 touch-pan-y">
           {activeFrame ? (
             <div
               className={`relative rounded-2xl overflow-hidden bg-white shadow-[0_8px_30px_rgba(24,24,27,0.1)] border transition ${
@@ -533,7 +533,7 @@ export const BrowserModal: React.FC<BrowserModalProps> = ({
                 : 'Private room · Nothing saved'}
             </span>
           </span>
-          <span className="hidden sm:inline text-zinc-400">Swipe or tap directly when stepped in</span>
+          <span className="hidden sm:inline text-zinc-500">Tap or swipe directly on the screen</span>
         </div>
       </div>
     </div>

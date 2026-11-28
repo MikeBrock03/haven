@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 const STORAGE_KEY = 'haven_api_base';
 const ENV_SEEN_KEY = 'haven_api_env_seen';
+const PIN_STORAGE_KEY = 'haven_access_pin';
 
 function normalizeBase(raw: string | null | undefined): string {
   const s = (raw || '').trim().replace(/\/+$/, '');
@@ -72,7 +73,8 @@ export function getApiBase(): string {
 
 export function setApiBase(rawUrl: string): string {
   const clean = normalizeBase(rawUrl);
-  cachedBase = clean;
+  // Reset cachedBase to null when clearing so getApiBase() immediately falls back to VITE_API_BASE_URL!
+  cachedBase = clean ? clean : null;
   if (typeof window !== 'undefined') {
     try {
       if (clean) window.localStorage.setItem(STORAGE_KEY, clean);
@@ -81,7 +83,56 @@ export function setApiBase(rawUrl: string): string {
       // ignore
     }
   }
+  return getApiBase();
+}
+
+let cachedPin: string | null = null;
+
+export function getAccessPin(): string {
+  if (cachedPin !== null) return cachedPin;
+  if (typeof window !== 'undefined') {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const fromParam = params.get('pin');
+      if (fromParam && fromParam.trim()) {
+        const clean = fromParam.trim();
+        window.localStorage.setItem(PIN_STORAGE_KEY, clean);
+        params.delete('pin');
+        const nextQuery = params.toString();
+        const nextUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`;
+        window.history.replaceState({}, '', nextUrl);
+        cachedPin = clean;
+        return cachedPin;
+      }
+      const stored = (window.localStorage.getItem(PIN_STORAGE_KEY) || '').trim();
+      cachedPin = stored;
+      return cachedPin;
+    } catch {
+      // ignore
+    }
+  }
+  cachedPin = '';
+  return cachedPin;
+}
+
+export function setAccessPin(pin: string): string {
+  const clean = (pin || '').trim();
+  cachedPin = clean;
+  if (typeof window !== 'undefined') {
+    try {
+      if (clean) window.localStorage.setItem(PIN_STORAGE_KEY, clean);
+      else window.localStorage.removeItem(PIN_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }
   return clean;
+}
+
+export function withPinParam(url: string): string {
+  const pin = getAccessPin();
+  if (!pin) return url;
+  return url.includes('?') ? `${url}&pin=${encodeURIComponent(pin)}` : `${url}?pin=${encodeURIComponent(pin)}`;
 }
 
 export function isRemoteBackend(): boolean {
@@ -103,23 +154,30 @@ export function apiUrl(path: string): string {
 
 export function wsUrl(): string {
   const base = getApiBase();
+  let url = '';
   if (base) {
     try {
       const u = new URL(base);
       const proto = u.protocol === 'https:' ? 'wss:' : 'ws:';
-      return `${proto}//${u.host}/ws`;
+      url = `${proto}//${u.host}/ws`;
     } catch {
       // fallback
     }
   }
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${protocol}//${window.location.host}/ws`;
+  if (!url) {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    url = `${protocol}//${window.location.host}/ws`;
+  }
+  return withPinParam(url);
 }
 
 export function apiFetch(path: string, init?: RequestInit): Promise<Response> {
   const headers = new Headers(init?.headers || {});
+  const pin = getAccessPin();
+  if (pin) {
+    headers.set('X-Haven-Pin', pin);
+  }
   if (isRemoteBackend()) {
-    // Prevents ngrok free-tier interstitial HTML from blocking cross-origin JSON API requests from GitHub Pages
     headers.set('ngrok-skip-browser-warning', 'true');
   }
   return fetch(apiUrl(path), {

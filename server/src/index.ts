@@ -31,10 +31,121 @@ import { EphemeralVMManager } from './vmManager.js';
 
 const PORT = Number(process.env.PORT || 4310);
 
+// Ensure a Private Access PIN exists for remote/public tunnel protection (auto-bypassed on direct localhost!)
+function ensureAccessPin(): string {
+  const existing = (process.env.HAVEN_ACCESS_PIN || '').trim();
+  if (existing) return existing;
+  // Clean 6-digit personal device passcode stored locally in server/.env (mode 0600, gitignored)
+  const generated = String(crypto.randomInt(100000, 999999));
+  try {
+    saveEnvVarsLocally({ HAVEN_ACCESS_PIN: generated });
+  } catch {
+    process.env.HAVEN_ACCESS_PIN = generated;
+  }
+  return generated;
+}
+let accessPin = ensureAccessPin();
+
+function isDirectLocalRequest(req: http.IncomingMessage): boolean {
+  // Traffic arriving via Cloudflare Tunnel / reverse proxy always sets cf-connecting-ip or x-forwarded-for/host
+  if (req.headers['cf-connecting-ip'] || req.headers['cf-ray'] || req.headers['x-forwarded-host']) {
+    return false;
+  }
+  const host = String(req.headers.host || '').toLowerCase();
+  const remote = String(req.socket?.remoteAddress || '');
+  const localHost = /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(host);
+  const localAddr = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+  return localHost && localAddr;
+}
+
+function isAllowedCorsOrigin(origin?: string): boolean {
+  if (!origin) return true;
+  try {
+    const u = new URL(origin);
+    const h = u.hostname.toLowerCase();
+    if (h === 'mikebrock03.github.io') return u.protocol === 'https:';
+    if (h === 'localhost' || h === '127.0.0.1' || h.startsWith('192.168.') || h.startsWith('10.')) return true;
+    if (h.endsWith('.trycloudflare.com')) return u.protocol === 'https:';
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function isAuthorizedRequest(req: http.IncomingMessage, pinQuery?: string): boolean {
+  if (isDirectLocalRequest(req)) return true;
+  if (!accessPin) return true;
+  const headerPin = String(req.headers['x-haven-pin'] || '').trim();
+  const provided = headerPin || (pinQuery || '').trim();
+  if (!provided || provided.length !== accessPin.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(accessPin));
+  } catch {
+    return false;
+  }
+}
+
 const app = express();
 app.set('trust proxy', true);
-app.use(cors());
+app.use(
+  cors({
+    origin: (origin, cb) => {
+      if (isAllowedCorsOrigin(origin)) cb(null, true);
+      else cb(new Error('Origin not allowed by Haven privacy policy'));
+    },
+  })
+);
 app.use(express.json({ limit: '2mb' }));
+
+// Public auth check endpoints (never leak personal data before PIN is verified!)
+app.get('/api/auth/status', (req, res) => {
+  const local = isDirectLocalRequest(req);
+  const unlocked = isAuthorizedRequest(req, String(req.query.pin || ''));
+  res.json({ ok: true, pinRequired: !local && Boolean(accessPin), unlocked });
+});
+
+app.post('/api/auth/verify', (req, res) => {
+  const { pin } = req.body as { pin?: string };
+  if (isAuthorizedRequest(req, String(pin || ''))) {
+    res.json({ ok: true, unlocked: true });
+    return;
+  }
+  res.status(401).json({ ok: false, error: 'That passcode didn’t match. Double-check your 6-digit Haven PIN and try again.' });
+});
+
+app.post('/api/auth/pin', (req, res) => {
+  if (!isAuthorizedRequest(req)) {
+    res.status(401).json({ error: 'pin_required', pinRequired: true });
+    return;
+  }
+  const { newPin } = req.body as { newPin?: string };
+  const clean = String(newPin || '').trim();
+  if (clean.length < 4 || clean.length > 24) {
+    res.status(400).json({ error: 'Passcode must be between 4 and 24 characters.' });
+    return;
+  }
+  saveEnvVarsLocally({ HAVEN_ACCESS_PIN: clean });
+  accessPin = clean;
+  res.json({ ok: true });
+});
+
+// Require Private Access PIN on ALL remote /api/* endpoints (except OAuth redirect callbacks & auth status)
+app.use('/api', (req, res, next) => {
+  if (
+    req.path === '/auth/status' ||
+    req.path === '/auth/verify' ||
+    req.path === '/oauth/google/callback'
+  ) {
+    next();
+    return;
+  }
+  const qPin = typeof req.query.pin === 'string' ? req.query.pin : '';
+  if (!isAuthorizedRequest(req, qPin)) {
+    res.status(401).json({ error: 'pin_required', pinRequired: true });
+    return;
+  }
+  next();
+});
 
 let engineConfig: EngineConfig = {
   provider: process.env.OSM_PROVIDER === 'private_vpc' ? 'private_vpc' : 'local_ollama',
@@ -268,7 +379,11 @@ function sanitizeReturnTo(raw: unknown): string {
   if (!s) return '';
   try {
     const u = new URL(s);
-    if (u.protocol === 'https:' || (u.protocol === 'http:' && /^(localhost|127\.0\.0\.1|192\.168\.|10\.)/.test(u.hostname))) {
+    const h = u.hostname.toLowerCase();
+    const allowedHost =
+      (u.protocol === 'https:' && (h === 'mikebrock03.github.io' || h.endsWith('.trycloudflare.com'))) ||
+      (u.protocol === 'http:' && /^(localhost|127\.0\.0\.1|192\.168\.|10\.)/.test(h));
+    if (allowedHost) {
       return `${u.origin}${u.pathname}`;
     }
   } catch {
@@ -280,7 +395,13 @@ function sanitizeReturnTo(raw: unknown): string {
 app.get('/api/oauth/google/start', (req, res) => {
   const baseUrl = resolvePublicBaseUrl(req);
   const returnTo = sanitizeReturnTo(req.query.returnTo);
-  const state = returnTo ? Buffer.from(JSON.stringify({ returnTo }), 'utf8').toString('base64url') : undefined;
+  const popup = req.query.popup === '1';
+  const statePayload: { returnTo?: string; popup?: boolean } = {};
+  if (returnTo) statePayload.returnTo = returnTo;
+  if (popup) statePayload.popup = true;
+  const state = Object.keys(statePayload).length
+    ? Buffer.from(JSON.stringify(statePayload), 'utf8').toString('base64url')
+    : undefined;
   const url = buildGoogleOAuthUrl(baseUrl, state);
   if (!url) {
     res.status(400).json({ error: 'Google Sign-In is not configured on this Haven server yet.' });
@@ -292,27 +413,36 @@ app.get('/api/oauth/google/start', (req, res) => {
 app.get('/api/oauth/google/callback', async (req, res) => {
   const code = String(req.query.code || '');
   const oauthErr = String(req.query.error || '');
-  let returnTo = '/';
+  let returnTo = 'https://mikebrock03.github.io/haven/';
+  let isPopup = false;
   try {
     const rawState = String(req.query.state || '');
     if (rawState) {
-      const parsed = JSON.parse(Buffer.from(rawState, 'base64url').toString('utf8')) as { returnTo?: string };
+      const parsed = JSON.parse(Buffer.from(rawState, 'base64url').toString('utf8')) as {
+        returnTo?: string;
+        popup?: boolean;
+      };
       const safe = sanitizeReturnTo(parsed.returnTo);
       if (safe) returnTo = safe;
+      if (parsed.popup) isPopup = true;
     }
   } catch {
     // ignore malformed state
   }
-  const redirectSuccess = returnTo.includes('?') ? `${returnTo}&connected=google` : `${returnTo}?connected=google`;
-  const redirectCancelled = returnTo.includes('?') ? `${returnTo}&google_error=cancelled` : `${returnTo}?google_error=cancelled`;
+  const appendParam = (base: string, key: string, val: string) =>
+    base.includes('?') ? `${base}&${key}=${encodeURIComponent(val)}` : `${base}?${key}=${encodeURIComponent(val)}`;
+  const redirectSuccess = appendParam(returnTo, 'connected', 'google');
+  const redirectCancelled = appendParam(returnTo, 'google_error', oauthErr || 'cancelled');
 
   if (oauthErr) {
-    res.status(200).send(`<!doctype html><html><body style="font-family:-apple-system,sans-serif;padding:32px;text-align:center;">
+    res.status(200).send(`<!doctype html><html><body style="font-family:-apple-system,sans-serif;padding:36px;text-align:center;background:#FAF8F4;color:#1C1917;">
       <h3>Google sign-in was cancelled</h3>
-      <p>Returning to Haven…</p>
+      <p>You can close this window and return to Haven.</p>
       <script>
         if (window.opener) {
           window.opener.postMessage({type:'haven-google-connected',ok:false,error:${JSON.stringify(oauthErr)}},'*');
+          window.close();
+        } else if (${JSON.stringify(isPopup)}) {
           window.close();
         } else {
           window.location.href = ${JSON.stringify(redirectCancelled)};
@@ -328,7 +458,7 @@ app.get('/api/oauth/google/callback', async (req, res) => {
   try {
     const baseUrl = resolvePublicBaseUrl(req);
     const { email, events, emails } = await exchangeGoogleAuthCode(code, baseUrl);
-    connectors.replaceRealGoogleData(events, emails, email);
+    connectors.replaceRealGoogleData(events, emails, email, { forceCalendar: true });
     vault.recordAudit({
       category: 'egress_allow',
       summary: `Connected Google Calendar & Gmail${email ? ` (${email})` : ''}`,
@@ -336,11 +466,18 @@ app.get('/api/oauth/google/callback', async (req, res) => {
     });
     res.status(200).send(`<!doctype html><html><body style="font-family:-apple-system,sans-serif;padding:40px;text-align:center;background:#FAF8F4;color:#1C1917;">
       <h2 style="color:#146C4B;">Connected to Google!</h2>
-      <p>${email ? `Signed in as ${email.replace(/</g, '&lt;')}` : 'Returning to Haven…'}</p>
+      <p>${email ? `Signed in as ${email.replace(/</g, '&lt;')}` : 'Google Calendar & Gmail are ready.'}</p>
+      <p id="close-note" style="color:#57534E;font-size:14px;margin-top:16px;">Returning to Haven…</p>
       <script>
         if (window.opener) {
           window.opener.postMessage({ type: 'haven-google-connected', ok: true, email: ${JSON.stringify(email || '')}, events: ${events.length}, emails: ${emails.length} }, '*');
           setTimeout(() => window.close(), 350);
+        } else if (${JSON.stringify(isPopup)}) {
+          window.close();
+          setTimeout(() => {
+            var n = document.getElementById('close-note');
+            if (n) n.textContent = 'All set! You can close this window and go back to your Haven tab.';
+          }, 400);
         } else {
           window.location.href = ${JSON.stringify(redirectSuccess)};
         }
@@ -348,10 +485,17 @@ app.get('/api/oauth/google/callback', async (req, res) => {
     </body></html>`);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    res.status(500).send(`<!doctype html><html><body style="font-family:-apple-system,sans-serif;padding:32px;text-align:center;">
+    const redirectErr = appendParam(returnTo, 'google_error', msg.slice(0, 140));
+    res.status(isPopup ? 500 : 200).send(`<!doctype html><html><body style="font-family:-apple-system,sans-serif;padding:36px;text-align:center;background:#FAF8F4;color:#1C1917;">
       <h3>Could not finish Google sign-in</h3>
-      <p>${msg.replace(/</g, '&lt;')}</p>
-      <script>if(window.opener){window.opener.postMessage({type:'haven-google-connected',ok:false,error:${JSON.stringify(msg)}},'*');}</script>
+      <p style="color:#57534E;">${msg.replace(/</g, '&lt;')}</p>
+      <script>
+        if (window.opener) {
+          window.opener.postMessage({type:'haven-google-connected',ok:false,error:${JSON.stringify(msg)}},'*');
+        } else if (!${JSON.stringify(isPopup)}) {
+          window.location.href = ${JSON.stringify(redirectErr)};
+        }
+      </script>
     </body></html>`);
   }
 });
@@ -619,7 +763,13 @@ app.post('/api/connect/bank/interactive-save', async (req, res) => {
       });
       return;
     }
-    await vm.persistSiteSession(cleanDomain);
+    const persisted = await vm.persistSiteSession(cleanDomain);
+    if (!persisted) {
+      res.status(400).json({
+        error: `Looks like ${cleanSite} hasn’t finished loading your signed-in account yet. Wait until your account summary appears, then tap Save.`,
+      });
+      return;
+    }
     const existing = vault
       .listMasked()
       .some((e) =>
@@ -979,7 +1129,18 @@ function broadcastWS(type: string, payload: unknown) {
   }
 }
 
-wss.on('connection', (ws) => {
+wss.on('connection', (ws, req) => {
+  try {
+    const parsed = new URL(req.url || '/ws', 'http://localhost');
+    const pin = parsed.searchParams.get('pin') || '';
+    if (!isAuthorizedRequest(req, pin)) {
+      ws.close(4401, 'Passcode required');
+      return;
+    }
+  } catch {
+    ws.close(4401, 'Passcode required');
+    return;
+  }
   sockets.add(ws);
   ws.on('close', () => sockets.delete(ws));
 });
