@@ -15,7 +15,6 @@ export interface MemoryItem {
   updatedAt: string;
 }
 
-const MEMORY_FILE = path.resolve(process.cwd(), '.haven-memory.enc');
 const SALT = 'haven-local-memory-salt-v1';
 const PASSPHRASE = process.env.HAVEN_VAULT_PASSPHRASE || 'haven-user-device-key-local';
 
@@ -71,17 +70,20 @@ const STARTER_MEMORIES: MemoryItem[] = [
 ];
 
 export class EncryptedMemoryStore {
+  private readonly memoryFile: string;
   private items: MemoryItem[] = [];
   private listeners = new Set<(items: MemoryItem[]) => void>();
 
-  constructor() {
+  constructor(dataDir: string = process.cwd()) {
+    fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    this.memoryFile = path.resolve(dataDir, '.haven-memory.enc');
     this.load();
   }
 
   private load() {
     try {
-      if (fs.existsSync(MEMORY_FILE)) {
-        const loaded = decryptJson<MemoryItem[]>(fs.readFileSync(MEMORY_FILE, 'utf8'));
+      if (fs.existsSync(this.memoryFile)) {
+        const loaded = decryptJson<MemoryItem[]>(fs.readFileSync(this.memoryFile, 'utf8'));
         // Purge old internal dev-spec starter entries so everyday users only see warm consumer memories
         const cleaned = loaded.filter(
           (m) =>
@@ -104,7 +106,7 @@ export class EncryptedMemoryStore {
 
   private persist() {
     try {
-      fs.writeFileSync(MEMORY_FILE, encryptJson(this.items), { mode: 0o600 });
+      fs.writeFileSync(this.memoryFile, encryptJson(this.items), { mode: 0o600 });
     } catch (err) {
       console.error('[Memory] Failed to persist encrypted memory:', err);
     }

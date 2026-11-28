@@ -214,10 +214,20 @@ export interface MemoryItem {
 export interface IntegrationReadiness {
   googleConfigured: boolean;
   googleRedirectUri?: string;
+  hasGoogleOAuthTokens?: boolean;
   plaidConfigured: boolean;
   plaidEnv: string;
   lanUrls: string[];
   publicUrl: string | null;
+}
+
+export interface WorkspaceAccountSummary {
+  id: string;
+  handle: string;
+  displayName: string;
+  role: 'owner' | 'tester';
+  createdAt?: string;
+  lastActiveAt?: string;
 }
 
 export interface PushStatus {

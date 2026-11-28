@@ -7,7 +7,6 @@ const require = createRequire(import.meta.url);
 const webpush = require('web-push') as typeof import('web-push');
 
 const VAPID_FILE = path.resolve(process.cwd(), '.haven-vapid.json');
-const SUBS_FILE = path.resolve(process.cwd(), '.haven-push-subs.json');
 
 interface VapidKeys {
   publicKey: string;
@@ -15,10 +14,13 @@ interface VapidKeys {
 }
 
 export class PushNotificationService {
+  private readonly subsFile: string;
   private keys: VapidKeys;
   private subscriptions: PushSubscription[] = [];
 
-  constructor() {
+  constructor(dataDir: string = process.cwd()) {
+    fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    this.subsFile = path.resolve(dataDir, '.haven-push-subs.json');
     this.keys = this.loadOrCreateKeys();
     webpush.setVapidDetails(
       process.env.VAPID_SUBJECT || 'mailto:privacy@haven.local',
@@ -47,8 +49,8 @@ export class PushNotificationService {
 
   private loadSubscriptions() {
     try {
-      if (fs.existsSync(SUBS_FILE)) {
-        this.subscriptions = JSON.parse(fs.readFileSync(SUBS_FILE, 'utf8')) as PushSubscription[];
+      if (fs.existsSync(this.subsFile)) {
+        this.subscriptions = JSON.parse(fs.readFileSync(this.subsFile, 'utf8')) as PushSubscription[];
       }
     } catch {
       this.subscriptions = [];
@@ -57,7 +59,7 @@ export class PushNotificationService {
 
   private persistSubscriptions() {
     try {
-      fs.writeFileSync(SUBS_FILE, JSON.stringify(this.subscriptions, null, 2), { mode: 0o600 });
+      fs.writeFileSync(this.subsFile, JSON.stringify(this.subscriptions, null, 2), { mode: 0o600 });
     } catch (err) {
       console.error('[Push] Failed to save subscriptions:', err);
     }

@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { AvatarStyle, UserProfile } from './types.js';
 
-const PROFILE_FILE = path.resolve(process.cwd(), '.haven-profile.enc');
 const SALT = 'haven-profile-salt-v1';
 const PASSPHRASE = process.env.HAVEN_VAULT_PASSPHRASE || 'haven-user-device-key-local';
 
@@ -43,17 +42,20 @@ function decryptJson<T>(raw: string): T {
 }
 
 export class LocalProfileStore {
+  private readonly profileFile: string;
   private profile: UserProfile = { ...DEFAULT_PROFILE };
   private listeners = new Set<(p: UserProfile) => void>();
 
-  constructor() {
+  constructor(dataDir: string = process.cwd()) {
+    fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    this.profileFile = path.resolve(dataDir, '.haven-profile.enc');
     this.load();
   }
 
   private load() {
     try {
-      if (fs.existsSync(PROFILE_FILE)) {
-        const parsed = decryptJson<Partial<UserProfile>>(fs.readFileSync(PROFILE_FILE, 'utf8'));
+      if (fs.existsSync(this.profileFile)) {
+        const parsed = decryptJson<Partial<UserProfile>>(fs.readFileSync(this.profileFile, 'utf8'));
         this.profile = {
           userName: typeof parsed.userName === 'string' ? parsed.userName.trim().slice(0, 40) : '',
           assistantName:
@@ -75,7 +77,7 @@ export class LocalProfileStore {
 
   private persist() {
     try {
-      fs.writeFileSync(PROFILE_FILE, encryptJson(this.profile), { mode: 0o600 });
+      fs.writeFileSync(this.profileFile, encryptJson(this.profile), { mode: 0o600 });
     } catch (err) {
       console.error('[Profile] Failed to write profile:', err);
     }

@@ -10,8 +10,6 @@ import type {
   VaultEntrySecret,
 } from './types.js';
 
-const VAULT_FILE = path.resolve(process.cwd(), '.haven-vault.enc');
-const SESSIONS_FILE = path.resolve(process.cwd(), '.haven-sessions.enc');
 const LOCAL_SALT = 'haven-local-prototype-salt-v2';
 const LOCAL_PASSPHRASE = process.env.HAVEN_VAULT_PASSPHRASE || 'haven-user-device-key-local';
 
@@ -84,6 +82,8 @@ function maskValue(key: string, val: string): string {
 const DEFAULT_SECRETS: VaultEntrySecret[] = [];
 
 export class EncryptedVault {
+  private readonly vaultFile: string;
+  private readonly sessionsFile: string;
   private entries: VaultEntrySecret[] = [];
   private siteSessions: Record<
     string,
@@ -93,15 +93,18 @@ export class EncryptedVault {
   private listeners: Set<(entry: PrivacyAuditEntry) => void> = new Set();
   private changeListeners: Set<(entries: VaultEntryMeta[]) => void> = new Set();
 
-  constructor() {
+  constructor(dataDir: string = process.cwd()) {
+    fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    this.vaultFile = path.resolve(dataDir, '.haven-vault.enc');
+    this.sessionsFile = path.resolve(dataDir, '.haven-sessions.enc');
     this.load();
     this.loadSessions();
   }
 
   private load() {
     try {
-      if (fs.existsSync(VAULT_FILE)) {
-        const raw = fs.readFileSync(VAULT_FILE, 'utf8');
+      if (fs.existsSync(this.vaultFile)) {
+        const raw = fs.readFileSync(this.vaultFile, 'utf8');
         const loaded = decryptJson<VaultEntrySecret[]>(raw);
         // Strip old hardcoded Alex Morgan SFO sample entry while preserving all real user logins
         const cleaned = loaded.filter(
@@ -129,8 +132,8 @@ export class EncryptedVault {
 
   private loadSessions() {
     try {
-      if (fs.existsSync(SESSIONS_FILE)) {
-        const raw = fs.readFileSync(SESSIONS_FILE, 'utf8');
+      if (fs.existsSync(this.sessionsFile)) {
+        const raw = fs.readFileSync(this.sessionsFile, 'utf8');
         this.siteSessions = decryptJson<
           Record<string, { updatedAt: string; cookies: StoredSiteCookie[]; origins?: StoredSiteOrigin[] }>
         >(raw);
@@ -142,7 +145,7 @@ export class EncryptedVault {
 
   private persist() {
     try {
-      fs.writeFileSync(VAULT_FILE, encryptJson(this.entries), { mode: 0o600 });
+      fs.writeFileSync(this.vaultFile, encryptJson(this.entries), { mode: 0o600 });
     } catch (err) {
       console.error('[Vault] Failed to write encrypted vault file:', err);
     }
@@ -151,7 +154,7 @@ export class EncryptedVault {
 
   private persistSessions() {
     try {
-      fs.writeFileSync(SESSIONS_FILE, encryptJson(this.siteSessions), { mode: 0o600 });
+      fs.writeFileSync(this.sessionsFile, encryptJson(this.siteSessions), { mode: 0o600 });
     } catch (err) {
       console.error('[Vault] Failed to write encrypted sessions file:', err);
     }

@@ -21,6 +21,7 @@ import type {
   UserProfile,
   VaultEntryMeta,
   VMState,
+  WorkspaceAccountSummary,
 } from './types';
 import { HavenAvatar } from './components/HavenAvatar';
 import { MessageBubble } from './components/MessageCards';
@@ -38,11 +39,16 @@ import {
 } from './components/RealConnectModal';
 import {
   apiFetch,
+  clearPendingInviteCode,
+  clearSessionAuth,
+  consumePendingInviteCode,
+  discoverLiveEndpoint,
   getAccessPin,
   getApiBase,
   getEnvApiBase,
   setAccessPin,
   setApiBase,
+  setSessionToken,
   wsUrl,
 } from './lib/api';
 
@@ -186,10 +192,21 @@ export default function App() {
   const [pendingConnectPrompt, setPendingConnectPrompt] = useState<ConnectPromptCard | null>(null);
   const [serverOffline, setServerOffline] = useState(false);
   const [pinRequired, setPinRequired] = useState(false);
+  const [authMode, setAuthMode] = useState<'signin' | 'register'>(() =>
+    consumePendingInviteCode() ? 'register' : 'signin'
+  );
+  const [loginHandle, setLoginHandle] = useState('');
   const [pinInput, setPinInput] = useState('');
+  const [regName, setRegName] = useState('');
+  const [regHandle, setRegHandle] = useState('');
+  const [regPasscode, setRegPasscode] = useState('');
+  const [regInvite, setRegInvite] = useState(() => consumePendingInviteCode());
   const [pinError, setPinError] = useState<string | null>(null);
   const [pinBusy, setPinBusy] = useState(false);
+  const [account, setAccount] = useState<WorkspaceAccountSummary | null>(null);
   const [serverAccessPin, setServerAccessPin] = useState('');
+  const [inviteCode, setInviteCode] = useState('');
+  const [testers, setTesters] = useState<WorkspaceAccountSummary[]>([]);
   const [serverUrlInput, setServerUrlInput] = useState(() => getApiBase());
   const [bootstrapTick, setBootstrapTick] = useState(0);
 
@@ -247,8 +264,13 @@ export default function App() {
       // ignore
     }
 
-    // Consume ?pin= immediately if present in URL before bootstrapping!
+    // Consume ?pin= or ?invite= immediately if present in URL before bootstrapping!
     getAccessPin();
+    const pendingInvite = consumePendingInviteCode();
+    if (pendingInvite) {
+      setRegInvite(pendingInvite);
+      setAuthMode('register');
+    }
 
     let disposed = false;
     let ws: WebSocket | null = null;
@@ -341,7 +363,7 @@ export default function App() {
       };
     };
 
-    const refreshBootstrap = (triedFallback = false) => {
+    const refreshBootstrap = (attempt = 0) => {
       apiFetch('/api/bootstrap')
         .then(async (r) => {
           if (r.status === 401) {
@@ -361,6 +383,7 @@ export default function App() {
           authorizedForWs = true;
           setPinRequired(false);
           setServerOffline(false);
+          if (data.account) setAccount(data.account);
           setMessages(data.messages || []);
           if (data.vm) setVm(data.vm);
           setVault(data.vault || []);
@@ -370,6 +393,11 @@ export default function App() {
           if (data.connectors) setConnectors(data.connectors);
           if (data.integrations) setIntegrations(data.integrations);
           if (typeof data.accessPin === 'string') setServerAccessPin(data.accessPin);
+          else setServerAccessPin('');
+          if (typeof data.inviteCode === 'string') setInviteCode(data.inviteCode);
+          else setInviteCode('');
+          if (Array.isArray(data.testers)) setTesters(data.testers);
+          else setTesters([]);
           if (data.push?.publicKey) setVapidPublicKey(data.push.publicKey);
           if (data.config) setConfig(data.config);
           setBootstrapped(true);
@@ -401,13 +429,23 @@ export default function App() {
             }
           }
         })
-        .catch((err) => {
+        .catch(async (err) => {
           if (disposed) return;
+          // Self-healing automatic failover #1: fetch live endpoint.json published by Haven's supervisor!
+          if (attempt === 0) {
+            const discovered = await discoverLiveEndpoint();
+            if (discovered && !disposed) {
+              setServerUrlInput(discovered);
+              refreshBootstrap(1);
+              return;
+            }
+          }
+          // Self-healing fallback #2: reset stale localStorage override back to VITE_API_BASE_URL
           const envBase = getEnvApiBase();
-          if (!triedFallback && envBase && getApiBase() !== envBase) {
+          if (attempt < 2 && envBase && getApiBase() !== envBase) {
             setApiBase('');
             setServerUrlInput(envBase);
-            refreshBootstrap(true);
+            refreshBootstrap(2);
             return;
           }
           console.error('Bootstrap failed:', err);
@@ -927,17 +965,26 @@ export default function App() {
     setPinBusy(true);
     setPinError(null);
     try {
-      const res = await apiFetch('/api/auth/verify', {
+      const res = await apiFetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pin: pinInput.trim() }),
+        body: JSON.stringify({
+          handle: loginHandle.trim() || undefined,
+          pin: pinInput.trim(),
+        }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setPinError(data.error || 'That passcode didn’t match. Try again.');
         return;
       }
-      setAccessPin(pinInput.trim());
+      if (data.token) {
+        setSessionToken(data.token);
+        setAccessPin('');
+      } else {
+        setAccessPin(pinInput.trim());
+      }
+      if (data.account) setAccount(data.account);
       setPinInput('');
       setPinRequired(false);
       setBootstrapTick((t) => t + 1);
@@ -948,15 +995,70 @@ export default function App() {
     }
   };
 
+  const handleRegisterTester = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!regName.trim() || !regPasscode.trim() || !regInvite.trim() || pinBusy) return;
+    setPinBusy(true);
+    setPinError(null);
+    try {
+      const res = await apiFetch('/api/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: regName.trim(),
+          handle: (regHandle.trim() || regName.trim()).toLowerCase(),
+          passcode: regPasscode.trim(),
+          inviteCode: regInvite.trim(),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setPinError(data.error || 'Could not create your Haven workspace.');
+        return;
+      }
+      if (data.token) {
+        setSessionToken(data.token);
+        setAccessPin('');
+      }
+      clearPendingInviteCode();
+      if (data.account) setAccount(data.account);
+      setRegPasscode('');
+      setPinRequired(false);
+      setBootstrapTick((t) => t + 1);
+    } catch {
+      setPinError('Could not reach Haven right now — please try again.');
+    } finally {
+      setPinBusy(false);
+    }
+  };
+
+  const handleSignOut = () => {
+    clearSessionAuth();
+    setDrawerOpen(false);
+    setMenuOpen(false);
+    setAccount(null);
+    setMessages([]);
+    setVault([]);
+    setMemory([]);
+    setAudit([]);
+    setConnectors({ connectors: [], nudgedKeys: [] });
+    setServerAccessPin('');
+    setInviteCode('');
+    setTesters([]);
+    setPinError(null);
+    setAuthMode('signin');
+    setPinRequired(true);
+  };
+
   const previewOnboarding =
     typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('onboarding') === '1';
 
-  // Private Device Lock Gate for remote/public web access (zero friction on localhost; remembered once entered!)
+  // Private Multi-User Lock & Friend Signup Gate (zero friction on direct Mac localhost; remembered once signed in!)
   if (pinRequired) {
     return (
-      <div className="h-[100dvh] w-full bg-[#FAF8F4] flex items-center justify-center p-5">
-        <div className="w-full max-w-[420px] rounded-[28px] bg-white border border-black/[0.08] shadow-[0_24px_60px_-20px_rgba(24,24,27,0.14)] p-6 sm:p-7 space-y-5 text-center">
+      <div className="min-h-[100dvh] w-full bg-[#FAF8F4] flex items-center justify-center p-5">
+        <div className="w-full max-w-[430px] rounded-[28px] bg-white border border-black/[0.08] shadow-[0_24px_60px_-20px_rgba(24,24,27,0.14)] p-6 sm:p-7 space-y-5 text-center">
           <div className="flex justify-center">
             <HavenAvatar size="lg" styleVariant={profile.avatarStyle} mood="idle" />
           </div>
@@ -966,39 +1068,135 @@ export default function App() {
               <span>Private Haven</span>
             </div>
             <h1 className="font-display font-bold text-[24px] text-[#1C1917] leading-tight">
-              Enter your Haven passcode
+              {authMode === 'register' ? 'Create your private Haven' : 'Sign in to Haven'}
             </h1>
             <p className="text-[14.5px] text-[#57534E] leading-relaxed">
-              This keeps your calendar, emails, and saved accounts private when opening Haven online. You’ll only enter it once on this browser.
-            </p>
-            <p className="text-[13px] text-[#78716C] leading-snug">
-              Find it on your Mac under <strong>Menu → Privacy &amp; How It Works → On iPhone</strong>, or open your 1-tap iPhone link.
+              {authMode === 'register'
+                ? 'Your chats, calendar, emails, and saved accounts stay completely private and separate from everyone else.'
+                : 'Enter your passcode to unlock your private Haven. You’ll only sign in once on this browser.'}
             </p>
           </div>
-          <form onSubmit={handleUnlockPin} className="space-y-3 text-left">
-            {pinError && (
-              <div className="rounded-xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-[13.5px] text-rose-700">
-                {pinError}
-              </div>
-            )}
-            <input
-              type="password"
-              inputMode="numeric"
-              autoComplete="current-password"
-              required
-              value={pinInput}
-              onChange={(e) => setPinInput(e.target.value)}
-              placeholder="Haven passcode"
-              className="w-full text-center tracking-[0.22em] font-mono px-4 py-3.5 rounded-2xl bg-[#F6F4EE] focus:bg-white border-2 border-black/[0.1] focus:border-[#146C4B] text-[20px] text-[#1C1917] outline-none transition"
-            />
+
+          <div className="grid grid-cols-2 gap-1.5 p-1 rounded-full bg-[#F3F1EA]">
             <button
-              type="submit"
-              disabled={pinBusy || !pinInput.trim()}
-              className="w-full min-h-[52px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[16px] font-semibold shadow-sm transition"
+              type="button"
+              onClick={() => {
+                setAuthMode('signin');
+                setPinError(null);
+              }}
+              className={`min-h-[44px] rounded-full text-[14px] font-semibold transition ${
+                authMode === 'signin'
+                  ? 'bg-white text-[#1C1917] shadow-sm'
+                  : 'text-[#57534E] hover:text-[#1C1917]'
+              }`}
             >
-              {pinBusy ? 'Unlocking…' : 'Unlock Haven'}
+              Sign in
             </button>
-          </form>
+            <button
+              type="button"
+              onClick={() => {
+                setAuthMode('register');
+                setPinError(null);
+              }}
+              className={`min-h-[44px] rounded-full text-[14px] font-semibold transition ${
+                authMode === 'register'
+                  ? 'bg-white text-[#1C1917] shadow-sm'
+                  : 'text-[#57534E] hover:text-[#1C1917]'
+              }`}
+            >
+              I’m new (Invite)
+            </button>
+          </div>
+
+          {pinError && (
+            <div className="rounded-xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-[13.5px] text-rose-700 text-left">
+              {pinError}
+            </div>
+          )}
+
+          {authMode === 'signin' ? (
+            <form onSubmit={handleUnlockPin} className="space-y-3 text-left">
+              <input
+                type="text"
+                autoComplete="username"
+                value={loginHandle}
+                onChange={(e) => setLoginHandle(e.target.value)}
+                placeholder="Username (leave blank for owner passcode)"
+                className="w-full px-4 py-3 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none transition"
+              />
+              <input
+                type="password"
+                autoComplete="current-password"
+                required
+                value={pinInput}
+                onChange={(e) => setPinInput(e.target.value)}
+                placeholder="Your Haven passcode"
+                className="w-full px-4 py-3.5 rounded-2xl bg-[#F6F4EE] focus:bg-white border-2 border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none transition"
+              />
+              <button
+                type="submit"
+                disabled={pinBusy || !pinInput.trim()}
+                className="w-full min-h-[52px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[16px] font-semibold shadow-sm transition"
+              >
+                {pinBusy ? 'Signing in…' : 'Unlock Haven'}
+              </button>
+              <p className="text-[12.5px] text-[#78716C] text-center leading-snug pt-1">
+                Host passcode is on your Mac under <strong>Menu → Privacy &amp; How It Works → On iPhone</strong>.
+              </p>
+            </form>
+          ) : (
+            <form onSubmit={handleRegisterTester} className="space-y-2.5 text-left">
+              <input
+                type="text"
+                required
+                autoComplete="given-name"
+                value={regName}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setRegName(v);
+                  if (!regHandle || regHandle === regName.trim().toLowerCase().replace(/[^a-z0-9._-]/g, '')) {
+                    setRegHandle(v.trim().toLowerCase().replace(/[^a-z0-9._-]/g, ''));
+                  }
+                }}
+                placeholder="Your first name (e.g. Sarah)"
+                className="w-full px-4 py-3 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none transition"
+              />
+              <input
+                type="text"
+                required
+                autoComplete="username"
+                value={regHandle}
+                onChange={(e) => setRegHandle(e.target.value)}
+                placeholder="Pick a short username (e.g. sarah)"
+                className="w-full px-4 py-3 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none transition"
+              />
+              <input
+                type="password"
+                required
+                minLength={6}
+                autoComplete="new-password"
+                value={regPasscode}
+                onChange={(e) => setRegPasscode(e.target.value)}
+                placeholder="Pick your private passcode (6+ chars)"
+                className="w-full px-4 py-3 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none transition"
+              />
+              <input
+                type="text"
+                required
+                value={regInvite}
+                onChange={(e) => setRegInvite(e.target.value.toUpperCase())}
+                placeholder="Friend invite code (e.g. HAVEN-1234)"
+                className="w-full px-4 py-3 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] font-mono text-[#1C1917] outline-none transition"
+              />
+              <button
+                type="submit"
+                disabled={pinBusy || !regName.trim() || regPasscode.trim().length < 6 || !regInvite.trim()}
+                className="w-full min-h-[52px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[16px] font-semibold shadow-sm transition mt-1"
+              >
+                {pinBusy ? 'Setting up your Haven…' : 'Create My Private Haven'}
+              </button>
+            </form>
+          )}
         </div>
       </div>
     );
@@ -1039,7 +1237,12 @@ export default function App() {
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
-                onClick={() => window.location.reload()}
+                onClick={async () => {
+                  const fresh = await discoverLiveEndpoint();
+                  if (fresh) setServerUrlInput(fresh);
+                  setServerOffline(false);
+                  setBootstrapTick((t) => t + 1);
+                }}
                 className="min-h-[48px] rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] text-[#1C1917] text-[15px] font-semibold transition"
               >
                 Retry
@@ -1470,6 +1673,11 @@ export default function App() {
         open={drawerOpen}
         initialTab={drawerTab}
         profile={profile}
+        account={account}
+        inviteCode={inviteCode}
+        testers={testers}
+        onTestersUpdated={setTesters}
+        onSignOut={handleSignOut}
         onClose={() => setDrawerOpen(false)}
         config={config}
         vault={vault}
@@ -1478,8 +1686,10 @@ export default function App() {
         integrations={integrations}
         accessPin={serverAccessPin}
         onAccessPinChanged={(nextPin) => {
-          setServerAccessPin(nextPin);
-          setAccessPin(nextPin);
+          if (account?.role === 'owner') {
+            setServerAccessPin(nextPin);
+            setAccessPin(nextPin);
+          }
         }}
         onIntegrationsUpdated={setIntegrations}
         notificationsEnabled={notificationsEnabled}

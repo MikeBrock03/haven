@@ -2,6 +2,8 @@
 const STORAGE_KEY = 'haven_api_base';
 const ENV_SEEN_KEY = 'haven_api_env_seen';
 const PIN_STORAGE_KEY = 'haven_access_pin';
+const TOKEN_STORAGE_KEY = 'haven_session_token';
+const INVITE_SESSION_KEY = 'haven_pending_invite_code';
 
 function normalizeBase(raw: string | null | undefined): string {
   const s = (raw || '').trim().replace(/\/+$/, '');
@@ -26,7 +28,7 @@ export function getEnvApiBase(): string {
   return normalizeBase(import.meta.env.VITE_API_BASE_URL as string | undefined);
 }
 
-// Allow passing ?server=https://your-haven-server.trycloudflare.com once to bind a static GitHub Pages build!
+// Allow passing ?server=https://your-haven-server... once to bind a static GitHub Pages build!
 let cachedBase: string | null = null;
 
 export function getApiBase(): string {
@@ -86,7 +88,63 @@ export function setApiBase(rawUrl: string): string {
   return getApiBase();
 }
 
+/**
+ * Self-healing dynamic endpoint discovery: reads ./endpoint.json (published live by Haven's
+ * macOS supervisor whenever a tunnel restarts or migrates to a permanent domain) with no-store caching!
+ */
+export async function discoverLiveEndpoint(): Promise<string | null> {
+  if (typeof window === 'undefined') return null;
+  try {
+    const baseHref = window.location.pathname.endsWith('/')
+      ? window.location.pathname
+      : `${window.location.pathname.replace(/\/[^/]*$/, '')}/`;
+    const res = await fetch(`${baseHref}endpoint.json?t=${Date.now()}`, {
+      cache: 'no-store',
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { apiBase?: string };
+    const candidate = normalizeBase(data.apiBase);
+    if (!candidate || !/^https?:\/\//i.test(candidate)) return null;
+    if (candidate !== getApiBase()) {
+      setApiBase(candidate);
+    }
+    return candidate;
+  } catch {
+    return null;
+  }
+}
+
 let cachedPin: string | null = null;
+let cachedToken: string | null = null;
+
+export function getSessionToken(): string {
+  if (cachedToken !== null) return cachedToken;
+  if (typeof window !== 'undefined') {
+    try {
+      const stored = (window.localStorage.getItem(TOKEN_STORAGE_KEY) || '').trim();
+      cachedToken = stored;
+      return cachedToken;
+    } catch {
+      // ignore
+    }
+  }
+  cachedToken = '';
+  return cachedToken;
+}
+
+export function setSessionToken(token: string): string {
+  const clean = (token || '').trim();
+  cachedToken = clean;
+  if (typeof window !== 'undefined') {
+    try {
+      if (clean) window.localStorage.setItem(TOKEN_STORAGE_KEY, clean);
+      else window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }
+  return clean;
+}
 
 export function getAccessPin(): string {
   if (cachedPin !== null) return cachedPin;
@@ -97,6 +155,9 @@ export function getAccessPin(): string {
       if (fromParam && fromParam.trim()) {
         const clean = fromParam.trim();
         window.localStorage.setItem(PIN_STORAGE_KEY, clean);
+        // Clear any stale tester session token when explicitly opening an owner ?pin= link!
+        window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+        cachedToken = '';
         params.delete('pin');
         const nextQuery = params.toString();
         const nextUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`;
@@ -129,7 +190,46 @@ export function setAccessPin(pin: string): string {
   return clean;
 }
 
+export function consumePendingInviteCode(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const fromParam = (params.get('invite') || '').trim();
+    if (fromParam) {
+      window.sessionStorage.setItem(INVITE_SESSION_KEY, fromParam);
+      params.delete('invite');
+      const nextQuery = params.toString();
+      const nextUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, '', nextUrl);
+      return fromParam;
+    }
+    return (window.sessionStorage.getItem(INVITE_SESSION_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function clearPendingInviteCode(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.removeItem(INVITE_SESSION_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function clearSessionAuth(): void {
+  setSessionToken('');
+  setAccessPin('');
+}
+
 export function withPinParam(url: string): string {
+  const token = getSessionToken();
+  if (token) {
+    return url.includes('?')
+      ? `${url}&token=${encodeURIComponent(token)}`
+      : `${url}?token=${encodeURIComponent(token)}`;
+  }
   const pin = getAccessPin();
   if (!pin) return url;
   return url.includes('?') ? `${url}&pin=${encodeURIComponent(pin)}` : `${url}?pin=${encodeURIComponent(pin)}`;
@@ -173,9 +273,14 @@ export function wsUrl(): string {
 
 export function apiFetch(path: string, init?: RequestInit): Promise<Response> {
   const headers = new Headers(init?.headers || {});
-  const pin = getAccessPin();
-  if (pin) {
-    headers.set('X-Haven-Pin', pin);
+  const token = getSessionToken();
+  if (token) {
+    headers.set('X-Haven-Token', token);
+  } else {
+    const pin = getAccessPin();
+    if (pin) {
+      headers.set('X-Haven-Pin', pin);
+    }
   }
   if (isRemoteBackend()) {
     headers.set('ngrok-skip-browser-warning', 'true');

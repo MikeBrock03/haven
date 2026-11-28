@@ -6,13 +6,10 @@ import path from 'node:path';
 import cors from 'cors';
 import express from 'express';
 import type { PushSubscription } from 'web-push';
-import { WebSocketServer, type WebSocket } from 'ws';
-import { AgentOrchestrator } from './agentOrchestrator.js';
-import { CONNECTOR_META, LocalConnectorsStore, type ConnectorId } from './connectors.js';
+import { WebSocketServer } from 'ws';
+import { CONNECTOR_META, type ConnectorId } from './connectors.js';
 import { listAvailableModels, testEngineConnection } from './llmProviders.js';
-import { EncryptedMemoryStore, type MemoryCategory } from './memoryStore.js';
-import { LocalProfileStore } from './profileStore.js';
-import { PushNotificationService } from './pushService.js';
+import type { MemoryCategory } from './memoryStore.js';
 import {
   buildGoogleOAuthUrl,
   clearGoogleOAuthTokens,
@@ -22,20 +19,19 @@ import {
   fetchRealIcsCalendar,
   fetchRealImapInbox,
   getIntegrationReadiness,
+  hasGoogleOAuthTokens,
   saveEnvVarsLocally,
   syncGoogleCalendarAndGmail,
 } from './realIntegrations.js';
 import type { EngineConfig } from './types.js';
-import { EncryptedVault } from './vault.js';
-import { EphemeralVMManager } from './vmManager.js';
+import { WorkspaceManager, type WorkspaceRuntime } from './workspaceManager.js';
 
 const PORT = Number(process.env.PORT || 4310);
 
-// Ensure a Private Access PIN exists for remote/public tunnel protection (auto-bypassed on direct localhost!)
+// Ensure a Private Access PIN exists for owner remote protection (auto-bypassed on direct Mac localhost!)
 function ensureAccessPin(): string {
   const existing = (process.env.HAVEN_ACCESS_PIN || '').trim();
   if (existing) return existing;
-  // Clean 6-digit personal device passcode stored locally in server/.env (mode 0600, gitignored)
   const generated = String(crypto.randomInt(100000, 999999));
   try {
     saveEnvVarsLocally({ HAVEN_ACCESS_PIN: generated });
@@ -44,11 +40,17 @@ function ensureAccessPin(): string {
   }
   return generated;
 }
-let accessPin = ensureAccessPin();
+const initialOwnerPin = ensureAccessPin();
 
 function isDirectLocalRequest(req: http.IncomingMessage): boolean {
-  // Traffic arriving via Cloudflare Tunnel / reverse proxy always sets cf-connecting-ip or x-forwarded-for/host
-  if (req.headers['cf-connecting-ip'] || req.headers['cf-ray'] || req.headers['x-forwarded-host']) {
+  // Traffic arriving via Cloudflare Tunnel, Tailscale Funnel, or any reverse proxy always sets proxy headers
+  if (
+    req.headers['cf-connecting-ip'] ||
+    req.headers['cf-ray'] ||
+    req.headers['x-forwarded-host'] ||
+    req.headers['x-forwarded-for'] ||
+    req.headers['tailscale-user-login']
+  ) {
     return false;
   }
   const host = String(req.headers.host || '').toLowerCase();
@@ -58,32 +60,56 @@ function isDirectLocalRequest(req: http.IncomingMessage): boolean {
   return localHost && localAddr;
 }
 
+function getConfiguredPublicOrigin(): string | null {
+  const raw = (process.env.PUBLIC_BASE_URL || '').trim();
+  if (!raw) return null;
+  try {
+    return new URL(raw).origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
 function isAllowedCorsOrigin(origin?: string): boolean {
   if (!origin) return true;
   try {
     const u = new URL(origin);
     const h = u.hostname.toLowerCase();
+    const configured = getConfiguredPublicOrigin();
+    if (configured && u.origin.toLowerCase() === configured) return true;
     if (h === 'mikebrock03.github.io') return u.protocol === 'https:';
     if (h === 'localhost' || h === '127.0.0.1' || h.startsWith('192.168.') || h.startsWith('10.')) return true;
-    if (h.endsWith('.trycloudflare.com')) return u.protocol === 'https:';
+    if (
+      u.protocol === 'https:' &&
+      (h.endsWith('.trycloudflare.com') || h.endsWith('.ts.net') || h.endsWith('.run.app'))
+    ) {
+      return true;
+    }
   } catch {
     return false;
   }
   return false;
 }
 
-function isAuthorizedRequest(req: http.IncomingMessage, pinQuery?: string): boolean {
-  if (isDirectLocalRequest(req)) return true;
-  if (!accessPin) return true;
-  const headerPin = String(req.headers['x-haven-pin'] || '').trim();
-  const provided = headerPin || (pinQuery || '').trim();
-  if (!provided || provided.length !== accessPin.length) return false;
-  try {
-    return crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(accessPin));
-  } catch {
-    return false;
-  }
-}
+let engineConfig: EngineConfig = {
+  provider: process.env.OSM_PROVIDER === 'private_vpc' ? 'private_vpc' : 'local_ollama',
+  baseUrl: process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434/v1',
+  model: process.env.OLLAMA_MODEL || 'qwen2.5:7b',
+  apiKey: process.env.OSM_API_KEY || '',
+  requireApprovalForPayments: true,
+  redactPiiBeforeModel: true,
+  strictDomainPinning: true,
+  autoShredIdleSec: Number(process.env.VM_IDLE_TIMEOUT_SEC || 300),
+};
+
+const workspaces = new WorkspaceManager({
+  rootDir: process.cwd(),
+  getConfig: () => engineConfig,
+  ownerPin: initialOwnerPin,
+});
+
+// Pre-warm Michael's owner workspace cleanly on startup
+workspaces.getOrCreateRuntime('owner');
 
 const app = express();
 app.set('trust proxy', true);
@@ -97,8 +123,8 @@ app.use(
 );
 app.use(express.json({ limit: '2mb' }));
 
-// Unified rate limiter across ALL remote PIN-checking endpoints (/api/auth/verify, /api/auth/status, /api/*, /ws)!
-const pinFailures = new Map<string, { count: number; lockedUntil: number }>();
+// Unified rate limiter across ALL remote auth endpoints (/api/auth/*, /api/*, /ws)
+const authFailures = new Map<string, { count: number; lockedUntil: number }>();
 
 function getClientIp(req: http.IncomingMessage): string {
   const cfIp = req.headers['cf-connecting-ip'];
@@ -108,62 +134,137 @@ function getClientIp(req: http.IncomingMessage): string {
   return req.socket?.remoteAddress || 'unknown';
 }
 
-function getPinLockoutRemainingSec(ip: string): number {
-  const rec = pinFailures.get(ip);
+function getLockoutRemainingSec(ip: string): number {
+  const rec = authFailures.get(ip);
   if (!rec || rec.lockedUntil <= Date.now()) return 0;
   return Math.ceil((rec.lockedUntil - Date.now()) / 1000);
 }
 
-function recordPinFailure(ip: string): boolean {
+function recordAuthFailure(ip: string): boolean {
   const now = Date.now();
-  const rec = pinFailures.get(ip);
+  const rec = authFailures.get(ip);
   const nextCount = (rec?.count || 0) + 1;
   const locked = nextCount >= 5;
-  pinFailures.set(ip, { count: locked ? 0 : nextCount, lockedUntil: locked ? now + 60_000 : 0 });
+  authFailures.set(ip, { count: locked ? 0 : nextCount, lockedUntil: locked ? now + 60_000 : 0 });
   return locked;
 }
 
-function pinMatchesExact(provided: string): boolean {
-  if (!accessPin) return true;
-  const clean = provided.trim();
-  if (!clean || clean.length !== accessPin.length) return false;
-  try {
-    return crypto.timingSafeEqual(Buffer.from(clean), Buffer.from(accessPin));
-  } catch {
-    return false;
+function resolveWorkspaceFromRequest(
+  req: http.IncomingMessage,
+  opts?: { allowQueryCreds?: boolean }
+): { workspaceId: string; role: 'owner' | 'tester'; viaLocal: boolean; providedCred: boolean } | null {
+  const headerToken = String(req.headers['x-haven-token'] || '').trim();
+  const headerPin = String(req.headers['x-haven-pin'] || '').trim();
+
+  let qToken = '';
+  let qPin = '';
+  if (opts?.allowQueryCreds) {
+    try {
+      const parsed = new URL(req.url || '/', 'http://localhost');
+      qToken = (parsed.searchParams.get('token') || '').trim();
+      qPin = (parsed.searchParams.get('pin') || '').trim();
+    } catch {
+      // ignore
+    }
   }
+
+  const token = headerToken || qToken;
+  const pin = headerPin || qPin;
+
+  // 1. Explicit signed session token ALWAYS takes priority (even on localhost if testing multiple accounts!)
+  if (token) {
+    const verified = workspaces.verifySessionToken(token);
+    if (verified) {
+      return { workspaceId: verified.workspaceId, role: verified.role, viaLocal: false, providedCred: true };
+    }
+    return null;
+  }
+
+  // 2. Direct Mac localhost auto-opens owner workspace cleanly (zero friction on owner's Mac!)
+  if (isDirectLocalRequest(req) && !pin) {
+    return { workspaceId: 'owner', role: 'owner', viaLocal: true, providedCred: false };
+  }
+
+  // 3. Backward-compatible owner PIN header/query (e.g. Michael's 1-tap ?pin=389080 link)
+  if (pin && workspaces.ownerPinMatches(pin)) {
+    return { workspaceId: 'owner', role: 'owner', viaLocal: false, providedCred: true };
+  }
+
+  return null;
 }
 
-// Public auth check endpoints (never leak personal data or act as an un-throttled PIN oracle!)
-app.get('/api/auth/status', (req, res) => {
-  const local = isDirectLocalRequest(req);
-  if (local) {
-    res.json({ ok: true, pinRequired: false, unlocked: true });
-    return;
-  }
-  const ip = getClientIp(req);
-  const waitSec = getPinLockoutRemainingSec(ip);
-  if (waitSec > 0) {
-    res.status(429).json({ ok: false, pinRequired: true, unlocked: false, error: `Please wait ${waitSec} seconds.` });
-    return;
-  }
-  const headerPin = String(req.headers['x-haven-pin'] || '').trim();
-  if (!headerPin) {
-    res.json({ ok: true, pinRequired: Boolean(accessPin), unlocked: !accessPin });
-    return;
-  }
-  if (pinMatchesExact(headerPin)) {
-    pinFailures.delete(ip);
-    res.json({ ok: true, pinRequired: Boolean(accessPin), unlocked: true });
-    return;
-  }
-  recordPinFailure(ip);
-  res.status(401).json({ ok: true, pinRequired: true, unlocked: false });
+function getReqWorkspace(res: express.Response): WorkspaceRuntime {
+  return res.locals.workspace as WorkspaceRuntime;
+}
+
+// Public minimal liveness check (ZERO personal data — used by launchd watchdog & client auto-failover!)
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    service: 'haven',
+    multiUser: true,
+    ts: new Date().toISOString(),
+  });
 });
 
-app.post('/api/auth/verify', (req, res) => {
+// Public auth status check (never leaks user data or acts as an un-throttled PIN oracle!)
+app.get('/api/auth/status', (req, res) => {
   const ip = getClientIp(req);
-  const waitSec = getPinLockoutRemainingSec(ip);
+  const waitSec = getLockoutRemainingSec(ip);
+  const hasHeaderCred = Boolean(
+    String(req.headers['x-haven-token'] || '').trim() || String(req.headers['x-haven-pin'] || '').trim()
+  );
+
+  if (isDirectLocalRequest(req) && !hasHeaderCred) {
+    res.json({
+      ok: true,
+      pinRequired: false,
+      unlocked: true,
+      multiUser: true,
+      account: workspaces.getAccountSummary('owner'),
+    });
+    return;
+  }
+
+  if (waitSec > 0) {
+    res.status(429).json({
+      ok: false,
+      pinRequired: true,
+      unlocked: false,
+      multiUser: true,
+      error: `Please wait ${waitSec} seconds.`,
+    });
+    return;
+  }
+
+  if (!hasHeaderCred) {
+    res.json({ ok: true, pinRequired: true, unlocked: false, multiUser: true });
+    return;
+  }
+
+  const resolved = resolveWorkspaceFromRequest(req, { allowQueryCreds: false });
+  if (resolved) {
+    authFailures.delete(ip);
+    const token = workspaces.signSessionToken(resolved.workspaceId, resolved.role);
+    res.json({
+      ok: true,
+      pinRequired: true,
+      unlocked: true,
+      multiUser: true,
+      token,
+      account: workspaces.getAccountSummary(resolved.workspaceId),
+    });
+    return;
+  }
+
+  recordAuthFailure(ip);
+  res.status(401).json({ ok: true, pinRequired: true, unlocked: false, multiUser: true });
+});
+
+// Unified login / PIN verification endpoint (supports both Michael's passcode-only unlock & handle+passcode friends!)
+function handleLoginOrVerify(req: express.Request, res: express.Response) {
+  const ip = getClientIp(req);
+  const waitSec = getLockoutRemainingSec(ip);
   if (waitSec > 0) {
     res.status(429).json({
       ok: false,
@@ -172,95 +273,177 @@ app.post('/api/auth/verify', (req, res) => {
     return;
   }
 
-  const { pin } = req.body as { pin?: string };
-  if (pinMatchesExact(String(pin || ''))) {
-    pinFailures.delete(ip);
-    res.json({ ok: true, unlocked: true });
+  const { handle, pin, passcode } = req.body as { handle?: string; pin?: string; passcode?: string };
+  const secret = String(pin ?? passcode ?? '').trim();
+  const auth = workspaces.authenticateLogin({ handle, pin: secret });
+  if (auth) {
+    authFailures.delete(ip);
+    res.json({
+      ok: true,
+      unlocked: true,
+      token: auth.token,
+      account: workspaces.getAccountSummary(auth.account.id),
+    });
     return;
   }
 
-  const locked = recordPinFailure(ip);
+  const locked = recordAuthFailure(ip);
   res.status(401).json({
     ok: false,
     error: locked
       ? 'Too many wrong passcodes — please wait 60 seconds and try again.'
-      : 'That passcode didn’t match. Double-check your Haven passcode and try again.',
+      : handle?.trim()
+        ? 'That username or passcode didn’t match. Double-check and try again.'
+        : 'That passcode didn’t match. Double-check your Haven passcode and try again.',
+  });
+}
+
+app.post('/api/auth/verify', handleLoginOrVerify);
+app.post('/api/auth/login', handleLoginOrVerify);
+
+// Isolated friend / tester workspace registration (requires friend invite code + rate-limited!)
+app.post('/api/auth/register', (req, res) => {
+  const ip = getClientIp(req);
+  const waitSec = getLockoutRemainingSec(ip);
+  if (waitSec > 0) {
+    res.status(429).json({
+      ok: false,
+      error: `Too many attempts — please wait ${waitSec} seconds and try again.`,
+    });
+    return;
+  }
+
+  const { name, handle, passcode, inviteCode } = req.body as {
+    name?: string;
+    handle?: string;
+    passcode?: string;
+    inviteCode?: string;
+  };
+  const result = workspaces.registerTester({
+    name: String(name || ''),
+    handle: String(handle || ''),
+    passcode: String(passcode || ''),
+    inviteCode: String(inviteCode || ''),
+  });
+
+  if (!result.ok) {
+    if (result.status === 403) {
+      recordAuthFailure(ip);
+    }
+    res.status(result.status).json({ ok: false, error: result.error });
+    return;
+  }
+
+  authFailures.delete(ip);
+  res.status(201).json({
+    ok: true,
+    unlocked: true,
+    token: result.token,
+    account: workspaces.getAccountSummary(result.account.id),
   });
 });
 
-// Require Private Access PIN on ALL remote /api/* endpoints (with unified rate-limit protection!)
+// Require authenticated workspace on ALL /api/* endpoints below (unified rate-limit protection!)
 app.use('/api', (req, res, next) => {
   if (
+    req.path === '/health' ||
     req.path === '/auth/status' ||
     req.path === '/auth/verify' ||
+    req.path === '/auth/login' ||
+    req.path === '/auth/register' ||
     req.path === '/oauth/google/callback'
   ) {
     next();
     return;
   }
-  if (isDirectLocalRequest(req)) {
-    next();
-    return;
-  }
+
   const ip = getClientIp(req);
-  const waitSec = getPinLockoutRemainingSec(ip);
-  if (waitSec > 0) {
-    res.status(429).json({ error: 'rate_limited', pinRequired: true, retryAfterSec: waitSec });
+  const hasExplicitCred = Boolean(
+    String(req.headers['x-haven-token'] || '').trim() ||
+      String(req.headers['x-haven-pin'] || '').trim() ||
+      typeof req.query.token === 'string' ||
+      typeof req.query.pin === 'string'
+  );
+
+  if (!isDirectLocalRequest(req) || hasExplicitCred) {
+    const waitSec = getLockoutRemainingSec(ip);
+    if (waitSec > 0) {
+      res.status(429).json({ error: 'rate_limited', pinRequired: true, retryAfterSec: waitSec });
+      return;
+    }
+  }
+
+  const resolved = resolveWorkspaceFromRequest(req, { allowQueryCreds: true });
+  if (!resolved) {
+    if (hasExplicitCred) {
+      recordAuthFailure(ip);
+    }
+    res.status(401).json({ error: 'pin_required', pinRequired: true });
     return;
   }
-  const headerPin = String(req.headers['x-haven-pin'] || '').trim();
-  const qPin = typeof req.query.pin === 'string' ? req.query.pin.trim() : '';
-  const provided = headerPin || qPin;
-  if (!accessPin || pinMatchesExact(provided)) {
-    if (provided) pinFailures.delete(ip);
-    next();
-    return;
+
+  if (resolved.providedCred) {
+    authFailures.delete(ip);
   }
-  if (provided) {
-    recordPinFailure(ip);
-  }
-  res.status(401).json({ error: 'pin_required', pinRequired: true });
+  res.locals.workspace = workspaces.getOrCreateRuntime(resolved.workspaceId);
+  next();
 });
 
+// Change the authenticated user's OWN passcode (testers NEVER touch Michael's owner PIN!)
 app.post('/api/auth/pin', (req, res) => {
+  const ws = getReqWorkspace(res);
   const { newPin } = req.body as { newPin?: string };
   const clean = String(newPin || '').trim();
-  if (clean.length < 6 || clean.length > 24) {
+  if (clean.length < 6 || clean.length > 32) {
     res.status(400).json({ error: 'Passcode must be at least 6 characters long.' });
     return;
   }
-  saveEnvVarsLocally({ HAVEN_ACCESS_PIN: clean });
-  accessPin = clean;
+  const ok = workspaces.updateWorkspacePasscode(ws.id, clean);
+  if (!ok) {
+    res.status(400).json({ error: 'Could not update passcode.' });
+    return;
+  }
   res.json({ ok: true });
 });
 
-let engineConfig: EngineConfig = {
-  provider: process.env.OSM_PROVIDER === 'private_vpc' ? 'private_vpc' : 'local_ollama',
-  baseUrl: process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434/v1',
-  model: process.env.OLLAMA_MODEL || 'qwen2.5:7b',
-  apiKey: process.env.OSM_API_KEY || '',
-  requireApprovalForPayments: true,
-  redactPiiBeforeModel: true,
-  strictDomainPinning: true,
-  autoShredIdleSec: Number(process.env.VM_IDLE_TIMEOUT_SEC || 300),
-};
+// Owner-only tester & invite management
+app.get('/api/admin/testers', (_req, res) => {
+  const ws = getReqWorkspace(res);
+  if (ws.role !== 'owner') {
+    res.status(403).json({ error: 'Owner access required.' });
+    return;
+  }
+  res.json({
+    ok: true,
+    inviteCode: workspaces.getInviteCode(),
+    testers: workspaces.listTestersSummary(),
+  });
+});
 
-const vault = new EncryptedVault();
-const memory = new EncryptedMemoryStore();
-const profileStore = new LocalProfileStore();
-const connectors = new LocalConnectorsStore();
-const push = new PushNotificationService();
-const vm = new EphemeralVMManager(vault);
-vm.setIdleTimeout(engineConfig.autoShredIdleSec);
+app.post('/api/admin/invite-code', (req, res) => {
+  const ws = getReqWorkspace(res);
+  if (ws.role !== 'owner') {
+    res.status(403).json({ error: 'Owner access required.' });
+    return;
+  }
+  const { inviteCode } = req.body as { inviteCode?: string };
+  const clean = String(inviteCode || '').trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
+  if (clean.length < 6 || clean.length > 24) {
+    res.status(400).json({ error: 'Invite code must be 6–24 letters or numbers.' });
+    return;
+  }
+  const updated = workspaces.setInviteCode(clean);
+  res.json({ ok: true, inviteCode: updated });
+});
 
-const agent = new AgentOrchestrator({
-  vault,
-  vm,
-  memory,
-  profile: profileStore,
-  connectors,
-  push,
-  getConfig: () => engineConfig,
+app.delete('/api/admin/testers/:id', (req, res) => {
+  const ws = getReqWorkspace(res);
+  if (ws.role !== 'owner') {
+    res.status(403).json({ error: 'Owner access required.' });
+    return;
+  }
+  const deleted = workspaces.deleteTesterWorkspace(req.params.id);
+  res.json({ ok: deleted, testers: workspaces.listTestersSummary() });
 });
 
 function sanitizeConfigForClient(cfg: EngineConfig, availableModels: string[] = []) {
@@ -287,7 +470,7 @@ function resolvePublicBaseUrl(req?: express.Request): string {
     const proto =
       typeof fwdProto === 'string' && fwdProto.trim()
         ? fwdProto.split(',')[0].trim()
-        : hostHdr.includes('trycloudflare.com') || hostHdr.includes('ngrok')
+        : hostHdr.includes('trycloudflare.com') || hostHdr.includes('ts.net') || hostHdr.includes('run.app')
           ? 'https'
           : req?.protocol || 'https';
     return `${proto}://${hostHdr.trim()}`;
@@ -296,61 +479,77 @@ function resolvePublicBaseUrl(req?: express.Request): string {
 }
 
 app.get('/api/bootstrap', async (req, res) => {
-  const models = await listAvailableModels(engineConfig);
+  const ws = getReqWorkspace(res);
+  const models = ws.role === 'owner' ? await listAvailableModels(engineConfig) : [];
   const publicBase = resolvePublicBaseUrl(req);
   const isPublic = !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(publicBase);
+  const readiness = getIntegrationReadiness(PORT, isPublic ? publicBase : undefined);
   res.json({
-    messages: agent.getMessages(),
-    vm: vm.getState(),
-    vault: vault.listMasked(),
-    audit: vault.getAuditLog(),
-    memory: memory.list(),
-    profile: profileStore.get(),
-    connectors: connectors.getSnapshot(),
-    integrations: getIntegrationReadiness(PORT, isPublic ? publicBase : undefined),
-    accessPin,
+    account: workspaces.getAccountSummary(ws.id),
+    messages: ws.agent.getMessages(),
+    vm: ws.vm.getState(),
+    vault: ws.vault.listMasked(),
+    audit: ws.vault.getAuditLog(),
+    memory: ws.memory.list(),
+    profile: ws.profile.get(),
+    connectors: ws.connectors.getSnapshot(),
+    integrations: {
+      ...readiness,
+      hasGoogleOAuthTokens: hasGoogleOAuthTokens(ws.dataDir),
+    },
+    ...(ws.role === 'owner'
+      ? {
+          accessPin: workspaces.getOwnerPin(),
+          inviteCode: workspaces.getInviteCode(),
+          testers: workspaces.listTestersSummary(),
+        }
+      : {}),
     push: {
-      publicKey: push.getPublicKey(),
-      subscribers: push.getSubscriptionCount(),
+      publicKey: ws.push.getPublicKey(),
+      subscribers: ws.push.getSubscriptionCount(),
     },
     config: sanitizeConfigForClient(engineConfig, models),
   });
 });
 
 app.post('/api/chat', async (req, res) => {
+  const ws = getReqWorkspace(res);
   const { text, viewport } = req.body as { text?: string; viewport?: 'mobile' | 'desktop' };
   if (!text?.trim()) {
     res.status(400).json({ error: 'Message text is required' });
     return;
   }
   if (viewport === 'mobile' || viewport === 'desktop') {
-    await vm.setViewportMode(viewport);
+    await ws.vm.setViewportMode(viewport);
   }
   res.json({ ok: true });
-  void agent.handleUserMessage(text);
+  void ws.agent.handleUserMessage(text);
 });
 
 app.post('/api/connect-prompt/:id', async (req, res) => {
+  const ws = getReqWorkspace(res);
   const { decision } = req.body as { decision?: 'allow' | 'dismiss' };
   if (decision !== 'allow' && decision !== 'dismiss') {
     res.status(400).json({ error: 'decision must be allow or dismiss' });
     return;
   }
   res.json({ ok: true });
-  void agent.resolveConnectPrompt(req.params.id, decision);
+  void ws.agent.resolveConnectPrompt(req.params.id, decision);
 });
 
 app.post('/api/approval/:id', async (req, res) => {
+  const ws = getReqWorkspace(res);
   const { decision } = req.body as { decision?: 'approve' | 'reject' };
   if (decision !== 'approve' && decision !== 'reject') {
     res.status(400).json({ error: 'decision must be approve or reject' });
     return;
   }
   res.json({ ok: true });
-  void agent.resolveApproval(req.params.id, decision);
+  void ws.agent.resolveApproval(req.params.id, decision);
 });
 
 app.post('/api/credential-prompt/:id', async (req, res) => {
+  const ws = getReqWorkspace(res);
   const { decision, username, password, rememberSession } = req.body as {
     decision?: 'approve' | 'reject';
     username?: string;
@@ -362,7 +561,7 @@ app.post('/api/credential-prompt/:id', async (req, res) => {
     return;
   }
   res.json({ ok: true });
-  void agent.resolveCredentialPrompt(req.params.id, {
+  void ws.agent.resolveCredentialPrompt(req.params.id, {
     decision,
     username,
     password,
@@ -371,6 +570,7 @@ app.post('/api/credential-prompt/:id', async (req, res) => {
 });
 
 app.post('/api/two-factor/:id', async (req, res) => {
+  const ws = getReqWorkspace(res);
   const { decision, code, trustDevice } = req.body as {
     decision?: 'submit' | 'cancel';
     code?: string;
@@ -381,47 +581,59 @@ app.post('/api/two-factor/:id', async (req, res) => {
     return;
   }
   res.json({ ok: true });
-  void agent.resolveTwoFactorPrompt(req.params.id, {
+  void ws.agent.resolveTwoFactorPrompt(req.params.id, {
     decision,
     code: code || '',
     trustDevice: trustDevice !== false,
   });
 });
 
-// Real W3C / iOS Safari 16.4+ Web Push Notifications
+// Real W3C / iOS Safari 16.4+ Web Push Notifications (isolated per workspace)
 app.get('/api/push/public-key', (_req, res) => {
-  res.json({ publicKey: push.getPublicKey(), subscribers: push.getSubscriptionCount() });
+  const ws = getReqWorkspace(res);
+  res.json({ publicKey: ws.push.getPublicKey(), subscribers: ws.push.getSubscriptionCount() });
 });
 
 app.post('/api/push/subscribe', (req, res) => {
+  const ws = getReqWorkspace(res);
   const sub = req.body as PushSubscription;
   if (!sub?.endpoint) {
     res.status(400).json({ error: 'Invalid push subscription' });
     return;
   }
-  push.subscribe(sub);
-  res.json({ ok: true, subscribers: push.getSubscriptionCount() });
+  ws.push.subscribe(sub);
+  res.json({ ok: true, subscribers: ws.push.getSubscriptionCount() });
 });
 
 app.post('/api/push/test', async (_req, res) => {
+  const ws = getReqWorkspace(res);
   const payload = {
     title: 'Haven',
     body: 'Notifications are on — I’ll tap you quietly when something important comes up.',
     tag: 'haven-test',
   };
-  const delivered = await push.sendAll(payload);
-  broadcastWS('notification', { ...payload, kind: 'test' });
+  const delivered = await ws.push.sendAll(payload);
+  ws.broadcast('notification', { ...payload, kind: 'test' });
   res.json({ ok: true, delivered });
 });
 
-// Official Google OAuth 2.0 & Plaid Link endpoints (live immediately once configured!)
+// Official Google OAuth 2.0 & Plaid Link endpoints
 app.get('/api/integrations/status', (req, res) => {
+  const ws = getReqWorkspace(res);
   const publicBase = resolvePublicBaseUrl(req);
   const isPublic = !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(publicBase);
-  res.json(getIntegrationReadiness(PORT, isPublic ? publicBase : undefined));
+  res.json({
+    ...getIntegrationReadiness(PORT, isPublic ? publicBase : undefined),
+    hasGoogleOAuthTokens: hasGoogleOAuthTokens(ws.dataDir),
+  });
 });
 
 app.post('/api/integrations/configure', (req, res) => {
+  const ws = getReqWorkspace(res);
+  if (ws.role !== 'owner') {
+    res.status(403).json({ error: 'Only the Haven host owner can edit server integration keys.' });
+    return;
+  }
   const {
     googleClientId,
     googleClientSecret,
@@ -454,7 +666,7 @@ app.post('/api/integrations/configure', (req, res) => {
     const publicBase = resolvePublicBaseUrl(req);
     const isPublic = !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(publicBase);
     const readiness = getIntegrationReadiness(PORT, isPublic ? publicBase : undefined);
-    broadcastWS('integrations_update', readiness);
+    workspaces.broadcastAll('integrations_update', readiness);
     res.json({ ok: true, integrations: readiness });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
@@ -468,8 +680,14 @@ function sanitizeReturnTo(raw: unknown): string {
   try {
     const u = new URL(s);
     const h = u.hostname.toLowerCase();
+    const configured = getConfiguredPublicOrigin();
     const allowedHost =
-      (u.protocol === 'https:' && (h === 'mikebrock03.github.io' || h.endsWith('.trycloudflare.com'))) ||
+      (configured && u.origin.toLowerCase() === configured) ||
+      (u.protocol === 'https:' &&
+        (h === 'mikebrock03.github.io' ||
+          h.endsWith('.trycloudflare.com') ||
+          h.endsWith('.ts.net') ||
+          h.endsWith('.run.app'))) ||
       (u.protocol === 'http:' && /^(localhost|127\.0\.0\.1|192\.168\.|10\.)/.test(h));
     if (allowedHost) {
       return `${u.origin}${u.pathname}`;
@@ -481,15 +699,16 @@ function sanitizeReturnTo(raw: unknown): string {
 }
 
 app.get('/api/oauth/google/start', (req, res) => {
+  const ws = getReqWorkspace(res);
   const baseUrl = resolvePublicBaseUrl(req);
   const returnTo = sanitizeReturnTo(req.query.returnTo);
   const popup = req.query.popup === '1';
-  const statePayload: { returnTo?: string; popup?: boolean } = {};
-  if (returnTo) statePayload.returnTo = returnTo;
-  if (popup) statePayload.popup = true;
-  const state = Object.keys(statePayload).length
-    ? Buffer.from(JSON.stringify(statePayload), 'utf8').toString('base64url')
-    : undefined;
+  // HMAC-signed OAuth state binds callback strictly to this authenticated workspace (prevents cross-user OAuth CSRF!)
+  const state = workspaces.signOAuthState({
+    wid: ws.id,
+    returnTo: returnTo || undefined,
+    popup,
+  });
   const url = buildGoogleOAuthUrl(baseUrl, state);
   if (!url) {
     res.status(400).json({ error: 'Google Sign-In is not configured on this Haven server yet.' });
@@ -501,22 +720,12 @@ app.get('/api/oauth/google/start', (req, res) => {
 app.get('/api/oauth/google/callback', async (req, res) => {
   const code = String(req.query.code || '');
   const oauthErr = String(req.query.error || '');
-  let returnTo = 'https://mikebrock03.github.io/haven/';
-  let isPopup = false;
-  try {
-    const rawState = String(req.query.state || '');
-    if (rawState) {
-      const parsed = JSON.parse(Buffer.from(rawState, 'base64url').toString('utf8')) as {
-        returnTo?: string;
-        popup?: boolean;
-      };
-      const safe = sanitizeReturnTo(parsed.returnTo);
-      if (safe) returnTo = safe;
-      if (parsed.popup) isPopup = true;
-    }
-  } catch {
-    // ignore malformed state
-  }
+  const rawState = String(req.query.state || '');
+  const verifiedState = rawState ? workspaces.verifyOAuthState(rawState) : null;
+
+  const returnTo = sanitizeReturnTo(verifiedState?.returnTo) || 'https://mikebrock03.github.io/haven/';
+  const isPopup = Boolean(verifiedState?.popup);
+
   const appendParam = (base: string, key: string, val: string) =>
     base.includes('?') ? `${base}&${key}=${encodeURIComponent(val)}` : `${base}?${key}=${encodeURIComponent(val)}`;
   const redirectSuccess = appendParam(returnTo, 'connected', 'google');
@@ -539,15 +748,16 @@ app.get('/api/oauth/google/callback', async (req, res) => {
     </body></html>`);
     return;
   }
-  if (!code) {
-    res.status(400).send('Missing OAuth code');
+  if (!code || !verifiedState) {
+    res.status(400).send('Invalid or expired Google sign-in session. Please return to Haven and try again.');
     return;
   }
   try {
+    const ws = workspaces.getOrCreateRuntime(verifiedState.wid);
     const baseUrl = resolvePublicBaseUrl(req);
-    const { email, events, emails } = await exchangeGoogleAuthCode(code, baseUrl);
-    connectors.replaceRealGoogleData(events, emails, email, { forceCalendar: true });
-    vault.recordAudit({
+    const { email, events, emails } = await exchangeGoogleAuthCode(code, baseUrl, ws.dataDir);
+    ws.connectors.replaceRealGoogleData(events, emails, email, { forceCalendar: true });
+    ws.vault.recordAudit({
       category: 'egress_allow',
       summary: `Connected Google Calendar & Gmail${email ? ` (${email})` : ''}`,
       detail: `Official Google Sign-In · Loaded ${events.length} events and ${emails.length} recent emails`,
@@ -589,15 +799,16 @@ app.get('/api/oauth/google/callback', async (req, res) => {
 });
 
 app.post('/api/oauth/google/sync', async (_req, res) => {
+  const ws = getReqWorkspace(res);
   try {
-    const { email, events, emails } = await syncGoogleCalendarAndGmail();
-    connectors.replaceRealGoogleData(events, emails, email);
+    const { email, events, emails } = await syncGoogleCalendarAndGmail(ws.dataDir);
+    ws.connectors.replaceRealGoogleData(events, emails, email);
     res.json({
       ok: true,
       email,
       eventsCount: events.length,
       emailsCount: emails.length,
-      connectors: connectors.getSnapshot(),
+      connectors: ws.connectors.getSnapshot(),
     });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
@@ -614,6 +825,7 @@ app.post('/api/plaid/link-token', async (_req, res) => {
 });
 
 app.post('/api/plaid/exchange', async (req, res) => {
+  const ws = getReqWorkspace(res);
   const { public_token } = req.body as { public_token?: string };
   if (!public_token) {
     res.status(400).json({ error: 'public_token required' });
@@ -621,8 +833,8 @@ app.post('/api/plaid/exchange', async (req, res) => {
   }
   try {
     const txs = await exchangePlaidPublicToken(public_token);
-    connectors.replaceRealTransactions(txs);
-    res.json({ ok: true, count: txs.length, connectors: connectors.getSnapshot() });
+    ws.connectors.replaceRealTransactions(txs);
+    res.json({ ok: true, count: txs.length, connectors: ws.connectors.getSnapshot() });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
   }
@@ -630,20 +842,24 @@ app.post('/api/plaid/exchange', async (req, res) => {
 
 // Encrypted Local Profile & Personalization API
 app.get('/api/profile', (_req, res) => {
-  res.json({ profile: profileStore.get() });
+  const ws = getReqWorkspace(res);
+  res.json({ profile: ws.profile.get() });
 });
 
 app.post('/api/profile', (req, res) => {
-  const updated = profileStore.update(req.body || {});
+  const ws = getReqWorkspace(res);
+  const updated = ws.profile.update(req.body || {});
   res.json({ ok: true, profile: updated });
 });
 
 // Encrypted Local Memory API
 app.get('/api/memory', (_req, res) => {
-  res.json({ items: memory.list() });
+  const ws = getReqWorkspace(res);
+  res.json({ items: ws.memory.list() });
 });
 
 app.post('/api/memory', (req, res) => {
+  const ws = getReqWorkspace(res);
   const { category, title, detail } = req.body as {
     category?: MemoryCategory;
     title?: string;
@@ -653,22 +869,24 @@ app.post('/api/memory', (req, res) => {
     res.status(400).json({ error: 'title is required' });
     return;
   }
-  const item = memory.add({
+  const item = ws.memory.add({
     category: category || 'idea',
     title: title.trim(),
     detail: detail?.trim() || '',
     source: 'manual',
   });
-  res.json({ ok: true, item, items: memory.list() });
+  res.json({ ok: true, item, items: ws.memory.list() });
 });
 
 app.delete('/api/memory/:id', (req, res) => {
-  const deleted = memory.delete(req.params.id);
-  res.json({ ok: deleted, items: memory.list() });
+  const ws = getReqWorkspace(res);
+  const deleted = ws.memory.delete(req.params.id);
+  res.json({ ok: deleted, items: ws.memory.list() });
 });
 
 // Real Calendar (.ics iCal feed), Real Email (strictly read-only TLS IMAP), Real Bank Vault & Disconnect APIs
 app.post('/api/connect/calendar/ics', async (req, res) => {
+  const ws = getReqWorkspace(res);
   const { url } = req.body as { url?: string };
   if (!url?.trim()) {
     res.status(400).json({ error: 'Please paste your calendar link.' });
@@ -684,8 +902,8 @@ app.post('/api/connect/calendar/ics', async (req, res) => {
         : host.includes('outlook') || host.includes('office365') || host.includes('live.com')
           ? 'Outlook Calendar'
           : host;
-    const snap = connectors.connectRealCalendar(events, sourceLabel, normalizedUrl);
-    vault.recordAudit({
+    const snap = ws.connectors.connectRealCalendar(events, sourceLabel, normalizedUrl);
+    ws.vault.recordAudit({
       category: 'egress_allow',
       summary: `Connected real calendar (${sourceLabel})`,
       detail: `Loaded ${events.length} real events privately on your device`,
@@ -703,15 +921,16 @@ app.post('/api/connect/calendar/ics', async (req, res) => {
 });
 
 app.post('/api/connect/calendar/refresh', async (_req, res) => {
-  const icsUrl = connectors.getCalendarIcsUrl();
+  const ws = getReqWorkspace(res);
+  const icsUrl = ws.connectors.getCalendarIcsUrl();
   if (!icsUrl) {
     res.status(400).json({ error: 'No calendar link saved to refresh.' });
     return;
   }
   try {
     const { normalizedUrl, events } = await fetchRealIcsCalendar(icsUrl);
-    const existing = connectors.getSnapshot().connectors.find((c) => c.id === 'calendar');
-    const snap = connectors.connectRealCalendar(
+    const existing = ws.connectors.getSnapshot().connectors.find((c) => c.id === 'calendar');
+    const snap = ws.connectors.connectRealCalendar(
       events,
       existing?.sourceLabel || new URL(normalizedUrl).hostname,
       normalizedUrl
@@ -723,6 +942,7 @@ app.post('/api/connect/calendar/refresh', async (_req, res) => {
 });
 
 app.post('/api/connect/email/imap', async (req, res) => {
+  const ws = getReqWorkspace(res);
   const { email, appPassword, host } = req.body as {
     email?: string;
     appPassword?: string;
@@ -738,15 +958,14 @@ app.post('/api/connect/email/imap', async (req, res) => {
       appPassword: appPassword.trim(),
       host: host?.trim() || undefined,
     });
-    // Store encrypted credentials on-device, pinned strictly to the IMAP server host
-    vault.upsertSiteLogin({
+    ws.vault.upsertSiteLogin({
       siteName: `Email (${email.trim()})`,
       domain: result.host,
       username: email.trim(),
       password: appPassword.replace(/\s+/g, ''),
     });
-    const snap = connectors.connectRealEmail(result.emails, email.trim());
-    vault.recordAudit({
+    const snap = ws.connectors.connectRealEmail(result.emails, email.trim());
+    ws.vault.recordAudit({
       category: 'egress_allow',
       summary: `Connected real email (${email.trim()}) strictly read-only`,
       detail: `Loaded ${result.emails.length} recent inbox headers via TLS IMAP (${result.host})`,
@@ -757,7 +976,7 @@ app.post('/api/connect/email/imap', async (req, res) => {
       host: result.host,
       previewEmails: result.emails.slice(0, 3),
       connectors: snap,
-      vault: vault.listMasked(),
+      vault: ws.vault.listMasked(),
     });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
@@ -765,6 +984,7 @@ app.post('/api/connect/email/imap', async (req, res) => {
 });
 
 app.post('/api/connect/bank', (req, res) => {
+  const ws = getReqWorkspace(res);
   const { siteName, domain, username, password } = req.body as {
     siteName?: string;
     domain?: string;
@@ -775,21 +995,22 @@ app.post('/api/connect/bank', (req, res) => {
     res.status(400).json({ error: 'Please enter your bank name, username, and password.' });
     return;
   }
-  vault.upsertSiteLogin({
+  ws.vault.upsertSiteLogin({
     siteName: siteName.trim(),
     domain: domain.trim(),
     username: username.trim(),
     password,
   });
-  vault.recordAudit({
+  ws.vault.recordAudit({
     category: 'vault_inject',
     summary: `Locked ${siteName.trim()} sign-in on this device`,
     detail: `Domain-pinned strictly to ${domain.trim()}`,
   });
-  res.json({ ok: true, entries: vault.listMasked() });
+  res.json({ ok: true, entries: ws.vault.listMasked() });
 });
 
 app.post('/api/connect/bank/interactive-open', async (req, res) => {
+  const ws = getReqWorkspace(res);
   const { siteName, domain, loginUrl, viewport, credentialPromptId } = req.body as {
     siteName?: string;
     domain?: string;
@@ -813,30 +1034,29 @@ app.post('/api/connect/bank/interactive-open', async (req, res) => {
     return;
   }
   try {
-    vm.setSilent(false);
+    ws.vm.setSilent(false);
     if (viewport === 'mobile' || viewport === 'desktop') {
-      // Ensure mobile/desktop User-Agent & touch context match the caller's actual device!
-      await vm.shred('Switching to fresh private sign-in window').catch(() => {});
-      await vm.setViewportMode(viewport);
+      await ws.vm.shred('Switching to fresh private sign-in window').catch(() => {});
+      await ws.vm.setViewportMode(viewport);
     }
-    await vm.ensureBooted();
-    // Start fresh when explicitly launching interactive website sign-in so stale expired cookies never block sign-in!
-    await vm.clearContextCookies();
-    await vm.navigate(targetUrl, `Opening ${siteName.trim()}`);
-    vm.setStatus('takeover');
-    const frame = await vm.waitForLoginPageReady(10000);
-    vm.setStatus('takeover');
+    await ws.vm.ensureBooted();
+    await ws.vm.clearContextCookies();
+    await ws.vm.navigate(targetUrl, `Opening ${siteName.trim()}`);
+    ws.vm.setStatus('takeover');
+    const frame = await ws.vm.waitForLoginPageReady(10000);
+    ws.vm.setStatus('takeover');
     let resumeMode = false;
     if (credentialPromptId) {
-      resumeMode = Boolean(agent.prepareManualSignInFromCredentialPrompt(credentialPromptId));
+      resumeMode = Boolean(ws.agent.prepareManualSignInFromCredentialPrompt(credentialPromptId));
     }
-    res.json({ ok: true, frame, vm: vm.getState(), resumeMode });
+    res.json({ ok: true, frame, vm: ws.vm.getState(), resumeMode });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
   }
 });
 
 app.post('/api/connect/bank/interactive-save', async (req, res) => {
+  const ws = getReqWorkspace(res);
   const { siteName, domain } = req.body as { siteName?: string; domain?: string };
   const cleanSite = (siteName || '').trim();
   const cleanDomain = (domain || '')
@@ -849,21 +1069,21 @@ app.post('/api/connect/bank/interactive-save', async (req, res) => {
     return;
   }
   try {
-    const authState = await vm.inspectAuthState();
+    const authState = await ws.vm.inspectAuthState();
     if (authState.state === 'login_form' || authState.state === 'login_error') {
       res.status(400).json({
         error: `Looks like you’re still on ${cleanSite}’s sign-in screen. Finish signing in first, then tap Save.`,
       });
       return;
     }
-    const persisted = await vm.persistSiteSession(cleanDomain);
+    const persisted = await ws.vm.persistSiteSession(cleanDomain);
     if (!persisted) {
       res.status(400).json({
         error: `Looks like ${cleanSite} hasn’t finished loading your signed-in account yet. Wait until your account summary appears, then tap Save.`,
       });
       return;
     }
-    const existing = vault
+    const existing = ws.vault
       .listMasked()
       .some((e) =>
         e.pinnedDomains.some(
@@ -872,36 +1092,37 @@ app.post('/api/connect/bank/interactive-save', async (req, res) => {
       );
     if (!existing) {
       const slug = cleanSite.toLowerCase().replace(/[^a-z0-9]+/g, '_');
-      vault.upsertEntry({
+      ws.vault.upsertEntry({
         label: `${cleanSite} Login`,
         vaultRef: `vault://site_${slug}`,
         pinnedDomains: [cleanDomain],
         fields: { signIn: 'Signed in directly (no password stored)' },
       });
     }
-    vault.recordAudit({
+    ws.vault.recordAudit({
       category: 'vault_inject',
       summary: `Saved private browser session for ${cleanSite}`,
       detail: `Signed in directly on ${cleanDomain} — no password entered in Haven`,
     });
-    await vm.shred(`Saved ${cleanSite} session`);
-    res.json({ ok: true, entries: vault.listMasked(), vm: vm.getState() });
+    await ws.vm.shred(`Saved ${cleanSite} session`);
+    res.json({ ok: true, entries: ws.vault.listMasked(), vm: ws.vm.getState() });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
   }
 });
 
 app.post('/api/connectors/:id/disconnect', (req, res) => {
+  const ws = getReqWorkspace(res);
   const id = req.params.id as ConnectorId;
   if (!(id in CONNECTOR_META)) {
     res.status(400).json({ error: 'Invalid connector id' });
     return;
   }
-  const snap = connectors.disconnect(id);
-  if ((id === 'calendar' || id === 'gmail') && !connectors.isConnected('calendar') && !connectors.isConnected('gmail')) {
-    clearGoogleOAuthTokens();
+  const snap = ws.connectors.disconnect(id);
+  if ((id === 'calendar' || id === 'gmail') && !ws.connectors.isConnected('calendar') && !ws.connectors.isConnected('gmail')) {
+    clearGoogleOAuthTokens(ws.dataDir);
   }
-  vault.recordAudit({
+  ws.vault.recordAudit({
     category: 'vm_lifecycle',
     summary: `Disconnected ${CONNECTOR_META[id].name}`,
     detail: 'Cached items cleared from this device',
@@ -910,6 +1131,7 @@ app.post('/api/connectors/:id/disconnect', (req, res) => {
 });
 
 app.post('/api/connectors/:id', (req, res) => {
+  const ws = getReqWorkspace(res);
   const id = req.params.id as ConnectorId;
   const { enabled } = req.body as { enabled?: boolean };
   if (!(id in CONNECTOR_META) || typeof enabled !== 'boolean') {
@@ -917,7 +1139,7 @@ app.post('/api/connectors/:id', (req, res) => {
     return;
   }
   if (!enabled) {
-    const snap = connectors.disconnect(id);
+    const snap = ws.connectors.disconnect(id);
     res.json({ ok: true, connectors: snap });
     return;
   }
@@ -927,11 +1149,11 @@ app.post('/api/connectors/:id', (req, res) => {
     });
     return;
   }
-  const snap = connectors.setEnabled(id, true);
+  const snap = ws.connectors.setEnabled(id, true);
   res.json({ ok: true, connectors: snap });
 });
 
-// Encrypted Recovery Backup & Restore (Move Haven to a New Phone or Computer)
+// Encrypted Recovery Backup & Restore (strictly scoped to authenticated workspace's dataDir!)
 const BACKUP_FILE_NAMES = [
   '.haven-profile.enc',
   '.haven-memory.enc',
@@ -939,9 +1161,11 @@ const BACKUP_FILE_NAMES = [
   '.haven-sessions.enc',
   '.haven-connectors-v2.enc',
   '.haven-google-oauth.enc',
+  '.haven-messages.enc',
 ] as const;
 
 app.post('/api/backup/export', (req, res) => {
+  const ws = getReqWorkspace(res);
   const { passphrase } = req.body as { passphrase?: string };
   const cleanPhrase = (passphrase || '').trim();
   if (cleanPhrase.length < 6) {
@@ -951,7 +1175,7 @@ app.post('/api/backup/export', (req, res) => {
   try {
     const files: Record<string, string> = {};
     for (const name of BACKUP_FILE_NAMES) {
-      const fullPath = path.resolve(process.cwd(), name);
+      const fullPath = path.resolve(ws.dataDir, name);
       if (fs.existsSync(fullPath)) {
         files[name] = fs.readFileSync(fullPath, 'utf8');
       }
@@ -979,7 +1203,7 @@ app.post('/api/backup/export', (req, res) => {
       tag: cipher.getAuthTag().toString('base64'),
       ciphertext: ciphertext.toString('base64'),
     };
-    vault.recordAudit({
+    ws.vault.recordAudit({
       category: 'vault_inject',
       summary: 'Created encrypted Recovery Backup file',
       detail: 'Protected with your private recovery phrase for moving to a new device',
@@ -989,9 +1213,9 @@ app.post('/api/backup/export', (req, res) => {
       filename: `haven-backup-${new Date().toISOString().slice(0, 10)}.haven`,
       backupJson: JSON.stringify(backupPayload, null, 2),
       summary: {
-        memories: memory.list().length,
-        savedLogins: vault.listMasked().length,
-        connectedApps: connectors.getConnectedIds().length,
+        memories: ws.memory.list().length,
+        savedLogins: ws.vault.listMasked().length,
+        connectedApps: ws.connectors.getConnectedIds().length,
       },
     });
   } catch (err) {
@@ -1000,6 +1224,7 @@ app.post('/api/backup/export', (req, res) => {
 });
 
 app.post('/api/backup/restore', (req, res) => {
+  const ws = getReqWorkspace(res);
   const { passphrase, backupJson } = req.body as { passphrase?: string; backupJson?: string };
   const cleanPhrase = (passphrase || '').trim();
   if (!cleanPhrase || !backupJson?.trim()) {
@@ -1035,15 +1260,15 @@ app.post('/api/backup/restore', (req, res) => {
     const allowed = new Set<string>(BACKUP_FILE_NAMES);
     for (const [name, content] of Object.entries(bundle.files)) {
       if (allowed.has(name) && typeof content === 'string') {
-        fs.writeFileSync(path.resolve(process.cwd(), name), content, { mode: 0o600 });
+        fs.writeFileSync(path.resolve(ws.dataDir, name), content, { mode: 0o600 });
       }
     }
 
-    const restoredProfile = profileStore.reloadFromDisk();
-    const restoredMemory = memory.reloadFromDisk();
-    const restoredVault = vault.reloadFromDisk();
-    const restoredConnectors = connectors.reloadFromDisk();
-    vault.recordAudit({
+    const restoredProfile = ws.profile.reloadFromDisk();
+    const restoredMemory = ws.memory.reloadFromDisk();
+    const restoredVault = ws.vault.reloadFromDisk();
+    const restoredConnectors = ws.connectors.reloadFromDisk();
+    ws.vault.recordAudit({
       category: 'vault_inject',
       summary: 'Restored Haven from Recovery Backup',
       detail: 'Profile, memories, saved logins, and connected feeds restored on this device',
@@ -1063,48 +1288,53 @@ app.post('/api/backup/restore', (req, res) => {
   }
 });
 
-// VM Controls (Desktop + Mobile iOS Touch Viewport)
+// VM Controls (Desktop + Mobile iOS Touch Viewport, strictly per-workspace!)
 app.post('/api/vm/viewport', async (req, res) => {
+  const ws = getReqWorkspace(res);
   const { mode } = req.body as { mode?: 'mobile' | 'desktop' };
   if (mode === 'mobile' || mode === 'desktop') {
-    await vm.setViewportMode(mode);
+    await ws.vm.setViewportMode(mode);
   }
-  res.json({ ok: true, vm: vm.getState() });
+  res.json({ ok: true, vm: ws.vm.getState() });
 });
 
 app.post('/api/vm/shred', async (_req, res) => {
-  await vm.shred('Erased by user');
-  res.json({ ok: true, vm: vm.getState() });
+  const ws = getReqWorkspace(res);
+  await ws.vm.shred('Erased by user');
+  res.json({ ok: true, vm: ws.vm.getState() });
 });
 
 app.post('/api/vm/resume-after-signin', async (_req, res) => {
+  const ws = getReqWorkspace(res);
   try {
-    const result = await agent.resumeAfterManualSignIn();
+    const result = await ws.agent.resumeAfterManualSignIn();
     if (!result.ok) {
       res.status(400).json({ error: result.error || 'Finish signing in first, then tap again.' });
       return;
     }
-    res.json({ ok: true, vm: vm.getState(), entries: vault.listMasked() });
+    res.json({ ok: true, vm: ws.vm.getState(), entries: ws.vault.listMasked() });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
   }
 });
 
 app.post('/api/vm/takeover', async (req, res) => {
+  const ws = getReqWorkspace(res);
   const { active } = req.body as { active?: boolean };
   if (active) {
-    await vm.ensureBooted();
-    vm.setStatus('takeover');
-    const frame = await vm.captureFrame('Direct user control');
-    res.json({ ok: true, frame, vm: vm.getState() });
+    await ws.vm.ensureBooted();
+    ws.vm.setStatus('takeover');
+    const frame = await ws.vm.captureFrame('Direct user control');
+    res.json({ ok: true, frame, vm: ws.vm.getState() });
   } else {
-    vm.setStatus('active');
-    const frame = await vm.captureFrame('Returned control to Haven');
-    res.json({ ok: true, frame, vm: vm.getState() });
+    ws.vm.setStatus('active');
+    const frame = await ws.vm.captureFrame('Returned control to Haven');
+    res.json({ ok: true, frame, vm: ws.vm.getState() });
   }
 });
 
 app.post('/api/vm/input', async (req, res) => {
+  const ws = getReqWorkspace(res);
   const body = req.body as
     | { type: 'click'; xRatio: number; yRatio: number }
     | { type: 'type'; text: string }
@@ -1115,15 +1345,15 @@ app.post('/api/vm/input', async (req, res) => {
   try {
     let frame;
     if (body.type === 'click') {
-      frame = await vm.userClick(body.xRatio, body.yRatio);
+      frame = await ws.vm.userClick(body.xRatio, body.yRatio);
     } else if (body.type === 'type') {
-      frame = await vm.userType(body.text);
+      frame = await ws.vm.userType(body.text);
     } else if (body.type === 'key') {
-      frame = await vm.userKey(body.key);
+      frame = await ws.vm.userKey(body.key);
     } else if (body.type === 'scroll') {
-      frame = await vm.scrollPage(body.deltaY);
+      frame = await ws.vm.scrollPage(body.deltaY);
     } else if (body.type === 'navigate') {
-      frame = await vm.navigate(body.url, `Opened ${body.url}`);
+      frame = await ws.vm.navigate(body.url, `Opened ${body.url}`);
     }
     res.json({ ok: true, frame });
   } catch (err) {
@@ -1131,12 +1361,14 @@ app.post('/api/vm/input', async (req, res) => {
   }
 });
 
-// Saved Info (Encrypted Vault)
+// Saved Info (Encrypted Vault, strictly per-workspace!)
 app.get('/api/vault', (_req, res) => {
-  res.json({ entries: vault.listMasked() });
+  const ws = getReqWorkspace(res);
+  res.json({ entries: ws.vault.listMasked() });
 });
 
 app.post('/api/vault', (req, res) => {
+  const ws = getReqWorkspace(res);
   const { id, label, vaultRef, pinnedDomains, fields } = req.body as {
     id?: string;
     label: string;
@@ -1148,23 +1380,29 @@ app.post('/api/vault', (req, res) => {
     res.status(400).json({ error: 'label and vaultRef required' });
     return;
   }
-  const saved = vault.upsertEntry({
+  const saved = ws.vault.upsertEntry({
     id,
     label,
     vaultRef,
     pinnedDomains: pinnedDomains || [],
     fields: fields || {},
   });
-  res.json({ ok: true, entry: saved, entries: vault.listMasked() });
+  res.json({ ok: true, entry: saved, entries: ws.vault.listMasked() });
 });
 
 app.delete('/api/vault/:id', (req, res) => {
-  const deleted = vault.deleteEntry(req.params.id);
-  res.json({ ok: deleted, entries: vault.listMasked() });
+  const ws = getReqWorkspace(res);
+  const deleted = ws.vault.deleteEntry(req.params.id);
+  res.json({ ok: deleted, entries: ws.vault.listMasked() });
 });
 
-// Advanced Model Config
+// Advanced Model Config (owner-only!)
 app.post('/api/config', async (req, res) => {
+  const ws = getReqWorkspace(res);
+  if (ws.role !== 'owner') {
+    res.status(403).json({ error: 'Owner access required.' });
+    return;
+  }
   const incoming = req.body as Partial<EngineConfig>;
   const nextKey =
     incoming.apiKey !== undefined && !incoming.apiKey.startsWith('••••')
@@ -1176,12 +1414,17 @@ app.post('/api/config', async (req, res) => {
     ...incoming,
     apiKey: nextKey,
   };
-  vm.setIdleTimeout(engineConfig.autoShredIdleSec);
+  workspaces.updateIdleTimeouts(engineConfig.autoShredIdleSec);
   const models = await listAvailableModels(engineConfig);
   res.json({ ok: true, config: sanitizeConfigForClient(engineConfig, models) });
 });
 
 app.post('/api/config/test', async (req, res) => {
+  const ws = getReqWorkspace(res);
+  if (ws.role !== 'owner') {
+    res.status(403).json({ error: 'Owner access required.' });
+    return;
+  }
   const incoming = req.body as Partial<EngineConfig>;
   const testCfg: EngineConfig = {
     ...engineConfig,
@@ -1196,7 +1439,8 @@ app.post('/api/config/test', async (req, res) => {
 });
 
 app.get('/api/audit', (_req, res) => {
-  res.json({ audit: vault.getAuditLog() });
+  const ws = getReqWorkspace(res);
+  res.json({ audit: ws.vault.getAuditLog() });
 });
 
 // Serve built React PWA for direct iPhone / LAN / HTTPS tunnel access on single port 4310
@@ -1211,57 +1455,46 @@ if (fs.existsSync(CLIENT_DIST)) {
 
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws' });
-const sockets = new Set<WebSocket>();
-
-function broadcastWS(type: string, payload: unknown) {
-  const data = JSON.stringify({ type, payload });
-  for (const ws of sockets) {
-    if (ws.readyState === ws.OPEN) {
-      ws.send(data);
-    }
-  }
-}
 
 wss.on('connection', (ws, req) => {
+  let runtime: WorkspaceRuntime | null = null;
   try {
-    if (!isDirectLocalRequest(req)) {
-      const ip = getClientIp(req);
-      if (getPinLockoutRemainingSec(ip) > 0) {
+    const ip = getClientIp(req);
+    const parsed = new URL(req.url || '/ws', 'http://localhost');
+    const hasExplicitCred = Boolean(
+      (parsed.searchParams.get('token') || '').trim() || (parsed.searchParams.get('pin') || '').trim()
+    );
+
+    if (!isDirectLocalRequest(req) || hasExplicitCred) {
+      if (getLockoutRemainingSec(ip) > 0) {
         ws.close(4429, 'Too many attempts');
         return;
       }
-      const parsed = new URL(req.url || '/ws', 'http://localhost');
-      const pin = (parsed.searchParams.get('pin') || '').trim();
-      if (!pinMatchesExact(pin)) {
-        if (pin) recordPinFailure(ip);
-        ws.close(4401, 'Passcode required');
-        return;
-      }
-      if (pin) pinFailures.delete(ip);
     }
+
+    const resolved = resolveWorkspaceFromRequest(req, { allowQueryCreds: true });
+    if (!resolved) {
+      if (hasExplicitCred) recordAuthFailure(ip);
+      ws.close(4401, 'Sign-in required');
+      return;
+    }
+
+    if (resolved.providedCred) authFailures.delete(ip);
+    runtime = workspaces.getOrCreateRuntime(resolved.workspaceId);
   } catch {
-    ws.close(4401, 'Passcode required');
+    ws.close(4401, 'Sign-in required');
     return;
   }
-  sockets.add(ws);
-  ws.on('close', () => sockets.delete(ws));
-});
 
-agent.subscribe(({ type, payload }) => broadcastWS(type, payload));
-vm.onStateChange((state) => broadcastWS('vm_state', state));
-vm.onFrame((frame) => broadcastWS('browser_frame', frame));
-vault.onAudit((entry) => broadcastWS('audit_entry', entry));
-vault.onChange((entries) => broadcastWS('vault_update', entries));
-memory.onChange((items) => broadcastWS('memory_update', items));
-profileStore.onChange((profile) => broadcastWS('profile_update', profile));
-connectors.onChange((snap) => broadcastWS('connectors_update', snap));
+  runtime.sockets.add(ws);
+  const boundRuntime = runtime;
+  ws.on('close', () => boundRuntime.sockets.delete(ws));
+});
 
 server.listen(PORT, '0.0.0.0', () => {
   const info = getIntegrationReadiness(PORT);
-  console.log(`\nHaven server listening on http://127.0.0.1:${PORT}`);
-  if (accessPin) {
-    console.log(`Remote / iPhone Haven Passcode: ${accessPin}`);
-  }
+  console.log(`\nHaven multi-user server listening on http://127.0.0.1:${PORT}`);
+  console.log(`Owner Passcode: ${workspaces.getOwnerPin()} | Friend Invite Code: ${workspaces.getInviteCode()}`);
   if (info.lanUrls.length) {
     console.log(`Open on your iPhone (same Wi-Fi): ${info.lanUrls[0]}`);
   }
@@ -1269,12 +1502,10 @@ server.listen(PORT, '0.0.0.0', () => {
 });
 
 process.on('SIGINT', async () => {
-  agent.shutdown();
-  await vm.shutdown();
+  await workspaces.shutdownAll();
   process.exit(0);
 });
 process.on('SIGTERM', async () => {
-  agent.shutdown();
-  await vm.shutdown();
+  await workspaces.shutdownAll();
   process.exit(0);
 });

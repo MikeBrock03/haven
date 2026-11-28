@@ -1,0 +1,606 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { WebSocket } from 'ws';
+import { AgentOrchestrator } from './agentOrchestrator.js';
+import { LocalConnectorsStore } from './connectors.js';
+import { EncryptedMemoryStore } from './memoryStore.js';
+import { LocalProfileStore } from './profileStore.js';
+import { PushNotificationService } from './pushService.js';
+import { saveEnvVarsLocally } from './realIntegrations.js';
+import type { EngineConfig } from './types.js';
+import { EncryptedVault } from './vault.js';
+import { EphemeralVMManager } from './vmManager.js';
+
+export type WorkspaceRole = 'owner' | 'tester';
+
+export interface WorkspaceAccountRecord {
+  id: string;
+  handle: string;
+  displayName: string;
+  role: WorkspaceRole;
+  pinSalt: string;
+  pinHash: string;
+  createdAt: string;
+  lastActiveAt: string;
+}
+
+export interface WorkspaceRuntime {
+  id: string;
+  handle: string;
+  displayName: string;
+  role: WorkspaceRole;
+  dataDir: string;
+  vault: EncryptedVault;
+  memory: EncryptedMemoryStore;
+  profile: LocalProfileStore;
+  connectors: LocalConnectorsStore;
+  push: PushNotificationService;
+  vm: EphemeralVMManager;
+  agent: AgentOrchestrator;
+  sockets: Set<WebSocket>;
+  lastUsedAt: number;
+  broadcast: (type: string, payload: unknown) => void;
+}
+
+const REGISTRY_SALT = 'haven-workspaces-registry-salt-v1';
+const MAX_CONCURRENT_BROWSERS = 3;
+
+function getPassphrase(): string {
+  return process.env.HAVEN_VAULT_PASSPHRASE || 'haven-user-device-key-local';
+}
+
+function encryptJson(data: unknown): string {
+  const key = crypto.scryptSync(getPassphrase(), REGISTRY_SALT, 32);
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const ciphertext = Buffer.concat([cipher.update(Buffer.from(JSON.stringify(data), 'utf8')), cipher.final()]);
+  return JSON.stringify({
+    alg: 'AES-256-GCM',
+    iv: iv.toString('base64'),
+    tag: cipher.getAuthTag().toString('base64'),
+    ciphertext: ciphertext.toString('base64'),
+  });
+}
+
+function decryptJson<T>(raw: string): T {
+  const payload = JSON.parse(raw) as { iv: string; tag: string; ciphertext: string };
+  const key = crypto.scryptSync(getPassphrase(), REGISTRY_SALT, 32);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(payload.iv, 'base64'));
+  decipher.setAuthTag(Buffer.from(payload.tag, 'base64'));
+  const plain = Buffer.concat([
+    decipher.update(Buffer.from(payload.ciphertext, 'base64')),
+    decipher.final(),
+  ]);
+  return JSON.parse(plain.toString('utf8')) as T;
+}
+
+function hashPasscode(passcode: string, saltHex?: string): { salt: string; hash: string } {
+  const salt = saltHex || crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(passcode, salt, 32).toString('hex');
+  return { salt, hash: derived };
+}
+
+function verifyPasscodeHash(passcode: string, salt: string, expectedHash: string): boolean {
+  try {
+    const derived = crypto.scryptSync(passcode, salt, 32);
+    const expected = Buffer.from(expectedHash, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeHandle(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '')
+    .replace(/[^a-z0-9._@+-]/g, '')
+    .slice(0, 64);
+}
+
+export class WorkspaceManager {
+  private readonly rootDir: string;
+  private readonly workspacesDir: string;
+  private readonly registryFile: string;
+  private readonly getConfig: () => EngineConfig;
+  private sessionSecret: string;
+  private inviteCode: string;
+  private ownerPin: string;
+  private accounts = new Map<string, WorkspaceAccountRecord>();
+  private runtimes = new Map<string, WorkspaceRuntime>();
+
+  constructor(params: { rootDir: string; getConfig: () => EngineConfig; ownerPin: string }) {
+    this.rootDir = path.resolve(params.rootDir);
+    this.workspacesDir = path.join(this.rootDir, 'workspaces');
+    this.registryFile = path.join(this.rootDir, '.haven-workspaces.enc');
+    this.getConfig = params.getConfig;
+    this.ownerPin = params.ownerPin;
+
+    fs.mkdirSync(this.workspacesDir, { recursive: true, mode: 0o700 });
+
+    // Persist stable session signing secret & friend invite code in local gitignored server/.env
+    let secret = (process.env.HAVEN_SESSION_SECRET || '').trim();
+    let invite = (process.env.HAVEN_INVITE_CODE || '').trim();
+    const envUpdates: Record<string, string> = {};
+    if (secret.length < 32) {
+      secret = crypto.randomBytes(32).toString('hex');
+      envUpdates.HAVEN_SESSION_SECRET = secret;
+    }
+    if (invite.length < 6) {
+      const codeNum = crypto.randomInt(1000, 9999);
+      invite = `HAVEN-${codeNum}`;
+      envUpdates.HAVEN_INVITE_CODE = invite;
+    }
+    if (Object.keys(envUpdates).length > 0) {
+      try {
+        saveEnvVarsLocally(envUpdates);
+      } catch (err) {
+        console.error('[Workspaces] Could not persist env secrets:', err);
+      }
+    }
+    this.sessionSecret = secret;
+    this.inviteCode = invite;
+
+    this.loadRegistry();
+    this.ensureOwnerAccount();
+  }
+
+  private loadRegistry() {
+    try {
+      if (fs.existsSync(this.registryFile)) {
+        const list = decryptJson<WorkspaceAccountRecord[]>(fs.readFileSync(this.registryFile, 'utf8'));
+        for (const rec of list) {
+          if (rec?.id && rec?.handle) {
+            this.accounts.set(rec.id, rec);
+          }
+        }
+      }
+    } catch (err) {
+      console.error('[Workspaces] Failed to read workspace registry:', err);
+    }
+  }
+
+  private persistRegistry() {
+    try {
+      fs.writeFileSync(this.registryFile, encryptJson(Array.from(this.accounts.values())), { mode: 0o600 });
+    } catch (err) {
+      console.error('[Workspaces] Failed to persist workspace registry:', err);
+    }
+  }
+
+  private ensureOwnerAccount() {
+    const existing = this.accounts.get('owner');
+    const hashed = hashPasscode(this.ownerPin);
+    if (!existing) {
+      this.accounts.set('owner', {
+        id: 'owner',
+        handle: 'michael',
+        displayName: 'Michael',
+        role: 'owner',
+        pinSalt: hashed.salt,
+        pinHash: hashed.hash,
+        createdAt: new Date().toISOString(),
+        lastActiveAt: new Date().toISOString(),
+      });
+      this.persistRegistry();
+    } else if (!verifyPasscodeHash(this.ownerPin, existing.pinSalt, existing.pinHash)) {
+      // Keep owner hash synchronized with HAVEN_ACCESS_PIN
+      existing.pinSalt = hashed.salt;
+      existing.pinHash = hashed.hash;
+      this.persistRegistry();
+    }
+  }
+
+  getOwnerPin(): string {
+    return this.ownerPin;
+  }
+
+  setOwnerPin(newPin: string): void {
+    this.ownerPin = newPin;
+    const owner = this.accounts.get('owner');
+    if (owner) {
+      const hashed = hashPasscode(newPin);
+      owner.pinSalt = hashed.salt;
+      owner.pinHash = hashed.hash;
+      this.persistRegistry();
+    }
+  }
+
+  getInviteCode(): string {
+    return this.inviteCode;
+  }
+
+  setInviteCode(newCode: string): string {
+    const clean = newCode.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 24);
+    this.inviteCode = clean;
+    saveEnvVarsLocally({ HAVEN_INVITE_CODE: clean });
+    return clean;
+  }
+
+  inviteCodeMatches(provided: string): boolean {
+    const clean = provided.trim().toUpperCase();
+    const expected = this.inviteCode.trim().toUpperCase();
+    if (!clean || !expected || clean.length !== expected.length) return false;
+    try {
+      return crypto.timingSafeEqual(Buffer.from(clean), Buffer.from(expected));
+    } catch {
+      return false;
+    }
+  }
+
+  ownerPinMatches(provided: string): boolean {
+    const clean = provided.trim();
+    if (!this.ownerPin) return true;
+    if (!clean || clean.length !== this.ownerPin.length) return false;
+    try {
+      return crypto.timingSafeEqual(Buffer.from(clean), Buffer.from(this.ownerPin));
+    } catch {
+      return false;
+    }
+  }
+
+  signSessionToken(workspaceId: string, role: WorkspaceRole): string {
+    const payload = Buffer.from(
+      JSON.stringify({
+        wid: workspaceId,
+        role,
+        iat: Date.now(),
+        exp: Date.now() + 30 * 24 * 60 * 60 * 1000,
+      }),
+      'utf8'
+    ).toString('base64url');
+    const sig = crypto.createHmac('sha256', this.sessionSecret).update(payload).digest('base64url');
+    return `${payload}.${sig}`;
+  }
+
+  verifySessionToken(token: string): { workspaceId: string; role: WorkspaceRole } | null {
+    const clean = token.trim();
+    const dot = clean.indexOf('.');
+    if (dot <= 0) return null;
+    const payloadB64 = clean.slice(0, dot);
+    const sigB64 = clean.slice(dot + 1);
+    const expectedSig = crypto.createHmac('sha256', this.sessionSecret).update(payloadB64).digest('base64url');
+    try {
+      const a = Buffer.from(sigB64);
+      const b = Buffer.from(expectedSig);
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+      const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+        wid?: string;
+        role?: WorkspaceRole;
+        exp?: number;
+      };
+      if (!parsed.wid || !parsed.exp || parsed.exp < Date.now()) return null;
+      const rec = this.accounts.get(parsed.wid);
+      if (!rec) return null;
+      return { workspaceId: rec.id, role: rec.role };
+    } catch {
+      return null;
+    }
+  }
+
+  signOAuthState(payload: { wid: string; returnTo?: string; popup?: boolean }): string {
+    const body = Buffer.from(
+      JSON.stringify({ ...payload, ts: Date.now() }),
+      'utf8'
+    ).toString('base64url');
+    const sig = crypto.createHmac('sha256', this.sessionSecret).update(`oauth:${body}`).digest('base64url');
+    return `${body}.${sig}`;
+  }
+
+  verifyOAuthState(rawState: string): { wid: string; returnTo?: string; popup?: boolean } | null {
+    const clean = rawState.trim();
+    const dot = clean.indexOf('.');
+    if (dot <= 0) return null;
+    const body = clean.slice(0, dot);
+    const sig = clean.slice(dot + 1);
+    const expected = crypto.createHmac('sha256', this.sessionSecret).update(`oauth:${body}`).digest('base64url');
+    try {
+      const a = Buffer.from(sig);
+      const b = Buffer.from(expected);
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+      const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as {
+        wid?: string;
+        returnTo?: string;
+        popup?: boolean;
+        ts?: number;
+      };
+      if (!parsed.wid || !this.accounts.has(parsed.wid)) return null;
+      // OAuth state expires in 20 minutes
+      if (parsed.ts && Date.now() - parsed.ts > 20 * 60 * 1000) return null;
+      return { wid: parsed.wid, returnTo: parsed.returnTo, popup: Boolean(parsed.popup) };
+    } catch {
+      return null;
+    }
+  }
+
+  authenticateLogin(params: { handle?: string; pin: string }): {
+    account: WorkspaceAccountRecord;
+    token: string;
+  } | null {
+    const cleanPin = params.pin.trim();
+    if (!cleanPin) return null;
+    const cleanHandle = normalizeHandle(params.handle || '');
+
+    // If handle is provided, match strictly against that account
+    if (cleanHandle) {
+      for (const rec of this.accounts.values()) {
+        if (rec.handle === cleanHandle) {
+          const matched =
+            rec.id === 'owner'
+              ? this.ownerPinMatches(cleanPin)
+              : verifyPasscodeHash(cleanPin, rec.pinSalt, rec.pinHash);
+          if (!matched) return null;
+          rec.lastActiveAt = new Date().toISOString();
+          this.persistRegistry();
+          return { account: rec, token: this.signSessionToken(rec.id, rec.role) };
+        }
+      }
+      return null;
+    }
+
+    // No handle provided: support backward-compatible owner passcode unlock!
+    if (this.ownerPinMatches(cleanPin)) {
+      const owner = this.accounts.get('owner')!;
+      owner.lastActiveAt = new Date().toISOString();
+      this.persistRegistry();
+      return { account: owner, token: this.signSessionToken(owner.id, owner.role) };
+    }
+
+    // Also allow unique passcode match if a friend forgot to type their handle (only if unambiguous)
+    const matches: WorkspaceAccountRecord[] = [];
+    for (const rec of this.accounts.values()) {
+      if (rec.id !== 'owner' && verifyPasscodeHash(cleanPin, rec.pinSalt, rec.pinHash)) {
+        matches.push(rec);
+      }
+    }
+    if (matches.length === 1) {
+      const rec = matches[0];
+      rec.lastActiveAt = new Date().toISOString();
+      this.persistRegistry();
+      return { account: rec, token: this.signSessionToken(rec.id, rec.role) };
+    }
+    return null;
+  }
+
+  registerTester(params: {
+    name: string;
+    handle: string;
+    passcode: string;
+    inviteCode: string;
+  }): { ok: true; account: WorkspaceAccountRecord; token: string } | { ok: false; error: string; status: number } {
+    if (!this.inviteCodeMatches(params.inviteCode)) {
+      return { ok: false, error: 'That friend invite code didn’t match. Ask Michael for his Haven invite link.', status: 403 };
+    }
+    const displayName = params.name.trim().slice(0, 40);
+    if (!displayName) {
+      return { ok: false, error: 'Please enter your name.', status: 400 };
+    }
+    const handle = normalizeHandle(params.handle || displayName);
+    if (handle.length < 2) {
+      return { ok: false, error: 'Please enter a short username or email (at least 2 characters).', status: 400 };
+    }
+    const cleanPass = params.passcode.trim();
+    if (cleanPass.length < 6 || cleanPass.length > 32) {
+      return { ok: false, error: 'Please choose a passcode that is at least 6 characters long.', status: 400 };
+    }
+    for (const existing of this.accounts.values()) {
+      if (existing.handle === handle) {
+        return {
+          ok: false,
+          error: `An account for “${handle}” already exists — switch to Sign In to open your private Haven.`,
+          status: 409,
+        };
+      }
+    }
+
+    const id = `ws-${crypto.randomBytes(6).toString('hex')}`;
+    const hashed = hashPasscode(cleanPass);
+    const now = new Date().toISOString();
+    const record: WorkspaceAccountRecord = {
+      id,
+      handle,
+      displayName,
+      role: 'tester',
+      pinSalt: hashed.salt,
+      pinHash: hashed.hash,
+      createdAt: now,
+      lastActiveAt: now,
+    };
+    this.accounts.set(id, record);
+    this.persistRegistry();
+
+    // Initialize their isolated workspace directory & profile immediately
+    const rt = this.getOrCreateRuntime(id);
+    rt.profile.update({ userName: displayName });
+
+    return { ok: true, account: record, token: this.signSessionToken(id, 'tester') };
+  }
+
+  updateWorkspacePasscode(workspaceId: string, newPasscode: string): boolean {
+    const clean = newPasscode.trim();
+    if (clean.length < 6 || clean.length > 32) return false;
+    if (workspaceId === 'owner') {
+      saveEnvVarsLocally({ HAVEN_ACCESS_PIN: clean });
+      this.setOwnerPin(clean);
+      return true;
+    }
+    const rec = this.accounts.get(workspaceId);
+    if (!rec) return false;
+    const hashed = hashPasscode(clean);
+    rec.pinSalt = hashed.salt;
+    rec.pinHash = hashed.hash;
+    this.persistRegistry();
+    return true;
+  }
+
+  getDataDirForWorkspace(workspaceId: string): string {
+    if (workspaceId === 'owner') return this.rootDir;
+    const safeId = workspaceId.replace(/[^a-z0-9_-]/gi, '');
+    return path.join(this.workspacesDir, safeId);
+  }
+
+  private enforceBrowserConcurrencyLimit(activeWorkspaceId: string) {
+    const running = Array.from(this.runtimes.values())
+      .filter((rt) => rt.id !== activeWorkspaceId && rt.vm.isRunning())
+      .sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+    while (running.length >= MAX_CONCURRENT_BROWSERS) {
+      const oldest = running.shift();
+      if (oldest) {
+        void oldest.vm.shred('Freed memory for another active private browser').catch(() => {});
+      }
+    }
+  }
+
+  getOrCreateRuntime(workspaceId: string): WorkspaceRuntime {
+    const existing = this.runtimes.get(workspaceId);
+    if (existing) {
+      existing.lastUsedAt = Date.now();
+      return existing;
+    }
+
+    const account = this.accounts.get(workspaceId);
+    if (!account) {
+      throw new Error(`Unknown workspace: ${workspaceId}`);
+    }
+
+    const dataDir = this.getDataDirForWorkspace(workspaceId);
+    fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+
+    const vault = new EncryptedVault(dataDir);
+    const memory = new EncryptedMemoryStore(dataDir);
+    const profile = new LocalProfileStore(dataDir);
+    const connectors = new LocalConnectorsStore(dataDir);
+    const push = new PushNotificationService(dataDir);
+    const vm = new EphemeralVMManager(vault);
+    vm.setIdleTimeout(this.getConfig().autoShredIdleSec);
+
+    const sockets = new Set<WebSocket>();
+    const broadcast = (type: string, payload: unknown) => {
+      const serialized = JSON.stringify({ type, payload });
+      for (const ws of sockets) {
+        if (ws.readyState === ws.OPEN) {
+          ws.send(serialized);
+        }
+      }
+    };
+
+    const agent = new AgentOrchestrator({
+      vault,
+      vm,
+      memory,
+      profile,
+      connectors,
+      push,
+      dataDir,
+      getConfig: this.getConfig,
+    });
+
+    agent.subscribe(({ type, payload }) => broadcast(type, payload));
+    vm.onStateChange((state) => {
+      if (state.status === 'booting' || state.status === 'active' || state.status === 'takeover') {
+        this.enforceBrowserConcurrencyLimit(workspaceId);
+      }
+      broadcast('vm_state', state);
+    });
+    vm.onFrame((frame) => broadcast('browser_frame', frame));
+    vault.onAudit((entry) => broadcast('audit_entry', entry));
+    vault.onChange((entries) => broadcast('vault_update', entries));
+    memory.onChange((items) => broadcast('memory_update', items));
+    profile.onChange((p) => broadcast('profile_update', p));
+    connectors.onChange((snap) => broadcast('connectors_update', snap));
+
+    const runtime: WorkspaceRuntime = {
+      id: account.id,
+      handle: account.handle,
+      displayName: account.displayName,
+      role: account.role,
+      dataDir,
+      vault,
+      memory,
+      profile,
+      connectors,
+      push,
+      vm,
+      agent,
+      sockets,
+      lastUsedAt: Date.now(),
+      broadcast,
+    };
+
+    this.runtimes.set(workspaceId, runtime);
+    return runtime;
+  }
+
+  getAccountSummary(workspaceId: string) {
+    const rec = this.accounts.get(workspaceId);
+    if (!rec) return null;
+    return {
+      id: rec.id,
+      handle: rec.handle,
+      displayName: rec.displayName,
+      role: rec.role,
+      createdAt: rec.createdAt,
+    };
+  }
+
+  listTestersSummary() {
+    return Array.from(this.accounts.values()).map((a) => ({
+      id: a.id,
+      handle: a.handle,
+      displayName: a.displayName,
+      role: a.role,
+      createdAt: a.createdAt,
+      lastActiveAt: a.lastActiveAt,
+    }));
+  }
+
+  deleteTesterWorkspace(workspaceId: string): boolean {
+    if (workspaceId === 'owner') return false;
+    const rt = this.runtimes.get(workspaceId);
+    if (rt) {
+      rt.agent.shutdown();
+      void rt.vm.shutdown().catch(() => {});
+      for (const ws of rt.sockets) {
+        try {
+          ws.close(4401, 'Workspace removed');
+        } catch {
+          // ignore
+        }
+      }
+      this.runtimes.delete(workspaceId);
+    }
+    const existed = this.accounts.delete(workspaceId);
+    if (existed) {
+      this.persistRegistry();
+      const dir = this.getDataDirForWorkspace(workspaceId);
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    }
+    return existed;
+  }
+
+  updateIdleTimeouts(idleSec: number) {
+    for (const rt of this.runtimes.values()) {
+      rt.vm.setIdleTimeout(idleSec);
+    }
+  }
+
+  broadcastAll(type: string, payload: unknown) {
+    for (const rt of this.runtimes.values()) {
+      rt.broadcast(type, payload);
+    }
+  }
+
+  async shutdownAll() {
+    for (const rt of this.runtimes.values()) {
+      rt.agent.shutdown();
+      await rt.vm.shutdown().catch(() => {});
+    }
+  }
+}

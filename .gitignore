@@ -6,13 +6,15 @@ node_modules/
 dist/
 **/dist/
 
-# Private secrets, OAuth keys, VAPID keys, encrypted vaults, sessions, profiles & memories (NEVER commit!)
+# Private secrets, OAuth keys, VAPID keys, encrypted vaults, sessions, profiles, memories & multi-user workspaces (NEVER commit!)
 .env
 **/.env
 *.enc
 **/*.enc
 .haven-*
 **/.haven-*
+workspaces/
+**/workspaces/
 *.haven
 *.log
 *.tsbuildinfo

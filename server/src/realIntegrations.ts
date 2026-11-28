@@ -12,15 +12,19 @@ interface GoogleOAuthTokenRecord {
   email?: string;
 }
 
-const GOOGLE_TOKEN_FILE = path.resolve(process.cwd(), '.haven-google-oauth.enc');
 const GOOGLE_TOKEN_SALT = 'haven-google-oauth-salt-v1';
+
+function googleTokenFile(dataDir: string = process.cwd()): string {
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  return path.resolve(dataDir, '.haven-google-oauth.enc');
+}
 
 function deriveTokenKey(): Buffer {
   const pass = process.env.HAVEN_VAULT_PASSPHRASE || 'haven-user-device-key-local';
   return crypto.scryptSync(pass, GOOGLE_TOKEN_SALT, 32);
 }
 
-function saveGoogleTokens(record: GoogleOAuthTokenRecord): void {
+function saveGoogleTokens(record: GoogleOAuthTokenRecord, dataDir: string = process.cwd()): void {
   const key = deriveTokenKey();
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
@@ -31,13 +35,14 @@ function saveGoogleTokens(record: GoogleOAuthTokenRecord): void {
     tag: cipher.getAuthTag().toString('base64'),
     ciphertext: ciphertext.toString('base64'),
   };
-  fs.writeFileSync(GOOGLE_TOKEN_FILE, JSON.stringify(payload), { mode: 0o600 });
+  fs.writeFileSync(googleTokenFile(dataDir), JSON.stringify(payload), { mode: 0o600 });
 }
 
-function loadGoogleTokens(): GoogleOAuthTokenRecord | null {
+function loadGoogleTokens(dataDir: string = process.cwd()): GoogleOAuthTokenRecord | null {
   try {
-    if (!fs.existsSync(GOOGLE_TOKEN_FILE)) return null;
-    const payload = JSON.parse(fs.readFileSync(GOOGLE_TOKEN_FILE, 'utf8')) as {
+    const file = googleTokenFile(dataDir);
+    if (!fs.existsSync(file)) return null;
+    const payload = JSON.parse(fs.readFileSync(file, 'utf8')) as {
       iv: string;
       tag: string;
       ciphertext: string;
@@ -55,31 +60,32 @@ function loadGoogleTokens(): GoogleOAuthTokenRecord | null {
   }
 }
 
-export function hasGoogleOAuthTokens(): boolean {
-  const rec = loadGoogleTokens();
+export function hasGoogleOAuthTokens(dataDir: string = process.cwd()): boolean {
+  const rec = loadGoogleTokens(dataDir);
   return Boolean(rec && (rec.accessToken || rec.refreshToken));
 }
 
-export function getConnectedGoogleEmail(): string | null {
-  return loadGoogleTokens()?.email || null;
+export function getConnectedGoogleEmail(dataDir: string = process.cwd()): string | null {
+  return loadGoogleTokens(dataDir)?.email || null;
 }
 
-export function clearGoogleOAuthTokens(): void {
+export function clearGoogleOAuthTokens(dataDir: string = process.cwd()): void {
   try {
-    const rec = loadGoogleTokens();
+    const file = googleTokenFile(dataDir);
+    const rec = loadGoogleTokens(dataDir);
     if (rec?.accessToken) {
       void fetch(`https://oauth2.googleapis.com/revoke?token=${encodeURIComponent(rec.accessToken)}`, {
         method: 'POST',
       }).catch(() => {});
     }
-    if (fs.existsSync(GOOGLE_TOKEN_FILE)) fs.unlinkSync(GOOGLE_TOKEN_FILE);
+    if (fs.existsSync(file)) fs.unlinkSync(file);
   } catch {
     // ignore
   }
 }
 
-export async function getValidGoogleAccessToken(): Promise<string> {
-  const rec = loadGoogleTokens();
+export async function getValidGoogleAccessToken(dataDir: string = process.cwd()): Promise<string> {
+  const rec = loadGoogleTokens(dataDir);
   if (!rec) {
     throw new Error('Google is not connected yet. Sign in with Google first.');
   }
@@ -114,7 +120,7 @@ export async function getValidGoogleAccessToken(): Promise<string> {
     accessToken: data.access_token,
     expiresAt: Date.now() + (data.expires_in || 3500) * 1000,
   };
-  saveGoogleTokens(next);
+  saveGoogleTokens(next, dataDir);
   return next.accessToken;
 }
 
@@ -334,7 +340,8 @@ async function fetchGoogleCalendarAndGmailWithToken(
 
 export async function exchangeGoogleAuthCode(
   code: string,
-  baseUrl: string
+  baseUrl: string,
+  dataDir: string = process.cwd()
 ): Promise<{ email?: string; events: CalendarEvent[]; emails: EmailSnippet[] }> {
   const clientId = process.env.GOOGLE_CLIENT_ID || '';
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET || '';
@@ -361,7 +368,7 @@ export async function exchangeGoogleAuthCode(
     refresh_token?: string;
     expires_in?: number;
   };
-  const prev = loadGoogleTokens();
+  const prev = loadGoogleTokens(dataDir);
   // Save tokens IMMEDIATELY before syncing Calendar/Gmail so a transient API error can never lose them!
   const initialRecord: GoogleOAuthTokenRecord = {
     accessToken: tokenData.access_token,
@@ -369,11 +376,11 @@ export async function exchangeGoogleAuthCode(
     expiresAt: Date.now() + (tokenData.expires_in || 3500) * 1000,
     email: prev?.email,
   };
-  saveGoogleTokens(initialRecord);
+  saveGoogleTokens(initialRecord, dataDir);
 
   const synced = await fetchGoogleCalendarAndGmailWithToken(tokenData.access_token);
   if (synced.email && synced.email !== initialRecord.email) {
-    saveGoogleTokens({ ...initialRecord, email: synced.email });
+    saveGoogleTokens({ ...initialRecord, email: synced.email }, dataDir);
   }
   console.log(
     `[Google OAuth] Connected ${synced.email || 'account'} (${synced.events.length} events, ${synced.emails.length} emails)`
@@ -381,23 +388,28 @@ export async function exchangeGoogleAuthCode(
   return synced;
 }
 
-export async function syncGoogleCalendarAndGmail(): Promise<{
+export async function syncGoogleCalendarAndGmail(
+  dataDir: string = process.cwd()
+): Promise<{
   email?: string;
   events: CalendarEvent[];
   emails: EmailSnippet[];
 }> {
-  const token = await getValidGoogleAccessToken();
+  const token = await getValidGoogleAccessToken(dataDir);
   return fetchGoogleCalendarAndGmailWithToken(token);
 }
 
-export async function createGoogleCalendarEvent(params: {
-  title: string;
-  startIso: string;
-  endIso: string;
-  location?: string;
-  notes?: string;
-}): Promise<CalendarEvent> {
-  const token = await getValidGoogleAccessToken();
+export async function createGoogleCalendarEvent(
+  params: {
+    title: string;
+    startIso: string;
+    endIso: string;
+    location?: string;
+    notes?: string;
+  },
+  dataDir: string = process.cwd()
+): Promise<CalendarEvent> {
+  const token = await getValidGoogleAccessToken(dataDir);
   const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/Los_Angeles';
   const res = await fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events', {
     method: 'POST',
@@ -435,8 +447,11 @@ export async function createGoogleCalendarEvent(params: {
   };
 }
 
-export async function deleteGoogleCalendarEvent(eventId: string): Promise<void> {
-  const token = await getValidGoogleAccessToken();
+export async function deleteGoogleCalendarEvent(
+  eventId: string,
+  dataDir: string = process.cwd()
+): Promise<void> {
+  const token = await getValidGoogleAccessToken(dataDir);
   const res = await fetch(
     `https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(eventId)}`,
     {
@@ -450,14 +465,17 @@ export async function deleteGoogleCalendarEvent(eventId: string): Promise<void> 
   }
 }
 
-export async function sendGoogleEmail(params: {
-  to: string;
-  subject: string;
-  body: string;
-  threadId?: string;
-}): Promise<{ id: string }> {
-  const token = await getValidGoogleAccessToken();
-  const fromEmail = getConnectedGoogleEmail();
+export async function sendGoogleEmail(
+  params: {
+    to: string;
+    subject: string;
+    body: string;
+    threadId?: string;
+  },
+  dataDir: string = process.cwd()
+): Promise<{ id: string }> {
+  const token = await getValidGoogleAccessToken(dataDir);
+  const fromEmail = getConnectedGoogleEmail(dataDir);
   const safeTo = params.to.replace(/[\r\n]+/g, ' ').trim();
   const safeSubjectRaw = params.subject.replace(/[\r\n]+/g, ' ').trim() || '(No subject)';
   // RFC 2047 Base64 UTF-8 subject encoding so emojis & accents never garble in Gmail
@@ -498,8 +516,11 @@ export async function sendGoogleEmail(params: {
   return { id: sent.id };
 }
 
-export async function trashGoogleEmail(messageId: string): Promise<void> {
-  const token = await getValidGoogleAccessToken();
+export async function trashGoogleEmail(
+  messageId: string,
+  dataDir: string = process.cwd()
+): Promise<void> {
+  const token = await getValidGoogleAccessToken(dataDir);
   const res = await fetch(
     `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(messageId)}/trash`,
     {

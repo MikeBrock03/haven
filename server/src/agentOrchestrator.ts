@@ -1,3 +1,6 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { v4 as uuid } from 'uuid';
 import {
   CONNECTOR_META,
@@ -13,6 +16,7 @@ import {
   synthesizeWebAnswer,
   type GoogleActionIntent,
 } from './llmProviders.js';
+import { analyzeLinkSafety, probeDomainMetadataSafely } from './linkSafety.js';
 import type { EncryptedMemoryStore } from './memoryStore.js';
 import type { LocalProfileStore } from './profileStore.js';
 import type { PushNotificationService } from './pushService.js';
@@ -339,52 +343,9 @@ function isSearchEngineUrl(url: string): boolean {
   return /(google\.com\/search|search\.brave\.com|duckduckgo\.com)/i.test(url);
 }
 
-const VERIFIED_OFFICIAL_DOMAINS = new Set([
-  'usps.com',
-  'fedex.com',
-  'ups.com',
-  'dhl.com',
-  'irs.gov',
-  'medicare.gov',
-  'ssa.gov',
-  'chase.com',
-  'capitalone.com',
-  'vanguard.com',
-  'bankofamerica.com',
-  'wellsfargo.com',
-  'fidelity.com',
-  'schwab.com',
-  'citi.com',
-  'americanexpress.com',
-  'amazon.com',
-  'apple.com',
-  'google.com',
-  'netflix.com',
-]);
-
 export function isScamVerificationQuestion(text: string): boolean {
-  const asksLegit =
-    /\b(is (?:this|that|it)[^?!]{0,60}\b(real|legit|legitimate|a scam|scam|fake|phishing|safe|trustworthy)|is\s+(?:https?:\/\/)?[a-z0-9-]+(?:\.[a-z0-9-]+)+\s+(?:real|legit|legitimate|a scam|scam|fake|safe|trustworthy)|check if (?:this|that|it)[^?!]{0,60}\b(real|legit|legitimate|a scam|scam|fake|safe)|should i (?:click|tap|open|pay|reply)|scam\?|real or (?:fake|scam)|phishing|smishing|got a (?:text|email|message|call|voicemail) saying|received a (?:text|email|message) saying|suspicious (?:text|email|link|message))\b/i.test(
-      text
-    );
-  const hasExplicitPhishContext =
-    /\b(customs|held at|unpaid|toll|delivery fee|redelivery|gift card|wire money|zelle|crypto|suspended|locked|verify your account|confirm your identity|claim|click (?:this|the) link|tap (?:this|the) link|got a (?:text|email|message|call|voicemail) saying|received a (?:text|email|message) saying|suspicious)\b/i.test(
-      text
-    );
-  const urlMatches =
-    text.match(/https?:\/\/[^\s)]+|\b[a-z0-9-]+(?:\.[a-z0-9-]+)+\.(?:com|net|org|gov|edu|xyz|top|click|ru|info|cc|co|us|io|tk|ml|work|zip)\b/gi) ||
-    [];
-  // NEVER call an official verified domain (like https://www.usps.com or chase.com) a scam when asked "Is X real?"!
-  if (urlMatches.length > 0 && !hasExplicitPhishContext) {
-    const allOfficial = urlMatches.every((u) => {
-      const base = normalizeBaseDomain(u);
-      return VERIFIED_OFFICIAL_DOMAINS.has(base);
-    });
-    if (allOfficial) return false;
-  }
-  const hasSuspiciousTld = /\.[a-z0-9-]*\b(xyz|top|click|ru|info|cc|tk|ml|work|zip)\b/i.test(text);
-  const hasAnyUrlOrDomain = urlMatches.length > 0 || hasSuspiciousTld;
-  return (asksLegit && hasExplicitPhishContext) || (asksLegit && hasAnyUrlOrDomain);
+  const analysis = analyzeLinkSafety(text);
+  return analysis.verdict === 'high_risk_scam' || analysis.verdict === 'caution_shortener';
 }
 
 /**
@@ -982,6 +943,9 @@ export class AgentOrchestrator {
   private isBusy = false;
   private lastActivityAt = Date.now();
   private proactiveTimer: NodeJS.Timeout | null = null;
+  private pendingSafetyNote = '';
+  private readonly dataDir: string;
+  private readonly messagesFile: string;
   private vault: EncryptedVault;
   private vm: EphemeralVMManager;
   private memory: EncryptedMemoryStore;
@@ -997,6 +961,7 @@ export class AgentOrchestrator {
     profile: LocalProfileStore;
     connectors: LocalConnectorsStore;
     push: PushNotificationService;
+    dataDir?: string;
     getConfig: () => EngineConfig;
   }) {
     this.vault = params.vault;
@@ -1005,38 +970,111 @@ export class AgentOrchestrator {
     this.profile = params.profile;
     this.connectors = params.connectors;
     this.push = params.push;
+    this.dataDir = path.resolve(params.dataDir || process.cwd());
+    fs.mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
+    this.messagesFile = path.join(this.dataDir, '.haven-messages.enc');
     this.getConfig = params.getConfig;
 
+    this.loadPersistedMessages();
     const p = this.profile.get();
     const greetingName = p.userName ? ` ${p.userName}` : '';
-    const greetingId = `welcome-1-${uuid().slice(0, 8)}`;
-    this.messages.push(
-      {
-        id: greetingId,
-        sender: 'haven',
-        kind: 'text',
-        timestamp: new Date().toISOString(),
-        text: `Hey${greetingName} — I’m ${p.assistantName}. Text me anything you need help with, in any language.`,
-      },
-      {
-        id: `welcome-2-${uuid().slice(0, 8)}`,
-        sender: 'haven',
-        kind: 'text',
-        timestamp: new Date().toISOString(),
-        text: "I can answer everyday questions, remember important dates and plans, or look things up online for you — and everything stays private on your device.",
-      }
-    );
+    let greetingId = this.messages[0]?.id || `welcome-1-${uuid().slice(0, 8)}`;
+    if (!this.messages.length) {
+      greetingId = `welcome-1-${uuid().slice(0, 8)}`;
+      this.messages.push(
+        {
+          id: greetingId,
+          sender: 'haven',
+          kind: 'text',
+          timestamp: new Date().toISOString(),
+          text: `Hey${greetingName} — I’m ${p.assistantName}. Text me anything you need help with, in any language.`,
+        },
+        {
+          id: `welcome-2-${uuid().slice(0, 8)}`,
+          sender: 'haven',
+          kind: 'text',
+          timestamp: new Date().toISOString(),
+          text: "I can answer everyday questions, remember important dates and plans, or look things up online for you — and everything stays private on your device.",
+        }
+      );
+    }
 
     this.profile.onChange((updated) => {
       const first = this.messages.find((m) => m.id === greetingId);
       if (first) {
         const nextGreetingName = updated.userName ? ` ${updated.userName}` : '';
         first.text = `Hey${nextGreetingName} — I’m ${updated.assistantName}. Text me anything you need help with, in any language.`;
+        this.persistMessages();
         this.broadcast('message_update', first);
       }
     });
 
     this.startProactiveWatcher();
+  }
+
+  private getMessagesKey(): Buffer {
+    const pass = process.env.HAVEN_VAULT_PASSPHRASE || 'haven-user-device-key-local';
+    return crypto.scryptSync(pass, 'haven-chat-history-salt-v1', 32);
+  }
+
+  private loadPersistedMessages() {
+    try {
+      if (!fs.existsSync(this.messagesFile)) return;
+      const raw = JSON.parse(fs.readFileSync(this.messagesFile, 'utf8')) as {
+        iv: string;
+        tag: string;
+        ciphertext: string;
+      };
+      const decipher = crypto.createDecipheriv('aes-256-gcm', this.getMessagesKey(), Buffer.from(raw.iv, 'base64'));
+      decipher.setAuthTag(Buffer.from(raw.tag, 'base64'));
+      const plain = Buffer.concat([
+        decipher.update(Buffer.from(raw.ciphertext, 'base64')),
+        decipher.final(),
+      ]).toString('utf8');
+      const parsed = JSON.parse(plain) as ChatMessage[];
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        // Resolve any in-flight pending cards from before restart so stale buttons never dead-end
+        this.messages = parsed.slice(-120).map((m) => {
+          const copy = { ...m };
+          if (copy.approval?.status === 'pending') {
+            copy.approval = { ...copy.approval, status: 'rejected' };
+          }
+          if (copy.credentialPrompt?.status === 'pending') {
+            copy.credentialPrompt = { ...copy.credentialPrompt, status: 'rejected' };
+          }
+          if (copy.twoFactorPrompt?.status === 'pending') {
+            copy.twoFactorPrompt = { ...copy.twoFactorPrompt, status: 'cancelled' };
+          }
+          if (copy.connectPrompt?.status === 'pending') {
+            copy.connectPrompt = { ...copy.connectPrompt, status: 'dismissed' };
+          }
+          return copy;
+        });
+      }
+    } catch {
+      // ignore corrupted/missing history
+    }
+  }
+
+  private persistMessages() {
+    try {
+      const slice = this.messages.slice(-120);
+      const iv = crypto.randomBytes(12);
+      const cipher = crypto.createCipheriv('aes-256-gcm', this.getMessagesKey(), iv);
+      const ciphertext = Buffer.concat([cipher.update(Buffer.from(JSON.stringify(slice), 'utf8')), cipher.final()]);
+      fs.writeFileSync(
+        this.messagesFile,
+        JSON.stringify({
+          alg: 'AES-256-GCM',
+          iv: iv.toString('base64'),
+          tag: cipher.getAuthTag().toString('base64'),
+          ciphertext: ciphertext.toString('base64'),
+        }),
+        { mode: 0o600 }
+      );
+    } catch {
+      // non-fatal
+    }
   }
 
   private startProactiveWatcher() {
@@ -1121,7 +1159,11 @@ export class AgentOrchestrator {
       ...msg,
     };
     this.messages.push(full);
+    if (this.messages.length > 140) {
+      this.messages = this.messages.slice(-120);
+    }
     this.lastActivityAt = Date.now();
+    this.persistMessages();
     this.broadcast('message_add', full);
     return full;
   }
@@ -1130,6 +1172,7 @@ export class AgentOrchestrator {
     const idx = this.messages.findIndex((m) => m.id === id);
     if (idx === -1) return;
     this.messages[idx] = { ...this.messages[idx], ...patch };
+    this.persistMessages();
     this.broadcast('message_update', this.messages[idx]);
   }
 
@@ -1319,15 +1362,58 @@ export class AgentOrchestrator {
         return;
       }
 
-      // 0.5 INSTANT PRE-LLM PHISHING / SMISHING SHIELD (<50ms, ZERO chance an untrusted link ever touches Chrome!)
-      if (!options?.skipPushUser && isScamVerificationQuestion(text)) {
-        this.pushMessage({
-          sender: 'haven',
-          kind: 'text',
-          text:
-            "**No — this is almost certainly a scam.** Real organizations (like USPS, banks, Medicare, or delivery services) won’t text or email you demanding a small fee or account check on an unfamiliar link.\n\n- **Do not tap the link** or enter any card, login, or personal info.\n- **Delete the message** right away.\n- **Check directly** by going to the company’s official website or calling the number on the back of your card/statement.",
-        });
-        return;
+      // 0.5 REAL MULTI-SIGNAL LINK SAFETY & PHISHING ANALYZER (zero false positives on legitimate links!)
+      if (!options?.skipPushUser) {
+        const linkAnalysis = analyzeLinkSafety(text);
+        if (
+          (linkAnalysis.verdict === 'high_risk_scam' ||
+            linkAnalysis.verdict === 'caution_shortener' ||
+            linkAnalysis.verdict === 'official_verified') &&
+          linkAnalysis.reply
+        ) {
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: linkAnalysis.reply,
+          });
+          return;
+        }
+        // For clean normal domains ("Is nytimes.com safe?", "Is target.com legit?", "Is allbirds.com real?"),
+        // NEVER falsely flag as a scam — safely inspect DNS/HTTPS metadata without running untrusted page scripts
+        // and let Haven answer honestly & accurately!
+        if (linkAnalysis.verdict === 'needs_review' && linkAnalysis.domains.length > 0) {
+          this.setActivity('🛡️ Checking domain safety…');
+          const primaryDomain = linkAnalysis.domains[0];
+          const meta = await probeDomainMetadataSafely(primaryDomain);
+          const safetyBrief = meta.resolves
+            ? [
+                `No phishing, lookalike, or scam red flags were found in **${primaryDomain}**.`,
+                meta.httpsReachable
+                  ? `- It resolves normally over HTTPS${meta.finalHost && meta.finalHost !== primaryDomain ? ` (redirects to **${meta.finalHost}**)` : ''}.`
+                  : '- It has valid DNS, though the homepage did not respond to a quick HTTPS check.',
+                '- If you received this link out of the blue in a text or email asking for money, a password, or personal info, type the website in yourself or check reviews before entering payment details.',
+              ].join('\n')
+            : [
+                `**Be cautious — \`${primaryDomain}\` does not appear to be an active website right now** (DNS lookup failed).`,
+                '',
+                '- Double-check the spelling of the web address before clicking or entering any personal details.',
+                '- If this link came in an unexpected text or email, delete it rather than clicking.',
+              ].join('\n');
+          this.setActivity(null);
+          // For well-known/normal resolving sites, let the LLM enrich the answer with context about the site while
+          // guaranteeing it NEVER falsely cries "scam" when zero phishing signals exist.
+          if (!meta.resolves) {
+            this.pushMessage({
+              sender: 'haven',
+              kind: 'text',
+              text: safetyBrief,
+            });
+            return;
+          }
+          // Append factual safety context so the LLM knows no phishing red flags were detected!
+          (options as { _safetyContext?: string } | undefined);
+          this.pendingSafetyNote = `[SAFETY CHECK FACT FOR ${primaryDomain}: Zero phishing, impersonation, or lookalike red flags detected. DNS resolves=true, HTTPS reachable=${meta.httpsReachable}${meta.finalHost ? `, finalHost=${meta.finalHost}` : ''}. Do NOT falsely call this site a scam — give an honest, balanced answer explaining what ${primaryDomain} is if known, or sensible shopping/link advice if unfamiliar.]`;
+        }
       }
 
       // 1. Check if user is asking to log into / act inside a secured account (e.g. Vanguard, Capital One, any login site)
@@ -1362,9 +1448,9 @@ export class AgentOrchestrator {
       // silently refresh live Google Calendar & Gmail so Haven always works with up-to-date events & inbox!
       const mentionsGoogleData =
         /\b(calendar|schedule|appointment|meeting|event|events|email|emails|gmail|inbox|mail|reply|trash)\b/i.test(text);
-      if (mentionsGoogleData && hasGoogleOAuthTokens()) {
+      if (mentionsGoogleData && hasGoogleOAuthTokens(this.dataDir)) {
         try {
-          const synced = await syncGoogleCalendarAndGmail();
+          const synced = await syncGoogleCalendarAndGmail(this.dataDir);
           this.connectors.replaceRealGoogleData(synced.events, synced.emails, synced.email);
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err);
@@ -1401,7 +1487,9 @@ export class AgentOrchestrator {
 
       const currentUrl = this.vm.isRunning() ? this.vm.getState().currentUrl : null;
       const profileContext = this.profile.toPromptContext();
-      const memoryContext = `${profileContext}\n${this.memory.toPromptContext()}`;
+      const safetyNote = this.pendingSafetyNote;
+      this.pendingSafetyNote = '';
+      const memoryContext = `${profileContext}\n${this.memory.toPromptContext()}${safetyNote ? `\n${safetyNote}` : ''}`;
       const connectorsContext = this.connectors.toPromptContext(this.getSavedBankNames());
 
       const decision = await routeUserTurn(config, {
@@ -2430,7 +2518,7 @@ export class AgentOrchestrator {
     const meta = CONNECTOR_META[connectorId];
 
     // If the user hasn't signed in with Google yet (full OAuth read+write), prompt them cleanly in chat!
-    if (!hasGoogleOAuthTokens()) {
+    if (!hasGoogleOAuthTokens(this.dataDir)) {
       const promptId = uuid();
       const promptText = isCal
         ? 'I can add or update that right on your Google Calendar — tap below to sign in with Google once, and I’ll confirm the details with you first.'
@@ -2461,7 +2549,7 @@ export class AgentOrchestrator {
 
     const syncAfterMutation = async () => {
       try {
-        const synced = await syncGoogleCalendarAndGmail();
+        const synced = await syncGoogleCalendarAndGmail(this.dataDir);
         this.connectors.replaceRealGoogleData(synced.events, synced.emails, synced.email);
       } catch {
         // non-fatal
@@ -2519,13 +2607,16 @@ export class AgentOrchestrator {
         approvalId,
         messageId: approvalMsg.id,
         onApprove: async () => {
-          const created = await createGoogleCalendarEvent({
-            title,
-            startIso: resolved.dueAt,
-            endIso,
-            location: action.location,
-            notes: action.notes,
-          });
+          const created = await createGoogleCalendarEvent(
+            {
+              title,
+              startIso: resolved.dueAt,
+              endIso,
+              location: action.location,
+              notes: action.notes,
+            },
+            this.dataDir
+          );
           await syncAfterMutation();
           this.pushMessage({
             sender: 'haven',
@@ -2599,7 +2690,7 @@ export class AgentOrchestrator {
         approvalId,
         messageId: approvalMsg.id,
         onApprove: async () => {
-          await deleteGoogleCalendarEvent(target.id);
+          await deleteGoogleCalendarEvent(target.id, this.dataDir);
           await syncAfterMutation();
           this.pushMessage({
             sender: 'haven',
@@ -2690,12 +2781,15 @@ export class AgentOrchestrator {
         approvalId,
         messageId: approvalMsg.id,
         onApprove: async () => {
-          await sendGoogleEmail({
-            to: resolvedTo,
-            subject: resolvedSubject,
-            body: resolvedBody,
-            threadId,
-          });
+          await sendGoogleEmail(
+            {
+              to: resolvedTo,
+              subject: resolvedSubject,
+              body: resolvedBody,
+              threadId,
+            },
+            this.dataDir
+          );
           this.pushMessage({
             sender: 'haven',
             kind: 'text',
@@ -2768,7 +2862,7 @@ export class AgentOrchestrator {
         approvalId,
         messageId: approvalMsg.id,
         onApprove: async () => {
-          await trashGoogleEmail(target.id);
+          await trashGoogleEmail(target.id, this.dataDir);
           await syncAfterMutation();
           this.pushMessage({
             sender: 'haven',

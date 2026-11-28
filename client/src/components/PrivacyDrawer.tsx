@@ -17,6 +17,8 @@ import {
   Download,
   Upload,
   ShieldCheck,
+  Users,
+  LogOut,
 } from 'lucide-react';
 import type {
   ConnectorId,
@@ -29,6 +31,7 @@ import type {
   UserProfile,
   VaultEntryMeta,
   VMState,
+  WorkspaceAccountSummary,
 } from '../types';
 import { HavenAvatar } from './HavenAvatar';
 import { ConnectorIcon } from './MessageCards';
@@ -41,6 +44,11 @@ interface PrivacyDrawerProps {
   open: boolean;
   initialTab?: PrivacyDrawerTab;
   profile: UserProfile;
+  account?: WorkspaceAccountSummary | null;
+  inviteCode?: string;
+  testers?: WorkspaceAccountSummary[];
+  onTestersUpdated?: (testers: WorkspaceAccountSummary[]) => void;
+  onSignOut?: () => void;
   onClose: () => void;
   config: EngineConfigClient;
   vault: VaultEntryMeta[];
@@ -100,6 +108,11 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
   open,
   initialTab = 'story',
   profile,
+  account = null,
+  inviteCode = '',
+  testers = [],
+  onTestersUpdated,
+  onSignOut,
   onClose,
   config,
   vault,
@@ -127,9 +140,11 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
   const [showPhoneSteps, setShowPhoneSteps] = useState(false);
   const [showDevPanel, setShowDevPanel] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [copiedInvite, setCopiedInvite] = useState(false);
   const [newPinInput, setNewPinInput] = useState('');
   const [pinSavedMsg, setPinSavedMsg] = useState<string | null>(null);
   const devPanelRef = useRef<HTMLDivElement>(null);
+  const isOwner = !account || account.role === 'owner';
 
   useEffect(() => {
     if (showDevPanel) {
@@ -268,15 +283,41 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
     typeof window !== 'undefined' && window.location.hostname.endsWith('github.io')
       ? `${window.location.origin}${window.location.pathname}`
       : integrations.publicUrl || integrations.lanUrls[0] || window.location.origin;
-  const phoneUrl = accessPin
+  const phoneUrl = isOwner && accessPin
     ? `${basePhoneUrl}${basePhoneUrl.includes('?') ? '&' : '?'}pin=${encodeURIComponent(accessPin)}`
     : basePhoneUrl;
+  const friendInviteUrl = inviteCode
+    ? `${basePhoneUrl}${basePhoneUrl.includes('?') ? '&' : '?'}invite=${encodeURIComponent(inviteCode)}`
+    : '';
 
   const copyPhoneUrl = async () => {
     try {
       await navigator.clipboard.writeText(phoneUrl);
       setCopiedUrl(true);
       setTimeout(() => setCopiedUrl(false), 1800);
+    } catch {
+      // ignore
+    }
+  };
+
+  const copyFriendInviteUrl = async () => {
+    if (!friendInviteUrl) return;
+    try {
+      await navigator.clipboard.writeText(friendInviteUrl);
+      setCopiedInvite(true);
+      setTimeout(() => setCopiedInvite(false), 1800);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleRemoveTester = async (id: string) => {
+    try {
+      const res = await apiFetch(`/api/admin/testers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && Array.isArray(data.testers)) {
+        onTestersUpdated?.(data.testers);
+      }
     } catch {
       // ignore
     }
@@ -609,13 +650,17 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                         {copiedUrl ? 'Copied' : 'Copy'}
                       </button>
                     </div>
-                    {accessPin && (
+                    {(isOwner ? Boolean(accessPin) : Boolean(account)) && (
                       <div className="rounded-xl bg-white border border-black/[0.07] p-3 space-y-2">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-[12.5px] font-semibold text-[#18181B]">Your private passcode</span>
-                          <span className="font-mono text-[15px] font-bold tracking-[0.14em] text-[#146C4B]">
-                            {accessPin}
+                          <span className="text-[12.5px] font-semibold text-[#18181B]">
+                            {isOwner ? 'Your private passcode' : `Passcode for @${account?.handle}`}
                           </span>
+                          {isOwner && accessPin && (
+                            <span className="font-mono text-[15px] font-bold tracking-[0.14em] text-[#146C4B]">
+                              {accessPin}
+                            </span>
+                          )}
                         </div>
                         <form
                           onSubmit={async (e) => {
@@ -645,9 +690,8 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                         >
                           <input
                             type="text"
-                            inputMode="numeric"
                             minLength={6}
-                            maxLength={24}
+                            maxLength={32}
                             value={newPinInput}
                             onChange={(e) => setNewPinInput(e.target.value)}
                             placeholder="Change passcode (6+ characters)"
@@ -674,7 +718,89 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                     </ol>
                   </div>
                 )}
+
+                {account && onSignOut && (
+                  <div className="flex items-center justify-between gap-3 pt-1 border-t border-black/[0.06]">
+                    <span className="text-[12.5px] text-zinc-500 truncate">
+                      Signed in as <strong className="text-[#18181B]">@{account.handle}</strong>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={onSignOut}
+                      className="min-h-[44px] px-3.5 rounded-full bg-[#F4F3EE] hover:bg-[#E8E6DE] text-[#18181B] text-[13px] font-semibold inline-flex items-center gap-1.5 shrink-0 transition"
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                      <span>Sign out</span>
+                    </button>
+                  </div>
+                )}
               </div>
+
+              {/* 5.5 INVITE FRIENDS TO TEST (Owner-Only — Isolated Private Workspaces!) */}
+              {isOwner && inviteCode && (
+                <div className="rounded-[26px] bg-white border border-black/[0.05] p-5 space-y-3.5 shadow-[0_4px_20px_-8px_rgba(24,24,27,0.06)]">
+                  <div className="flex items-start gap-3">
+                    <div className="h-10 w-10 rounded-2xl bg-[#EEF6F1] text-[#146C4B] flex items-center justify-center shrink-0">
+                      <Users className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h4 className="text-[16px] font-semibold tracking-[-0.015em] text-[#18181B]">
+                        Invite friends to test Haven
+                      </h4>
+                      <p className="text-[13.5px] text-zinc-600 leading-relaxed mt-1">
+                        Every friend gets their own completely isolated Haven workspace (own chat, memory, vault, and Google sign-in). They can never see your personal data.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="rounded-2xl bg-[#F5F4F0] p-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between text-[12.5px]">
+                      <span className="text-zinc-600 font-medium">Friend invite code</span>
+                      <span className="font-mono font-bold text-[14px] text-[#146C4B] tracking-wider">
+                        {inviteCode}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 bg-white rounded-xl border border-black/[0.07] pl-3 pr-1.5 py-1">
+                      <span className="font-mono text-[12px] text-[#18181B] truncate flex-1">
+                        {friendInviteUrl}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void copyFriendInviteUrl()}
+                        className="shrink-0 min-h-[44px] px-3 rounded-lg bg-[#146C4B] hover:bg-[#0F553B] text-white inline-flex items-center gap-1.5 text-[13px] font-semibold transition"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        {copiedInvite ? 'Copied!' : 'Copy link'}
+                      </button>
+                    </div>
+                    {testers.filter((t) => t.role === 'tester').length > 0 && (
+                      <div className="pt-1 space-y-1.5">
+                        <div className="text-[11.5px] font-semibold text-zinc-500 uppercase tracking-wide">
+                          Active friend workspaces ({testers.filter((t) => t.role === 'tester').length})
+                        </div>
+                        {testers
+                          .filter((t) => t.role === 'tester')
+                          .map((t) => (
+                            <div
+                              key={t.id}
+                              className="flex items-center justify-between gap-2 rounded-xl bg-white px-3 py-1.5 border border-black/[0.05] text-[13px]"
+                            >
+                              <span className="truncate text-[#18181B]">
+                                <strong>{t.displayName}</strong> <span className="text-zinc-500">@{t.handle}</span>
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => void handleRemoveTester(t.id)}
+                                className="min-h-[44px] px-2.5 text-[12px] font-semibold text-rose-600 hover:bg-rose-50 rounded-lg shrink-0"
+                              >
+                                Remove
+                              </button>
+                            </div>
+                          ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {/* 6. GETTING A NEW PHONE? — Encrypted Recovery Backup & Restore */}
               <div className="rounded-[26px] bg-white border border-black/[0.05] p-5 space-y-4 shadow-[0_4px_20px_-8px_rgba(24,24,27,0.06)]">
@@ -827,21 +953,23 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                 </div>
               )}
 
-              {/* Quiet Advanced Settings Link (tucked cleanly at the bottom with accessible touch height) */}
-              <div className="pt-2 text-center">
-                <button
-                  type="button"
-                  onClick={() => setShowDevPanel((v) => !v)}
-                  className="min-h-[44px] px-4 inline-flex items-center gap-1 text-[13px] font-medium text-zinc-600 hover:text-zinc-900 transition"
-                >
-                  <span>Advanced settings</span>
-                  <ChevronRight
-                    className={`w-4 h-4 transition-transform ${showDevPanel ? 'rotate-90' : ''}`}
-                  />
-                </button>
-              </div>
+              {/* Quiet Advanced Settings Link (owner-only — testers don't see server internals!) */}
+              {isOwner && (
+                <div className="pt-2 text-center">
+                  <button
+                    type="button"
+                    onClick={() => setShowDevPanel((v) => !v)}
+                    className="min-h-[44px] px-4 inline-flex items-center gap-1 text-[13px] font-medium text-zinc-600 hover:text-zinc-900 transition"
+                  >
+                    <span>Advanced settings</span>
+                    <ChevronRight
+                      className={`w-4 h-4 transition-transform ${showDevPanel ? 'rotate-90' : ''}`}
+                    />
+                  </button>
+                </div>
+              )}
 
-              {showDevPanel && (
+              {isOwner && showDevPanel && (
                 <div ref={devPanelRef} className="rounded-[22px] bg-white border border-black/[0.06] p-4 space-y-4 text-[12.5px]">
                   {onReplayOnboarding && (
                     <div className="pb-3 border-b border-black/[0.06] flex items-center justify-between gap-3">

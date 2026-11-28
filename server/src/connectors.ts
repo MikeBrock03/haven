@@ -110,7 +110,6 @@ interface PersistedConnectorsData {
   prescriptions: PrescriptionItem[];
 }
 
-const CONNECTORS_FILE = path.resolve(process.cwd(), '.haven-connectors-v2.enc');
 const SALT = 'haven-local-connectors-salt-v2';
 const PASSPHRASE = process.env.HAVEN_VAULT_PASSPHRASE || 'haven-user-device-key-local';
 
@@ -253,18 +252,21 @@ function createDefaultData(): PersistedConnectorsData {
 }
 
 export class LocalConnectorsStore {
+  private readonly connectorsFile: string;
   private data: PersistedConnectorsData = createDefaultData();
   private listeners = new Set<(snap: ConnectorsSnapshot) => void>();
 
-  constructor() {
+  constructor(dataDir: string = process.cwd()) {
+    fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    this.connectorsFile = path.resolve(dataDir, '.haven-connectors-v2.enc');
     this.load();
   }
 
   private load() {
     try {
-      if (fs.existsSync(CONNECTORS_FILE)) {
+      if (fs.existsSync(this.connectorsFile)) {
         const loaded = decryptJson<Partial<PersistedConnectorsData>>(
-          fs.readFileSync(CONNECTORS_FILE, 'utf8')
+          fs.readFileSync(this.connectorsFile, 'utf8')
         );
         const def = createDefaultData();
         const events = (loaded.events || []).filter((e) => !FAKE_DEMO_IDS.has(e.id));
@@ -348,7 +350,7 @@ export class LocalConnectorsStore {
 
   private persist() {
     try {
-      fs.writeFileSync(CONNECTORS_FILE, encryptJson(this.data), { mode: 0o600 });
+      fs.writeFileSync(this.connectorsFile, encryptJson(this.data), { mode: 0o600 });
     } catch (err) {
       console.error('[Connectors] Failed to save:', err);
     }
