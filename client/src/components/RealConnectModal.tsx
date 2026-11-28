@@ -60,6 +60,7 @@ interface RealConnectModalProps {
   onClose: () => void;
   onConnectorsUpdated: (snap: ConnectorsSnapshot) => void;
   onVaultUpdated: (entries: VaultEntryMeta[]) => void;
+  onDeleteVaultEntry?: (id: string) => Promise<void>;
   onIntegrationsUpdated?: (info: IntegrationReadiness) => void;
   onStartInteractiveBank?: (bank: InteractiveBankTarget) => Promise<void>;
   onConnectedSuccess?: (mode: RealConnectMode) => void;
@@ -120,7 +121,7 @@ export const BANK_OPTIONS: BankOption[] = [
     id: 'amex',
     siteName: 'American Express',
     domain: 'americanexpress.com',
-    loginUrl: 'https://www.americanexpress.com/en-us/account/login',
+    loginUrl: 'https://global.americanexpress.com/login',
     badge: 'Credit Cards',
   },
   {
@@ -192,6 +193,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
   onClose,
   onConnectorsUpdated,
   onVaultUpdated,
+  onDeleteVaultEntry,
   onStartInteractiveBank,
   onConnectedSuccess,
 }) => {
@@ -298,12 +300,34 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
       window.location.href = startUrl;
     } else {
       setBusy(true);
-      const poll = window.setInterval(() => {
+      const poll = window.setInterval(async () => {
         if (popup.closed) {
           window.clearInterval(poll);
           setBusy(false);
+          // COOP-proof sync: even if accounts.google.com severed window.opener, refresh live connectors now!
+          try {
+            const res = await apiFetch('/api/bootstrap');
+            if (res.ok) {
+              const data = await res.json();
+              if (data.connectors) {
+                onConnectorsUpdated(data.connectors);
+                const list = (data.connectors.connectors || []) as ConnectorDefinition[];
+                const gm = list.find((c) => c.id === 'gmail');
+                const ca = list.find((c) => c.id === 'calendar');
+                if (gm?.connected || (ca?.connected && ca.sourceLabel?.includes('Google'))) {
+                  setError(null);
+                  setSuccessMsg(
+                    `Signed in with Google! Synced ${ca?.itemCount ?? 0} upcoming calendar events and ${gm?.itemCount ?? 0} recent emails.`
+                  );
+                  onConnectedSuccess?.('google');
+                }
+              }
+            }
+          } catch {
+            // ignore transient check
+          }
         }
-      }, 600);
+      }, 700);
     }
   };
 
@@ -858,11 +882,55 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                         setShowVaultLoginForm(false);
                         setError(null);
                       }}
-                      className="min-h-[40px] px-3.5 rounded-full bg-white border border-black/[0.08] text-[13.5px] font-semibold text-zinc-700"
+                      className="min-h-[44px] px-3.5 rounded-full bg-white border border-black/[0.08] text-[13.5px] font-semibold text-zinc-700"
                     >
                       Back
                     </button>
                   </div>
+
+                  {selectedBank.domain &&
+                    (() => {
+                      const savedEntry = vault.find((v) =>
+                        v.pinnedDomains.some(
+                          (d) => d.toLowerCase() === selectedBank.domain || d.toLowerCase().endsWith(`.${selectedBank.domain}`)
+                        )
+                      );
+                      if (!savedEntry) return null;
+                      return (
+                        <div className="rounded-2xl bg-[#EEF6F1] border border-[#146C4B]/20 px-3.5 py-3 flex items-center justify-between gap-2.5">
+                          <div className="min-w-0">
+                            <div className="text-[13.5px] font-semibold text-[#0F4D36] flex items-center gap-1.5">
+                              <CheckCircle2 className="w-4 h-4 text-[#146C4B] shrink-0" />
+                              <span>Connected on this device</span>
+                            </div>
+                            <div className="text-[12.5px] text-[#174A38] mt-0.5 truncate">
+                              {savedEntry.hasSavedSession
+                                ? 'Saved sign-in session locked · Ready in chat'
+                                : 'Login locked safely on this device'}
+                            </div>
+                          </div>
+                          {onDeleteVaultEntry && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={async () => {
+                                setBusy(true);
+                                try {
+                                  await onDeleteVaultEntry(savedEntry.id);
+                                  setSuccessMsg(`Removed ${selectedBank.siteName} from this device.`);
+                                  setSelectedBank(null);
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                              className="min-h-[44px] px-3.5 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 text-[13px] font-semibold shrink-0 transition"
+                            >
+                              Remove
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                   {selectedBank.id === 'other' && (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">

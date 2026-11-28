@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   X,
   Lock,
@@ -13,6 +13,9 @@ import {
   Check,
   Loader2,
   AlertCircle,
+  Delete,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import type { BrowserFrame, VMState } from '../types';
 
@@ -66,14 +69,65 @@ export const BrowserModal: React.FC<BrowserModalProps> = ({
   const [urlInput, setUrlInput] = useState('');
   const [editingUrl, setEditingUrl] = useState(false);
   const [typeInput, setTypeInput] = useState('');
+  const [maskInput, setMaskInput] = useState(false);
   const [busy, setBusy] = useState(false);
   const [savingConnect, setSavingConnect] = useState(false);
   const [connectErr, setConnectErr] = useState<string | null>(null);
+  const [tapDot, setTapDot] = useState<{ xPct: number; yPct: number } | null>(null);
   const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
+  const keyBufRef = useRef<string>('');
+  const keyFlushTimerRef = useRef<number | null>(null);
+  const sendInputRef = useRef(onSendInput);
+  sendInputRef.current = onSendInput;
+
+  const isTakeover = vm.status === 'takeover';
+
+  // Direct desktop keyboard support: tap any username/password field on the bank screenshot
+  // and type naturally on your Mac keyboard without needing to move to a separate text bar!
+  useEffect(() => {
+    if (!open || !isTakeover) return;
+    const flushBuffer = () => {
+      if (keyFlushTimerRef.current) {
+        window.clearTimeout(keyFlushTimerRef.current);
+        keyFlushTimerRef.current = null;
+      }
+      const text = keyBufRef.current;
+      keyBufRef.current = '';
+      if (text) {
+        void sendInputRef.current({ type: 'type', text });
+      }
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      if (e.key === 'Backspace' || e.key === 'Enter' || e.key === 'Tab' || e.key === 'Escape') {
+        e.preventDefault();
+        flushBuffer();
+        void sendInputRef.current({ type: 'key', key: e.key });
+        return;
+      }
+      if (e.key.length === 1) {
+        e.preventDefault();
+        keyBufRef.current += e.key;
+        if (keyFlushTimerRef.current) window.clearTimeout(keyFlushTimerRef.current);
+        keyFlushTimerRef.current = window.setTimeout(flushBuffer, 140);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      if (keyFlushTimerRef.current) window.clearTimeout(keyFlushTimerRef.current);
+    };
+  }, [open, isTakeover]);
 
   if (!open) return null;
 
-  const isTakeover = vm.status === 'takeover';
   const activeFrame = frame || vm.lastFrame;
 
   const handleFinishConnect = async () => {
@@ -92,6 +146,8 @@ export const BrowserModal: React.FC<BrowserModalProps> = ({
     const rect = el.getBoundingClientRect();
     const xRatio = (clientX - rect.left) / rect.width;
     const yRatio = (clientY - rect.top) / rect.height;
+    setTapDot({ xPct: Math.max(0, Math.min(100, xRatio * 100)), yPct: Math.max(0, Math.min(100, yRatio * 100)) });
+    window.setTimeout(() => setTapDot(null), 700);
     setBusy(true);
     try {
       await onSendInput({ type: 'click', xRatio, yRatio });
@@ -304,13 +360,24 @@ export const BrowserModal: React.FC<BrowserModalProps> = ({
               </span>
             </div>
             <form onSubmit={handleTypeSend} className="flex items-center gap-1.5 w-full sm:w-auto">
-              <input
-                type="text"
-                value={typeInput}
-                onChange={(e) => setTypeInput(e.target.value)}
-                placeholder="Type into selected field…"
-                className="flex-1 sm:w-52 min-h-[44px] px-3.5 rounded-full border border-[#1D6F52]/25 bg-white text-[#18181B] text-[16px] sm:text-[14px] focus:outline-none focus:border-[#1D6F52]"
-              />
+              <div className="relative flex-1 sm:w-52">
+                <input
+                  type={maskInput ? 'password' : 'text'}
+                  value={typeInput}
+                  onChange={(e) => setTypeInput(e.target.value)}
+                  placeholder={maskInput ? 'Type password privately…' : 'Tap field & type (or type here)…'}
+                  className="w-full min-h-[44px] pl-3.5 pr-10 rounded-full border border-[#1D6F52]/25 bg-white text-[#18181B] text-[16px] sm:text-[13.5px] focus:outline-none focus:border-[#1D6F52]"
+                />
+                <button
+                  type="button"
+                  onClick={() => setMaskInput((v) => !v)}
+                  className="absolute right-1 top-1/2 -translate-y-1/2 h-9 w-9 rounded-full flex items-center justify-center text-zinc-500 hover:text-zinc-800"
+                  title={maskInput ? 'Show typed text' : 'Hide password while typing'}
+                  aria-label={maskInput ? 'Show typed text' : 'Hide password while typing'}
+                >
+                  {maskInput ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
               <button
                 type="submit"
                 disabled={busy}
@@ -321,7 +388,16 @@ export const BrowserModal: React.FC<BrowserModalProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => onSendInput({ type: 'key', key: 'Enter' })}
+                onClick={() => void onSendInput({ type: 'key', key: 'Backspace' })}
+                className="h-11 w-11 rounded-full bg-white border border-black/[0.08] text-zinc-700 flex items-center justify-center shrink-0"
+                title="Backspace"
+                aria-label="Press Backspace"
+              >
+                <Delete className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void onSendInput({ type: 'key', key: 'Enter' })}
                 className="h-11 w-11 rounded-full bg-white border border-black/[0.08] text-zinc-700 flex items-center justify-center shrink-0"
                 title="Return"
                 aria-label="Press Return"
@@ -352,7 +428,7 @@ export const BrowserModal: React.FC<BrowserModalProps> = ({
         <div className="relative flex-1 bg-[#ECEBE6] overflow-auto flex items-center justify-center p-2.5 sm:p-4 touch-none">
           {activeFrame ? (
             <div
-              className={`rounded-2xl overflow-hidden bg-white shadow-[0_8px_30px_rgba(24,24,27,0.1)] border transition ${
+              className={`relative rounded-2xl overflow-hidden bg-white shadow-[0_8px_30px_rgba(24,24,27,0.1)] border transition ${
                 isTakeover
                   ? 'border-[#1D6F52]/50 ring-4 ring-[#1D6F52]/10'
                   : 'border-black/[0.08]'
@@ -368,6 +444,12 @@ export const BrowserModal: React.FC<BrowserModalProps> = ({
                   isTakeover ? 'cursor-crosshair' : 'cursor-default'
                 } ${busy ? 'opacity-80' : 'opacity-100'}`}
               />
+              {tapDot && (
+                <span
+                  style={{ left: `${tapDot.xPct}%`, top: `${tapDot.yPct}%` }}
+                  className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 h-7 w-7 rounded-full border-2 border-[#146C4B] bg-[#146C4B]/25 animate-ping"
+                />
+              )}
             </div>
           ) : (
             <div className="flex flex-col items-center justify-center py-16 text-center gap-2.5">

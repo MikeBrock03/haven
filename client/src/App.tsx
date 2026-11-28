@@ -231,88 +231,139 @@ export default function App() {
       body: JSON.stringify({ mode }),
     }).catch(() => {});
 
-    apiFetch('/api/bootstrap')
-      .then((r) => {
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        return r.json();
-      })
-      .then((data) => {
-        setServerOffline(false);
-        setMessages(data.messages || []);
-        if (data.vm) setVm(data.vm);
-        setVault(data.vault || []);
-        setAudit(data.audit || []);
-        setMemory(data.memory || []);
-        if (data.profile) setProfile(data.profile);
-        if (data.connectors) setConnectors(data.connectors);
-        if (data.integrations) setIntegrations(data.integrations);
-        if (data.push?.publicKey) setVapidPublicKey(data.push.publicKey);
-        if (data.config) setConfig(data.config);
-        setBootstrapped(true);
-      })
-      .catch((err) => {
-        console.error('Bootstrap failed:', err);
-        setServerOffline(true);
-        setBootstrapped(true);
-      });
-
+    let disposed = false;
     let ws: WebSocket | null = null;
-    try {
-      ws = new WebSocket(wsUrl());
-    } catch {
-      return;
-    }
+    let reconnectTimer: number | null = null;
+    let retryDelay = 1500;
 
-    ws.onmessage = (evt) => {
-      try {
-        const msg = JSON.parse(evt.data) as { type: string; payload: unknown };
-        if (msg.type === 'message_add') {
-          const added = msg.payload as ChatMessage;
-          setMessages((prev) => (prev.some((m) => m.id === added.id) ? prev : [...prev, added]));
-          if (added.sender === 'haven') {
-            setWaitingReply(false);
-            if (activeViewRef.current !== 'chat') {
-              setUnreadProactive(true);
-            }
-          }
-        } else if (msg.type === 'message_update') {
-          const updated = msg.payload as ChatMessage;
-          setMessages((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
-        } else if (msg.type === 'activity_status') {
-          const st = msg.payload as { active: boolean; text: string };
-          setActivityStatus(st);
-          if (!st.active) setWaitingReply(false);
-        } else if (msg.type === 'profile_update') {
-          setProfile(msg.payload as UserProfile);
-        } else if (msg.type === 'notification') {
-          const n = msg.payload as { title: string; body: string };
-          showBanner(n.title || assistantNameRef.current, n.body);
-        } else if (msg.type === 'vm_state') {
-          const nextVm = msg.payload as VMState;
-          setVm(nextVm);
-          if (nextVm.status === 'sleeping') {
-            setBrowserModalOpen(false);
-          }
-        } else if (msg.type === 'browser_frame') {
-          setModalFrame(msg.payload as BrowserFrame);
-        } else if (msg.type === 'audit_entry') {
-          const entry = msg.payload as PrivacyAuditEntry;
-          setAudit((prev) => [entry, ...prev].slice(0, 120));
-        } else if (msg.type === 'vault_update') {
-          setVault(msg.payload as VaultEntryMeta[]);
-        } else if (msg.type === 'memory_update') {
-          setMemory(msg.payload as MemoryItem[]);
-        } else if (msg.type === 'connectors_update') {
-          setConnectors(msg.payload as ConnectorsSnapshot);
-        } else if (msg.type === 'integrations_update') {
-          setIntegrations(msg.payload as IntegrationReadiness);
-        }
-      } catch {
-        // ignore malformed packets
-      }
+    const refreshBootstrap = () => {
+      apiFetch('/api/bootstrap')
+        .then((r) => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return r.json();
+        })
+        .then((data) => {
+          if (disposed) return;
+          setServerOffline(false);
+          setMessages(data.messages || []);
+          if (data.vm) setVm(data.vm);
+          setVault(data.vault || []);
+          setAudit(data.audit || []);
+          setMemory(data.memory || []);
+          if (data.profile) setProfile(data.profile);
+          if (data.connectors) setConnectors(data.connectors);
+          if (data.integrations) setIntegrations(data.integrations);
+          if (data.push?.publicKey) setVapidPublicKey(data.push.publicKey);
+          if (data.config) setConfig(data.config);
+          setBootstrapped(true);
+        })
+        .catch((err) => {
+          if (disposed) return;
+          console.error('Bootstrap failed:', err);
+          setServerOffline(true);
+          setBootstrapped(true);
+        });
     };
 
-    return () => ws?.close();
+    refreshBootstrap();
+
+    const connectWs = () => {
+      if (disposed) return;
+      try {
+        if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+          return;
+        }
+        ws = new WebSocket(wsUrl());
+      } catch {
+        return;
+      }
+
+      ws.onopen = () => {
+        retryDelay = 1500;
+        setServerOffline(false);
+      };
+
+      ws.onclose = () => {
+        if (disposed) return;
+        if (reconnectTimer) window.clearTimeout(reconnectTimer);
+        reconnectTimer = window.setTimeout(() => {
+          retryDelay = Math.min(8000, Math.round(retryDelay * 1.6));
+          connectWs();
+        }, retryDelay);
+      };
+
+      ws.onerror = () => {
+        // onclose will trigger clean reconnect
+      };
+
+      ws.onmessage = (evt) => {
+        try {
+          const msg = JSON.parse(evt.data) as { type: string; payload: unknown };
+          if (msg.type === 'message_add') {
+            const added = msg.payload as ChatMessage;
+            setMessages((prev) => (prev.some((m) => m.id === added.id) ? prev : [...prev, added]));
+            if (added.sender === 'haven') {
+              setWaitingReply(false);
+              if (activeViewRef.current !== 'chat') {
+                setUnreadProactive(true);
+              }
+            }
+          } else if (msg.type === 'message_update') {
+            const updated = msg.payload as ChatMessage;
+            setMessages((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+          } else if (msg.type === 'activity_status') {
+            const st = msg.payload as { active: boolean; text: string };
+            setActivityStatus(st);
+            if (!st.active) setWaitingReply(false);
+          } else if (msg.type === 'profile_update') {
+            setProfile(msg.payload as UserProfile);
+          } else if (msg.type === 'notification') {
+            const n = msg.payload as { title: string; body: string };
+            showBanner(n.title || assistantNameRef.current, n.body);
+          } else if (msg.type === 'vm_state') {
+            const nextVm = msg.payload as VMState;
+            setVm(nextVm);
+            if (nextVm.status === 'sleeping') {
+              setBrowserModalOpen(false);
+            }
+          } else if (msg.type === 'browser_frame') {
+            setModalFrame(msg.payload as BrowserFrame);
+          } else if (msg.type === 'audit_entry') {
+            const entry = msg.payload as PrivacyAuditEntry;
+            setAudit((prev) => [entry, ...prev].slice(0, 120));
+          } else if (msg.type === 'vault_update') {
+            setVault(msg.payload as VaultEntryMeta[]);
+          } else if (msg.type === 'memory_update') {
+            setMemory(msg.payload as MemoryItem[]);
+          } else if (msg.type === 'connectors_update') {
+            setConnectors(msg.payload as ConnectorsSnapshot);
+          } else if (msg.type === 'integrations_update') {
+            setIntegrations(msg.payload as IntegrationReadiness);
+          }
+        } catch {
+          // ignore malformed packets
+        }
+      };
+    };
+
+    connectWs();
+
+    // Auto-resync state & reconnect WebSocket whenever Safari wakes from background or returns from OAuth popup!
+    const handleResume = () => {
+      if (document.visibilityState === 'hidden') return;
+      refreshBootstrap();
+      connectWs();
+    };
+    window.addEventListener('focus', handleResume);
+    document.addEventListener('visibilitychange', handleResume);
+
+    return () => {
+      disposed = true;
+      window.removeEventListener('focus', handleResume);
+      document.removeEventListener('visibilitychange', handleResume);
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      ws?.close();
+    };
   }, []);
 
   useEffect(() => {
@@ -728,6 +779,71 @@ export default function App() {
     typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('onboarding') === '1';
 
+  // If the remote Haven server tunnel is offline, show a clear reconnect screen instead of dumping
+  // the user back into onboarding where every button silently fails!
+  if (serverOffline && !previewOnboarding && messages.length === 0) {
+    return (
+      <div className="h-[100dvh] w-full bg-[#FAF8F4] flex items-center justify-center p-5">
+        <div className="w-full max-w-[440px] rounded-[28px] bg-white border border-black/[0.08] shadow-[0_24px_60px_-20px_rgba(24,24,27,0.14)] p-6 space-y-4 text-center">
+          <div className="flex justify-center">
+            <HavenAvatar size="lg" styleVariant={profile.avatarStyle} mood="idle" />
+          </div>
+          <div className="space-y-1.5">
+            <h1 className="font-display font-bold text-[22px] text-[#1C1917]">
+              Can’t reach your Haven server
+            </h1>
+            <p className="text-[14.5px] text-[#57534E] leading-relaxed">
+              Your Mac’s Haven backend or tunnel may have gone to sleep. Make sure Haven is running, or paste the current server link below.
+            </p>
+          </div>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              setApiBase(serverUrlInput);
+              window.location.reload();
+            }}
+            className="space-y-2.5 text-left"
+          >
+            <input
+              type="url"
+              value={serverUrlInput}
+              onChange={(e) => setServerUrlInput(e.target.value)}
+              placeholder="https://your-tunnel.trycloudflare.com"
+              className="w-full px-3.5 py-3 rounded-xl bg-[#F6F4EE] focus:bg-white border border-black/[0.14] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none"
+            />
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="min-h-[48px] rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] text-[#1C1917] text-[15px] font-semibold transition"
+              >
+                Retry
+              </button>
+              <button
+                type="submit"
+                className="min-h-[48px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] text-white text-[15px] font-semibold transition"
+              >
+                Connect
+              </button>
+            </div>
+            {getApiBase() && (
+              <button
+                type="button"
+                onClick={() => {
+                  setApiBase('');
+                  window.location.reload();
+                }}
+                className="w-full min-h-[44px] text-[13.5px] font-semibold text-[#146C4B] hover:underline"
+              >
+                Reset to built-in server URL
+              </button>
+            )}
+          </form>
+        </div>
+      </div>
+    );
+  }
+
   if (!profile.onboardingCompleted || previewOnboarding) {
     return (
       <>
@@ -1078,6 +1194,7 @@ export default function App() {
         }}
         onConnectorsUpdated={setConnectors}
         onVaultUpdated={setVault}
+        onDeleteVaultEntry={handleDeleteVaultEntry}
         onIntegrationsUpdated={setIntegrations}
         onStartInteractiveBank={handleStartInteractiveBank}
         onConnectedSuccess={(connectedMode) => {

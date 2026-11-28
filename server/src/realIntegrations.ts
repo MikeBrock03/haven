@@ -221,84 +221,110 @@ async function fetchGoogleCalendarAndGmailWithToken(
 ): Promise<{ email?: string; events: CalendarEvent[]; emails: EmailSnippet[] }> {
   const authHeader = { Authorization: `Bearer ${accessToken}` };
 
-  // Fetch signed-in user email address
+  // Fetch userinfo, upcoming calendar events, and Gmail message IDs in parallel for speed!
+  const [infoRes, calRes, msgListRes] = await Promise.all([
+    fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
+      headers: authHeader,
+      signal: AbortSignal.timeout(10000),
+    }).catch(() => null),
+    fetch(
+      `https://www.googleapis.com/calendar/v3/calendars/primary/events?timeMin=${encodeURIComponent(new Date().toISOString())}&maxResults=15&singleEvents=true&orderBy=startTime`,
+      { headers: authHeader, signal: AbortSignal.timeout(12000) }
+    ).catch(() => null),
+    fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=10&q=in:inbox', {
+      headers: authHeader,
+      signal: AbortSignal.timeout(12000),
+    }).catch(() => null),
+  ]);
+
   let email: string | undefined;
-  try {
-    const infoRes = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', { headers: authHeader });
-    if (infoRes.ok) {
+  if (infoRes?.ok) {
+    try {
       const info = (await infoRes.json()) as { email?: string };
       if (info.email) email = info.email;
+    } catch {
+      // non-fatal
     }
-  } catch {
-    // non-fatal
   }
 
-  // Fetch upcoming Google Calendar events
   const events: CalendarEvent[] = [];
-  const calRes = await fetch(
-    `https://www.googleapis.com/calendar/v3/calendars/primary/events?timeMin=${encodeURIComponent(new Date().toISOString())}&maxResults=15&singleEvents=true&orderBy=startTime`,
-    { headers: authHeader }
-  );
-  if (calRes.ok) {
-    const calJson = (await calRes.json()) as {
-      items?: Array<{
-        id: string;
-        summary?: string;
-        start?: { dateTime?: string; date?: string };
-        end?: { dateTime?: string; date?: string };
-        location?: string;
-        description?: string;
-      }>;
-    };
-    for (const ev of calJson.items || []) {
-      events.push({
-        id: ev.id,
-        title: ev.summary || 'Untitled event',
-        start: ev.start?.dateTime || ev.start?.date || '',
-        end: ev.end?.dateTime || ev.end?.date || '',
-        location: ev.location,
-        notes: ev.description?.slice(0, 140),
-      });
+  if (calRes?.ok) {
+    try {
+      const calJson = (await calRes.json()) as {
+        items?: Array<{
+          id: string;
+          summary?: string;
+          start?: { dateTime?: string; date?: string };
+          end?: { dateTime?: string; date?: string };
+          location?: string;
+          description?: string;
+        }>;
+      };
+      for (const ev of calJson.items || []) {
+        events.push({
+          id: ev.id,
+          title: ev.summary || 'Untitled event',
+          start: ev.start?.dateTime || ev.start?.date || '',
+          end: ev.end?.dateTime || ev.end?.date || '',
+          location: ev.location,
+          notes: ev.description?.slice(0, 140),
+        });
+      }
+    } catch {
+      // non-fatal
     }
+  } else if (calRes) {
+    console.warn(`[Google OAuth] Calendar API returned ${calRes.status}`);
   }
 
-  // Fetch recent Gmail inbox messages
   const emails: EmailSnippet[] = [];
-  const msgListRes = await fetch(
-    'https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=10&q=in:inbox',
-    { headers: authHeader }
-  );
-  if (msgListRes.ok) {
-    const listJson = (await msgListRes.json()) as { messages?: Array<{ id: string; threadId?: string }> };
-    for (const m of (listJson.messages || []).slice(0, 8)) {
-      const detailRes = await fetch(
-        `https://gmail.googleapis.com/gmail/v1/users/me/messages/${m.id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`,
-        { headers: authHeader }
+  if (msgListRes?.ok) {
+    try {
+      const listJson = (await msgListRes.json()) as { messages?: Array<{ id: string; threadId?: string }> };
+      const topMsgs = (listJson.messages || []).slice(0, 8);
+      const details = await Promise.all(
+        topMsgs.map(async (m) => {
+          try {
+            const detailRes = await fetch(
+              `https://gmail.googleapis.com/gmail/v1/users/me/messages/${m.id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`,
+              { headers: authHeader, signal: AbortSignal.timeout(10000) }
+            );
+            if (!detailRes.ok) return null;
+            return (await detailRes.json()) as {
+              id: string;
+              threadId?: string;
+              snippet?: string;
+              payload?: { headers?: Array<{ name: string; value: string }> };
+            };
+          } catch {
+            return null;
+          }
+        })
       );
-      if (!detailRes.ok) continue;
-      const d = (await detailRes.json()) as {
-        id: string;
-        threadId?: string;
-        snippet?: string;
-        payload?: { headers?: Array<{ name: string; value: string }> };
-      };
-      const hdr = (name: string) =>
-        d.payload?.headers?.find((h) => h.name.toLowerCase() === name.toLowerCase())?.value || '';
-      const rawFrom = hdr('From');
-      const emailMatch = rawFrom.match(/<([^>]+)>/) || rawFrom.match(/([^\s<>]+@[^\s<>]+)/);
-      const fromEmail = emailMatch?.[1]?.trim() || undefined;
-      const fromDisplay = rawFrom.replace(/<[^>]+>/g, '').replace(/"/g, '').trim() || fromEmail || 'Unknown sender';
-      emails.push({
-        id: d.id,
-        threadId: d.threadId,
-        from: fromDisplay,
-        fromEmail,
-        subject: hdr('Subject') || '(No subject)',
-        receivedAt: hdr('Date').slice(0, 16),
-        snippet: d.snippet || '',
-        actionable: true,
-      });
+      for (const d of details) {
+        if (!d) continue;
+        const hdr = (name: string) =>
+          d.payload?.headers?.find((h) => h.name.toLowerCase() === name.toLowerCase())?.value || '';
+        const rawFrom = hdr('From');
+        const emailMatch = rawFrom.match(/<([^>]+)>/) || rawFrom.match(/([^\s<>]+@[^\s<>]+)/);
+        const fromEmail = emailMatch?.[1]?.trim() || undefined;
+        const fromDisplay = rawFrom.replace(/<[^>]+>/g, '').replace(/"/g, '').trim() || fromEmail || 'Unknown sender';
+        emails.push({
+          id: d.id,
+          threadId: d.threadId,
+          from: fromDisplay,
+          fromEmail,
+          subject: hdr('Subject') || '(No subject)',
+          receivedAt: hdr('Date').slice(0, 16),
+          snippet: d.snippet || '',
+          actionable: true,
+        });
+      }
+    } catch {
+      // non-fatal
     }
+  } else if (msgListRes) {
+    console.warn(`[Google OAuth] Gmail API returned ${msgListRes.status}`);
   }
 
   return { email, events, emails };
@@ -325,6 +351,7 @@ export async function exchangeGoogleAuthCode(
   });
   if (!tokenRes.ok) {
     const errBody = await tokenRes.text().catch(() => '');
+    console.error(`[Google OAuth] Token exchange failed (${tokenRes.status}) for redirect_uri=${redirectUri}`);
     throw new Error(`Google token exchange failed (${tokenRes.status}): ${errBody.slice(0, 180)}`);
   }
   const tokenData = (await tokenRes.json()) as {
@@ -333,13 +360,22 @@ export async function exchangeGoogleAuthCode(
     expires_in?: number;
   };
   const prev = loadGoogleTokens();
-  const synced = await fetchGoogleCalendarAndGmailWithToken(tokenData.access_token);
-  saveGoogleTokens({
+  // Save tokens IMMEDIATELY before syncing Calendar/Gmail so a transient API error can never lose them!
+  const initialRecord: GoogleOAuthTokenRecord = {
     accessToken: tokenData.access_token,
     refreshToken: tokenData.refresh_token || prev?.refreshToken,
     expiresAt: Date.now() + (tokenData.expires_in || 3500) * 1000,
-    email: synced.email || prev?.email,
-  });
+    email: prev?.email,
+  };
+  saveGoogleTokens(initialRecord);
+
+  const synced = await fetchGoogleCalendarAndGmailWithToken(tokenData.access_token);
+  if (synced.email && synced.email !== initialRecord.email) {
+    saveGoogleTokens({ ...initialRecord, email: synced.email });
+  }
+  console.log(
+    `[Google OAuth] Connected ${synced.email || 'account'} (${synced.events.length} events, ${synced.emails.length} emails)`
+  );
   return synced;
 }
 

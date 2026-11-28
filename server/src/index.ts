@@ -688,6 +688,7 @@ const BACKUP_FILE_NAMES = [
   '.haven-vault.enc',
   '.haven-sessions.enc',
   '.haven-connectors-v2.enc',
+  '.haven-google-oauth.enc',
 ] as const;
 
 app.post('/api/backup/export', (req, res) => {

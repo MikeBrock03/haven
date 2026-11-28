@@ -46,6 +46,7 @@ interface SiteLoginTarget {
   siteName: string;
   domain: string;
   loginUrl: string;
+  dashboardUrl?: string;
   actionSummary: string;
   isActionIntent: boolean;
 }
@@ -75,14 +76,15 @@ const KNOWN_LOGIN_SITES: Array<{
   siteName: string;
   domain: string;
   loginUrl: string;
+  dashboardUrl?: string;
 }> = [
-  { pattern: /\bvanguard\b/i, siteName: 'Vanguard', domain: 'vanguard.com', loginUrl: 'https://logon.vanguard.com/logon' },
-  { pattern: /\bcapital\s*one\b/i, siteName: 'Capital One', domain: 'capitalone.com', loginUrl: 'https://verified.capitalone.com/auth/signin' },
-  { pattern: /\bfidelity\b/i, siteName: 'Fidelity', domain: 'fidelity.com', loginUrl: 'https://digital.fidelity.com/prgw/digital/login/full-page' },
+  { pattern: /\bvanguard\b/i, siteName: 'Vanguard', domain: 'vanguard.com', loginUrl: 'https://logon.vanguard.com/logon', dashboardUrl: 'https://dashboard.web.vanguard.com/' },
+  { pattern: /\bcapital\s*one\b/i, siteName: 'Capital One', domain: 'capitalone.com', loginUrl: 'https://verified.capitalone.com/auth/signin', dashboardUrl: 'https://myaccounts.capitalone.com/accountSummary' },
+  { pattern: /\bfidelity\b/i, siteName: 'Fidelity', domain: 'fidelity.com', loginUrl: 'https://digital.fidelity.com/prgw/digital/login/full-page', dashboardUrl: 'https://digital.fidelity.com/ftgw/digital/portfolio/summary' },
   { pattern: /\bschwab\b/i, siteName: 'Charles Schwab', domain: 'schwab.com', loginUrl: 'https://client.schwab.com/Login/SignOn/CustomerCenterLogin.aspx' },
-  { pattern: /\bchase\b/i, siteName: 'Chase', domain: 'chase.com', loginUrl: 'https://secure.chase.com/web/auth/dashboard' },
+  { pattern: /\bchase\b/i, siteName: 'Chase', domain: 'chase.com', loginUrl: 'https://secure.chase.com/web/auth/dashboard', dashboardUrl: 'https://secure.chase.com/web/auth/dashboard' },
   { pattern: /\bbank of america\b|\bbofa\b/i, siteName: 'Bank of America', domain: 'bankofamerica.com', loginUrl: 'https://www.bankofamerica.com/' },
-  { pattern: /\bamex\b|\bamerican express\b/i, siteName: 'American Express', domain: 'americanexpress.com', loginUrl: 'https://www.americanexpress.com/en-us/account/login' },
+  { pattern: /\bamex\b|\bamerican express\b/i, siteName: 'American Express', domain: 'americanexpress.com', loginUrl: 'https://global.americanexpress.com/login', dashboardUrl: 'https://global.americanexpress.com/dashboard' },
   { pattern: /\bciti(bank|cards)?\b/i, siteName: 'Citi', domain: 'citi.com', loginUrl: 'https://online.citi.com/US/login.do' },
   { pattern: /\bwells\s*fargo\b/i, siteName: 'Wells Fargo', domain: 'wellsfargo.com', loginUrl: 'https://connect.secure.wellsfargo.com/auth/login/present' },
   { pattern: /\brobinhood\b/i, siteName: 'Robinhood', domain: 'robinhood.com', loginUrl: 'https://robinhood.com/login' },
@@ -121,6 +123,7 @@ export function detectSiteLoginRequest(text: string): SiteLoginTarget | null {
         siteName: known.siteName,
         domain: known.domain,
         loginUrl: known.loginUrl,
+        dashboardUrl: known.dashboardUrl,
         actionSummary: text.slice(0, 120),
         isActionIntent,
       };
@@ -1562,7 +1565,10 @@ export class AgentOrchestrator {
       };
       syncCard(openFrame);
     } else {
-      await this.vm.navigate(site.loginUrl, `Opened ${site.siteName}`);
+      // When encrypted session cookies exist, try the authenticated dashboardUrl first so valid sessions
+      // skip the login form & 2FA completely (banks automatically redirect to login if the session expired!)
+      const entryUrl = restored && site.dashboardUrl ? site.dashboardUrl : site.loginUrl;
+      await this.vm.navigate(entryUrl, `Opened ${site.siteName}`);
       openFrame = await this.vm.waitForLoginPageReady(10000);
       steps[0] = {
         id: 'open',

@@ -596,8 +596,12 @@ export class EphemeralVMManager {
     const page = await this.ensureBooted();
     this.touchActivity();
     await page.keyboard.press(key);
-    await page.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
-    await page.waitForTimeout(400);
+    if (key === 'Enter') {
+      await page.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
+      await page.waitForTimeout(450);
+    } else {
+      await page.waitForTimeout(160);
+    }
     return this.captureFrame(`Pressed ${key}`);
   }
 
@@ -665,32 +669,42 @@ export class EphemeralVMManager {
     while (Date.now() < deadline) {
       await page.waitForLoadState('domcontentloaded', { timeout: 3000 }).catch(() => {});
       try {
-        const ready = await page.evaluate(() => {
-          const url = location.href.toLowerCase();
-          const isLoginUrl =
-            /^(login|logon|signin|auth|verified)\./i.test(location.hostname) ||
-            /(^|\/)(login|logon|signin|sign-in|auth|oauth|authorize)\b/i.test(location.pathname);
+        let ready = false;
+        for (const f of page.frames()) {
+          const frameReady = await f
+            .evaluate(() => {
+              const url = location.href.toLowerCase();
+              const isLoginUrl =
+                /^(login|logon|signin|auth|verified)\./i.test(location.hostname) ||
+                /(^|\/)(login|logon|signin|sign-in|auth|oauth|authorize)\b/i.test(location.pathname);
 
-          const hasVisibleInput = Array.from(document.querySelectorAll<HTMLInputElement>('input')).some((el) => {
-            const st = window.getComputedStyle(el);
-            const r = el.getBoundingClientRect();
-            return (
-              st.display !== 'none' &&
-              st.visibility !== 'hidden' &&
-              r.width > 12 &&
-              r.height > 12 &&
-              (el.type === 'password' || el.type === 'text' || el.type === 'email' || el.type === 'tel')
-            );
-          });
+              const hasVisibleInput = Array.from(document.querySelectorAll<HTMLInputElement>('input')).some((el) => {
+                const st = window.getComputedStyle(el);
+                const r = el.getBoundingClientRect();
+                const meta = `${el.name || ''} ${el.id || ''} ${el.placeholder || ''} ${el.getAttribute('aria-label') || ''}`.toLowerCase();
+                if (/search|^q$/i.test(meta)) return false;
+                return (
+                  st.display !== 'none' &&
+                  st.visibility !== 'hidden' &&
+                  r.width > 12 &&
+                  r.height > 12 &&
+                  (el.type === 'password' || el.type === 'text' || el.type === 'email' || el.type === 'tel')
+                );
+              });
 
-          if (hasVisibleInput) return true;
-          const bodyLen = (document.body?.innerText || '').trim().length;
-          // If we've already landed on a real non-login page with substantial content (restored session!), we're ready!
-          if (!isLoginUrl && bodyLen > 180 && !/redirecting|loading|please wait/i.test(url)) {
-            return true;
+              if (hasVisibleInput) return true;
+              const bodyLen = (document.body?.innerText || '').trim().length;
+              if (window === window.top && !isLoginUrl && bodyLen > 180 && !/redirecting|loading|please wait/i.test(url)) {
+                return true;
+              }
+              return false;
+            })
+            .catch(() => false);
+          if (frameReady) {
+            ready = true;
+            break;
           }
-          return false;
-        });
+        }
         if (ready) break;
       } catch {
         // Execution context destroyed mid-OAuth redirect — keep waiting cleanly!
@@ -959,11 +973,21 @@ export class EphemeralVMManager {
       };
     }
 
+    // Helper: pick the active frame holding the login form (supports both top-level forms like Capital One / Vanguard
+    // AND cross-frame bank login boxes like Chase's #logonbox iframe!)
+    const getAuthFrames = () => {
+      const all = page.frames();
+      return all.length > 1 ? [page.mainFrame(), ...all.filter((f) => f !== page.mainFrame())] : [page.mainFrame()];
+    };
+
     const findAndFillUsername = async (): Promise<boolean> => {
       const selectors = [
         'input[autocomplete*="username" i]',
-        'input#USER',
         'input#usernameInputField',
+        'input#userId-input-field-input',
+        'input#j_username',
+        'input#USER',
+        'input[id*="onlineId" i]',
         'input[type="email"]',
         'input[name*="user" i]',
         'input[id*="user" i]',
@@ -973,10 +997,33 @@ export class EphemeralVMManager {
         'input[id*="email" i]',
         'input[placeholder*="user" i]',
         'input[placeholder*="email" i]',
-        'input[type="text"]',
+        'input[type="text"]:not([name="q"]):not([placeholder*="Search" i]):not([aria-label*="Search" i])',
       ];
-      for (const sel of selectors) {
-        const loc = page.locator(sel).first();
+      for (const frame of getAuthFrames()) {
+        for (const sel of selectors) {
+          const loc = frame.locator(sel).first();
+          if (await loc.isVisible({ timeout: 350 }).catch(() => false)) {
+            const box = await loc.boundingBox().catch(() => null);
+            if (box) {
+              await this.animateCursorTo(page, Math.round(box.x + box.width / 2), Math.round(box.y + box.height / 2), true);
+            }
+            await loc.click({ timeout: 4000 }).catch(() => {});
+            await loc.fill('');
+            await page.keyboard.type(params.username, { delay: 20 });
+            const curVal = await loc.inputValue().catch(() => '');
+            if (curVal !== params.username) {
+              await loc.fill(params.username).catch(() => {});
+            }
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    const findAndFillPassword = async (): Promise<boolean> => {
+      for (const frame of getAuthFrames()) {
+        const loc = frame.locator('input[type="password"]').first();
         if (await loc.isVisible({ timeout: 500 }).catch(() => false)) {
           const box = await loc.boundingBox().catch(() => null);
           if (box) {
@@ -984,10 +1031,10 @@ export class EphemeralVMManager {
           }
           await loc.click({ timeout: 4000 }).catch(() => {});
           await loc.fill('');
-          await page.keyboard.type(params.username, { delay: 20 });
+          await page.keyboard.type(params.password, { delay: 20 });
           const curVal = await loc.inputValue().catch(() => '');
-          if (curVal !== params.username) {
-            await loc.fill(params.username).catch(() => {});
+          if (curVal !== params.password) {
+            await loc.fill(params.password).catch(() => {});
           }
           return true;
         }
@@ -995,46 +1042,48 @@ export class EphemeralVMManager {
       return false;
     };
 
-    const findAndFillPassword = async (): Promise<boolean> => {
-      const loc = page.locator('input[type="password"]').first();
-      if (await loc.isVisible({ timeout: 1000 }).catch(() => false)) {
-        const box = await loc.boundingBox().catch(() => null);
-        if (box) {
-          await this.animateCursorTo(page, Math.round(box.x + box.width / 2), Math.round(box.y + box.height / 2), true);
+    const tickRememberMeIfPresent = async (): Promise<void> => {
+      for (const frame of getAuthFrames()) {
+        for (const sel of [
+          'input[type="checkbox"]#rememberMe',
+          'input[type="checkbox"][name*="remember" i]',
+          'input[type="checkbox"][id*="remember" i]',
+          'label:has-text("Remember Me") input[type="checkbox"]',
+        ]) {
+          const cb = frame.locator(sel).first();
+          if (await cb.isVisible({ timeout: 200 }).catch(() => false)) {
+            await cb.check().catch(() => {});
+            return;
+          }
         }
-        await loc.click({ timeout: 4000 }).catch(() => {});
-        await loc.fill('');
-        await page.keyboard.type(params.password, { delay: 20 });
-        const curVal = await loc.inputValue().catch(() => '');
-        if (curVal !== params.password) {
-          await loc.fill(params.password).catch(() => {});
-        }
-        return true;
       }
-      return false;
     };
 
     const clickSubmitButton = async (): Promise<boolean> => {
       const btnSelectors = [
         'button[type="submit"]',
         'input[type="submit"]',
-        'button:has-text("Log in")',
-        'button:has-text("Log In")',
         'button:has-text("Sign in")',
         'button:has-text("Sign In")',
+        'button:has-text("Sign on")',
+        'button:has-text("Sign On")',
+        'button:has-text("Log in")',
+        'button:has-text("Log In")',
         'button:has-text("Log on")',
         'button:has-text("Continue")',
         'button:has-text("Next")',
       ];
-      for (const sel of btnSelectors) {
-        const btn = page.locator(sel).first();
-        if (await btn.isVisible({ timeout: 500 }).catch(() => false)) {
-          const box = await btn.boundingBox().catch(() => null);
-          if (box) {
-            await this.animateCursorTo(page, Math.round(box.x + box.width / 2), Math.round(box.y + box.height / 2), true);
+      for (const frame of getAuthFrames()) {
+        for (const sel of btnSelectors) {
+          const btn = frame.locator(sel).first();
+          if (await btn.isVisible({ timeout: 350 }).catch(() => false)) {
+            const box = await btn.boundingBox().catch(() => null);
+            if (box) {
+              await this.animateCursorTo(page, Math.round(box.x + box.width / 2), Math.round(box.y + box.height / 2), true);
+            }
+            await btn.click({ timeout: 6000 }).catch(() => {});
+            return true;
           }
-          await btn.click({ timeout: 6000 }).catch(() => {});
-          return true;
         }
       }
       await page.keyboard.press('Enter').catch(() => {});
@@ -1043,6 +1092,9 @@ export class EphemeralVMManager {
 
     const filledUser = await findAndFillUsername();
     let filledPass = await findAndFillPassword();
+    if (filledUser && filledPass) {
+      await tickRememberMeIfPresent();
+    }
 
     // Two-step login support (e.g. Chase / Google / Amazon): submit username first, then wait for password screen!
     if (filledUser && !filledPass) {
