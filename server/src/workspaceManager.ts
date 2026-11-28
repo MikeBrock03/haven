@@ -341,16 +341,12 @@ export class WorkspaceManager {
       return null;
     }
 
-    // No handle provided: support backward-compatible owner passcode unlock!
-    if (this.ownerPinMatches(cleanPin)) {
-      const owner = this.accounts.get('owner')!;
-      owner.lastActiveAt = new Date().toISOString();
-      this.persistRegistry();
-      return { account: owner, token: this.signSessionToken(owner.id, owner.role) };
-    }
-
-    // Also allow unique passcode match if a friend forgot to type their handle (only if unambiguous)
+    // No handle provided: check ALL accounts (owner + testers) so a colliding tester passcode NEVER escalates to owner!
     const matches: WorkspaceAccountRecord[] = [];
+    if (this.ownerPinMatches(cleanPin)) {
+      const owner = this.accounts.get('owner');
+      if (owner) matches.push(owner);
+    }
     for (const rec of this.accounts.values()) {
       if (rec.id !== 'owner' && verifyPasscodeHash(cleanPin, rec.pinSalt, rec.pinHash)) {
         matches.push(rec);
@@ -385,6 +381,9 @@ export class WorkspaceManager {
     const cleanPass = params.passcode.trim();
     if (cleanPass.length < 6 || cleanPass.length > 32) {
       return { ok: false, error: 'Please choose a passcode that is at least 6 characters long.', status: 400 };
+    }
+    if (this.ownerPinMatches(cleanPass)) {
+      return { ok: false, error: 'Please choose a different personal passcode.', status: 400 };
     }
     for (const existing of this.accounts.values()) {
       if (existing.handle === handle) {
@@ -427,6 +426,7 @@ export class WorkspaceManager {
       this.setOwnerPin(clean);
       return true;
     }
+    if (this.ownerPinMatches(clean)) return false;
     const rec = this.accounts.get(workspaceId);
     if (!rec) return false;
     const hashed = hashPasscode(clean);

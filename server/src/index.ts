@@ -456,9 +456,12 @@ function sanitizeConfigForClient(cfg: EngineConfig, availableModels: string[] = 
 }
 
 function resolvePublicBaseUrl(req?: express.Request): string {
-  if (process.env.PUBLIC_BASE_URL?.trim()) {
-    return process.env.PUBLIC_BASE_URL.trim().replace(/\/+$/, '');
+  // 1. Always honor an explicitly configured PERMANENT domain (Named Cloudflare Tunnel or Tailscale Funnel)
+  if (process.env.HAVEN_PERMANENT_URL?.trim()) {
+    return process.env.HAVEN_PERMANENT_URL.trim().replace(/\/+$/, '');
   }
+  // 2. Prefer the LIVE incoming tunnel/proxy host header BEFORE process.env.PUBLIC_BASE_URL so quick-tunnel
+  // rotations NEVER freeze Google OAuth redirect_uri on a stale startup env var!
   const fwdHost = req?.headers['x-forwarded-host'];
   const fwdProto = req?.headers['x-forwarded-proto'];
   if (typeof fwdHost === 'string' && fwdHost.trim()) {
@@ -475,12 +478,26 @@ function resolvePublicBaseUrl(req?: express.Request): string {
           : req?.protocol || 'https';
     return `${proto}://${hostHdr.trim()}`;
   }
+  // 3. Fallback when called from localhost: read fresh PUBLIC_BASE_URL from server/.env if supervisor rotated it
+  try {
+    const envPath = path.resolve(process.cwd(), '.env');
+    if (fs.existsSync(envPath)) {
+      const m = fs.readFileSync(envPath, 'utf8').match(/^\s*PUBLIC_BASE_URL\s*=\s*(.+)\s*$/m);
+      if (m?.[1]?.trim()) return m[1].trim().replace(/\/+$/, '');
+    }
+  } catch {
+    // ignore
+  }
+  if (process.env.PUBLIC_BASE_URL?.trim()) {
+    return process.env.PUBLIC_BASE_URL.trim().replace(/\/+$/, '');
+  }
   return `http://localhost:${PORT}`;
 }
 
 app.get('/api/bootstrap', async (req, res) => {
   const ws = getReqWorkspace(res);
-  const models = ws.role === 'owner' ? await listAvailableModels(engineConfig) : [];
+  const isOwner = ws.role === 'owner';
+  const models = isOwner ? await listAvailableModels(engineConfig) : [];
   const publicBase = resolvePublicBaseUrl(req);
   const isPublic = !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(publicBase);
   const readiness = getIntegrationReadiness(PORT, isPublic ? publicBase : undefined);
@@ -495,9 +512,11 @@ app.get('/api/bootstrap', async (req, res) => {
     connectors: ws.connectors.getSnapshot(),
     integrations: {
       ...readiness,
+      // Never expose host private home LAN IPs (192.168.x.x) to remote friend testers!
+      lanUrls: isOwner ? readiness.lanUrls : [],
       hasGoogleOAuthTokens: hasGoogleOAuthTokens(ws.dataDir),
     },
-    ...(ws.role === 'owner'
+    ...(isOwner
       ? {
           accessPin: workspaces.getOwnerPin(),
           inviteCode: workspaces.getInviteCode(),
@@ -508,7 +527,20 @@ app.get('/api/bootstrap', async (req, res) => {
       publicKey: ws.push.getPublicKey(),
       subscribers: ws.push.getSubscriptionCount(),
     },
-    config: sanitizeConfigForClient(engineConfig, models),
+    config: isOwner
+      ? sanitizeConfigForClient(engineConfig, models)
+      : {
+          provider: engineConfig.provider,
+          baseUrl: '',
+          model: '',
+          apiKey: '',
+          hasApiKey: false,
+          availableModels: [],
+          requireApprovalForPayments: engineConfig.requireApprovalForPayments,
+          redactPiiBeforeModel: engineConfig.redactPiiBeforeModel,
+          strictDomainPinning: engineConfig.strictDomainPinning,
+          autoShredIdleSec: engineConfig.autoShredIdleSec,
+        },
   });
 });
 
@@ -622,8 +654,10 @@ app.get('/api/integrations/status', (req, res) => {
   const ws = getReqWorkspace(res);
   const publicBase = resolvePublicBaseUrl(req);
   const isPublic = !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(publicBase);
+  const readiness = getIntegrationReadiness(PORT, isPublic ? publicBase : undefined);
   res.json({
-    ...getIntegrationReadiness(PORT, isPublic ? publicBase : undefined),
+    ...readiness,
+    lanUrls: ws.role === 'owner' ? readiness.lanUrls : [],
     hasGoogleOAuthTokens: hasGoogleOAuthTokens(ws.dataDir),
   });
 });
@@ -1268,6 +1302,7 @@ app.post('/api/backup/restore', (req, res) => {
     const restoredMemory = ws.memory.reloadFromDisk();
     const restoredVault = ws.vault.reloadFromDisk();
     const restoredConnectors = ws.connectors.reloadFromDisk();
+    const restoredMessages = ws.agent.reloadMessagesFromDisk();
     ws.vault.recordAudit({
       category: 'vault_inject',
       summary: 'Restored Haven from Recovery Backup',
@@ -1280,6 +1315,7 @@ app.post('/api/backup/restore', (req, res) => {
       memory: restoredMemory,
       vault: restoredVault,
       connectors: restoredConnectors,
+      messages: restoredMessages,
     });
   } catch {
     res.status(400).json({

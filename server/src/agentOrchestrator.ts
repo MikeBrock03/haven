@@ -943,7 +943,6 @@ export class AgentOrchestrator {
   private isBusy = false;
   private lastActivityAt = Date.now();
   private proactiveTimer: NodeJS.Timeout | null = null;
-  private pendingSafetyNote = '';
   private readonly dataDir: string;
   private readonly messagesFile: string;
   private vault: EncryptedVault;
@@ -1149,6 +1148,11 @@ export class AgentOrchestrator {
   }
 
   getMessages(): ChatMessage[] {
+    return this.messages;
+  }
+
+  reloadMessagesFromDisk(): ChatMessage[] {
+    this.loadPersistedMessages();
     return this.messages;
   }
 
@@ -1362,12 +1366,13 @@ export class AgentOrchestrator {
         return;
       }
 
-      // 0.5 REAL MULTI-SIGNAL LINK SAFETY & PHISHING ANALYZER (zero false positives on legitimate links!)
+      // 0.5 REAL MULTI-SIGNAL LINK SAFETY & PHISHING ANALYZER (zero false positives, SSRF-safe, zero web-scrape hallucination!)
       if (!options?.skipPushUser) {
         const linkAnalysis = analyzeLinkSafety(text);
         if (
           (linkAnalysis.verdict === 'high_risk_scam' ||
             linkAnalysis.verdict === 'caution_shortener' ||
+            linkAnalysis.verdict === 'caution_risky_tld' ||
             linkAnalysis.verdict === 'official_verified') &&
           linkAnalysis.reply
         ) {
@@ -1378,41 +1383,48 @@ export class AgentOrchestrator {
           });
           return;
         }
-        // For clean normal domains ("Is nytimes.com safe?", "Is target.com legit?", "Is allbirds.com real?"),
-        // NEVER falsely flag as a scam — safely inspect DNS/HTTPS metadata without running untrusted page scripts
-        // and let Haven answer honestly & accurately!
+        // For clean, unfamiliar normal domains ("Is joesbakery.com safe?", "Is apply.com legit?"):
+        // NEVER falsely flag as a scam AND NEVER dump into random Wikipedia/web disambiguation!
+        // Safely check public DNS + HTTPS metadata only (SSRF-protected) and give a clear, grounded answer.
         if (linkAnalysis.verdict === 'needs_review' && linkAnalysis.domains.length > 0) {
           this.setActivity('🛡️ Checking domain safety…');
           const primaryDomain = linkAnalysis.domains[0];
           const meta = await probeDomainMetadataSafely(primaryDomain);
-          const safetyBrief = meta.resolves
-            ? [
-                `No phishing, lookalike, or scam red flags were found in **${primaryDomain}**.`,
-                meta.httpsReachable
-                  ? `- It resolves normally over HTTPS${meta.finalHost && meta.finalHost !== primaryDomain ? ` (redirects to **${meta.finalHost}**)` : ''}.`
-                  : '- It has valid DNS, though the homepage did not respond to a quick HTTPS check.',
-                '- If you received this link out of the blue in a text or email asking for money, a password, or personal info, type the website in yourself or check reviews before entering payment details.',
-              ].join('\n')
-            : [
-                `**Be cautious — \`${primaryDomain}\` does not appear to be an active website right now** (DNS lookup failed).`,
-                '',
-                '- Double-check the spelling of the web address before clicking or entering any personal details.',
-                '- If this link came in an unexpected text or email, delete it rather than clicking.',
-              ].join('\n');
           this.setActivity(null);
-          // For well-known/normal resolving sites, let the LLM enrich the answer with context about the site while
-          // guaranteeing it NEVER falsely cries "scam" when zero phishing signals exist.
+          let replyText: string;
           if (!meta.resolves) {
-            this.pushMessage({
-              sender: 'haven',
-              kind: 'text',
-              text: safetyBrief,
-            });
-            return;
+            replyText = [
+              `**Be cautious — \`${primaryDomain}\` does not appear to be an active website right now** (DNS lookup failed).`,
+              '',
+              '- Double-check the spelling of the web address before opening it or entering personal details.',
+              '- If this link came in an unexpected text or email, delete it rather than clicking.',
+            ].join('\n');
+          } else if (!meta.publicIpSafe) {
+            replyText = [
+              `**Be cautious — \`${primaryDomain}\` points to a private/local network address**, not a normal public website.`,
+              '',
+              '- Don’t tap unexpected links that point to local or private network addresses.',
+            ].join('\n');
+          } else {
+            const redirectNote =
+              meta.finalHost && meta.finalHost !== primaryDomain
+                ? ` (redirects to **${meta.finalHost}**)`
+                : '';
+            replyText = [
+              `**No phishing, lookalike, or scam red flags were found in \`${primaryDomain}\`.**`,
+              '',
+              meta.httpsReachable
+                ? `- It is an active website using HTTPS${redirectNote}.`
+                : '- Its domain is active, though the homepage did not answer a quick automated check.',
+              '- Even when a link looks clean, if it arrived unexpectedly asking for a password, payment, or personal details, type the company’s official address yourself or look up reviews before entering any card info.',
+            ].join('\n');
           }
-          // Append factual safety context so the LLM knows no phishing red flags were detected!
-          (options as { _safetyContext?: string } | undefined);
-          this.pendingSafetyNote = `[SAFETY CHECK FACT FOR ${primaryDomain}: Zero phishing, impersonation, or lookalike red flags detected. DNS resolves=true, HTTPS reachable=${meta.httpsReachable}${meta.finalHost ? `, finalHost=${meta.finalHost}` : ''}. Do NOT falsely call this site a scam — give an honest, balanced answer explaining what ${primaryDomain} is if known, or sensible shopping/link advice if unfamiliar.]`;
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: replyText,
+          });
+          return;
         }
       }
 
@@ -1487,9 +1499,7 @@ export class AgentOrchestrator {
 
       const currentUrl = this.vm.isRunning() ? this.vm.getState().currentUrl : null;
       const profileContext = this.profile.toPromptContext();
-      const safetyNote = this.pendingSafetyNote;
-      this.pendingSafetyNote = '';
-      const memoryContext = `${profileContext}\n${this.memory.toPromptContext()}${safetyNote ? `\n${safetyNote}` : ''}`;
+      const memoryContext = `${profileContext}\n${this.memory.toPromptContext()}`;
       const connectorsContext = this.connectors.toPromptContext(this.getSavedBankNames());
 
       const decision = await routeUserTurn(config, {

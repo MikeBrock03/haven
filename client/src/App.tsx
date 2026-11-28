@@ -212,6 +212,8 @@ export default function App() {
 
   const activeViewRef = useRef<MainView>(activeView);
   activeViewRef.current = activeView;
+  const pinRequiredRef = useRef<boolean>(pinRequired);
+  pinRequiredRef.current = pinRequired;
   const assistantNameRef = useRef<string>(profile.assistantName || 'Haven');
   assistantNameRef.current = profile.assistantName || 'Haven';
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -368,8 +370,20 @@ export default function App() {
         .then(async (r) => {
           if (r.status === 401) {
             if (!disposed) {
+              // Immediately purge rejected token/PIN so tab switches never re-send stale credentials and self-lockout!
+              clearSessionAuth();
               authorizedForWs = false;
               setServerOffline(false);
+              setPinRequired(true);
+              setBootstrapped(true);
+            }
+            return null;
+          }
+          if (r.status === 429) {
+            if (!disposed) {
+              authorizedForWs = false;
+              setServerOffline(false);
+              setPinError('Too many attempts — please wait a moment and try again.');
               setPinRequired(true);
               setBootstrapped(true);
             }
@@ -458,7 +472,7 @@ export default function App() {
 
     // Auto-resync state & reconnect WebSocket whenever Safari wakes from background or returns from OAuth popup!
     const handleResume = () => {
-      if (document.visibilityState === 'hidden') return;
+      if (document.visibilityState === 'hidden' || pinRequiredRef.current) return;
       refreshBootstrap();
       connectWs();
     };
@@ -1037,6 +1051,13 @@ export default function App() {
     setDrawerOpen(false);
     setMenuOpen(false);
     setAccount(null);
+    setProfile({
+      userName: '',
+      assistantName: 'Haven',
+      avatarStyle: 'doorway',
+      textSize: 'normal',
+      onboardingCompleted: false,
+    });
     setMessages([]);
     setVault([]);
     setMemory([]);
@@ -1121,7 +1142,7 @@ export default function App() {
                 autoComplete="username"
                 value={loginHandle}
                 onChange={(e) => setLoginHandle(e.target.value)}
-                placeholder="Username (leave blank for owner passcode)"
+                placeholder="Username (optional)"
                 className="w-full px-4 py-3 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none transition"
               />
               <input
@@ -1177,7 +1198,7 @@ export default function App() {
                 autoComplete="new-password"
                 value={regPasscode}
                 onChange={(e) => setRegPasscode(e.target.value)}
-                placeholder="Pick your private passcode (6+ chars)"
+                placeholder="Private passcode (6+ chars)"
                 className="w-full px-4 py-3 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none transition"
               />
               <input

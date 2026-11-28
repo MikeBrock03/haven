@@ -138,27 +138,20 @@ async function publishEndpointIfChanged(liveUrl, mode) {
       2
     ) + '\n';
 
-  try {
-    fs.writeFileSync(ENDPOINT_JSON_PATH, payload, 'utf8');
-  } catch (err) {
-    log(`Failed writing local endpoint.json: ${err.message}`);
-  }
-
-  // Publish live endpoint.json & repo variable directly via GitHub API (no git dirtying needed!)
-  // So https://mikebrock03.github.io/haven/ self-heals automatically even after a Mac reboot!
+  // Publish live endpoint.json & repo variable directly via GitHub API BEFORE updating local
+  // client/public/endpoint.json so a transient offline error never causes supervisor restarts to
+  // permanently skip publishing!
   const cleanEnv = { ...process.env };
   delete cleanEnv.GITHUB_TOKEN;
   delete cleanEnv.GH_TOKEN;
 
   try {
-    // 1. Update HAVEN_API_BASE_URL Actions variable for future Pages builds
     await execFileAsync(
       GH_BIN,
       ['variable', 'set', 'HAVEN_API_BASE_URL', '--repo', 'MikeBrock03/haven', '--body', cleanUrl],
       { env: cleanEnv, timeout: 15000 }
     );
 
-    // 2. Get existing blob SHA of client/public/endpoint.json on main
     let sha = '';
     try {
       const { stdout } = await execFileAsync(
@@ -185,10 +178,17 @@ async function publishEndpointIfChanged(liveUrl, mode) {
       args.push('-f', `sha=${sha}`);
     }
     await execFileAsync(GH_BIN, args, { env: cleanEnv, timeout: 20000 });
+
+    // Only write local endpoint.json & mark lastPublishedUrl AFTER GitHub accepted the update!
+    try {
+      fs.writeFileSync(ENDPOINT_JSON_PATH, payload, 'utf8');
+    } catch (err) {
+      log(`Failed writing local endpoint.json: ${err.message}`);
+    }
     lastPublishedUrl = cleanUrl;
     log(`Auto-published live endpoint ${cleanUrl} (${mode}) to GitHub Pages!`);
   } catch (err) {
-    log(`Warning: Could not auto-publish endpoint.json to GitHub (${err.message})`);
+    log(`Warning: Could not auto-publish endpoint.json to GitHub (${err.message}) — will retry on next watchdog tick.`);
   }
 }
 
@@ -210,12 +210,19 @@ let restartingTunnel = false;
 
 function determineMode() {
   const env = readEnvFile();
-  const perm = (env.HAVEN_PERMANENT_URL || '').trim().replace(/\/+$/, '');
+  const rawPerm = (env.HAVEN_PERMANENT_URL || '').trim().replace(/\/+$/, '');
+  const perm = rawPerm && !/^https?:\/\//i.test(rawPerm) ? `https://${rawPerm}` : rawPerm;
   if (perm && fs.existsSync(CLOUDFLARED_CONFIG)) {
     return { mode: 'named_cloudflare', permanentUrl: perm };
   }
-  if (perm && /\.ts\.net$/i.test(new URL(perm).hostname)) {
-    return { mode: 'tailscale_funnel', permanentUrl: perm };
+  if (perm) {
+    try {
+      if (/\.ts\.net$/i.test(new URL(perm).hostname)) {
+        return { mode: 'tailscale_funnel', permanentUrl: perm };
+      }
+    } catch {
+      // ignore malformed HAVEN_PERMANENT_URL
+    }
   }
   return { mode: 'quick_cloudflare', permanentUrl: '' };
 }
@@ -357,6 +364,10 @@ async function watchdogTick() {
     publicOk = await checkHttpOk(`${currentPublicUrl}/api/health`, 7000);
     if (publicOk) {
       publicFailStreak = 0;
+      // Retry publishing to GitHub automatically if an earlier publish failed while offline!
+      if (currentPublicUrl !== lastPublishedUrl) {
+        await publishEndpointIfChanged(currentPublicUrl, currentMode);
+      }
     } else if (localOk) {
       publicFailStreak++;
       log(`Public tunnel health check failed (${publicFailStreak}/3) on ${currentPublicUrl}`);
