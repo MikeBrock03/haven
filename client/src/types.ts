@@ -1,0 +1,224 @@
+export type OpenSourceProvider = 'local_ollama' | 'private_vpc';
+
+export type AvatarStyle = 'doorway' | 'pebble' | 'sunbeam' | 'sprout' | 'owl' | 'cloud';
+
+export interface UserProfile {
+  userName: string;
+  assistantName: string;
+  avatarStyle: AvatarStyle;
+  textSize: 'normal' | 'large';
+  onboardingCompleted: boolean;
+}
+
+export type ConnectorId =
+  | 'calendar'
+  | 'gmail'
+  | 'plaid'
+  | 'reminders'
+  | 'contacts'
+  | 'drive'
+  | 'pharmacy';
+
+export interface ConnectorDefinition {
+  id: ConnectorId;
+  name: string;
+  providerLabel: string;
+  shortDesc: string;
+  permissionSummary: string;
+  accessLevel: string;
+  connected: boolean;
+  connectedAt: string | null;
+  sourceLabel?: string;
+  itemCount: number;
+}
+
+export interface ConnectorsSnapshot {
+  connectors: ConnectorDefinition[];
+  nudgedKeys: string[];
+}
+
+export type VMStatus =
+  | 'sleeping'
+  | 'booting'
+  | 'active'
+  | 'waiting_approval'
+  | 'takeover'
+  | 'shredding';
+
+export interface EngineConfigClient {
+  provider: OpenSourceProvider;
+  baseUrl: string;
+  model: string;
+  apiKey: string;
+  hasApiKey?: boolean;
+  availableModels?: string[];
+  requireApprovalForPayments: boolean;
+  redactPiiBeforeModel: boolean;
+  strictDomainPinning: boolean;
+  autoShredIdleSec: number;
+}
+
+export interface VaultEntryMeta {
+  id: string;
+  label: string;
+  vaultRef: string;
+  pinnedDomains: string[];
+  fields: Record<string, string>;
+  hasSavedSession?: boolean;
+  updatedAt: string;
+}
+
+export interface PrivacyAuditEntry {
+  id: string;
+  timestamp: string;
+  category:
+    | 'vault_inject'
+    | 'pii_redacted'
+    | 'egress_allow'
+    | 'egress_block'
+    | 'vm_lifecycle'
+    | 'approval_gate';
+  summary: string;
+  detail?: string;
+  modelSaw?: string;
+  vmExecuted?: string;
+}
+
+export interface BrowserFrame {
+  screenshotDataUrl: string;
+  url: string;
+  title: string;
+  timestamp: string;
+  viewport: { width: number; height: number };
+  stepLabel?: string;
+  redactedCount?: number;
+}
+
+export interface ApprovalRequest {
+  id: string;
+  title: string;
+  description: string;
+  merchantOrSite: string;
+  amount?: string;
+  details: Array<{ label: string; value: string }>;
+  riskLevel: 'payment' | 'submission' | 'credential';
+  status: 'pending' | 'approved' | 'rejected';
+  screenshotDataUrl?: string;
+}
+
+export interface ConnectPromptCard {
+  id: string;
+  connectorId: ConnectorId;
+  name: string;
+  providerLabel: string;
+  reason: string;
+  permissionSummary: string;
+  accessLevel: string;
+  status: 'pending' | 'connected' | 'dismissed';
+}
+
+export interface ReceiptCard {
+  title: string;
+  confirmationCode: string;
+  summary: string;
+  items: Array<{ label: string; value: string }>;
+  privacyStats: {
+    secretsSharedWithAI: number;
+    fieldsRedacted: number;
+    vaultInjections: number;
+    vmEphemeralId: string;
+  };
+}
+
+export interface CredentialPromptCard {
+  id: string;
+  mode: 'save_and_login' | 'confirm_login';
+  siteName: string;
+  domain: string;
+  loginUrl: string;
+  actionSummary: string;
+  savedUsernameMasked?: string;
+  vaultRef?: string;
+  hasSavedSession?: boolean;
+  status: 'pending' | 'approved' | 'rejected';
+}
+
+export interface TwoFactorPromptCard {
+  id: string;
+  siteName: string;
+  domain: string;
+  promptText: string;
+  status: 'pending' | 'submitted' | 'cancelled';
+}
+
+export interface ChatMessage {
+  id: string;
+  sender: 'user' | 'haven' | 'system';
+  text: string;
+  timestamp: string;
+  reaction?: string;
+  kind?:
+    | 'text'
+    | 'browser_progress'
+    | 'approval'
+    | 'receipt'
+    | 'connect_prompt'
+    | 'credential_prompt'
+    | 'two_factor_prompt';
+  isProactive?: boolean;
+  browserSteps?: Array<{
+    id: string;
+    label: string;
+    status: 'running' | 'done' | 'paused';
+    url?: string;
+    privacyTag?: string;
+  }>;
+  browserCompleted?: boolean;
+  frame?: BrowserFrame;
+  approval?: ApprovalRequest;
+  connectPrompt?: ConnectPromptCard;
+  credentialPrompt?: CredentialPromptCard;
+  twoFactorPrompt?: TwoFactorPromptCard;
+  receipt?: ReceiptCard;
+}
+
+export interface VMState {
+  vmId: string | null;
+  status: VMStatus;
+  region: string;
+  isolationType: string;
+  bootedAt: string | null;
+  idleSecondsRemaining: number | null;
+  currentUrl: string | null;
+  currentTitle: string | null;
+  activeDomains: string[];
+  memoryWipedCount: number;
+  lastFrame: BrowserFrame | null;
+  silent?: boolean;
+}
+
+export type MemoryCategory = 'goal' | 'plan' | 'idea' | 'lesson' | 'preference';
+
+export interface MemoryItem {
+  id: string;
+  category: MemoryCategory;
+  title: string;
+  detail: string;
+  source: 'learned' | 'manual';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface IntegrationReadiness {
+  googleConfigured: boolean;
+  googleRedirectUri?: string;
+  plaidConfigured: boolean;
+  plaidEnv: string;
+  lanUrls: string[];
+  publicUrl: string | null;
+}
+
+export interface PushStatus {
+  publicKey: string;
+  subscribers: number;
+}

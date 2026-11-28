@@ -1,0 +1,3385 @@
+import { v4 as uuid } from 'uuid';
+import {
+  CONNECTOR_META,
+  type ConnectorId,
+  type LocalConnectorsStore,
+} from './connectors.js';
+import {
+  assessAndSynthesizeLookup,
+  extractMemoryFromMessage,
+  generateProactiveMessage,
+  planBrowserStep,
+  routeUserTurn,
+  synthesizeWebAnswer,
+  type GoogleActionIntent,
+} from './llmProviders.js';
+import type { EncryptedMemoryStore } from './memoryStore.js';
+import type { LocalProfileStore } from './profileStore.js';
+import type { PushNotificationService } from './pushService.js';
+import {
+  createGoogleCalendarEvent,
+  deleteGoogleCalendarEvent,
+  hasGoogleOAuthTokens,
+  sendGoogleEmail,
+  syncGoogleCalendarAndGmail,
+  trashGoogleEmail,
+} from './realIntegrations.js';
+import type { ChatMessage, EngineConfig } from './types.js';
+import { normalizeBaseDomain, type EncryptedVault } from './vault.js';
+import type { EphemeralVMManager } from './vmManager.js';
+
+interface PendingApprovalAction {
+  approvalId: string;
+  messageId: string;
+  onApprove: () => Promise<void>;
+  onReject: () => Promise<void>;
+}
+
+interface PendingConnectPrompt {
+  promptId: string;
+  messageId: string;
+  connectorId: ConnectorId;
+  originalUserMessage: string;
+}
+
+interface SiteLoginTarget {
+  siteName: string;
+  domain: string;
+  loginUrl: string;
+  actionSummary: string;
+  isActionIntent: boolean;
+}
+
+interface PendingCredentialPrompt {
+  promptId: string;
+  messageId: string;
+  mode: 'save_and_login' | 'confirm_login';
+  site: SiteLoginTarget;
+  vaultRef?: string;
+  originalGoal: string;
+}
+
+interface PendingTwoFactorPrompt {
+  promptId: string;
+  messageId: string;
+  site: SiteLoginTarget;
+  originalGoal: string;
+  rememberSession: boolean;
+  progressMsgId: string;
+  steps: NonNullable<ChatMessage['browserSteps']>;
+  attemptCount: number;
+}
+
+const KNOWN_LOGIN_SITES: Array<{
+  pattern: RegExp;
+  siteName: string;
+  domain: string;
+  loginUrl: string;
+}> = [
+  { pattern: /\bvanguard\b/i, siteName: 'Vanguard', domain: 'vanguard.com', loginUrl: 'https://logon.vanguard.com/logon' },
+  { pattern: /\bcapital\s*one\b/i, siteName: 'Capital One', domain: 'capitalone.com', loginUrl: 'https://verified.capitalone.com/auth/signin' },
+  { pattern: /\bfidelity\b/i, siteName: 'Fidelity', domain: 'fidelity.com', loginUrl: 'https://digital.fidelity.com/prgw/digital/login/full-page' },
+  { pattern: /\bschwab\b/i, siteName: 'Charles Schwab', domain: 'schwab.com', loginUrl: 'https://client.schwab.com/Login/SignOn/CustomerCenterLogin.aspx' },
+  { pattern: /\bchase\b/i, siteName: 'Chase', domain: 'chase.com', loginUrl: 'https://secure.chase.com/web/auth/dashboard' },
+  { pattern: /\bbank of america\b|\bbofa\b/i, siteName: 'Bank of America', domain: 'bankofamerica.com', loginUrl: 'https://www.bankofamerica.com/' },
+  { pattern: /\bamex\b|\bamerican express\b/i, siteName: 'American Express', domain: 'americanexpress.com', loginUrl: 'https://www.americanexpress.com/en-us/account/login' },
+  { pattern: /\bciti(bank|cards)?\b/i, siteName: 'Citi', domain: 'citi.com', loginUrl: 'https://online.citi.com/US/login.do' },
+  { pattern: /\bwells\s*fargo\b/i, siteName: 'Wells Fargo', domain: 'wellsfargo.com', loginUrl: 'https://connect.secure.wellsfargo.com/auth/login/present' },
+  { pattern: /\brobinhood\b/i, siteName: 'Robinhood', domain: 'robinhood.com', loginUrl: 'https://robinhood.com/login' },
+  { pattern: /\bcoinbase\b/i, siteName: 'Coinbase', domain: 'coinbase.com', loginUrl: 'https://login.coinbase.com/' },
+  { pattern: /\bamazon\b/i, siteName: 'Amazon', domain: 'amazon.com', loginUrl: 'https://www.amazon.com/ap/signin' },
+  { pattern: /\bpg&?e\b/i, siteName: 'PG&E', domain: 'pge.com', loginUrl: 'https://www.pge.com/en/account/sign-in.html' },
+  { pattern: /\bunited(\s+airlines)?\b/i, siteName: 'United', domain: 'united.com', loginUrl: 'https://www.united.com/en/us/signin' },
+  { pattern: /\bdelta(\s+airlines)?\b/i, siteName: 'Delta', domain: 'delta.com', loginUrl: 'https://www.delta.com/login/loginPage' },
+];
+
+const HIGH_STAKES_CLICK_RE =
+  /\b(place\s+order|submit\s+order|confirm\s+order|buy\s+now|execute\s+trade|confirm\s+trade|submit\s+trade|complete\s+purchase|confirm\s*&?\s*pay|pay\s+now|make\s+payment|submit\s+payment|send\s+money|confirm\s+transfer|transfer\s+now|authorize|place\s+trade|sell\s+now)\b/i;
+
+export function detectSiteLoginRequest(text: string): SiteLoginTarget | null {
+  const hasExplicitLogin = /\b(log\s*in(to)?|sign\s*in(to)?|login\s+to|signin\s+to|log\s*on(\s+to)?)\b/i.test(text);
+  const isActionIntent = /\b(buy|sell|trade|invest|transfer|pay|submit|order|rebalance|withdraw|deposit|book|reserve|update|change|cancel|logout|log\s*out|sign\s*out)\b/i.test(text);
+  const hasPersonalAccountWord =
+    /\b(account|accounts|balance|balances|portfolio|roth|ira|401k|401\(k\)|statement|statements|holdings|card|cards|positions|bill|bills|checking|savings|brokerage|investments?|transactions?|charges?|credit limit|due date|summary)\b/i.test(
+      text
+    );
+  const hasPersonalOwnership =
+    /\b(my|mine|i have|do i have|check my|show my|open my|what'?s my|whats my|what is my|how much is in my|how much do i have|in my)\b/i.test(
+      text
+    );
+  const hasAccountIntent =
+    isActionIntent ||
+    (hasPersonalAccountWord && hasPersonalOwnership) ||
+    /\b(my account|my balance|my portfolio|my roth|my ira|my 401k|my statement|my holdings|my card|my positions|my bill|check my)\b/i.test(
+      text
+    );
+
+  // 1. Check pinned known financial & everyday portals first (prevents search phishing!)
+  for (const known of KNOWN_LOGIN_SITES) {
+    if (known.pattern.test(text) && (hasExplicitLogin || hasAccountIntent)) {
+      return {
+        siteName: known.siteName,
+        domain: known.domain,
+        loginUrl: known.loginUrl,
+        actionSummary: text.slice(0, 120),
+        isActionIntent,
+      };
+    }
+  }
+
+  // 2. Any arbitrary website when user explicitly asks to log in / sign in (e.g. "log into https://the-internet.herokuapp.com/login")
+  if (hasExplicitLogin) {
+    const urlMatch =
+      text.match(/https?:\/\/[^\s,]+/i)?.[0] ||
+      text.match(/\b([a-z0-9-]+(?:\.[a-z0-9-]+)+\b(?:\/[^\s,]*)?)/i)?.[0];
+    if (urlMatch) {
+      const fullUrl = /^https?:\/\//i.test(urlMatch) ? urlMatch : `https://${urlMatch}`;
+      try {
+        const parsed = new URL(fullUrl);
+        const host = parsed.hostname.replace(/^www\./, '').toLowerCase();
+        const base = normalizeBaseDomain(host);
+        const pretty = base.split('.')[0];
+        const siteName = pretty.charAt(0).toUpperCase() + pretty.slice(1);
+        return {
+          siteName,
+          domain: host,
+          loginUrl: fullUrl,
+          actionSummary: text.slice(0, 120),
+          isActionIntent,
+        };
+      } catch {
+        // ignore invalid URL
+      }
+    }
+  }
+
+  return null;
+}
+
+const KNOWN_SAFE_DOMAINS = [
+  'news.ycombinator.com',
+  'ycombinator.com',
+  'flysfo.com',
+  'espn.com',
+  'nfl.com',
+  'ncaa.com',
+  'cbssports.com',
+  'wikipedia.org',
+  'weather.gov',
+  'sfmta.com',
+  'reddit.com',
+  'amazon.com',
+  'nytimes.com',
+  'reuters.com',
+  'apnews.com',
+];
+
+function sanitizeSearchQuery(rawQuery: string, fallbackGoal: string): string {
+  const candidate = (rawQuery || '').trim();
+  const base = candidate.length >= 3 ? candidate : fallbackGoal;
+  const wantsCurrent = /\b(right now|going on|live|currently|today|tonight)\b/i.test(base);
+
+  // Strip conversational filler so Haven never searches a verbatim chat sentence
+  let cleaned = base
+    .replace(/^(hey haven,?\s*)?(can|could|would|will) you (please )?(check|look up|find|tell me|get me|see|search( for)?|give me)\b/i, '')
+    .replace(/^(please\s+)?(check|look up|find|tell me|let me know|what is|what are|what's|whats|what time does|when does|how much is|how much does)\b/i, '')
+    .replace(/\b(the )?scores? of (any )?/i, ' ')
+    .replace(/\b(the )?weather like (in |for )?/i, ' ')
+    .replace(/\b(for me|please|going on right now|happening right now|going on|right now|at the moment|currently)\b/gi, ' ')
+    .replace(/\bany\b/gi, ' ')
+    .replace(/[?!.]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // Strip leading filler articles/prepositions
+  while (/^(the|a|an|of|about|for|if|whether)\s+/i.test(cleaned)) {
+    cleaned = cleaned.replace(/^(the|a|an|of|about|for|if|whether)\s+/i, '').trim();
+  }
+
+  // Re-attach intent keywords if normalized out above
+  if (/\bscores?\b/i.test(base) && !/\bscores?\b/i.test(cleaned)) {
+    cleaned = `${cleaned} scores`.trim();
+  }
+  if (/\bweather\b/i.test(base) && !/\bweather\b/i.test(cleaned)) {
+    cleaned = `${cleaned} weather`.trim();
+  }
+  if (/\b(close|closes|open|opens|hours)\b/i.test(base) && !/\bhours\b/i.test(cleaned)) {
+    cleaned = cleaned.replace(/\b(close|closes|open|opens)\b/gi, ' ').replace(/\s+/g, ' ').trim();
+    cleaned = `${cleaned} hours`.trim();
+  }
+  if (
+    /\b(how many|number of|total count)\b/i.test(fallbackGoal) &&
+    !/\b(how many|number of|count|total)\b/i.test(cleaned)
+  ) {
+    cleaned = `number of ${cleaned}`.trim();
+  }
+
+  if (!cleaned) cleaned = base.trim();
+
+  // US locale awareness: disambiguate bare "football" (when user didn't mention soccer/premier league)
+  if (
+    /\bfootball\b/i.test(cleaned) &&
+    !/\b(nfl|college|ncaa|soccer|premier|uefa|fifa|la liga|champions)\b/i.test(cleaned)
+  ) {
+    cleaned = `NFL college ${cleaned}`;
+  }
+
+  if (wantsCurrent && !/\b(today|live|tonight|now)\b/i.test(cleaned)) {
+    cleaned = `${cleaned} today`;
+  }
+
+  return cleaned.replace(/\s+/g, ' ').trim().slice(0, 75);
+}
+
+function queryOverlap(a: string, b: string): number {
+  const wordsA = new Set(a.toLowerCase().split(/\W+/).filter((w) => w.length > 2));
+  const wordsB = new Set(b.toLowerCase().split(/\W+/).filter((w) => w.length > 2));
+  if (!wordsA.size || !wordsB.size) return 0;
+  let shared = 0;
+  for (const w of wordsA) if (wordsB.has(w)) shared++;
+  return shared / Math.min(wordsA.size, wordsB.size);
+}
+
+function capitalizeStep(label: string, fallback: string): string {
+  const s = (label || '').trim() || fallback;
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+type SearchResultItem = { index: number; title: string; url: string; snippet: string };
+
+/**
+ * General-purpose authoritative result selector for everyday US consumer lookups.
+ * Avoids spam, login walls, betting/odds noise, and wrong-locale soccer sites when user meant US football.
+ */
+function rankSearchResults(
+  results: SearchResultItem[],
+  cleanQuery: string,
+  goal: string
+): SearchResultItem[] {
+  const wantsSoccer = /\b(soccer|premier league|uefa|fifa|la liga|champions league|mls|bundesliga)\b/i.test(goal);
+  const wantsCount = /\b(how many|number of|total number|how much .* total|store count)\b/i.test(goal);
+  const queryWords = cleanQuery
+    .toLowerCase()
+    .split(/\W+/)
+    .filter((w) => w.length > 3 && !['today', 'live', 'hours', 'weather', 'scores', 'score', 'price'].includes(w));
+
+  const scored = results.map((r, rankIdx) => {
+    let score = 20 - rankIdx * 2;
+    let host = '';
+    try {
+      host = new URL(r.url).hostname.toLowerCase().replace(/^www\./, '');
+    } catch {
+      return { r, score: -999 };
+    }
+    const haystack = `${host} ${r.url} ${r.title} ${r.snippet}`.toLowerCase();
+
+    // Strong penalties for low-signal, login-walled, betting/promo, or spammy pages
+    if (/(pinterest|facebook|instagram|tiktok|x\.com|twitter\.com|quora)\b/.test(host)) score -= 25;
+    if (/(draftkings|fanduel|betmgm|caesars|oddsshark|actionnetwork|covers\.com)\b/.test(host)) score -= 30;
+    if (/(betting|sportsbook|\/odds|promo|gambling|wager|picks-against-the-spread)/i.test(haystack)) score -= 35;
+    if (!wantsSoccer && /(livescore|flashscore|sofascore|goal\.com|bbc\.co\.uk\/sport\/football)/.test(haystack)) {
+      score -= 40;
+    }
+
+    // For "how many <brand> in <state>" count queries, avoid interactive store-locator widgets
+    // (which only show 1-2 nearby stores by IP!) and strongly prefer count/statistics/Wikipedia articles!
+    if (wantsCount) {
+      if (
+        (/^(locations|stores|storelocator|find)\./i.test(host) ||
+          /\/(store-?locator|find-a-store|locations\/?$|stores\/?$)/i.test(r.url)) &&
+        !/\b(number of|how many|\d{2,4}\s+(locations|stores|restaurants))\b/i.test(r.title)
+      ) {
+        score -= 34;
+      }
+      if (/\b(number of|how many|by state|statistics|store count|locations in|stores in)\b/i.test(`${r.title} ${r.url}`)) {
+        score += 18;
+      }
+      if (/(scrapehero\.com|statista\.com|wikipedia\.org|menuism\.com|worldpopulationreview\.com)/i.test(host)) {
+        score += 14;
+      }
+      if (/\b\d{2,5}\s+(locations|stores|restaurants|branches|shops)\b/i.test(r.snippet)) {
+        score += 15;
+      }
+    }
+
+    // Authority & intent-specific path bonuses (general US consumer sources + exact brand/domain match)
+    if (/\.(gov|edu)$/.test(host)) score += 14;
+    if (/(espn\.com|nfl\.com|ncaa\.com|cbssports\.com|weather\.com|accuweather\.com|wunderground\.com|wikipedia\.org|reuters\.com|apnews\.com|flysfo\.com)/.test(host)) {
+      score += 12;
+    }
+    if (!wantsCount && /\/(scoreboard|scores|schedule|weather|forecast|locations|hours)\b/i.test(r.url)) {
+      score += 12;
+    }
+    for (const w of queryWords) {
+      if (host.includes(w) && !wantsCount) score += 10;
+      else if (r.title.toLowerCase().includes(w)) score += 3;
+    }
+
+    return { r, score };
+  });
+
+  return scored
+    .filter((s) => s.score > -10)
+    .sort((a, b) => b.score - a.score)
+    .map((s) => s.r);
+}
+
+function looksBlockedOrEmpty(text: string): boolean {
+  const t = text.trim();
+  if (t.length < 140) return true;
+  return /(access denied|403 forbidden|just a moment|one last step|verifying you'?re not a bot|please verify you are a human|verify you are human|complete the challenge|protected by altcha|switch to traditional captcha|unusual traffic|enable javascript|bots use duckduckgo|bots are using duckduckgo|select all squares|verify you are not a bot)/i.test(
+    t.slice(0, 750)
+  );
+}
+
+function isSearchEngineUrl(url: string): boolean {
+  return /(google\.com\/search|search\.brave\.com|duckduckgo\.com)/i.test(url);
+}
+
+export function isScamVerificationQuestion(text: string): boolean {
+  const asksLegit =
+    /\b(is (?:this|that|it)[^?!]{0,60}\b(real|legit|legitimate|a scam|scam|fake|phishing|safe|trustworthy)|is\s+(?:https?:\/\/)?[a-z0-9-]+(?:\.[a-z0-9-]+)+\s+(?:real|legit|legitimate|a scam|scam|fake|safe|trustworthy)|check if (?:this|that|it)[^?!]{0,60}\b(real|legit|legitimate|a scam|scam|fake|safe)|should i (?:click|tap|open|pay|reply)|scam\?|real or (?:fake|scam)|phishing|smishing|got a (?:text|email|message|call|voicemail) saying|received a (?:text|email|message) saying|suspicious (?:text|email|link|message))\b/i.test(
+      text
+    );
+  const hasScamSignals =
+    /\b(customs|held at|unpaid|toll|delivery fee|redelivery|gift card|wire money|zelle|crypto|suspended|locked|verify your account|confirm your identity|benefit|claim|click (?:this|the) link|tap (?:this|the) link|http:\/\/|https:\/\/|\.xyz\b|\.top\b|\.click\b|\.ru\b|\.info\b|\.cc\b|bit\.ly|tinyurl|irs|medicare|social security|usps|fedex|ups|dhl|hoa|bank|amazon|apple|netflix)\b/i.test(
+      text
+    );
+  const hasAnyUrlOrDomain =
+    /https?:\/\/[^\s]+|\b[a-z0-9-]+(?:\.[a-z0-9-]+)+\.(?:com|net|org|xyz|top|click|ru|info|cc|co|us|io|tk|ml|work|zip)\b/i.test(
+      text
+    ) || /\b[a-z0-9-]+\.(?:xyz|top|click|ru|info|cc|com|net|org)\b/i.test(text);
+  return (asksLegit && hasScamSignals) || (asksLegit && hasAnyUrlOrDomain);
+}
+
+/**
+ * Resolves relative reminder dates ("tomorrow 4pm", "this Sunday at 3pm", "in 2 hours")
+ * into BOTH an absolute ISO-8601 timestamp (`dueAt`) and a clean human label (`due`).
+ */
+export function resolveReminderDue(
+  rawDue: string,
+  userText: string,
+  now = new Date()
+): { dueLabel: string; dueAt: string } {
+  const combined = `${rawDue || ''} ${userText || ''}`.toLowerCase();
+  const target = new Date(now.getTime());
+  let matchedDate = false;
+
+  // Relative offset ("in 30 minutes", "in 2 hours")
+  const relMin = combined.match(/\bin\s+(\d+)\s*(?:min|mins|minute|minutes)\b/);
+  const relHr = combined.match(/\bin\s+(\d+)\s*(?:hr|hrs|hour|hours)\b/);
+  if (relMin) {
+    target.setMinutes(target.getMinutes() + Number(relMin[1]));
+    matchedDate = true;
+  } else if (relHr) {
+    target.setHours(target.getHours() + Number(relHr[1]));
+    matchedDate = true;
+  } else {
+    if (/\btomorrow\b|\bmañana\b/.test(combined)) {
+      target.setDate(target.getDate() + 1);
+      matchedDate = true;
+    } else if (/\btoday\b|\btonight\b|\bhoy\b/.test(combined)) {
+      matchedDate = true;
+    } else {
+      const weekdays = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+      for (let i = 0; i < weekdays.length; i++) {
+        if (new RegExp(`\\b${weekdays[i]}\\b`).test(combined)) {
+          const curDay = target.getDay();
+          let delta = (i - curDay + 7) % 7;
+          if (delta === 0) delta = 7;
+          target.setDate(target.getDate() + delta);
+          matchedDate = true;
+          break;
+        }
+      }
+    }
+
+    // Parse explicit clock time (e.g. "4pm", "4:30 pm", "16:00", "9 am")
+    const timeMatch = combined.match(/\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b/i);
+    if (timeMatch) {
+      let hr = Number(timeMatch[1]);
+      const min = Number(timeMatch[2] || '0');
+      const isPm = /^p/i.test(timeMatch[3]);
+      if (isPm && hr < 12) hr += 12;
+      if (!isPm && hr === 12) hr = 0;
+      target.setHours(hr, min, 0, 0);
+      if (!matchedDate && target.getTime() <= now.getTime()) {
+        target.setDate(target.getDate() + 1);
+      }
+      matchedDate = true;
+    } else if (/\bmorning\b/.test(combined)) {
+      target.setHours(9, 0, 0, 0);
+      matchedDate = true;
+    } else if (/\bafternoon\b/.test(combined)) {
+      target.setHours(14, 0, 0, 0);
+      matchedDate = true;
+    } else if (/\bevening\b|\btonight\b/.test(combined)) {
+      target.setHours(19, 0, 0, 0);
+      matchedDate = true;
+    } else if (matchedDate) {
+      target.setHours(9, 0, 0, 0);
+    } else {
+      // Fallback: 1 hour from now
+      target.setHours(target.getHours() + 1, 0, 0, 0);
+    }
+  }
+
+  const dayStr = target.toLocaleDateString('en-US', {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+  });
+  const timeStr = target.toLocaleTimeString('en-US', {
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+  return {
+    dueLabel: `${dayStr} at ${timeStr}`,
+    dueAt: target.toISOString(),
+  };
+}
+
+export function cleanReminderTitle(rawTitle: string): string {
+  const s = (rawTitle || '').trim();
+  if (!s) return 'Reminder';
+  // Normalize over-eager Title Case ("Pick up Dry Cleaning" -> "Pick up dry cleaning") while keeping proper nouns/acronyms intact
+  const words = s.split(/\s+/);
+  return words
+    .map((w, i) => {
+      if (i === 0) return w.charAt(0).toUpperCase() + w.slice(1);
+      if (/^(Mom|Dad|Dr\.?|TV|USPS|IRS|DMV|HOA|VA|AARP|DNA|ID)$/i.test(w)) return w;
+      if (w.length >= 2 && w === w.toUpperCase()) return w;
+      return w.toLowerCase();
+    })
+    .join(' ');
+}
+
+function buildFriendlyStatus(goal: string, routerStatusLabel?: string, isPreRoute = false): string {
+  const cleanRouter = (routerStatusLabel || '')
+    .replace(/\.+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleanRouter && cleanRouter.length >= 4 && cleanRouter.length <= 34 && /^[\p{Extended_Pictographic}]/u.test(cleanRouter)) {
+    return `${cleanRouter}…`;
+  }
+
+  const g = goal.toLowerCase();
+
+  // Safety & personal/chat intents checked FIRST so we NEVER show "Looking that up" or "Checking store info" on them!
+  if (isScamVerificationQuestion(g)) {
+    return '🛡️ Checking safety…';
+  }
+  if (/\b(write|draft|compose|reply to|thank(ing)?)\b.*\b(text|message|email|note|letter|card)\b/i.test(g)) {
+    return '✍️ Drafting a message…';
+  }
+  if (/\b(pill|pills|medication|medicine|dose|dosage|pharmacy|prescription|refill|doctor|hospital|health|insurance|deductible|copay)\b/i.test(g)) {
+    return '💊 Checking health info…';
+  }
+  if (/\b(gmail|inbox|send an email|send email|reply to .* email|delete .* email|trash .* email|my email)\b/i.test(g)) {
+    return '✉️ Checking Gmail…';
+  }
+  if (/\b(calendar|schedule|appointment|put .* on my calendar|add .* to my calendar)\b/i.test(g)) {
+    return '📅 Checking calendar…';
+  }
+  if (/\b(remind|reminder)\b/i.test(g)) {
+    return '⏰ Saving reminder…';
+  }
+  if (/\b(joke|pun|make me laugh|funny)\b/i.test(g)) {
+    return '😄 Thinking of one…';
+  }
+  if (/\b(became a |grandma|grandpa|engaged|graduated|got the job|promoted|good news|celebrat|happy birthday)\b/i.test(g)) {
+    return '🎉 Reading your news…';
+  }
+  if (/\b(university|college|school|campus|degree|tuition|graduate|founded|alma mater)\b/i.test(g)) {
+    if (/\b(how old|age|founded|established|started)\b/i.test(g)) return '🎓 Searching age…';
+    return '🎓 Checking school info…';
+  }
+  if (/\b(weather|forecast|temperature|rain|snow|humidity|wind|storm)\b/i.test(g)) {
+    return '🌤️ Checking weather…';
+  }
+  if (/\b(stock|etf|ticker|share price|market|nasdaq|nyse|s&p|crypto|bitcoin)\b/i.test(g)) {
+    return '📈 Checking price…';
+  }
+  if (/\b(vanguard|capital one|chase|bank|balance|credit card|account|portfolio|ira|401k|charge|bill)\b/i.test(g)) {
+    return '🏦 Checking account…';
+  }
+  if (/\b(airport|flight|parking|airline|terminal|tsa|boarding)\b/i.test(g)) {
+    return '✈️ Checking travel info…';
+  }
+  if (/\b(drive|driving|directions|traffic|miles|route|how long does it take)\b/i.test(g)) {
+    return '🚗 Checking drive time…';
+  }
+  if (/\b(football|nfl|nba|mlb|nhl|soccer|basketball|baseball|score|scores|game|games)\b/i.test(g)) {
+    return '🏈 Checking live scores…';
+  }
+  if (/\b(restaurant|drive-?in|burger|pizza|coffee|cafe|fast food|diner|ice cream|food|menu|eat|recipe)\b/i.test(g)) {
+    if (/\b(how many|number of|count|total)\b/i.test(g)) return '🍔 Counting locations…';
+    return '🍔 Checking restaurants…';
+  }
+  if (/\b(store|store hours|open until|closes at|membership|costco|grocery|supermarket|shop)\b/i.test(g)) {
+    if (/\b(how many|number of|count|total)\b/i.test(g)) return '🗺️ Counting locations…';
+    return '🛒 Checking store info…';
+  }
+  if (/\b(news|headlines|hacker news|npr|latest)\b/i.test(g)) {
+    return '📰 Checking headlines…';
+  }
+  if (/\b(population|census|how many|number of|capital of)\b/i.test(g)) {
+    return '🗺️ Checking facts…';
+  }
+  if (/\b(how old|age of|born|founded)\b/i.test(g)) {
+    return '📅 Searching age…';
+  }
+  if (/\b(how much|price|cost|rate|rates|fee)\b/i.test(g)) {
+    return '🏷️ Checking prices…';
+  }
+  return isPreRoute ? '💭 Thinking…' : '🔍 Looking that up…';
+}
+
+function resolveEffectiveGoal(
+  rawText: string,
+  routerResolvedGoal: string,
+  history: Array<{ role: 'user' | 'assistant'; content: string }>,
+  userName?: string
+): string {
+  const cleanRaw = rawText.trim();
+  let cleanResolved = (routerResolvedGoal || '').trim();
+  // Never let the router rewrite "my" into "<UserName>'s" (causes synthesis to speak about the user in 3rd person!)
+  if (cleanResolved && userName?.trim()) {
+    const escapedName = userName.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (!new RegExp(`\\b${escapedName}\\b`, 'i').test(cleanRaw)) {
+      cleanResolved = cleanResolved
+        .replace(new RegExp(`\\b${escapedName}['’]s\\b`, 'gi'), 'my')
+        .replace(new RegExp(`\\bfor\\s+${escapedName}\\b`, 'gi'), 'for me');
+    }
+  }
+  if (cleanResolved.length >= 12) return cleanResolved;
+
+  // If the user sent a short follow-up clarification (e.g. "the restaurant", "what about in Texas?"),
+  // automatically preserve the prior user question so downstream search & verification keep full context!
+  const prevUser = [...history].reverse().find((m) => m.role === 'user')?.content?.trim() || '';
+  const looksLikeShortFollowUp =
+    Boolean(prevUser) &&
+    cleanRaw.length <= 65 &&
+    (!/^(what|how|where|when|who|why|can you|could you|tell me|check|find|remind|log\s*in|sign\s*in)\b/i.test(cleanRaw) ||
+      /^(what about|how about|and in|no[ ,]|i meant|actually)\b/i.test(cleanRaw));
+
+  if (looksLikeShortFollowUp) {
+    return `${prevUser} (clarification: ${cleanRaw})`;
+  }
+  return cleanRaw;
+}
+
+/**
+ * Picks a natural, human DM emoji reaction rather than blindly auto-liking every message:
+ * - 😂 for jokes, puns, and laughter
+ * - 🎉 for exciting news & celebrations
+ * - ❤️ for thanks, warmth, or sweet personal moments
+ * - 👍 as a true "got it, I'm on it" confirmation for lookups, reminders, logins, and tasks
+ * - null for ordinary conversational questions/chatter that don't need an emoji
+ */
+function chooseSmartReaction(
+  text: string,
+  modelReaction: '👍' | '😂' | '❤️' | '🎉' | null,
+  isActionOrTask: boolean
+): '👍' | '😂' | '❤️' | '🎉' | null {
+  const t = text.trim();
+  if (t.length < 2) return null;
+
+  // 1. Expressive humor / jokes -> 😂
+  if (
+    modelReaction === '😂' ||
+    /\b(knock knock|why did the|why don'?t|what do you call|a man walks into|two guys walk into|haha|hehe|lmao|lmfao|lol|rofl)\b/i.test(t) ||
+    /[😂🤣😆]/.test(t)
+  ) {
+    return '😂';
+  }
+
+  // 2. Celebrations / exciting milestones -> 🎉
+  if (
+    modelReaction === '🎉' ||
+    /\b(got the job|i'?m engaged|we'?re engaged|graduated|we won|passed my|got promoted|big news|good news|celebrat)\b/i.test(t)
+  ) {
+    return '🎉';
+  }
+
+  // 3. Gratitude / heartfelt moments -> ❤️
+  if (
+    modelReaction === '❤️' ||
+    /\b(thank you|thanks so much|thanks a lot|appreciate you|appreciate it|you'?re the best|love you|so helpful)\b/i.test(t)
+  ) {
+    return '❤️';
+  }
+
+  // 4. True "got it / on it" confirmation for tasks, lookups, reminders, logins -> 👍
+  if (isActionOrTask) {
+    return '👍';
+  }
+
+  // Plain conversational messages only get 👍 if the router explicitly chose it (otherwise no auto-reaction!)
+  return modelReaction === '👍' && t.length > 24 ? '👍' : null;
+}
+
+/**
+ * Official Brave Search JSON API (independent web index, ~200ms, zero CAPTCHAs)
+ * used as Haven's primary search engine whenever BRAVE_SEARCH_API_KEY is configured in .env.
+ */
+async function queryBraveSearchApi(
+  query: string
+): Promise<{ results: SearchResultItem[]; summaryText: string } | null> {
+  const braveKey = (process.env.BRAVE_SEARCH_API_KEY || '').trim();
+  if (!braveKey) return null;
+  try {
+    const bRes = await fetch(
+      `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=8&country=us&search_lang=en`,
+      {
+        headers: { Accept: 'application/json', 'X-Subscription-Token': braveKey },
+        signal: AbortSignal.timeout(5000),
+      }
+    );
+    if (!bRes.ok) return null;
+    const bJson = (await bRes.json()) as {
+      web?: { results?: Array<{ title?: string; url?: string; description?: string; extra_snippets?: string[] }> };
+      infobox?: { results?: Array<{ title?: string; long_desc?: string; description?: string }> };
+      locations?: { results?: Array<{ title?: string; postal_address?: { displayAddress?: string }; opening_hours?: string[] }> };
+    };
+    const webItems = bJson.web?.results || [];
+    const results: SearchResultItem[] = webItems
+      .filter((it) => it.url && it.title)
+      .slice(0, 8)
+      .map((it, i) => ({
+        index: i + 1,
+        title: String(it.title || '').trim(),
+        url: String(it.url || '').trim(),
+        snippet: [it.description, ...(it.extra_snippets || []).slice(0, 2)]
+          .filter(Boolean)
+          .join(' ')
+          .replace(/<[^>]+>/g, '')
+          .trim(),
+      }));
+
+    const parts: string[] = [];
+    for (const info of bJson.infobox?.results || []) {
+      if (info.title || info.long_desc || info.description) {
+        parts.push(`INSTANT ANSWER (${info.title || query}): ${info.long_desc || info.description || ''}`);
+      }
+    }
+    for (const loc of (bJson.locations?.results || []).slice(0, 3)) {
+      const hrs = loc.opening_hours?.length ? ` · Hours: ${loc.opening_hours.join(', ')}` : '';
+      parts.push(`PLACE: ${loc.title || ''} (${loc.postal_address?.displayAddress || ''})${hrs}`);
+    }
+    for (const r of results) {
+      parts.push(`[${r.index}] ${r.title} (${r.url}): ${r.snippet}`);
+    }
+    const summaryText = parts.join('\n').trim();
+    if (!results.length && summaryText.length < 60) return null;
+    return { results, summaryText };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Uses official, documented, zero-CAPTCHA public knowledge APIs (Brave Search API if configured,
+ * Wikipedia Action API & DuckDuckGo Instant Answer API) as clean open sources.
+ */
+function decodeXmlEntities(s: string): string {
+  return s
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&#(\d+);/g, (_m, n) => String.fromCharCode(Number(n)))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Lightweight zero-Chrome RSS/Atom news reader (~0.3s) for general news/headline lookups!
+ * Eliminates 2.5s headless Chrome boot + DOM scrape noise ("Review.", photo credits, sidebars)
+ * across major public news feeds and any site exposing a standard RSS/Atom feed.
+ */
+export async function fetchCleanNewsFeedFastPath(
+  goal: string
+): Promise<Array<{ url: string; title: string; text: string }> | null> {
+  if (!/\b(news|headlines|top stories|latest stories|breaking news)\b/i.test(goal)) return null;
+  const g = goal.toLowerCase();
+  const feedCandidates: Array<{ match: RegExp; name: string; feedUrl: string; siteUrl: string }> = [
+    { match: /\bnpr\b/i, name: 'NPR News', feedUrl: 'https://feeds.npr.org/1001/rss.xml', siteUrl: 'https://www.npr.org' },
+    { match: /\bbbc\b/i, name: 'BBC News', feedUrl: 'https://feeds.bbci.co.uk/news/rss.xml', siteUrl: 'https://www.bbc.com/news' },
+    { match: /\b(ny ?times|new york times)\b/i, name: 'New York Times', feedUrl: 'https://rss.nytimes.com/services/xml/rss/nyt/HomePage.xml', siteUrl: 'https://www.nytimes.com' },
+    { match: /\b(guardian)\b/i, name: 'The Guardian', feedUrl: 'https://www.theguardian.com/us-news/rss', siteUrl: 'https://www.theguardian.com' },
+    { match: /\b(cbs news)\b/i, name: 'CBS News', feedUrl: 'https://www.cbsnews.com/latest/rss/main', siteUrl: 'https://www.cbsnews.com' },
+    { match: /\b(abc news)\b/i, name: 'ABC News', feedUrl: 'https://abcnews.go.com/abcnews/topstories', siteUrl: 'https://abcnews.go.com' },
+    { match: /\b(pbs)\b/i, name: 'PBS NewsHour', feedUrl: 'https://www.pbs.org/newshour/feeds/rss/headlines', siteUrl: 'https://www.pbs.org/newshour' },
+  ];
+  const matched = feedCandidates.find((c) => c.match.test(g));
+  if (!matched) return null;
+
+  try {
+    const res = await fetch(matched.feedUrl, {
+      headers: { 'User-Agent': 'HavenPersonalAssistant/1.0', Accept: 'application/rss+xml, application/xml, text/xml' },
+      signal: AbortSignal.timeout(4500),
+    });
+    if (!res.ok) return null;
+    const xml = await res.text();
+    const items: string[] = [];
+    const itemRe = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
+    let m: RegExpExecArray | null;
+    while ((m = itemRe.exec(xml)) !== null && items.length < 7) {
+      const block = m[1];
+      const title = decodeXmlEntities(block.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i)?.[1] || '');
+      const desc = decodeXmlEntities(block.match(/<description\b[^>]*>([\s\S]*?)<\/description>/i)?.[1] || '');
+      if (!title || title.length < 10) continue;
+      items.push(desc && desc !== title ? `${title} — ${desc.slice(0, 220)}` : title);
+    }
+    if (items.length < 3) return null;
+    return [
+      {
+        url: matched.siteUrl,
+        title: `${matched.name} Top Headlines`,
+        text: items.map((line, i) => `${i + 1}. ${line}`).join('\n'),
+      },
+    ];
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchPublicKnowledgeFallback(
+  query: string
+): Promise<Array<{ url: string; title: string; text: string }>> {
+  const results: Array<{ url: string; title: string; text: string }> = [];
+  const headers = { 'User-Agent': 'HavenPersonalAssistant/1.0 (https://localhost; local-user-agent)' };
+
+  const brave = await queryBraveSearchApi(query);
+  if (brave && brave.summaryText.length >= 60) {
+    results.push({
+      url: brave.results[0]?.url || 'https://search.brave.com',
+      title: `Brave Search: ${query}`,
+      text: brave.summaryText,
+    });
+    return results;
+  }
+
+  // 1. Official DuckDuckGo Instant Answer JSON API
+  try {
+    const ddgRes = await fetch(
+      `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1&skip_disambig=1`,
+      { headers, signal: AbortSignal.timeout(5000) }
+    );
+    if (ddgRes.ok) {
+      const ddg = (await ddgRes.json()) as {
+        Heading?: string;
+        AbstractText?: string;
+        AbstractURL?: string;
+        Answer?: string;
+        RelatedTopics?: Array<{ Text?: string }>;
+      };
+      const parts = [
+        ddg.Answer,
+        ddg.AbstractText,
+        ...(ddg.RelatedTopics || [])
+          .slice(0, 4)
+          .map((t) => t.Text)
+          .filter(Boolean),
+      ].filter(Boolean);
+      const combined = parts.join('\n').trim();
+      if (combined.length >= 60) {
+        results.push({
+          url: ddg.AbstractURL || 'https://duckduckgo.com',
+          title: ddg.Heading || query,
+          text: combined,
+        });
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+
+  // 2. Official Wikipedia Public Action API (search -> plain-text article extract)
+  try {
+    const searchRes = await fetch(
+      `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&srlimit=3&format=json`,
+      { headers, signal: AbortSignal.timeout(6000) }
+    );
+    if (searchRes.ok) {
+      const searchJson = (await searchRes.json()) as {
+        query?: { search?: Array<{ pageid: number; title: string; snippet: string }> };
+      };
+      const top = searchJson.query?.search?.[0];
+      if (top?.pageid) {
+        const extRes = await fetch(
+          `https://en.wikipedia.org/w/api.php?action=query&prop=extracts&pageids=${top.pageid}&explaintext=1&exchars=4000&format=json`,
+          { headers, signal: AbortSignal.timeout(6000) }
+        );
+        if (extRes.ok) {
+          const extJson = (await extRes.json()) as {
+            query?: { pages?: Record<string, { title?: string; extract?: string }> };
+          };
+          const page = extJson.query?.pages?.[String(top.pageid)];
+          if (page?.extract && page.extract.trim().length >= 120) {
+            const slug = encodeURIComponent((page.title || top.title).replace(/\s+/g, '_'));
+            results.push({
+              url: `https://en.wikipedia.org/wiki/${slug}`,
+              title: page.title || top.title,
+              text: page.extract.trim(),
+            });
+          }
+        }
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+
+  return results;
+}
+
+function hasRichInstantAnswer(text: string, goal: string): boolean {
+  const top = text.slice(0, 1200);
+  // Weather instant card (temperature + conditions/high-low/humidity/wind)
+  if (
+    /\b(weather|forecast|temperature|rain|hot|cold)\b/i.test(goal) &&
+    /\d+\s*°\s*[FC]?\b/i.test(top) &&
+    /(humidity|wind|precipitation|clear|cloudy|sunny|rain|snow|H\s*\d+°)/i.test(top)
+  ) {
+    return true;
+  }
+  // Local store / business hours instant card (open until / closes at / closes X PM)
+  if (
+    /\b(hours|close|closes|open)\b/i.test(goal) &&
+    /(open until|closes?\s+(at\s+)?\d{1,2}(:\d{2})?\s*(am|pm)|open now|closed now|\d{1,2}:\d{2}\s*(am|pm))/i.test(
+      top
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isAllowedDirectUrl(candidateUrl: string, userGoal: string): boolean {
+  if (!/^https?:\/\//i.test(candidateUrl)) return false;
+  try {
+    const host = new URL(candidateUrl).hostname.toLowerCase().replace(/^www\./, '');
+    // Reject search engines masquerading as direct URLs (let Brave Search handle queries cleanly)
+    if (host.includes('google.com') || host.includes('bing.com') || host.includes('duckduckgo.com')) {
+      return false;
+    }
+    if (userGoal.toLowerCase().includes(host)) return true;
+    return KNOWN_SAFE_DOMAINS.some((d) => host === d || host.endsWith(`.${d}`));
+  } catch {
+    return false;
+  }
+}
+
+export class AgentOrchestrator {
+  private messages: ChatMessage[] = [];
+  private listeners = new Set<(event: { type: string; payload: unknown }) => void>();
+  private pendingApproval: PendingApprovalAction | null = null;
+  private pendingConnects = new Map<string, PendingConnectPrompt>();
+  private pendingCredentials = new Map<string, PendingCredentialPrompt>();
+  private pendingTwoFactors = new Map<string, PendingTwoFactorPrompt>();
+  private lastLoginAttempt: {
+    site: SiteLoginTarget;
+    vaultRef: string;
+    originalGoal: string;
+    rememberSession: boolean;
+  } | null = null;
+  private isBusy = false;
+  private lastActivityAt = Date.now();
+  private proactiveTimer: NodeJS.Timeout | null = null;
+  private vault: EncryptedVault;
+  private vm: EphemeralVMManager;
+  private memory: EncryptedMemoryStore;
+  private profile: LocalProfileStore;
+  private connectors: LocalConnectorsStore;
+  private push: PushNotificationService;
+  private getConfig: () => EngineConfig;
+
+  constructor(params: {
+    vault: EncryptedVault;
+    vm: EphemeralVMManager;
+    memory: EncryptedMemoryStore;
+    profile: LocalProfileStore;
+    connectors: LocalConnectorsStore;
+    push: PushNotificationService;
+    getConfig: () => EngineConfig;
+  }) {
+    this.vault = params.vault;
+    this.vm = params.vm;
+    this.memory = params.memory;
+    this.profile = params.profile;
+    this.connectors = params.connectors;
+    this.push = params.push;
+    this.getConfig = params.getConfig;
+
+    const p = this.profile.get();
+    const greetingName = p.userName ? ` ${p.userName}` : '';
+    const greetingId = `welcome-1-${uuid().slice(0, 8)}`;
+    this.messages.push(
+      {
+        id: greetingId,
+        sender: 'haven',
+        kind: 'text',
+        timestamp: new Date().toISOString(),
+        text: `Hey${greetingName} — I’m ${p.assistantName}. Text me anything you need help with, in any language.`,
+      },
+      {
+        id: `welcome-2-${uuid().slice(0, 8)}`,
+        sender: 'haven',
+        kind: 'text',
+        timestamp: new Date().toISOString(),
+        text: "I can answer everyday questions, remember important dates and plans, or look things up online for you — and everything stays private on your device.",
+      }
+    );
+
+    this.profile.onChange((updated) => {
+      const first = this.messages.find((m) => m.id === greetingId);
+      if (first) {
+        const nextGreetingName = updated.userName ? ` ${updated.userName}` : '';
+        first.text = `Hey${nextGreetingName} — I’m ${updated.assistantName}. Text me anything you need help with, in any language.`;
+        this.broadcast('message_update', first);
+      }
+    });
+
+    this.startProactiveWatcher();
+  }
+
+  private startProactiveWatcher() {
+    this.proactiveTimer = setInterval(() => {
+      void this.maybeSendAutonomousProactiveMessage();
+    }, 6000);
+  }
+
+  private async maybeSendAutonomousProactiveMessage() {
+    if (this.isBusy) return;
+    const p = this.profile.get();
+    if (!p.onboardingCompleted) return;
+    if (Date.now() - this.lastActivityAt < 9000) return;
+
+    const trigger = this.connectors.findNextProactiveTrigger();
+    if (!trigger) return;
+
+    this.isBusy = true;
+    try {
+      this.connectors.markNudged(trigger.key);
+      const lastUserMsg = [...this.messages].reverse().find((m) => m.sender === 'user')?.text;
+      const text = await generateProactiveMessage(this.getConfig(), {
+        triggerSummary: trigger.summary,
+        memoryContext: `${this.profile.toPromptContext()}\n${this.memory.toPromptContext()}`,
+        userName: p.userName,
+        assistantName: p.assistantName,
+        recentUserLanguageSample: lastUserMsg,
+      });
+
+      this.pushMessage({
+        sender: 'haven',
+        kind: 'text',
+        isProactive: true,
+        text,
+      });
+
+      this.broadcast('notification', {
+        title: this.profile.get().assistantName || 'Haven',
+        body: text,
+        kind: 'proactive',
+      });
+      void this.push.sendAll({
+        title: 'Haven',
+        body: text,
+        tag: `haven-proactive-${trigger.key}`,
+      });
+    } catch (err) {
+      console.error('[Proactive] skipped:', err);
+    } finally {
+      this.isBusy = false;
+    }
+  }
+
+  shutdown() {
+    if (this.proactiveTimer) clearInterval(this.proactiveTimer);
+  }
+
+  subscribe(fn: (event: { type: string; payload: unknown }) => void): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  private broadcast(type: string, payload: unknown) {
+    for (const fn of this.listeners) fn({ type, payload });
+  }
+
+  private setActivity(text: string | null) {
+    this.broadcast('activity_status', {
+      active: Boolean(text && text.trim()),
+      text: text?.trim() || '',
+    });
+  }
+
+  getMessages(): ChatMessage[] {
+    return this.messages;
+  }
+
+  private pushMessage(msg: Omit<ChatMessage, 'id' | 'timestamp'>): ChatMessage {
+    const full: ChatMessage = {
+      id: uuid(),
+      timestamp: new Date().toISOString(),
+      ...msg,
+    };
+    this.messages.push(full);
+    this.lastActivityAt = Date.now();
+    this.broadcast('message_add', full);
+    return full;
+  }
+
+  private updateMessage(id: string, patch: Partial<ChatMessage>) {
+    const idx = this.messages.findIndex((m) => m.id === id);
+    if (idx === -1) return;
+    this.messages[idx] = { ...this.messages[idx], ...patch };
+    this.broadcast('message_update', this.messages[idx]);
+  }
+
+  private getConversationHistory(): Array<{ role: 'user' | 'assistant'; content: string }> {
+    return this.messages
+      .filter((m) => (m.sender === 'user' || m.sender === 'haven') && (m.text || '').trim())
+      .map((m) => ({
+        role: m.sender === 'user' ? ('user' as const) : ('assistant' as const),
+        content: m.text,
+      }));
+  }
+
+  private isPublicWebInfoQuery(text: string): boolean {
+    return /\b(store hours|pharmacy hours|branch hours|hours for|hours today|open until|close today|closes at|closing time|what time does|directions to|near me|near\s+[a-z0-9]|address of|phone number for|stock price|share price|membership cost|how much does .* cost|how much is)\b/i.test(
+      text
+    );
+  }
+
+  private detectHelpfulConnector(text: string): ConnectorId | null {
+    const lower = text.toLowerCase();
+    const isPublicLookup = this.isPublicWebInfoQuery(lower);
+    const isMemoryRecall = /\b(what do you remember|do you remember|what did i tell you|what'?s my name)\b/i.test(lower);
+    if (isMemoryRecall) return null;
+
+    if (
+      !isPublicLookup &&
+      !this.connectors.isConnected('plaid') &&
+      /\b(my bank|bank account|charge|charged|double[- ]?charge|netflix|subscription|spending|groceries|credit card|my balance|bill paid|plaid|cuenta|banco|cobro|银行|扣费)\b/i.test(lower)
+    ) {
+      return 'plaid';
+    }
+    if (
+      !this.connectors.isConnected('gmail') &&
+      /\b(gmail|my email|inbox|send an email|send email|delete .* email|trash .* email|bills due|pg&e|electric bill|confirmation email|receipt email|correo|邮件)\b/i.test(lower)
+    ) {
+      return 'gmail';
+    }
+    if (
+      !this.connectors.isConnected('calendar') &&
+      /\b(my flight|my trip|my schedule|my calendar|on my calendar|to my calendar|from my calendar|when do i fly|dentist|appointment|parking for my (flight|trip)|vuelo|calendario|航班|日历)\b/i.test(lower)
+    ) {
+      return 'calendar';
+    }
+    return null;
+  }
+
+  private needsLiveWeb(text: string): boolean {
+    return /\b(score|scores|game|games|nfl|nba|mlb|nhl|weather|forecast|temperature|news|hacker news|y combinator|stock price|share price|etf|ticker|hours|close|closes|open until|open right now|what time does|price of|parking rates|how much is|how much does|how many|locations|latest|today|tonight|right now|live|flight status|delayed|drive from|driving time)\b/i.test(
+      text
+    ) || /https?:\/\/|\b[a-z0-9-]+\.(?:com|org|gov|io|net|edu|ai)\b/i.test(text);
+  }
+
+  async handleUserMessage(
+    rawText: string,
+    options?: { skipPushUser?: boolean; internalPrompt?: string }
+  ): Promise<void> {
+    const text = String(rawText || '').trim();
+    if (!text) return;
+
+    const historyBefore = this.getConversationHistory();
+    let userMsgId: string | null = null;
+    if (!options?.skipPushUser) {
+      const pushed = this.pushMessage({ sender: 'user', kind: 'text', text });
+      userMsgId = pushed.id;
+    }
+
+    if (this.isBusy) {
+      this.pushMessage({
+        sender: 'haven',
+        kind: 'text',
+        text: "One second — finishing up that last thing for you.",
+      });
+      return;
+    }
+
+    const config = this.getConfig();
+    this.isBusy = true;
+    this.setActivity(buildFriendlyStatus(text, undefined, true));
+
+    const applyReaction = (emoji: '👍' | '😂' | '❤️' | '🎉' | null) => {
+      if (userMsgId && emoji) {
+        this.updateMessage(userMsgId, { reaction: emoji });
+      }
+    };
+
+    try {
+      // 0. If user asks to retry/try again right after a site sign-in attempt, proactively retry with fresh cookies!
+      if (
+        !options?.skipPushUser &&
+        this.lastLoginAttempt &&
+        /^(retry|try again|try that again|do it again|please retry|can you retry|try signing in again)\b/i.test(text)
+      ) {
+        applyReaction('👍');
+        this.vault.clearSiteSession(this.lastLoginAttempt.site.domain);
+        await this.vm.clearContextCookies();
+        await this.executeSiteSignIn({
+          ...this.lastLoginAttempt,
+          forceFreshCookies: true,
+        });
+        return;
+      }
+
+      // 0.5 INSTANT PRE-LLM PHISHING / SMISHING SHIELD (<50ms, ZERO chance an untrusted link ever touches Chrome!)
+      if (!options?.skipPushUser && isScamVerificationQuestion(text)) {
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text:
+            "**No — this is almost certainly a scam.** Real organizations (like USPS, banks, Medicare, or delivery services) won’t text or email you demanding a small fee or account check on an unfamiliar link.\n\n- **Do not tap the link** or enter any card, login, or personal info.\n- **Delete the message** right away.\n- **Check directly** by going to the company’s official website or calling the number on the back of your card/statement.",
+        });
+        return;
+      }
+
+      // 1. Check if user is asking to log into / act inside a secured account (e.g. Vanguard, Capital One, any login site)
+      // Handled with an in-chat encrypted credential / Yes-No confirmation card so user doesn't have to open the browser!
+      const loginSite = !options?.skipPushUser ? detectSiteLoginRequest(text) : null;
+      if (loginSite) {
+        applyReaction('👍');
+        this.presentSiteCredentialPrompt(loginSite, text);
+        return;
+      }
+
+      // 1.5 If Google is signed in via official OAuth and the user mentions calendar or email,
+      // silently refresh live Google Calendar & Gmail so Haven always works with up-to-date events & inbox!
+      const mentionsGoogleData =
+        /\b(calendar|schedule|appointment|meeting|event|events|email|emails|gmail|inbox|mail|reply|trash)\b/i.test(text);
+      if (mentionsGoogleData && hasGoogleOAuthTokens()) {
+        try {
+          const synced = await syncGoogleCalendarAndGmail();
+          this.connectors.replaceRealGoogleData(synced.events, synced.emails, synced.email);
+        } catch {
+          // Keep cached data if transient refresh fails
+        }
+      }
+
+      const currentUrl = this.vm.isRunning() ? this.vm.getState().currentUrl : null;
+      const profileContext = this.profile.toPromptContext();
+      const memoryContext = `${profileContext}\n${this.memory.toPromptContext()}`;
+      const connectorsContext = this.connectors.toPromptContext();
+
+      const decision = await routeUserTurn(config, {
+        history: options?.skipPushUser ? historyBefore.slice(0, -1) : historyBefore,
+        userMessage: options?.internalPrompt || text,
+        currentBrowserUrl: currentUrl,
+        memoryContext,
+        connectorsContext,
+      });
+
+      const safeReply = String(decision.reply || '').trim();
+
+      let resolvedReminderNote: { title: string; dueLabel: string; dueAt: string } | null = null;
+      if (decision.saveReminder?.title && !decision.googleAction) {
+        const cleanTitle = cleanReminderTitle(decision.saveReminder.title);
+        const resolved = resolveReminderDue(decision.saveReminder.due || '', text);
+        this.connectors.addReminder(cleanTitle, resolved.dueLabel, resolved.dueAt);
+        this.memory.add({
+          category: 'plan',
+          title: cleanTitle,
+          detail: `Reminder for ${resolved.dueLabel} (${resolved.dueAt})`,
+          source: 'learned',
+        });
+        resolvedReminderNote = { title: cleanTitle, dueLabel: resolved.dueLabel, dueAt: resolved.dueAt };
+      }
+
+      if (decision.googleAction) {
+        applyReaction('👍');
+        await this.handleGoogleAction(decision.googleAction, text, safeReply);
+        return;
+      }
+
+      const isPublicLookup = this.isPublicWebInfoQuery(text);
+      const isMemoryRecall = /\b(what do you remember|do you remember|what did i tell you|what'?s my name)\b/i.test(text);
+      const REAL_CONNECTOR_SET = new Set<ConnectorId>(['calendar', 'gmail', 'plaid']);
+      const llmSuggestedConnector =
+        decision.suggestConnector &&
+        REAL_CONNECTOR_SET.has(decision.suggestConnector) &&
+        !this.connectors.isConnected(decision.suggestConnector) &&
+        !(isPublicLookup && decision.suggestConnector === 'plaid')
+          ? decision.suggestConnector
+          : null;
+
+      const suggestedId =
+        this.vm.isRunning()
+          ? null
+          : llmSuggestedConnector || this.detectHelpfulConnector(text);
+
+      if (suggestedId && CONNECTOR_META[suggestedId]) {
+        applyReaction('👍');
+        const meta = CONNECTOR_META[suggestedId];
+        const promptId = uuid();
+        const msg = this.pushMessage({
+          sender: 'haven',
+          kind: 'connect_prompt',
+          text:
+            safeReply ||
+            `I can check that for you right away — just tap below to connect ${meta.name}. It’s private and stays on your device.`,
+          connectPrompt: {
+            id: promptId,
+            connectorId: suggestedId,
+            name: meta.name,
+            providerLabel: meta.providerLabel,
+            reason: meta.shortDesc,
+            permissionSummary: meta.permissionSummary,
+            accessLevel: meta.accessLevel,
+            status: 'pending',
+          },
+        });
+        this.pendingConnects.set(promptId, {
+          promptId,
+          messageId: msg.id,
+          connectorId: suggestedId,
+          originalUserMessage: text,
+        });
+        return;
+      }
+
+      const effectiveGoal = resolveEffectiveGoal(
+        text,
+        decision.resolvedGoal,
+        historyBefore,
+        this.profile.get().userName
+      );
+      const friendlyStatus = buildFriendlyStatus(effectiveGoal, decision.statusLabel);
+
+      // Override refusals, filtered public-lookup connector hijacks, empty/heads-up replies, or
+      // verifiable live count/age questions so Haven always verifies instead of guessing from stale memory!
+      const refusedLiveData = /don'?t have (real-time|live|current|internet)|cannot access (live|real-time)/i.test(
+        safeReply
+      );
+      const ignoredConnectorForPublic = Boolean(decision.suggestConnector && !llmSuggestedConnector && isPublicLookup);
+      const looksLikeUnfinishedHeadsUp =
+        /^(checking|looking up|let me check|on it|sure[,!— -]+(i'll|let me|checking))/i.test(safeReply) &&
+        safeReply.length < 120;
+      const isScamCheck = isScamVerificationQuestion(text) || isScamVerificationQuestion(effectiveGoal);
+      const mustVerifyLiveFact =
+        !isScamCheck &&
+        /\b(how many\b.*\b(are there|in |locations|stores|restaurants|branches|exist)|how old is\b)/i.test(
+          effectiveGoal
+        );
+      // NEVER open a suspicious phishing link or search the web when the user is asking "is this scam/real?"!
+      const shouldBrowse =
+        !isScamCheck &&
+        (decision.mode === 'browse' ||
+          ignoredConnectorForPublic ||
+          mustVerifyLiveFact ||
+          ((refusedLiveData || !safeReply || looksLikeUnfinishedHeadsUp) && this.needsLiveWeb(effectiveGoal)));
+
+      const askingClarifyingQuestion =
+        shouldBrowse &&
+        decision.taskKind === 'action' &&
+        safeReply.endsWith('?') &&
+        !this.needsLiveWeb(effectiveGoal);
+
+      // Smart, human reaction: 👍 when committing to a real task/lookup/reminder ("got it!"),
+      // 😂 for jokes, ❤️ for thanks/warmth, 🎉 for good news, and NO reaction on plain chatter!
+      const willActOrRemind = (shouldBrowse && !askingClarifyingQuestion) || Boolean(decision.saveReminder?.title);
+      applyReaction(chooseSmartReaction(text, decision.reaction, willActOrRemind));
+
+      if (!shouldBrowse || askingClarifyingQuestion) {
+        let finalChatReply = safeReply || "Got it — let me know how I can help!";
+        if (resolvedReminderNote) {
+          finalChatReply = `Saved — I’ll remind you to **${resolvedReminderNote.title.charAt(0).toLowerCase() + resolvedReminderNote.title.slice(1)}** on **${resolvedReminderNote.dueLabel}**.`;
+        }
+        // Deterministic safety guardrail for obvious phishing/smishing links if a small model gave a vague answer
+        if (isScamCheck && !/\b(scam|fake|phishing|do not click|don't click|don't tap|not real|fraud)\b/i.test(finalChatReply)) {
+          finalChatReply =
+            "**No — this is almost certainly a scam.** Real services like USPS, banks, or delivery companies won’t text you asking for a small fee on an unfamiliar website.\n\n- **Do not tap the link** or enter any card or personal info.\n- **Delete the text message** right away.\n- **Check directly** on the official website (like **usps.com**) or call their official number if you’re expecting a package.";
+        }
+        // Clean stray meta wrappers, bracket placeholders, & accidental trailing JSON brackets/quotes
+        finalChatReply = finalChatReply
+          .replace(/^(?:Sure[!,.]?\s+)?(?:here['’]s a (?:warm )?(?:draft|text|message)[^:\n]*:\s*)['"“]([\s\S]+?)['"”](?:\s*(?:How does that sound\?|Let me know[^.\n]*\.?))?\s*[\]\}]*$/i, '$1')
+          .replace(/\b(Hi|Hey|Hello|Dear)\s+\[[^\]]*name[^\]]*\]/gi, 'Hi there')
+          .replace(/\s*(?:Warmly|Best|Thanks|Cheers|Sincerely|Love)?[,—-]?\s*\[Your Name\]\s*$/gi, '')
+          .replace(/\[(?:Neighbor'?s?|Friend'?s?|Recipient'?s?|Person'?s?)\s+Name\]/gi, 'there')
+          .replace(/([.!?]['"”]?)\s*[\]\}]+\s*$/, '$1')
+          .replace(/\s*o si necesitas algo más en español\?/i, '?')
+          .trim();
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: finalChatReply,
+        });
+        return;
+      }
+
+      this.setActivity(friendlyStatus);
+
+      const isLookup = (decision.taskKind || 'lookup') === 'lookup';
+      const introLine = isLookup
+        ? ''
+        : safeReply && !refusedLiveData && !/\[current time\]|\[date\]/i.test(safeReply)
+          ? safeReply
+          : 'On it — opening that up for you now.';
+
+      await this.runRealBrowserTask({
+        goal: effectiveGoal,
+        taskKind: decision.taskKind || 'lookup',
+        intro: introLine,
+        startUrl: decision.startUrl || '',
+        searchQuery: decision.searchQuery || '',
+        friendlyStatus,
+        config,
+        memoryContext,
+        connectorsContext,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isConnectionErr = /ECONNREFUSED|fetch failed|Couldn’t reach|timeout/i.test(msg);
+      this.pushMessage({
+        sender: 'haven',
+        kind: 'text',
+        text: isConnectionErr
+          ? "Looks like Haven’s local engine is busy or paused right now. Give it a second and try again."
+          : `Hit a quick snag: ${msg}`,
+      });
+    } finally {
+      this.isBusy = false;
+      this.setActivity(null);
+      const hasPersonalMemorySignal =
+        /\b(i |i'm|i've|my |we |our |remember|remind|birthday|anniversary|prefer|favorite|allergic|live in|moving to|trip to|flying to)\b/i.test(
+          text
+        );
+      if (!options?.skipPushUser && hasPersonalMemorySignal) {
+        void extractMemoryFromMessage(config, text).then((extracted) => {
+          if (extracted.shouldSave && extracted.title && extracted.category) {
+            this.memory.add({
+              category: extracted.category,
+              title: extracted.title,
+              detail: extracted.detail || text,
+              source: 'learned',
+            });
+          }
+        });
+      }
+    }
+  }
+
+  private presentSiteCredentialPrompt(site: SiteLoginTarget, originalGoal: string, retryNote?: string) {
+    const existing = this.vault.findByDomain(site.domain);
+    const hasSavedLogin = Boolean(existing?.fields?.username && existing?.fields?.password);
+    const hasSavedSession = this.vault.hasSiteSession(site.domain);
+    const promptId = uuid();
+    const mode: 'save_and_login' | 'confirm_login' =
+      (hasSavedLogin || hasSavedSession) && !retryNote ? 'confirm_login' : 'save_and_login';
+
+    const leadText = retryNote
+      ? retryNote
+      : mode === 'confirm_login'
+        ? hasSavedSession && !hasSavedLogin
+          ? `I have your signed-in ${site.siteName} session locked safely on this device — want me to open it and check for you?`
+          : `I have your ${site.siteName} login locked safely on this device — want me to sign in and handle this?`
+        : `I can sign into ${site.siteName} privately for you — enter your login below and it stays locked safely on this device. I’ll always ask Yes or No before paying or submitting anything.`;
+
+    const msg = this.pushMessage({
+      sender: 'haven',
+      kind: 'credential_prompt',
+      text: leadText,
+      credentialPrompt: {
+        id: promptId,
+        mode,
+        siteName: site.siteName,
+        domain: site.domain,
+        loginUrl: site.loginUrl,
+        actionSummary: site.actionSummary,
+        savedUsernameMasked: existing ? this.vault.getMaskedUsername(existing) : undefined,
+        vaultRef: existing?.vaultRef,
+        hasSavedSession,
+        status: 'pending',
+      },
+    });
+
+    this.pendingCredentials.set(promptId, {
+      promptId,
+      messageId: msg.id,
+      mode,
+      site,
+      vaultRef: existing?.vaultRef,
+      originalGoal,
+    });
+  }
+
+  async resolveCredentialPrompt(
+    promptId: string,
+    payload: {
+      decision: 'approve' | 'reject';
+      username?: string;
+      password?: string;
+      rememberSession: boolean;
+    }
+  ): Promise<boolean> {
+    const pending = this.pendingCredentials.get(promptId);
+    if (!pending) return false;
+    this.pendingCredentials.delete(promptId);
+
+    const msg = this.messages.find((m) => m.id === pending.messageId);
+    if (msg?.credentialPrompt) {
+      this.updateMessage(pending.messageId, {
+        credentialPrompt: {
+          ...msg.credentialPrompt,
+          status: payload.decision === 'approve' ? 'approved' : 'rejected',
+        },
+      });
+    }
+
+    if (payload.decision === 'reject') {
+      this.pushMessage({
+        sender: 'haven',
+        kind: 'text',
+        text: `No problem — I didn’t sign into ${pending.site.siteName}.`,
+      });
+      return true;
+    }
+
+    let vaultRef = pending.vaultRef;
+    if (pending.mode === 'save_and_login') {
+      const userVal = String(payload.username || '').trim();
+      const passVal = String(payload.password || '');
+      if (!userVal || !passVal) {
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `I’ll need both your username and password to sign into ${pending.site.siteName}.`,
+        });
+        return true;
+      }
+      const saved = this.vault.upsertSiteLogin({
+        siteName: pending.site.siteName,
+        domain: pending.site.domain,
+        username: userVal,
+        password: passVal,
+      });
+      vaultRef = saved.vaultRef;
+      if (msg?.credentialPrompt) {
+        this.updateMessage(pending.messageId, {
+          credentialPrompt: {
+            ...msg.credentialPrompt,
+            status: 'approved',
+            savedUsernameMasked: saved.meta.fields.username || 'Saved',
+            vaultRef,
+          },
+        });
+      }
+    }
+
+    if (!vaultRef) {
+      this.pushMessage({
+        sender: 'haven',
+        kind: 'text',
+        text: `I couldn’t find saved credentials for ${pending.site.siteName}.`,
+      });
+      return true;
+    }
+
+    this.isBusy = true;
+    this.setActivity(`Signing into ${pending.site.siteName}…`);
+    try {
+      await this.executeSiteSignIn({
+        site: pending.site,
+        vaultRef,
+        originalGoal: pending.originalGoal,
+        rememberSession: payload.rememberSession,
+      });
+    } catch (err) {
+      this.pushMessage({
+        sender: 'haven',
+        kind: 'text',
+        text: `Hit a quick snag signing into ${pending.site.siteName}: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      this.isBusy = false;
+      this.setActivity(null);
+    }
+    return true;
+  }
+
+  private async executeSiteSignIn(params: {
+    site: SiteLoginTarget;
+    vaultRef: string;
+    originalGoal: string;
+    rememberSession: boolean;
+    forceFreshCookies?: boolean;
+  }) {
+    const { site, vaultRef, originalGoal, rememberSession, forceFreshCookies } = params;
+    const config = this.getConfig();
+    this.lastLoginAttempt = { site, vaultRef, originalGoal, rememberSession };
+
+    const steps: NonNullable<ChatMessage['browserSteps']> = [
+      { id: 'open', label: `Opening ${site.domain}`, status: 'running' },
+    ];
+    const progressMsg = this.pushMessage({
+      sender: 'haven',
+      kind: 'browser_progress',
+      text: '',
+      browserSteps: [...steps],
+    });
+    const syncCard = (frame?: ChatMessage['frame'], browserCompleted?: boolean) => {
+      const running = steps.find((s) => s.status === 'running');
+      if (running) this.setActivity(`${running.label}…`);
+      this.updateMessage(progressMsg.id, {
+        browserSteps: [...steps],
+        ...(frame ? { frame } : {}),
+        ...(browserCompleted !== undefined ? { browserCompleted } : {}),
+      });
+    };
+
+    const restored = forceFreshCookies ? false : await this.vm.restoreSiteSession(site.domain);
+    const currentVmUrl = this.vm.isRunning() ? this.vm.getState().currentUrl || '' : '';
+    const alreadyOnSite =
+      !forceFreshCookies &&
+      currentVmUrl.startsWith('http') &&
+      normalizeBaseDomain(currentVmUrl) === normalizeBaseDomain(site.domain);
+
+    let openFrame;
+    if (alreadyOnSite && (await this.vm.inspectAuthState()).state === 'authenticated') {
+      openFrame = await this.vm.captureFrame(`Using signed-in ${site.siteName} session`, true);
+      steps[0] = {
+        id: 'open',
+        label: `Connected to active ${site.siteName} session`,
+        status: 'done',
+        url: openFrame.url,
+      };
+      syncCard(openFrame);
+    } else {
+      await this.vm.navigate(site.loginUrl, `Opened ${site.siteName}`);
+      openFrame = await this.vm.waitForLoginPageReady(10000);
+      steps[0] = {
+        id: 'open',
+        label: restored ? `Opened ${site.domain} (encrypted session)` : `Opened ${site.domain}`,
+        status: 'done',
+        url: openFrame.url,
+      };
+      syncCard(openFrame);
+    }
+
+    const initialAuth = await this.vm.inspectAuthState();
+    let finalAuth = initialAuth;
+
+    if (initialAuth.state === 'authenticated') {
+      steps.push({
+        id: 'session-ok',
+        label: `Already signed in to ${site.siteName}`,
+        status: 'done',
+        privacyTag: 'Private',
+      });
+      syncCard();
+    } else if (initialAuth.state === 'captcha') {
+      steps.push({
+        id: 'captcha',
+        label: 'Waiting for quick human check',
+        status: 'paused',
+      });
+      syncCard();
+      this.pushMessage({
+        sender: 'haven',
+        kind: 'text',
+        text: `${site.siteName} is asking for a quick human check before signing in — tap **Watch live** above to finish that check once, and tell me when you’re ready.`,
+      });
+      return;
+    } else {
+      const savedEntry = this.vault.findByDomain(site.domain);
+      const hasStoredCreds = Boolean(savedEntry?.fields?.username && savedEntry?.fields?.password);
+      if (!hasStoredCreds) {
+        steps.push({
+          id: 'session-expired',
+          label: `Waiting for fresh ${site.siteName} sign-in`,
+          status: 'paused',
+          privacyTag: 'Private',
+        });
+        this.vm.setStatus('takeover');
+        syncCard();
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `Your saved ${site.siteName} session timed out, so ${site.siteName} is asking you to sign in again. Tap **Watch live** above to sign in directly on ${site.siteName}’s website, and tell me once you’re in.`,
+        });
+        return;
+      }
+
+      steps.push({
+        id: 'vault-login',
+        label: `Entering ${site.siteName} login from vault`,
+        status: 'running',
+        privacyTag: 'Private',
+      });
+      syncCard();
+
+      const uRes = this.vault.resolveForInjection(
+        vaultRef,
+        'username',
+        openFrame.url,
+        config.strictDomainPinning
+      );
+      const pRes = this.vault.resolveForInjection(
+        vaultRef,
+        'password',
+        openFrame.url,
+        config.strictDomainPinning
+      );
+
+      if (!uRes.ok || !pRes.ok) {
+        steps[steps.length - 1] = {
+          id: 'vault-login',
+          label: 'Blocked by domain pinning',
+          status: 'paused',
+          privacyTag: 'Blocked',
+        };
+        syncCard();
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `I stopped before entering your login because ${!uRes.ok ? uRes.error : !pRes.ok ? pRes.error : 'domain check failed'}.`,
+        });
+        return;
+      }
+
+      let loginResult = await this.vm.performDirectVaultLogin({
+        username: uRes.value,
+        password: pRes.value,
+        expectedBaseDomain: normalizeBaseDomain(site.domain),
+        siteName: site.siteName,
+        strictPinning: config.strictDomainPinning,
+      });
+
+      // PROACTIVE SELF-HEALING RETRY: if an OAuth site bounced back or stalled on the login screen
+      // (commonly due to stale cookies or slow script init), start a completely fresh private context and retry once!
+      if (!loginResult.ok && loginResult.authState.state === 'login_form') {
+        steps[steps.length - 1] = {
+          id: 'vault-login',
+          label: `Refreshing ${site.siteName} session & retrying`,
+          status: 'running',
+          privacyTag: 'Private',
+        };
+        syncCard(loginResult.frame);
+
+        this.vault.clearSiteSession(site.domain);
+        await this.vm.shred(`Refreshing ${site.siteName} session for clean retry`);
+        await this.vm.navigate(site.loginUrl, `Reloaded ${site.siteName}`);
+        const retryOpenFrame = await this.vm.waitForLoginPageReady(12000);
+        syncCard(retryOpenFrame);
+
+        loginResult = await this.vm.performDirectVaultLogin({
+          username: uRes.value,
+          password: pRes.value,
+          expectedBaseDomain: normalizeBaseDomain(site.domain),
+          siteName: site.siteName,
+          strictPinning: config.strictDomainPinning,
+        });
+      }
+
+      steps[steps.length - 1] = {
+        id: 'vault-login',
+        label: loginResult.ok
+          ? `Entered ${site.siteName} login privately`
+          : `Couldn’t sign in to ${site.siteName}`,
+        status: loginResult.ok ? 'done' : 'paused',
+        privacyTag: 'Private',
+      };
+      syncCard(loginResult.frame);
+      finalAuth = loginResult.authState;
+
+      if (!loginResult.ok && loginResult.error) {
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: loginResult.error,
+        });
+        return;
+      }
+    }
+
+    await this.handlePostAuthState({
+      authState: finalAuth,
+      site,
+      originalGoal,
+      rememberSession,
+      progressMsgId: progressMsg.id,
+      steps,
+      twoFactorAttempts: 0,
+    });
+  }
+
+  private async handlePostAuthState(params: {
+    authState: Awaited<ReturnType<EphemeralVMManager['inspectAuthState']>>;
+    site: SiteLoginTarget;
+    originalGoal: string;
+    rememberSession: boolean;
+    progressMsgId: string;
+    steps: NonNullable<ChatMessage['browserSteps']>;
+    twoFactorAttempts: number;
+  }) {
+    const { site, originalGoal, rememberSession, progressMsgId, steps, twoFactorAttempts } = params;
+    let authState = params.authState;
+    const syncCard = (frame?: ChatMessage['frame'], browserCompleted?: boolean) => {
+      const running = steps.find((s) => s.status === 'running');
+      if (running) this.setActivity(`${running.label}…`);
+      this.updateMessage(progressMsgId, {
+        browserSteps: [...steps],
+        ...(frame ? { frame } : {}),
+        ...(browserCompleted !== undefined ? { browserCompleted } : {}),
+      });
+    };
+
+    // Automatically clear any post-login upsells (e.g. passkey prompts, paperless offers) without bothering the user!
+    if (authState.state === 'interstitial') {
+      steps.push({ id: `skip-${Date.now()}`, label: 'Skipping extra prompt', status: 'running' });
+      syncCard();
+      authState = await this.vm.dismissPostLoginInterstitials();
+      const afterSkipFrame = await this.vm.captureFrame(`Opened ${site.siteName}`, true);
+      steps[steps.length - 1] = { id: steps[steps.length - 1].id, label: 'Skipped extra prompt', status: 'done' };
+      syncCard(afterSkipFrame);
+    }
+
+    if (authState.state === 'two_factor') {
+      // Anti-loop guard: never ask for security codes endlessly if 2 attempts already ran!
+      if (twoFactorAttempts >= 2) {
+        steps.push({ id: '2fa-stop', label: `Paused on ${site.siteName} verification`, status: 'paused' });
+        syncCard();
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `${site.siteName} is still asking for verification after two tries — tap **Watch live** above to see what it’s showing so we don’t keep looping.`,
+        });
+        return;
+      }
+
+      steps.push({
+        id: `2fa-${twoFactorAttempts + 1}`,
+        label: `Waiting for ${site.siteName} security code`,
+        status: 'paused',
+        privacyTag: 'Private',
+      });
+      syncCard();
+      this.vm.setStatus('waiting_approval');
+
+      const tfId = uuid();
+      const tfMsg = this.pushMessage({
+        sender: 'haven',
+        kind: 'two_factor_prompt',
+        text: `${site.siteName} asked for a quick security code — type it below so you don’t have to open the browser.`,
+        twoFactorPrompt: {
+          id: tfId,
+          siteName: site.siteName,
+          domain: site.domain,
+          promptText:
+            authState.promptHint ||
+            'Enter the 6-digit code from your text message or authenticator app.',
+          status: 'pending',
+        },
+      });
+
+      this.pendingTwoFactors.set(tfId, {
+        promptId: tfId,
+        messageId: tfMsg.id,
+        site,
+        originalGoal,
+        rememberSession,
+        progressMsgId,
+        steps,
+        attemptCount: twoFactorAttempts + 1,
+      });
+      return;
+    }
+
+    if (authState.state === 'captcha') {
+      steps.push({ id: 'captcha', label: 'Human check requested', status: 'paused' });
+      syncCard();
+      this.pushMessage({
+        sender: 'haven',
+        kind: 'text',
+        text: `${site.siteName} asked for a quick human check — tap **Watch live** above to finish it once, then let me know and I’ll continue.`,
+      });
+      return;
+    }
+
+    if (authState.state === 'login_error') {
+      steps.push({ id: 'err', label: 'Login not accepted', status: 'paused' });
+      syncCard();
+      this.presentSiteCredentialPrompt(
+        site,
+        originalGoal,
+        `${site.siteName} didn’t accept that username or password — want to update it below?`
+      );
+      return;
+    }
+
+    if (authState.state === 'login_form') {
+      steps.push({ id: 'still-login', label: `Still on ${site.siteName} sign-in`, status: 'paused' });
+      syncCard();
+      this.pushMessage({
+        sender: 'haven',
+        kind: 'text',
+        text: `${site.siteName} kept me on the sign-in screen (it may need an extra confirmation or security step). Tap **Watch live** above to see what it’s showing, or tell me if you want to retry.`,
+      });
+      return;
+    }
+
+    // Authenticated! Save encrypted site cookies if requested so future logins avoid repeat 2FA.
+    if (rememberSession) {
+      await this.vm.persistSiteSession(site.domain);
+    }
+
+    steps.push({
+      id: 'signed-in',
+      label: `Signed in to ${site.siteName}`,
+      status: 'done',
+      privacyTag: rememberSession ? 'Session locked' : 'Private',
+    });
+    syncCard();
+
+    await this.continueAuthenticatedGoal({
+      site,
+      originalGoal,
+      progressMsgId,
+      steps,
+    });
+  }
+
+  async resolveTwoFactorPrompt(
+    promptId: string,
+    payload: { decision: 'submit' | 'cancel'; code: string; trustDevice: boolean }
+  ): Promise<boolean> {
+    const pending = this.pendingTwoFactors.get(promptId);
+    if (!pending) return false;
+    this.pendingTwoFactors.delete(promptId);
+
+    const msg = this.messages.find((m) => m.id === pending.messageId);
+    if (msg?.twoFactorPrompt) {
+      this.updateMessage(pending.messageId, {
+        twoFactorPrompt: {
+          ...msg.twoFactorPrompt,
+          status: payload.decision === 'submit' ? 'submitted' : 'cancelled',
+        },
+      });
+    }
+
+    if (payload.decision === 'cancel' || !payload.code.trim()) {
+      this.vm.setStatus('active');
+      this.pushMessage({
+        sender: 'haven',
+        kind: 'text',
+        text: `Cancelled ${pending.site.siteName} sign-in.`,
+      });
+      return true;
+    }
+
+    this.isBusy = true;
+    this.setActivity(`Submitting ${pending.site.siteName} security code…`);
+    try {
+      // Guard: ensure the live browser session is still on the site's 2FA screen (never type into about:blank!)
+      const activeUrl = this.vm.isRunning() ? this.vm.getState().currentUrl || '' : '';
+      if (!activeUrl.startsWith('http://') && !activeUrl.startsWith('https://')) {
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `Your ${pending.site.siteName} sign-in session timed out before the code was entered — say “check ${pending.site.siteName}” and I’ll sign right back in.`,
+        });
+        return true;
+      }
+
+      this.vm.setStatus('active');
+      const res = await this.vm.submitTwoFactorCode(payload.code, payload.trustDevice);
+      const last = pending.steps[pending.steps.length - 1];
+      if (last) {
+        last.label = 'Submitted security code privately';
+        last.status = 'done';
+      }
+      this.updateMessage(pending.progressMsgId, {
+        browserSteps: [...pending.steps],
+        frame: res.frame,
+      });
+
+      await this.handlePostAuthState({
+        authState: res.authState,
+        site: pending.site,
+        originalGoal: pending.originalGoal,
+        rememberSession: pending.rememberSession,
+        progressMsgId: pending.progressMsgId,
+        steps: pending.steps,
+        twoFactorAttempts: pending.attemptCount,
+      });
+    } catch (err) {
+      this.pushMessage({
+        sender: 'haven',
+        kind: 'text',
+        text: `Couldn’t submit that security code: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      this.isBusy = false;
+      this.setActivity(null);
+    }
+    return true;
+  }
+
+  private async continueAuthenticatedGoal(params: {
+    site: SiteLoginTarget;
+    originalGoal: string;
+    progressMsgId: string;
+    steps: NonNullable<ChatMessage['browserSteps']>;
+  }) {
+    const { site, originalGoal, progressMsgId, steps } = params;
+    const config = this.getConfig();
+    const syncCard = (frame?: ChatMessage['frame'], browserCompleted?: boolean) => {
+      const running = steps.find((s) => s.status === 'running');
+      if (running) this.setActivity(`${running.label}…`);
+      this.updateMessage(progressMsgId, {
+        browserSteps: [...steps],
+        ...(frame ? { frame } : {}),
+        ...(browserCompleted !== undefined ? { browserCompleted } : {}),
+      });
+    };
+
+    // Wait up to 16s for slow SPA financial dashboards (e.g. Vanguard Angular / Capital One) to finish
+    // animating loading bars and actually paint real numbers/account content before extracting!
+    const waitStepId = 'auth-read';
+    steps.push({ id: waitStepId, label: `Reading your ${site.siteName} account`, status: 'running' });
+    syncCard();
+
+    let ctx = await this.vm.extractPageContext();
+    let safeText = config.redactPiiBeforeModel
+      ? this.vault.redactTextForModel(ctx.visibleText).redacted
+      : ctx.visibleText;
+
+    const dashDeadline = Date.now() + 16000;
+    while (
+      Date.now() < dashDeadline &&
+      (safeText.trim().length < 180 ||
+        (!/\$[\d,]+/.test(safeText) && !/welcome to the secure area|account|portfolio|holdings|statement|balance/i.test(safeText)))
+    ) {
+      await new Promise((r) => setTimeout(r, 1100));
+      ctx = await this.vm.extractPageContext();
+      safeText = config.redactPiiBeforeModel
+        ? this.vault.redactTextForModel(ctx.visibleText).redacted
+        : ctx.visibleText;
+    }
+
+    // Strict anti-hallucination guard: NEVER ask the LLM to synthesize from an empty or blank page!
+    if (!ctx.url.startsWith('http') || safeText.trim().length < 80) {
+      const fallbackFrame = await this.vm.captureFrame(`Waiting on ${site.siteName}`, config.redactPiiBeforeModel);
+      steps[steps.length - 1] = { id: waitStepId, label: `Waiting on ${site.siteName} to finish loading`, status: 'paused' };
+      syncCard(fallbackFrame);
+      this.pushMessage({
+        sender: 'haven',
+        kind: 'text',
+        text: `${site.siteName} didn’t finish loading your account details yet, so I didn’t want to guess. Tap **Watch live** above to see the page, or ask me to read it again in a second.`,
+      });
+      return;
+    }
+
+    // If user wanted an action (trade, buy, sell, pay, transfer, update, logout), hand off to the
+    // interactive action loop right from the signed-in page — protected by mandatory Yes/No confirmation!
+    if (site.isActionIntent) {
+      steps[steps.length - 1] = { id: waitStepId, label: `Loaded ${site.siteName} account`, status: 'done' };
+      syncCard();
+      await this.runRealBrowserTask({
+        goal: originalGoal,
+        taskKind: 'action',
+        intro: '',
+        startUrl: '',
+        searchQuery: '',
+        skipInitialNavigation: true,
+        existingProgress: { messageId: progressMsgId, steps },
+        config,
+        memoryContext: this.memory.toPromptContext(),
+        connectorsContext: this.connectors.toPromptContext(),
+      });
+      return;
+    }
+
+    // Pure signed-in check/read (e.g. balance, holdings, secure area): summarize cleanly right in DM!
+    this.setActivity('Writing your reply…');
+    const answer = await synthesizeWebAnswer(config, {
+      goal: originalGoal,
+      pages: [{ url: ctx.url, title: ctx.title || site.siteName, text: safeText }],
+    });
+
+    const finalFrame = await this.vm.captureFrame(`Signed in · ${site.siteName}`, config.redactPiiBeforeModel);
+    steps[steps.length - 1] = { id: waitStepId, label: 'Ready', status: 'done' };
+    syncCard(finalFrame, true);
+
+    this.pushMessage({
+      sender: 'haven',
+      kind: 'text',
+      text: answer,
+    });
+
+    // Cleanly close the private browser out of view once the read-only check is done
+    // (encrypted trusted session cookies were already saved to .haven-sessions.enc!)
+    await this.vm.shred(`Finished checking ${site.siteName} — encrypted session saved`);
+  }
+
+  async resolveConnectPrompt(promptId: string, decision: 'allow' | 'dismiss'): Promise<boolean> {
+    const pending = this.pendingConnects.get(promptId);
+    if (!pending) return false;
+    this.pendingConnects.delete(promptId);
+
+    const msg = this.messages.find((m) => m.id === pending.messageId);
+    if (msg?.connectPrompt) {
+      this.updateMessage(pending.messageId, {
+        connectPrompt: {
+          ...msg.connectPrompt,
+          status: decision === 'allow' ? 'connected' : 'dismissed',
+        },
+      });
+    }
+
+    if (decision === 'dismiss') {
+      this.pushMessage({
+        sender: 'haven',
+        kind: 'text',
+        text: "No problem at all — just tell me the details whenever you’d like and I’ll help from here.",
+      });
+      return true;
+    }
+
+    // Only proceed if the app was ACTUALLY connected via real credentials/feed (or bank saved in vault)
+    const meta = CONNECTOR_META[pending.connectorId];
+    const hasRealConnection =
+      this.connectors.isConnected(pending.connectorId) ||
+      (pending.connectorId === 'plaid' && this.vault.listMasked().length > 0);
+    if (!hasRealConnection) {
+      this.pushMessage({
+        sender: 'haven',
+        kind: 'text',
+        text: `Finish connecting your real ${meta.name} account and then ask me again — I never guess or make up personal data.`,
+      });
+      return true;
+    }
+
+    await this.handleUserMessage(pending.originalUserMessage, {
+      skipPushUser: true,
+      internalPrompt: `The user JUST connected their real ${meta.name}! Now fulfill their original request (answer directly using real data in ${meta.name}, OR emit googleAction if they asked to add/delete a calendar event or send/reply/delete an email): "${pending.originalUserMessage}"`,
+    });
+    return true;
+  }
+
+  private async handleGoogleAction(
+    action: GoogleActionIntent,
+    rawUserText: string,
+    safeReply: string
+  ): Promise<void> {
+    const isCal = action.type === 'create_calendar_event' || action.type === 'delete_calendar_event';
+    const connectorId: ConnectorId = isCal ? 'calendar' : 'gmail';
+    const meta = CONNECTOR_META[connectorId];
+
+    // If the user hasn't signed in with Google yet (full OAuth read+write), prompt them cleanly in chat!
+    if (!hasGoogleOAuthTokens()) {
+      const promptId = uuid();
+      const promptText = isCal
+        ? 'I can add or update that right on your Google Calendar — tap below to sign in with Google once, and I’ll confirm the details with you first.'
+        : 'I can send or manage that in Gmail for you — tap below to sign in with Google once, and I’ll always show you a Yes/No card before sending or deleting anything.';
+      const msg = this.pushMessage({
+        sender: 'haven',
+        kind: 'connect_prompt',
+        text: promptText,
+        connectPrompt: {
+          id: promptId,
+          connectorId,
+          name: meta.name,
+          providerLabel: meta.providerLabel,
+          reason: meta.shortDesc,
+          permissionSummary: meta.permissionSummary,
+          accessLevel: meta.accessLevel,
+          status: 'pending',
+        },
+      });
+      this.pendingConnects.set(promptId, {
+        promptId,
+        messageId: msg.id,
+        connectorId,
+        originalUserMessage: rawUserText,
+      });
+      return;
+    }
+
+    const syncAfterMutation = async () => {
+      try {
+        const synced = await syncGoogleCalendarAndGmail();
+        this.connectors.replaceRealGoogleData(synced.events, synced.emails, synced.email);
+      } catch {
+        // non-fatal
+      }
+    };
+
+    const scoreMatch = (query: string, haystacks: Array<string | undefined>): number => {
+      const q = query.toLowerCase().trim();
+      if (!q) return 0;
+      const joined = haystacks.filter(Boolean).join(' ').toLowerCase();
+      if (!joined) return 0;
+      if (joined.includes(q)) return 100;
+      const tokens = q.split(/\W+/).filter((t) => t.length > 2 && !['email', 'mail', 'from', 'the', 'about', 'that', 'this', 'event', 'calendar'].includes(t));
+      if (!tokens.length) return 0;
+      let hits = 0;
+      for (const tok of tokens) {
+        if (joined.includes(tok)) hits++;
+      }
+      return (hits / tokens.length) * 80;
+    };
+
+    if (action.type === 'create_calendar_event') {
+      const title = cleanReminderTitle(action.title);
+      const resolved = resolveReminderDue(action.dateTimeText || '', rawUserText);
+      const startMs = new Date(resolved.dueAt).getTime();
+      const durationMin = Math.min(480, Math.max(15, Number(action.durationMinutes) || 60));
+      const endDate = new Date(startMs + durationMin * 60_000);
+      const endIso = endDate.toISOString();
+      const endTimeLabel = endDate.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+
+      const approvalId = uuid();
+      const details: Array<{ label: string; value: string }> = [
+        { label: 'Event', value: title },
+        { label: 'When', value: `${resolved.dueLabel} – ${endTimeLabel}` },
+      ];
+      if (action.location) details.push({ label: 'Location', value: action.location });
+      if (action.notes) details.push({ label: 'Notes', value: action.notes.slice(0, 120) });
+
+      const approvalMsg = this.pushMessage({
+        sender: 'haven',
+        kind: 'approval',
+        text: '',
+        approval: {
+          id: approvalId,
+          title: 'Add to Google Calendar',
+          description: 'Tap Yes below and I’ll put this straight onto your Google Calendar.',
+          merchantOrSite: 'Google Calendar',
+          details,
+          riskLevel: 'submission',
+          status: 'pending',
+        },
+      });
+
+      this.pendingApproval = {
+        approvalId,
+        messageId: approvalMsg.id,
+        onApprove: async () => {
+          const created = await createGoogleCalendarEvent({
+            title,
+            startIso: resolved.dueAt,
+            endIso,
+            location: action.location,
+            notes: action.notes,
+          });
+          await syncAfterMutation();
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `Done — added **${created.title}** to your Google Calendar for **${resolved.dueLabel}**.`,
+          });
+        },
+        onReject: async () => {
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: 'No problem — I didn’t add that to your Google Calendar.',
+          });
+        },
+      };
+      return;
+    }
+
+    if (action.type === 'delete_calendar_event') {
+      const events = this.connectors.getEvents();
+      const ranked = events
+        .map((ev) => ({
+          ev,
+          score: Math.max(
+            scoreMatch(action.matchTitle, [ev.title, ev.location, ev.notes]),
+            scoreMatch(rawUserText, [ev.title, ev.location])
+          ),
+        }))
+        .filter((x) => x.score >= 35)
+        .sort((a, b) => b.score - a.score);
+
+      const target = ranked[0]?.ev;
+      if (!target) {
+        const listPreview = events.length
+          ? `\n\nHere’s what I see coming up:\n${events
+              .slice(0, 5)
+              .map((e) => `- **${e.title}** (${e.start})`)
+              .join('\n')}`
+          : '';
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `I couldn’t find an upcoming event matching “${action.matchTitle}” on your Google Calendar.${listPreview}`,
+        });
+        return;
+      }
+
+      const approvalId = uuid();
+      const details: Array<{ label: string; value: string }> = [
+        { label: 'Event', value: target.title },
+        { label: 'When', value: target.start },
+      ];
+      if (target.location) details.push({ label: 'Location', value: target.location });
+
+      const approvalMsg = this.pushMessage({
+        sender: 'haven',
+        kind: 'approval',
+        text: '',
+        approval: {
+          id: approvalId,
+          title: 'Remove from Google Calendar',
+          description: 'Tap Yes below and I’ll delete this event from your Google Calendar.',
+          merchantOrSite: 'Google Calendar',
+          details,
+          riskLevel: 'submission',
+          status: 'pending',
+        },
+      });
+
+      this.pendingApproval = {
+        approvalId,
+        messageId: approvalMsg.id,
+        onApprove: async () => {
+          await deleteGoogleCalendarEvent(target.id);
+          await syncAfterMutation();
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `Done — removed **${target.title}** from your Google Calendar.`,
+          });
+        },
+        onReject: async () => {
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `Got it — I left **${target.title}** on your Google Calendar.`,
+          });
+        },
+      };
+      return;
+    }
+
+    if (action.type === 'send_email') {
+      const emails = this.connectors.getEmails();
+      let resolvedTo = (action.to || '').trim();
+      let threadId: string | undefined;
+      let resolvedSubject = (action.subject || '').trim();
+      const resolvedBody = (action.body || safeReply || '').trim();
+
+      const emailAddrMatch = resolvedTo.match(/[^\s<>]+@[^\s<>]+\.[^\s<>]+/);
+      if (emailAddrMatch) {
+        resolvedTo = emailAddrMatch[0];
+      } else {
+        // Resolve by matching a recent email sender (e.g., "reply to Dr. Patel")
+        const query = action.replyToQuery || resolvedTo || rawUserText;
+        const ranked = emails
+          .map((em) => ({
+            em,
+            score: scoreMatch(query, [em.from, em.fromEmail, em.subject, em.snippet]),
+          }))
+          .filter((x) => x.score >= 30 && Boolean(x.em.fromEmail))
+          .sort((a, b) => b.score - a.score);
+        const match = ranked[0]?.em;
+        if (match?.fromEmail) {
+          resolvedTo = match.fromEmail;
+          threadId = match.threadId;
+          if (!resolvedSubject) {
+            resolvedSubject = /^re:/i.test(match.subject) ? match.subject : `Re: ${match.subject}`;
+          }
+        }
+      }
+
+      if (!resolvedTo || !/@/.test(resolvedTo)) {
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `I’d be happy to send that email — what email address should I send it to?`,
+        });
+        return;
+      }
+      if (!resolvedSubject) resolvedSubject = 'Quick note';
+      if (!resolvedBody) {
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `What would you like me to say in the email to **${resolvedTo}**?`,
+        });
+        return;
+      }
+
+      const approvalId = uuid();
+      const approvalMsg = this.pushMessage({
+        sender: 'haven',
+        kind: 'approval',
+        text: '',
+        approval: {
+          id: approvalId,
+          title: threadId ? 'Send Reply via Gmail' : 'Send Email via Gmail',
+          description: 'Review your message below — tap Yes to send it from your Gmail.',
+          merchantOrSite: 'Gmail',
+          details: [
+            { label: 'To', value: resolvedTo },
+            { label: 'Subject', value: resolvedSubject },
+            { label: 'Message', value: resolvedBody.slice(0, 260) },
+          ],
+          riskLevel: 'submission',
+          status: 'pending',
+        },
+      });
+
+      this.pendingApproval = {
+        approvalId,
+        messageId: approvalMsg.id,
+        onApprove: async () => {
+          await sendGoogleEmail({
+            to: resolvedTo,
+            subject: resolvedSubject,
+            body: resolvedBody,
+            threadId,
+          });
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `Sent your email to **${resolvedTo}** (*${resolvedSubject}*).`,
+          });
+        },
+        onReject: async () => {
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: 'No problem — I didn’t send that email.',
+          });
+        },
+      };
+      return;
+    }
+
+    if (action.type === 'delete_email') {
+      const emails = this.connectors.getEmails();
+      const ranked = emails
+        .map((em) => ({
+          em,
+          score: Math.max(
+            scoreMatch(action.matchQuery, [em.from, em.fromEmail, em.subject, em.snippet]),
+            scoreMatch(rawUserText, [em.from, em.subject])
+          ),
+        }))
+        .filter((x) => x.score >= 30)
+        .sort((a, b) => b.score - a.score);
+
+      const target = ranked[0]?.em;
+      if (!target) {
+        const listPreview = emails.length
+          ? `\n\nHere are the most recent emails in your inbox:\n${emails
+              .slice(0, 5)
+              .map((m) => `- **${m.from}:** ${m.subject}`)
+              .join('\n')}`
+          : '';
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `I couldn’t find an email matching “${action.matchQuery}” in your recent inbox.${listPreview}`,
+        });
+        return;
+      }
+
+      const approvalId = uuid();
+      const details: Array<{ label: string; value: string }> = [
+        { label: 'From', value: target.from },
+        { label: 'Subject', value: target.subject },
+      ];
+      if (target.snippet) details.push({ label: 'Preview', value: target.snippet.slice(0, 100) });
+
+      const approvalMsg = this.pushMessage({
+        sender: 'haven',
+        kind: 'approval',
+        text: '',
+        approval: {
+          id: approvalId,
+          title: 'Move Email to Trash',
+          description: 'Tap Yes below to move this email to your Gmail Trash (recoverable in Gmail for 30 days).',
+          merchantOrSite: 'Gmail',
+          details,
+          riskLevel: 'submission',
+          status: 'pending',
+        },
+      });
+
+      this.pendingApproval = {
+        approvalId,
+        messageId: approvalMsg.id,
+        onApprove: async () => {
+          await trashGoogleEmail(target.id);
+          await syncAfterMutation();
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `Done — moved **“${target.subject}”** from **${target.from}** to your Gmail Trash.`,
+          });
+        },
+        onReject: async () => {
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `Got it — I left that email right in your inbox.`,
+          });
+        },
+      };
+    }
+  }
+
+  async resolveApproval(approvalId: string, decision: 'approve' | 'reject'): Promise<boolean> {
+    if (!this.pendingApproval || this.pendingApproval.approvalId !== approvalId) {
+      return false;
+    }
+
+    const pending = this.pendingApproval;
+    this.pendingApproval = null;
+
+    const msg = this.messages.find((m) => m.id === pending.messageId);
+    if (msg?.approval) {
+      this.updateMessage(pending.messageId, {
+        approval: {
+          ...msg.approval,
+          status: decision === 'approve' ? 'approved' : 'rejected',
+        },
+      });
+    }
+
+    this.isBusy = true;
+    this.setActivity(decision === 'approve' ? 'Completing confirmed action…' : 'Cancelling…');
+    try {
+      if (decision === 'approve') {
+        this.vault.recordAudit({
+          category: 'approval_gate',
+          summary: `Confirmed by you (${msg?.approval?.title || 'action'})`,
+          detail: 'Approved directly inside conversation',
+        });
+        await pending.onApprove();
+      } else {
+        this.vault.recordAudit({
+          category: 'approval_gate',
+          summary: `Cancelled by you (${msg?.approval?.title || 'action'})`,
+          detail: 'Stopped before submitting and cleared private browser',
+        });
+        await pending.onReject();
+      }
+    } catch (err) {
+      this.pushMessage({
+        sender: 'haven',
+        kind: 'text',
+        text: `Something went wrong after confirming: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      this.isBusy = false;
+      this.setActivity(null);
+    }
+    return true;
+  }
+
+  private async runRealBrowserTask(params: {
+    goal: string;
+    taskKind: 'lookup' | 'action';
+    intro: string;
+    startUrl: string;
+    searchQuery: string;
+    friendlyStatus?: string;
+    skipInitialNavigation?: boolean;
+    existingProgress?: { messageId: string; steps: NonNullable<ChatMessage['browserSteps']> };
+    config: EngineConfig;
+    memoryContext: string;
+    connectorsContext: string;
+  }) {
+    const {
+      goal,
+      taskKind,
+      intro,
+      startUrl,
+      searchQuery,
+      friendlyStatus,
+      skipInitialNavigation,
+      existingProgress,
+      config,
+      memoryContext,
+      connectorsContext,
+    } = params;
+    const maxSteps = taskKind === 'lookup' ? 3 : 5;
+    const isSilentLookup = taskKind === 'lookup' && !existingProgress;
+    const topStatus = friendlyStatus || buildFriendlyStatus(goal);
+
+    // For simple read-only questions that don't require login/takeover, keep the browser 100% invisible!
+    // Users see ONLY Haven's animated avatar + expressive emoji status in the top bar, then the answer.
+    this.vm.setSilent(isSilentLookup);
+
+    const steps: NonNullable<ChatMessage['browserSteps']> = existingProgress
+      ? existingProgress.steps
+      : [{ id: 'boot', label: 'Opening private browser', status: 'running' }];
+
+    const progressMsgId: string | null = isSilentLookup
+      ? null
+      : existingProgress
+        ? existingProgress.messageId
+        : this.pushMessage({
+            sender: 'haven',
+            kind: 'browser_progress',
+            text: intro,
+            browserSteps: [...steps],
+          }).id;
+
+    const syncCard = (frame?: ChatMessage['frame'], browserCompleted?: boolean) => {
+      if (isSilentLookup) {
+        if (!browserCompleted) this.setActivity(topStatus);
+        return;
+      }
+      const running = steps.find((s) => s.status === 'running');
+      if (running) this.setActivity(`${running.label}…`);
+      if (progressMsgId) {
+        this.updateMessage(progressMsgId, {
+          browserSteps: [...steps],
+          ...(frame ? { frame } : {}),
+          ...(browserCompleted !== undefined ? { browserCompleted } : {}),
+        });
+      }
+    };
+
+    const stepsHistory: string[] = [];
+    const pastQueries: string[] = [];
+    const gatheredPages: Array<{ url: string; title: string; text: string }> = [];
+
+    const cleanQuery = sanitizeSearchQuery(searchQuery, goal);
+
+    let braveApiSearch: { results: SearchResultItem[]; summaryText: string } | null = null;
+
+    if (!skipInitialNavigation) {
+      // Resolve trusted direct URLs cleanly — NEVER visit hallucinated domains!
+      let resolvedStartUrl = isAllowedDirectUrl(startUrl, goal) ? startUrl : '';
+      if (!resolvedStartUrl) {
+        const explicitUrl =
+          goal.match(/https?:\/\/[^\s]+/i)?.[0] ||
+          goal.match(/\b([a-z0-9-]+\.(?:com|org|gov|io|net|edu|ai)(?:\/[^\s]*)?)\b/i)?.[0];
+        if (explicitUrl) {
+          resolvedStartUrl = /^https?:\/\//i.test(explicitUrl) ? explicitUrl : `https://${explicitUrl}`;
+        } else if (/hacker\s*news/i.test(goal)) {
+          resolvedStartUrl = 'https://news.ycombinator.com';
+        } else if (/y\s*combinator/i.test(goal)) {
+          resolvedStartUrl = 'https://www.ycombinator.com';
+        } else if (/\bsfo\b.*parking|parking.*\bsfo\b/i.test(goal)) {
+          resolvedStartUrl = 'https://www.flysfo.com/passengers/parking';
+        }
+      }
+
+      // If official Brave Search API key is configured, run instant zero-CAPTCHA Brave Search first!
+      if (!resolvedStartUrl && taskKind === 'lookup' && (process.env.BRAVE_SEARCH_API_KEY || '').trim()) {
+        steps[0] = { id: 'boot', label: `Searching Brave for “${cleanQuery}”`, status: 'running' };
+        syncCard();
+        braveApiSearch = await queryBraveSearchApi(cleanQuery);
+        if (braveApiSearch) {
+          steps[0] = {
+            id: 'boot',
+            label: `Searched Brave for “${cleanQuery}”`,
+            status: 'done',
+            url: 'https://search.brave.com',
+          };
+          stepsHistory.push(`Searched Brave API for: ${cleanQuery}`);
+          pastQueries.push(cleanQuery);
+          gatheredPages.push({
+            url: 'https://search.brave.com',
+            title: `Brave Search: ${cleanQuery}`,
+            text: braveApiSearch.summaryText,
+          });
+          syncCard();
+        }
+      }
+
+      // Fast-path structured RSS news reader (~0.3s, zero headless Chrome boot, zero DOM scrape noise!)
+      if (taskKind === 'lookup') {
+        const cleanFeed = await fetchCleanNewsFeedFastPath(goal);
+        if (cleanFeed && cleanFeed.length > 0) {
+          this.setActivity('✍️ Writing your reply…');
+          const feedAns = await assessAndSynthesizeLookup(config, {
+            goal,
+            pages: cleanFeed,
+            availableResults: [],
+            visitedUrls: cleanFeed.map((p) => p.url),
+            isFinalAttempt: true,
+          });
+          if (feedAns.answered && feedAns.answer) {
+            this.pushMessage({ sender: 'haven', kind: 'text', text: feedAns.answer });
+            this.vm.setSilent(false);
+            return;
+          }
+        }
+      }
+
+      // Fast-path open encyclopedic reference check (Wikipedia Action API, ~250ms, zero browser boot!)
+      // for static/reference lookups like founding dates, ages, capitals, or general bios.
+      const isEncyclopedicRef =
+        !resolvedStartUrl &&
+        taskKind === 'lookup' &&
+        /\b(how old is|when was .* founded|who founded|who invented|capital of|population of|biography|history of)\b/i.test(
+          goal
+        );
+      if (isEncyclopedicRef && !braveApiSearch) {
+        const quickRef = await fetchPublicKnowledgeFallback(cleanQuery);
+        if (quickRef.length > 0) {
+          this.setActivity('✍️ Writing your reply…');
+          const check = await assessAndSynthesizeLookup(config, {
+            goal,
+            pages: quickRef,
+            availableResults: [],
+            visitedUrls: quickRef.map((p) => p.url),
+            isFinalAttempt: true,
+          });
+          if (check.answered && check.answer) {
+            this.pushMessage({ sender: 'haven', kind: 'text', text: check.answer });
+            this.vm.setSilent(false);
+            return;
+          }
+          gatheredPages.push(...quickRef);
+        }
+      }
+
+      let initialFrame;
+      if (!braveApiSearch) {
+        try {
+          if (resolvedStartUrl) {
+            const host = new URL(resolvedStartUrl).hostname.replace(/^www\./, '');
+            steps[0] = { id: 'boot', label: `Opening ${host}`, status: 'running' };
+            syncCard();
+            initialFrame = await this.vm.navigate(resolvedStartUrl, `Opened ${host}`);
+            steps[0] = { id: 'boot', label: `Opened ${host}`, status: 'done', url: initialFrame.url };
+            stepsHistory.push(`Opened ${resolvedStartUrl}`);
+          } else {
+            steps[0] = { id: 'boot', label: `Searching “${cleanQuery}”`, status: 'running' };
+            syncCard();
+            initialFrame = await this.vm.searchWeb(cleanQuery);
+            steps[0] = { id: 'boot', label: `Searched “${cleanQuery}”`, status: 'done', url: initialFrame.url };
+            stepsHistory.push(`Searched web for: ${cleanQuery}`);
+            pastQueries.push(cleanQuery);
+          }
+          syncCard(initialFrame);
+        } catch (navErr) {
+          steps[0] = { id: 'boot', label: `Searching “${cleanQuery}”`, status: 'running' };
+          syncCard();
+          initialFrame = await this.vm.searchWeb(cleanQuery);
+          steps[0] = { id: 'boot', label: `Searched “${cleanQuery}”`, status: 'done', url: initialFrame.url };
+          stepsHistory.push(`Direct URL failed (${String(navErr).slice(0, 60)}), searched: ${cleanQuery}`);
+          pastQueries.push(cleanQuery);
+          syncCard(initialFrame);
+        }
+      }
+    }
+
+    // FAST, SMART LOOKUP PIPELINE:
+    // For read-only everyday lookups (scores, weather, hours, prices, news), avoid burning multiple
+    // slow LLM clicks just to navigate search -> read instant card + top authoritative US page(s) -> synthesize cleanly!
+    if (taskKind === 'lookup') {
+      let initialCtx = braveApiSearch
+        ? {
+            url: 'https://search.brave.com',
+            title: `Brave Search: ${cleanQuery}`,
+            visibleText: braveApiSearch.summaryText,
+            searchResults: braveApiSearch.results,
+            elements: [],
+          }
+        : await this.vm.extractPageContext();
+      let { redacted: initialSafe } = config.redactPiiBeforeModel
+        ? this.vault.redactTextForModel(initialCtx.visibleText)
+        : { redacted: initialCtx.visibleText };
+      if (!braveApiSearch && !looksBlockedOrEmpty(initialSafe)) {
+        gatheredPages.push({ url: initialCtx.url, title: initialCtx.title, text: initialSafe });
+      }
+
+      // GENERAL SELF-HEALING FOR DIRECT LANDING PAGES:
+      // If we opened a direct site (e.g. flysfo.com/passengers/parking) for a price/rate/cost question
+      // and the overview page has NO dollar figures, follow an on-page Rates/Pricing link or run a quick web search!
+      const wantsDollarPrice =
+        /\b(how much|price|prices|cost|costs|rate|rates|fee|fees|fare|fares|per day|daily|hourly)\b/i.test(goal);
+      if (
+        !isSearchEngineUrl(initialCtx.url) &&
+        wantsDollarPrice &&
+        !/\$\s*\d+/.test(initialSafe)
+      ) {
+        const ratesLink = initialCtx.elements.find(
+          (el) =>
+            el.href &&
+            /^https?:\/\//i.test(el.href) &&
+            /\b(rate|rates|price|prices|pricing|fee|fees|tariff|daily|long[- ]?term|garage)\b/i.test(
+              `${el.text} ${el.href}`
+            )
+        );
+        let foundPrices = false;
+        if (ratesLink?.href) {
+          try {
+            const host = new URL(ratesLink.href).hostname.replace(/^www\./, '');
+            const stepId = 'lookup-rates-link';
+            steps.push({ id: stepId, label: `Checking ${host} rates`, status: 'running' });
+            syncCard();
+            const subFrame = await this.vm.navigate(ratesLink.href, `Checked ${host} rates`);
+            const subCtx = await this.vm.extractPageContext();
+            const { redacted: subSafe } = config.redactPiiBeforeModel
+              ? this.vault.redactTextForModel(subCtx.visibleText)
+              : { redacted: subCtx.visibleText };
+            const subBlocked = looksBlockedOrEmpty(subSafe);
+            steps[steps.length - 1] = {
+              id: stepId,
+              label: subBlocked ? `Skipped ${host}` : `Checked ${host} rates`,
+              status: 'done',
+              url: subFrame.url,
+            };
+            if (!subBlocked) {
+              syncCard(subFrame);
+              gatheredPages.push({ url: subCtx.url, title: subCtx.title, text: subSafe });
+              foundPrices = /\$\s*\d+/.test(subSafe);
+            }
+          } catch {
+            // fall through to web search
+          }
+        }
+        if (!foundPrices) {
+          const searchStepId = 'lookup-price-search';
+          steps.push({ id: searchStepId, label: `Searching “${cleanQuery}”`, status: 'running' });
+          syncCard();
+          try {
+            const sFrame = await this.vm.searchWeb(cleanQuery);
+            steps[steps.length - 1] = {
+              id: searchStepId,
+              label: `Searched “${cleanQuery}”`,
+              status: 'done',
+              url: sFrame.url,
+            };
+            syncCard(sFrame);
+            initialCtx = await this.vm.extractPageContext();
+            initialSafe = config.redactPiiBeforeModel
+              ? this.vault.redactTextForModel(initialCtx.visibleText).redacted
+              : initialCtx.visibleText;
+            if (!looksBlockedOrEmpty(initialSafe)) {
+              gatheredPages.push({ url: initialCtx.url, title: initialCtx.title, text: initialSafe });
+            }
+          } catch {
+            steps[steps.length - 1].status = 'done';
+            syncCard();
+          }
+        }
+      }
+
+      // If we started on a search engine AND don't already have a complete instant card (like weather/hours),
+      // automatically open the #1 most authoritative US result (plus a complementary 2nd result for multi-league queries!)
+      const instantEnough =
+        isSearchEngineUrl(initialCtx.url) &&
+        !looksBlockedOrEmpty(initialSafe) &&
+        hasRichInstantAnswer(initialSafe, goal);
+
+      if (isSearchEngineUrl(initialCtx.url) && initialCtx.searchResults.length > 0 && !instantEnough) {
+        const ranked = rankSearchResults(initialCtx.searchResults, cleanQuery, goal);
+        const toVisit: SearchResultItem[] = [];
+        if (ranked[0]) toVisit.push(ranked[0]);
+
+        // If user asked for both NFL and college football, grab the complementary league too if listed
+        if (
+          ranked.length > 1 &&
+          /\bnfl\b/i.test(cleanQuery) &&
+          /\bcollege\b/i.test(cleanQuery)
+        ) {
+          const firstIsNfl = /\bnfl\b/i.test(`${ranked[0].url} ${ranked[0].title}`);
+          const complement = ranked.slice(1).find((r) =>
+            firstIsNfl
+              ? /\b(college|ncaa)\b/i.test(`${r.url} ${r.title}`)
+              : /\bnfl\b/i.test(`${r.url} ${r.title}`)
+          );
+          if (complement) toVisit.push(complement);
+        }
+
+        let loadedGoodPage = false;
+        const usedLabels = new Set<string>();
+        for (let i = 0; i < Math.min(toVisit.length, 2); i++) {
+          const target = toVisit[i];
+          const host = new URL(target.url).hostname.replace(/^www\./, '');
+          const shortTag = /\b(college|ncaa)\b/i.test(`${target.url} ${target.title}`)
+            ? ' · College'
+            : /\bnfl\b/i.test(`${target.url} ${target.title}`)
+              ? ' · NFL'
+              : '';
+          const displayLabel = usedLabels.has(host) && shortTag ? `${host}${shortTag}` : `${host}${shortTag}`;
+          usedLabels.add(host);
+          const stepId = `lookup-${i + 1}`;
+          steps.push({ id: stepId, label: `Checking ${displayLabel}`, status: 'running' });
+          syncCard();
+          try {
+            const frame = await this.vm.navigate(target.url, `Opened ${displayLabel}`);
+            const pageCtx = await this.vm.extractPageContext();
+            const { redacted: pageSafe } = config.redactPiiBeforeModel
+              ? this.vault.redactTextForModel(pageCtx.visibleText)
+              : { redacted: pageCtx.visibleText };
+
+            const pageBlocked = looksBlockedOrEmpty(pageSafe);
+            steps[steps.length - 1] = {
+              id: stepId,
+              label: pageBlocked ? `Skipped ${displayLabel}` : `Checked ${displayLabel}`,
+              status: 'done',
+              url: frame.url,
+            };
+            syncCard(pageBlocked ? undefined : frame);
+
+            if (!pageBlocked) {
+              gatheredPages.push({ url: pageCtx.url, title: pageCtx.title, text: pageSafe });
+              loadedGoodPage = true;
+            }
+          } catch {
+            steps[steps.length - 1].status = 'done';
+            syncCard();
+          }
+        }
+
+        // If #1 was blocked/paywalled, fall back through the next up to 2 ranked results automatically
+        for (let fbIdx = toVisit.length; !loadedGoodPage && fbIdx < Math.min(ranked.length, toVisit.length + 2); fbIdx++) {
+          const fallback = ranked[fbIdx];
+          const host = new URL(fallback.url).hostname.replace(/^www\./, '');
+          const stepId = `lookup-fallback-${fbIdx}`;
+          steps.push({ id: stepId, label: `Checking ${host}`, status: 'running' });
+          syncCard();
+          try {
+            const frame = await this.vm.navigate(fallback.url, `Opened ${host}`);
+            const pageCtx = await this.vm.extractPageContext();
+            const { redacted: pageSafe } = config.redactPiiBeforeModel
+              ? this.vault.redactTextForModel(pageCtx.visibleText)
+              : { redacted: pageCtx.visibleText };
+            const pageBlocked = looksBlockedOrEmpty(pageSafe);
+            steps[steps.length - 1] = {
+              id: stepId,
+              label: pageBlocked ? `Skipped ${host}` : `Checked ${host}`,
+              status: 'done',
+              url: frame.url,
+            };
+            syncCard(pageBlocked ? undefined : frame);
+            if (!pageBlocked) {
+              gatheredPages.push({ url: pageCtx.url, title: pageCtx.title, text: pageSafe });
+              loadedGoodPage = true;
+            }
+          } catch {
+            steps[steps.length - 1].status = 'done';
+            syncCard();
+          }
+        }
+      }
+
+      // GENERAL SELF-VERIFYING LOOKUP LOOP (Assess -> Self-Correct -> Answer, max 2 refinement rounds):
+      // Instead of blindly trusting page #1, Haven verifies whether the gathered pages truly answer
+      // the user's exact question (entity, scope, metric). If not, it opens a better unvisited result
+      // or runs a sharper search — working generally across ANY topic with zero hardcoded hacks!
+      let availableResults: SearchResultItem[] = initialCtx.searchResults || [];
+      const visitedUrls: string[] = gatheredPages.map((p) => p.url);
+      let checkedOpenApis = false;
+
+      const openAndCollectUrl = async (targetUrl: string, label: string) => {
+        visitedUrls.push(targetUrl);
+        const stepId = `lookup-refine-${visitedUrls.length}`;
+        steps.push({ id: stepId, label: `Checking ${label}`, status: 'running' });
+        syncCard();
+        try {
+          const frame = await this.vm.navigate(targetUrl, `Opened ${label}`);
+          const pageCtx = await this.vm.extractPageContext();
+          const { redacted: pageSafe } = config.redactPiiBeforeModel
+            ? this.vault.redactTextForModel(pageCtx.visibleText)
+            : { redacted: pageCtx.visibleText };
+          const pageBlocked = looksBlockedOrEmpty(pageSafe);
+          steps[steps.length - 1] = {
+            id: stepId,
+            label: pageBlocked ? `Skipped ${label}` : `Checked ${label}`,
+            status: 'done',
+            url: frame.url,
+          };
+          syncCard(pageBlocked ? undefined : frame);
+          if (!pageBlocked) {
+            gatheredPages.push({ url: pageCtx.url, title: pageCtx.title, text: pageSafe });
+            return true;
+          }
+        } catch {
+          steps[steps.length - 1].status = 'done';
+          syncCard();
+        }
+        return false;
+      };
+
+      let finalAnswer = '';
+      for (let round = 0; round < 2; round++) {
+        let validPages = gatheredPages.filter((p) => !looksBlockedOrEmpty(p.text));
+
+        // If no clean pages exist yet (or on the final round with thin evidence), also query official open APIs
+        if ((validPages.length === 0 || round === 1) && !checkedOpenApis) {
+          checkedOpenApis = true;
+          const apiPages = await fetchPublicKnowledgeFallback(cleanQuery);
+          for (const ap of apiPages) {
+            if (!gatheredPages.some((p) => p.url === ap.url)) {
+              gatheredPages.push(ap);
+            }
+          }
+          validPages = gatheredPages.filter((p) => !looksBlockedOrEmpty(p.text));
+        }
+
+        if (validPages.length === 0 && round === 1) {
+          syncCard(undefined, true);
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: "The websites I tried asked for a quick human check before showing that page, so I didn’t guess. You can try asking again or point me to a specific site you'd like me to check.",
+          });
+          await this.vm.shred('Lookup paused — private browser closed');
+          return;
+        }
+
+        const wantsStrictNumericScope =
+          /\b(how many|number of|total number|store count|how much|price|prices|cost|costs|rate|rates|fee|fees)\b/i.test(
+            goal
+          );
+        const hasRichDirectPage = validPages.some(
+          (p) => !isSearchEngineUrl(p.url) && p.text.trim().length >= 800
+        );
+        // When we already extracted a rich authoritative direct page for a non-count/price query
+        // (news, weather, scores, articles), skip the redundant skeptic round-trip and synthesize directly!
+        const isFinalAttempt = round === 1 || (hasRichDirectPage && !wantsStrictNumericScope);
+        if (isFinalAttempt) {
+          this.setActivity('✍️ Writing your reply…');
+        } else {
+          this.setActivity(topStatus);
+        }
+
+        const assessment = await assessAndSynthesizeLookup(config, {
+          goal,
+          pages: validPages,
+          availableResults,
+          visitedUrls,
+          isFinalAttempt,
+        });
+
+        if (assessment.answered && assessment.answer) {
+          finalAnswer = assessment.answer;
+          break;
+        }
+
+        // Self-correct using the model's chosen nextAction!
+        const act = assessment.nextAction;
+        if (act?.type === 'open_result') {
+          const picked = availableResults.find((r) => r.index === act.index);
+          if (picked && !visitedUrls.includes(picked.url)) {
+            const host = new URL(picked.url).hostname.replace(/^www\./, '');
+            await openAndCollectUrl(picked.url, host);
+            continue;
+          }
+        } else if (act?.type === 'search' && act.query) {
+          const refinedQuery = sanitizeSearchQuery(act.query, goal);
+          if (!pastQueries.includes(refinedQuery)) {
+            pastQueries.push(refinedQuery);
+            const braveRefined = (process.env.BRAVE_SEARCH_API_KEY || '').trim()
+              ? await queryBraveSearchApi(refinedQuery)
+              : null;
+            if (braveRefined) {
+              gatheredPages.push({
+                url: 'https://search.brave.com',
+                title: `Brave Search: ${refinedQuery}`,
+                text: braveRefined.summaryText,
+              });
+              availableResults = braveRefined.results;
+            } else {
+              try {
+                await this.vm.searchWeb(refinedQuery);
+                const sCtx = await this.vm.extractPageContext();
+                const { redacted: sSafe } = config.redactPiiBeforeModel
+                  ? this.vault.redactTextForModel(sCtx.visibleText)
+                  : { redacted: sCtx.visibleText };
+                if (!looksBlockedOrEmpty(sSafe)) {
+                  gatheredPages.push({ url: sCtx.url, title: sCtx.title, text: sSafe });
+                }
+                if (sCtx.searchResults.length > 0) {
+                  availableResults = sCtx.searchResults;
+                }
+              } catch {
+                // non-fatal
+              }
+            }
+            // Open the #1 unvisited ranked result from the refined search immediately
+            const rankedNext = rankSearchResults(availableResults, refinedQuery, goal).filter(
+              (r) => !visitedUrls.includes(r.url)
+            );
+            if (rankedNext[0]) {
+              const host = new URL(rankedNext[0].url).hostname.replace(/^www\./, '');
+              await openAndCollectUrl(rankedNext[0].url, host);
+            }
+            continue;
+          }
+        }
+
+        // If no specific action matched, try the next highest-ranked unvisited result automatically
+        const nextUnvisited = rankSearchResults(availableResults, cleanQuery, goal).find(
+          (r) => !visitedUrls.includes(r.url)
+        );
+        if (nextUnvisited) {
+          const host = new URL(nextUnvisited.url).hostname.replace(/^www\./, '');
+          await openAndCollectUrl(nextUnvisited.url, host);
+          continue;
+        }
+
+        // Nothing left to inspect — finalize cleanly on next pass
+        if (!finalAnswer && validPages.length > 0) {
+          this.setActivity('✍️ Writing your reply…');
+          finalAnswer = await synthesizeWebAnswer(config, { goal, pages: validPages });
+          break;
+        }
+      }
+
+      steps.push({ id: 'lookup-synth', label: 'Ready', status: 'done' });
+      syncCard(undefined, true);
+
+      this.pushMessage({
+        sender: 'haven',
+        kind: 'text',
+        text:
+          finalAnswer ||
+          "I checked online, though I couldn’t confirm an exact answer for that right now — want me to look at a specific site?",
+      });
+
+      // Automatically close & erase the private browser once the lookup finishes so the chat stays serene!
+      await this.vm.shred('Lookup finished — private browser closed');
+      return;
+    }
+
+    const runLoop = async (startStep: number) => {
+      for (let stepNum = startStep; stepNum <= maxSteps; stepNum++) {
+        const ctx = await this.vm.extractPageContext();
+        const { redacted: safeText } = config.redactPiiBeforeModel
+          ? this.vault.redactTextForModel(ctx.visibleText)
+          : { redacted: ctx.visibleText };
+
+        if (safeText.trim()) {
+          const existingIdx = gatheredPages.findIndex((p) => p.url === ctx.url);
+          const entry = { url: ctx.url, title: ctx.title, text: safeText };
+          if (existingIdx >= 0) gatheredPages[existingIdx] = entry;
+          else gatheredPages.push(entry);
+        }
+
+        const frameForModel = await this.vm.captureFrame(
+          `Reading ${ctx.title || ctx.url}`,
+          config.redactPiiBeforeModel
+        );
+
+        const plan = await planBrowserStep(config, {
+          goal,
+          taskKind,
+          stepsHistory,
+          url: ctx.url,
+          title: ctx.title,
+          visibleText: safeText,
+          elements: ctx.elements,
+          screenshotDataUrl: frameForModel.screenshotDataUrl,
+          vaultManifest: this.vault.getPromptManifest(),
+          memoryContext,
+          connectorsContext,
+          stepNumber: stepNum,
+          maxSteps,
+        });
+
+        const act = plan.action;
+
+        if (act.type === 'done') {
+          const finalFrame = await this.vm.captureFrame('Done');
+          syncCard(finalFrame);
+
+          const candidateMsg = String(act.finalMessage || '').trim();
+          const answer =
+            gatheredPages.length > 0 &&
+            (candidateMsg.length < 35 ||
+              /check the (official )?site|step in yourself|put in|i opened the page|sources provided/i.test(candidateMsg))
+              ? await synthesizeWebAnswer(config, { goal, pages: gatheredPages })
+              : candidateMsg;
+
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: answer,
+          });
+          return;
+        }
+
+        if (act.type === 'ask_user') {
+          const pausedFrame = await this.vm.captureFrame('Waiting on you');
+          syncCard(pausedFrame);
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: String(act.question || '').trim() || 'What details would you like me to use?',
+          });
+          return;
+        }
+
+        const stepId = `step-${stepNum}`;
+        steps.push({
+          id: stepId,
+          label: capitalizeStep(plan.userUpdate, 'Checking the page…'),
+          status: 'running',
+        });
+        syncCard();
+
+        if (act.type === 'request_approval') {
+          steps[steps.length - 1].status = 'paused';
+          const pausedFrame = await this.vm.captureFrame('Paused for your okay');
+          syncCard(pausedFrame);
+
+          this.vm.setStatus('waiting_approval');
+          const approvalId = uuid();
+          this.vault.recordAudit({
+            category: 'approval_gate',
+            summary: `Paused before ${act.title}`,
+            detail: `Waiting for confirmation on ${act.merchantOrSite}`,
+          });
+
+          const approvalMsg = this.pushMessage({
+            sender: 'haven',
+            kind: 'approval',
+            text: '',
+            approval: {
+              id: approvalId,
+              title: act.title,
+              description: act.description,
+              merchantOrSite: act.merchantOrSite,
+              amount: act.amount,
+              details: act.details || [],
+              riskLevel: act.riskLevel || 'submission',
+              status: 'pending',
+              screenshotDataUrl: pausedFrame.screenshotDataUrl,
+            },
+          });
+
+          this.pendingApproval = {
+            approvalId,
+            messageId: approvalMsg.id,
+            onApprove: async () => {
+              this.vm.setStatus('active');
+              const afterClick = await this.vm.clickElementByIndex(
+                act.elementIndexToClick,
+                `Confirmed: ${act.title}`
+              );
+              steps[steps.length - 1].status = 'done';
+              syncCard(afterClick);
+              stepsHistory.push(`User approved and clicked [${act.elementIndexToClick}]`);
+              await runLoop(stepNum + 1);
+            },
+            onReject: async () => {
+              await this.vm.shred('Cancelled by user');
+              this.pushMessage({
+                sender: 'haven',
+                kind: 'text',
+                text: 'Cancelled — nothing was submitted and I closed that private browser.',
+              });
+            },
+          };
+          return;
+        }
+
+        let newFrame;
+        try {
+          if (act.type === 'navigate' && act.url) {
+            newFrame = await this.vm.navigate(act.url, plan.userUpdate);
+            stepsHistory.push(`Navigated to ${act.url}`);
+          } else if (act.type === 'search' && act.query) {
+            const q = sanitizeSearchQuery(act.query, goal);
+            const isRedundant =
+              ctx.searchResults.length > 0 && pastQueries.some((prev) => queryOverlap(prev, q) >= 0.6);
+            if (isRedundant) {
+              // Avoid wasting a step re-searching the same query — open the best non-soccer/non-spam result directly!
+              const best =
+                ctx.searchResults.find(
+                  (r) => !/livescore|flashscore|goal\.com|bet|odds/i.test(r.url)
+                ) || ctx.searchResults[0];
+              const host = new URL(best.url).hostname.replace(/^www\./, '');
+              steps[steps.length - 1].label = `Checking ${host}`;
+              syncCard();
+              newFrame = await this.vm.navigate(best.url, `Opened ${host}`);
+              stepsHistory.push(`Opened top result: ${best.url}`);
+            } else {
+              steps[steps.length - 1].label = `Searching “${q}”`;
+              syncCard();
+              newFrame = await this.vm.searchWeb(q);
+              steps[steps.length - 1].label = `Searched “${q}”`;
+              stepsHistory.push(`Searched for "${q}"`);
+              pastQueries.push(q);
+            }
+          } else if (act.type === 'click' && Number.isFinite(Number(act.elementIndex))) {
+            const clickIdx = Number(act.elementIndex);
+            // Deterministic safety gate: intercept ANY final trade/payment/order/submit click
+            // and require explicit Yes/No confirmation via an in-chat card!
+            const targetEl = ctx.elements.find((e) => e.index === clickIdx);
+            const targetLabel = `${targetEl?.text || ''} ${targetEl?.ariaLabel || ''}`.trim();
+            if (
+              config.requireApprovalForPayments &&
+              targetLabel &&
+              HIGH_STAKES_CLICK_RE.test(targetLabel)
+            ) {
+              steps[steps.length - 1] = {
+                id: stepId,
+                label: `Paused before “${targetLabel.slice(0, 32)}”`,
+                status: 'paused',
+              };
+              const pausedFrame = await this.vm.captureFrame('Waiting for your Yes / No', config.redactPiiBeforeModel);
+              syncCard(pausedFrame);
+
+              this.vm.setStatus('waiting_approval');
+              const approvalId = uuid();
+              const host = (() => {
+                try {
+                  return new URL(ctx.url).hostname.replace(/^www\./, '');
+                } catch {
+                  return ctx.url;
+                }
+              })();
+              const amountMatch = goal.match(/\$[\d,]+(?:\.\d{1,2})?/)?.[0];
+
+              this.vault.recordAudit({
+                category: 'approval_gate',
+                summary: `Hard-paused before "${targetLabel}" on ${host}`,
+                detail: 'Deterministic safety gate requires explicit Yes/No confirmation before executing',
+              });
+
+              const approvalMsg = this.pushMessage({
+                sender: 'haven',
+                kind: 'approval',
+                text: '',
+                approval: {
+                  id: approvalId,
+                  title: `Confirm “${targetLabel.slice(0, 40)}”`,
+                  description: `Ready to execute on ${host}. Say Yes below and I’ll complete it right away.`,
+                  merchantOrSite: host,
+                  amount: amountMatch,
+                  details: [
+                    { label: 'Website', value: host },
+                    { label: 'Action', value: targetLabel.slice(0, 48) },
+                    { label: 'Requested', value: goal.slice(0, 56) },
+                  ],
+                  riskLevel: amountMatch ? 'payment' : 'submission',
+                  status: 'pending',
+                  screenshotDataUrl: pausedFrame.screenshotDataUrl,
+                },
+              });
+
+              this.pendingApproval = {
+                approvalId,
+                messageId: approvalMsg.id,
+                onApprove: async () => {
+                  this.vm.setStatus('active');
+                  const afterClick = await this.vm.clickElementByIndex(clickIdx, `Confirmed: ${targetLabel}`);
+                  steps[steps.length - 1].status = 'done';
+                  syncCard(afterClick);
+                  stepsHistory.push(`User tapped Yes and executed [${clickIdx}] (${targetLabel})`);
+                  await runLoop(stepNum + 1);
+                },
+                onReject: async () => {
+                  this.vm.setStatus('active');
+                  this.pushMessage({
+                    sender: 'haven',
+                    kind: 'text',
+                    text: 'Cancelled — nothing was submitted or executed.',
+                  });
+                },
+              };
+              return;
+            }
+
+            // If clicking a search result, navigate cleanly via its extracted href when available!
+            const searchTarget = ctx.searchResults.find((r) => r.index === clickIdx);
+            if (searchTarget?.url) {
+              const host = new URL(searchTarget.url).hostname.replace(/^www\./, '');
+              steps[steps.length - 1].label = `Checking ${host}`;
+              syncCard();
+              newFrame = await this.vm.navigate(searchTarget.url, `Opened ${host}`);
+              stepsHistory.push(`Opened search result [${clickIdx}]: ${searchTarget.url}`);
+            } else {
+              newFrame = await this.vm.clickElementByIndex(clickIdx, plan.userUpdate);
+              stepsHistory.push(`Clicked element [${clickIdx}]`);
+            }
+          } else if (act.type === 'fill' && Number.isFinite(Number(act.elementIndex))) {
+            const fillIdx = Number(act.elementIndex);
+            newFrame = await this.vm.fillElementByIndex(
+              fillIdx,
+              String(act.value || ''),
+              Boolean(act.submit),
+              plan.userUpdate
+            );
+            stepsHistory.push(`Typed into [${fillIdx}]`);
+          } else if (act.type === 'select' && Number.isFinite(Number(act.elementIndex))) {
+            const selIdx = Number(act.elementIndex);
+            newFrame = await this.vm.selectElementByIndex(
+              selIdx,
+              String(act.value || ''),
+              plan.userUpdate
+            );
+            stepsHistory.push(`Selected "${act.value}" on [${selIdx}]`);
+          } else if (act.type === 'scroll') {
+            newFrame = await this.vm.scrollPage(act.direction === 'down' ? 560 : -560);
+            stepsHistory.push(`Scrolled ${act.direction}`);
+          } else if (act.type === 'fill_vault' && Number.isFinite(Number(act.elementIndex))) {
+            const vaultIdx = Number(act.elementIndex);
+            const resolved = this.vault.resolveForInjection(
+              act.vaultRef,
+              act.field,
+              ctx.url,
+              config.strictDomainPinning
+            );
+            if (!resolved.ok) {
+              steps[steps.length - 1].privacyTag = 'Blocked';
+              stepsHistory.push(`Blocked autofill: ${resolved.error}`);
+            } else {
+              newFrame = await this.vm.fillElementByIndex(
+                vaultIdx,
+                resolved.value,
+                false,
+                `Filled ${act.field} privately`
+              );
+              steps[steps.length - 1].privacyTag = 'Private';
+              stepsHistory.push(`Filled ${act.vaultRef}.${act.field} privately into [${vaultIdx}]`);
+            }
+          }
+          steps[steps.length - 1].status = 'done';
+          syncCard(newFrame);
+        } catch (actionErr) {
+          steps[steps.length - 1].status = 'done';
+          stepsHistory.push(`Step note: ${actionErr instanceof Error ? actionErr.message : String(actionErr)}`);
+          syncCard();
+        }
+      }
+
+      // Always synthesize an easy-to-read answer from all collected pages instead of dumping a lazy fallback!
+      const finalCtx = await this.vm.extractPageContext();
+      const { redacted: finalText } = config.redactPiiBeforeModel
+        ? this.vault.redactTextForModel(finalCtx.visibleText)
+        : { redacted: finalCtx.visibleText };
+      if (finalText.trim()) {
+        gatheredPages.push({ url: finalCtx.url, title: finalCtx.title, text: finalText });
+      }
+
+      const synthesized = await synthesizeWebAnswer(config, {
+        goal,
+        pages: gatheredPages,
+      });
+
+      this.pushMessage({
+        sender: 'haven',
+        kind: 'text',
+        text: synthesized,
+      });
+    };
+
+    await runLoop(1);
+  }
+}

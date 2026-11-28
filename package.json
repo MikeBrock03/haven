@@ -1,0 +1,13 @@
+{
+  "name": "haven-private-browser-agent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Haven: Privacy-first single-chat DM assistant powered by an ephemeral isolated browser VM",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:server": "npm --prefix server run dev",
+    "dev:client": "npm --prefix client run dev",
+    "build": "npm --prefix server run build && npm --prefix client run build",
+    "install:all": "npm --prefix server install && npm --prefix client install"
+  }
+}

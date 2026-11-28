@@ -1,0 +1,845 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import tls from 'node:tls';
+import type { BankTransaction, CalendarEvent, EmailSnippet } from './connectors.js';
+
+interface GoogleOAuthTokenRecord {
+  accessToken: string;
+  refreshToken?: string;
+  expiresAt: number;
+  email?: string;
+}
+
+const GOOGLE_TOKEN_FILE = path.resolve(process.cwd(), '.haven-google-oauth.enc');
+const GOOGLE_TOKEN_SALT = 'haven-google-oauth-salt-v1';
+
+function deriveTokenKey(): Buffer {
+  const pass = process.env.HAVEN_VAULT_PASSPHRASE || 'haven-user-device-key-local';
+  return crypto.scryptSync(pass, GOOGLE_TOKEN_SALT, 32);
+}
+
+function saveGoogleTokens(record: GoogleOAuthTokenRecord): void {
+  const key = deriveTokenKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const ciphertext = Buffer.concat([cipher.update(Buffer.from(JSON.stringify(record), 'utf8')), cipher.final()]);
+  const payload = {
+    alg: 'AES-256-GCM',
+    iv: iv.toString('base64'),
+    tag: cipher.getAuthTag().toString('base64'),
+    ciphertext: ciphertext.toString('base64'),
+  };
+  fs.writeFileSync(GOOGLE_TOKEN_FILE, JSON.stringify(payload), { mode: 0o600 });
+}
+
+function loadGoogleTokens(): GoogleOAuthTokenRecord | null {
+  try {
+    if (!fs.existsSync(GOOGLE_TOKEN_FILE)) return null;
+    const payload = JSON.parse(fs.readFileSync(GOOGLE_TOKEN_FILE, 'utf8')) as {
+      iv: string;
+      tag: string;
+      ciphertext: string;
+    };
+    const key = deriveTokenKey();
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(payload.iv, 'base64'));
+    decipher.setAuthTag(Buffer.from(payload.tag, 'base64'));
+    const plain = Buffer.concat([
+      decipher.update(Buffer.from(payload.ciphertext, 'base64')),
+      decipher.final(),
+    ]);
+    return JSON.parse(plain.toString('utf8')) as GoogleOAuthTokenRecord;
+  } catch {
+    return null;
+  }
+}
+
+export function hasGoogleOAuthTokens(): boolean {
+  const rec = loadGoogleTokens();
+  return Boolean(rec && (rec.accessToken || rec.refreshToken));
+}
+
+export function getConnectedGoogleEmail(): string | null {
+  return loadGoogleTokens()?.email || null;
+}
+
+export function clearGoogleOAuthTokens(): void {
+  try {
+    const rec = loadGoogleTokens();
+    if (rec?.accessToken) {
+      void fetch(`https://oauth2.googleapis.com/revoke?token=${encodeURIComponent(rec.accessToken)}`, {
+        method: 'POST',
+      }).catch(() => {});
+    }
+    if (fs.existsSync(GOOGLE_TOKEN_FILE)) fs.unlinkSync(GOOGLE_TOKEN_FILE);
+  } catch {
+    // ignore
+  }
+}
+
+export async function getValidGoogleAccessToken(): Promise<string> {
+  const rec = loadGoogleTokens();
+  if (!rec) {
+    throw new Error('Google is not connected yet. Sign in with Google first.');
+  }
+  if (rec.accessToken && rec.expiresAt > Date.now() + 90_000) {
+    return rec.accessToken;
+  }
+  if (!rec.refreshToken) {
+    if (rec.accessToken) return rec.accessToken;
+    throw new Error('Google session expired — please sign in with Google again.');
+  }
+  const clientId = process.env.GOOGLE_CLIENT_ID || '';
+  const clientSecret = process.env.GOOGLE_CLIENT_SECRET || '';
+  if (!clientId || !clientSecret) {
+    throw new Error('Google OAuth keys are missing in server .env.');
+  }
+  const res = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      client_id: clientId,
+      client_secret: clientSecret,
+      refresh_token: rec.refreshToken,
+      grant_type: 'refresh_token',
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`Could not refresh Google session (${res.status}) — please sign in with Google again.`);
+  }
+  const data = (await res.json()) as { access_token: string; expires_in?: number };
+  const next: GoogleOAuthTokenRecord = {
+    ...rec,
+    accessToken: data.access_token,
+    expiresAt: Date.now() + (data.expires_in || 3500) * 1000,
+  };
+  saveGoogleTokens(next);
+  return next.accessToken;
+}
+
+export interface IntegrationReadiness {
+  googleConfigured: boolean;
+  googleRedirectUri: string;
+  plaidConfigured: boolean;
+  plaidEnv: string;
+  lanUrls: string[];
+  publicUrl: string | null;
+}
+
+export function getGoogleRedirectUri(port: number, publicBaseOverride?: string): string {
+  const base = (publicBaseOverride || process.env.PUBLIC_BASE_URL || `http://localhost:${port}`).replace(/\/+$/, '');
+  return `${base}/api/oauth/google/callback`;
+}
+
+export function saveEnvVarsLocally(updates: Record<string, string>): void {
+  const envPath = path.resolve(process.cwd(), '.env');
+  const existing = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
+  const lines = existing ? existing.split(/\r?\n/) : [];
+  const remaining = new Map<string, string>();
+  for (const [k, v] of Object.entries(updates)) {
+    const cleanVal = v.replace(/[\r\n]/g, '').trim();
+    if (!cleanVal) continue;
+    process.env[k] = cleanVal;
+    remaining.set(k, cleanVal);
+  }
+  const nextLines = lines.map((line) => {
+    const m = line.match(/^\s*([A-Z0-9_]+)\s*=/);
+    if (m && remaining.has(m[1])) {
+      const val = remaining.get(m[1])!;
+      remaining.delete(m[1]);
+      return `${m[1]}=${val}`;
+    }
+    return line;
+  });
+  for (const [k, v] of remaining.entries()) {
+    nextLines.push(`${k}=${v}`);
+  }
+  const finalBody = nextLines.filter((l, i, arr) => i < arr.length - 1 || l.trim() !== '').join('\n') + '\n';
+  fs.writeFileSync(envPath, finalBody, { mode: 0o600 });
+}
+
+export function getLanUrls(port: number): string[] {
+  const nets = os.networkInterfaces();
+  const urls: string[] = [];
+  for (const list of Object.values(nets)) {
+    if (!list) continue;
+    for (const addr of list) {
+      if (addr.family === 'IPv4' && !addr.internal) {
+        urls.push(`http://${addr.address}:${port}`);
+      }
+    }
+  }
+  return urls;
+}
+
+export function getIntegrationReadiness(port: number, publicBaseOverride?: string): IntegrationReadiness {
+  const resolvedPublic = (publicBaseOverride || process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, '') || null;
+  return {
+    googleConfigured: Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET),
+    googleRedirectUri: getGoogleRedirectUri(port, resolvedPublic || undefined),
+    plaidConfigured: Boolean(process.env.PLAID_CLIENT_ID && process.env.PLAID_SECRET),
+    plaidEnv: process.env.PLAID_ENV || 'sandbox',
+    lanUrls: getLanUrls(port),
+    publicUrl: resolvedPublic,
+  };
+}
+
+function plaidBaseUrl(): string {
+  const env = (process.env.PLAID_ENV || 'sandbox').toLowerCase();
+  if (env === 'production') return 'https://production.plaid.com';
+  return 'https://sandbox.plaid.com';
+}
+
+export function buildGoogleOAuthUrl(baseUrl: string): string | null {
+  const clientId = process.env.GOOGLE_CLIENT_ID;
+  if (!clientId) return null;
+  const redirectUri = `${baseUrl.replace(/\/+$/, '')}/api/oauth/google/callback`;
+  // Full official read + write scopes so Haven can read & create/update/delete Calendar events
+  // AND read, send, reply, and trash/delete Gmail messages (always asking Yes/No first!)
+  const scopes = [
+    'https://www.googleapis.com/auth/calendar.events',
+    'https://www.googleapis.com/auth/gmail.modify',
+    'https://www.googleapis.com/auth/userinfo.email',
+    'https://www.googleapis.com/auth/userinfo.profile',
+  ].join(' ');
+  const params = new URLSearchParams({
+    client_id: clientId,
+    redirect_uri: redirectUri,
+    response_type: 'code',
+    access_type: 'offline',
+    include_granted_scopes: 'true',
+    prompt: 'consent',
+    scope: scopes,
+  });
+  return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
+}
+
+async function fetchGoogleCalendarAndGmailWithToken(
+  accessToken: string
+): Promise<{ email?: string; events: CalendarEvent[]; emails: EmailSnippet[] }> {
+  const authHeader = { Authorization: `Bearer ${accessToken}` };
+
+  // Fetch signed-in user email address
+  let email: string | undefined;
+  try {
+    const infoRes = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', { headers: authHeader });
+    if (infoRes.ok) {
+      const info = (await infoRes.json()) as { email?: string };
+      if (info.email) email = info.email;
+    }
+  } catch {
+    // non-fatal
+  }
+
+  // Fetch upcoming Google Calendar events
+  const events: CalendarEvent[] = [];
+  const calRes = await fetch(
+    `https://www.googleapis.com/calendar/v3/calendars/primary/events?timeMin=${encodeURIComponent(new Date().toISOString())}&maxResults=15&singleEvents=true&orderBy=startTime`,
+    { headers: authHeader }
+  );
+  if (calRes.ok) {
+    const calJson = (await calRes.json()) as {
+      items?: Array<{
+        id: string;
+        summary?: string;
+        start?: { dateTime?: string; date?: string };
+        end?: { dateTime?: string; date?: string };
+        location?: string;
+        description?: string;
+      }>;
+    };
+    for (const ev of calJson.items || []) {
+      events.push({
+        id: ev.id,
+        title: ev.summary || 'Untitled event',
+        start: ev.start?.dateTime || ev.start?.date || '',
+        end: ev.end?.dateTime || ev.end?.date || '',
+        location: ev.location,
+        notes: ev.description?.slice(0, 140),
+      });
+    }
+  }
+
+  // Fetch recent Gmail inbox messages
+  const emails: EmailSnippet[] = [];
+  const msgListRes = await fetch(
+    'https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=10&q=in:inbox',
+    { headers: authHeader }
+  );
+  if (msgListRes.ok) {
+    const listJson = (await msgListRes.json()) as { messages?: Array<{ id: string; threadId?: string }> };
+    for (const m of (listJson.messages || []).slice(0, 8)) {
+      const detailRes = await fetch(
+        `https://gmail.googleapis.com/gmail/v1/users/me/messages/${m.id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`,
+        { headers: authHeader }
+      );
+      if (!detailRes.ok) continue;
+      const d = (await detailRes.json()) as {
+        id: string;
+        threadId?: string;
+        snippet?: string;
+        payload?: { headers?: Array<{ name: string; value: string }> };
+      };
+      const hdr = (name: string) =>
+        d.payload?.headers?.find((h) => h.name.toLowerCase() === name.toLowerCase())?.value || '';
+      const rawFrom = hdr('From');
+      const emailMatch = rawFrom.match(/<([^>]+)>/) || rawFrom.match(/([^\s<>]+@[^\s<>]+)/);
+      const fromEmail = emailMatch?.[1]?.trim() || undefined;
+      const fromDisplay = rawFrom.replace(/<[^>]+>/g, '').replace(/"/g, '').trim() || fromEmail || 'Unknown sender';
+      emails.push({
+        id: d.id,
+        threadId: d.threadId,
+        from: fromDisplay,
+        fromEmail,
+        subject: hdr('Subject') || '(No subject)',
+        receivedAt: hdr('Date').slice(0, 16),
+        snippet: d.snippet || '',
+        actionable: true,
+      });
+    }
+  }
+
+  return { email, events, emails };
+}
+
+export async function exchangeGoogleAuthCode(
+  code: string,
+  baseUrl: string
+): Promise<{ email?: string; events: CalendarEvent[]; emails: EmailSnippet[] }> {
+  const clientId = process.env.GOOGLE_CLIENT_ID || '';
+  const clientSecret = process.env.GOOGLE_CLIENT_SECRET || '';
+  const redirectUri = `${baseUrl.replace(/\/+$/, '')}/api/oauth/google/callback`;
+
+  const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      code,
+      client_id: clientId,
+      client_secret: clientSecret,
+      redirect_uri: redirectUri,
+      grant_type: 'authorization_code',
+    }),
+  });
+  if (!tokenRes.ok) {
+    const errBody = await tokenRes.text().catch(() => '');
+    throw new Error(`Google token exchange failed (${tokenRes.status}): ${errBody.slice(0, 180)}`);
+  }
+  const tokenData = (await tokenRes.json()) as {
+    access_token: string;
+    refresh_token?: string;
+    expires_in?: number;
+  };
+  const prev = loadGoogleTokens();
+  const synced = await fetchGoogleCalendarAndGmailWithToken(tokenData.access_token);
+  saveGoogleTokens({
+    accessToken: tokenData.access_token,
+    refreshToken: tokenData.refresh_token || prev?.refreshToken,
+    expiresAt: Date.now() + (tokenData.expires_in || 3500) * 1000,
+    email: synced.email || prev?.email,
+  });
+  return synced;
+}
+
+export async function syncGoogleCalendarAndGmail(): Promise<{
+  email?: string;
+  events: CalendarEvent[];
+  emails: EmailSnippet[];
+}> {
+  const token = await getValidGoogleAccessToken();
+  return fetchGoogleCalendarAndGmailWithToken(token);
+}
+
+export async function createGoogleCalendarEvent(params: {
+  title: string;
+  startIso: string;
+  endIso: string;
+  location?: string;
+  notes?: string;
+}): Promise<CalendarEvent> {
+  const token = await getValidGoogleAccessToken();
+  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/Los_Angeles';
+  const res = await fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      summary: params.title,
+      ...(params.location ? { location: params.location } : {}),
+      ...(params.notes ? { description: params.notes } : {}),
+      start: { dateTime: params.startIso, timeZone },
+      end: { dateTime: params.endIso, timeZone },
+    }),
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Could not add event to Google Calendar (${res.status}): ${errText.slice(0, 160)}`);
+  }
+  const ev = (await res.json()) as {
+    id: string;
+    summary?: string;
+    start?: { dateTime?: string; date?: string };
+    end?: { dateTime?: string; date?: string };
+    location?: string;
+    description?: string;
+  };
+  return {
+    id: ev.id,
+    title: ev.summary || params.title,
+    start: ev.start?.dateTime || ev.start?.date || params.startIso,
+    end: ev.end?.dateTime || ev.end?.date || params.endIso,
+    location: ev.location || params.location,
+    notes: ev.description?.slice(0, 140),
+  };
+}
+
+export async function deleteGoogleCalendarEvent(eventId: string): Promise<void> {
+  const token = await getValidGoogleAccessToken();
+  const res = await fetch(
+    `https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(eventId)}`,
+    {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    }
+  );
+  if (!res.ok && res.status !== 204 && res.status !== 410) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Could not delete calendar event (${res.status}): ${errText.slice(0, 140)}`);
+  }
+}
+
+export async function sendGoogleEmail(params: {
+  to: string;
+  subject: string;
+  body: string;
+  threadId?: string;
+}): Promise<{ id: string }> {
+  const token = await getValidGoogleAccessToken();
+  const fromEmail = getConnectedGoogleEmail();
+  const lines = [
+    ...(fromEmail ? [`From: ${fromEmail}`] : []),
+    `To: ${params.to}`,
+    `Subject: ${params.subject}`,
+    'MIME-Version: 1.0',
+    'Content-Type: text/plain; charset="UTF-8"',
+    '',
+    params.body,
+  ];
+  const raw = Buffer.from(lines.join('\r\n'), 'utf8')
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '');
+
+  const res = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      raw,
+      ...(params.threadId ? { threadId: params.threadId } : {}),
+    }),
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Could not send email via Gmail (${res.status}): ${errText.slice(0, 160)}`);
+  }
+  const sent = (await res.json()) as { id: string };
+  return { id: sent.id };
+}
+
+export async function trashGoogleEmail(messageId: string): Promise<void> {
+  const token = await getValidGoogleAccessToken();
+  const res = await fetch(
+    `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(messageId)}/trash`,
+    {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    }
+  );
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Could not delete email in Gmail (${res.status}): ${errText.slice(0, 160)}`);
+  }
+}
+
+export async function createPlaidLinkToken(): Promise<{ link_token: string }> {
+  const client_id = process.env.PLAID_CLIENT_ID;
+  const secret = process.env.PLAID_SECRET;
+  if (!client_id || !secret) {
+    throw new Error('Plaid credentials are not configured in .env');
+  }
+  const res = await fetch(`${plaidBaseUrl()}/link/token/create`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      client_id,
+      secret,
+      user: { client_user_id: 'haven-local-user' },
+      client_name: 'Haven',
+      products: ['transactions'],
+      country_codes: ['US'],
+      language: 'en',
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`Plaid link token failed (${res.status}): ${await res.text()}`);
+  }
+  return (await res.json()) as { link_token: string };
+}
+
+export async function exchangePlaidPublicToken(public_token: string): Promise<BankTransaction[]> {
+  const client_id = process.env.PLAID_CLIENT_ID;
+  const secret = process.env.PLAID_SECRET;
+  if (!client_id || !secret) {
+    throw new Error('Plaid credentials not configured');
+  }
+  const exRes = await fetch(`${plaidBaseUrl()}/item/public_token/exchange`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ client_id, secret, public_token }),
+  });
+  if (!exRes.ok) throw new Error(`Plaid exchange failed (${exRes.status})`);
+  const { access_token } = (await exRes.json()) as { access_token: string };
+
+  const txRes = await fetch(`${plaidBaseUrl()}/transactions/sync`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ client_id, secret, access_token }),
+  });
+  if (!txRes.ok) throw new Error(`Plaid transactions sync failed (${txRes.status})`);
+  const txJson = (await txRes.json()) as {
+    added?: Array<{
+      transaction_id: string;
+      merchant_name?: string;
+      name: string;
+      amount: number;
+      date: string;
+      personal_finance_category?: { primary?: string };
+    }>;
+  };
+  return (txJson.added || []).slice(0, 15).map((t) => ({
+    id: t.transaction_id,
+    merchant: t.merchant_name || t.name,
+    amount: `$${Math.abs(t.amount).toFixed(2)}`,
+    date: t.date,
+    category: t.personal_finance_category?.primary || 'Spending',
+    account: 'Connected Bank',
+  }));
+}
+
+function parseIcsDate(raw: string): { date: Date | null; label: string } {
+  const clean = raw.trim();
+  const m = clean.match(/^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})?(Z)?)?/);
+  if (!m) return { date: null, label: clean };
+  const [, y, mo, d, hh, mm, ss, z] = m;
+  const iso = hh
+    ? `${y}-${mo}-${d}T${hh}:${mm}:${ss || '00'}${z ? 'Z' : ''}`
+    : `${y}-${mo}-${d}T12:00:00`;
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return { date: null, label: clean };
+  const label = hh
+    ? dt.toLocaleString('en-US', {
+        weekday: 'short',
+        month: 'short',
+        day: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit',
+      })
+    : dt.toLocaleDateString('en-US', {
+        weekday: 'short',
+        month: 'short',
+        day: 'numeric',
+      });
+  return { date: dt, label };
+}
+
+function unescapeIcsText(s: string): string {
+  return s
+    .replace(/\\n/gi, ' ')
+    .replace(/\\,/g, ',')
+    .replace(/\\;/g, ';')
+    .replace(/\\\\/g, '\\')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Real RFC 5545 iCalendar (.ics) live feed fetcher.
+ * Works immediately with Google Calendar Secret iCal URLs, Apple iCloud Calendar links,
+ * and Outlook Calendar links — zero Google Cloud OAuth setup required!
+ */
+export async function fetchRealIcsCalendar(rawUrl: string): Promise<{
+  normalizedUrl: string;
+  events: CalendarEvent[];
+}> {
+  let target = rawUrl.trim();
+  if (/^webcal:\/\//i.test(target)) {
+    target = target.replace(/^webcal:\/\//i, 'https://');
+  }
+  if (!/^https?:\/\//i.test(target)) {
+    throw new Error('Please paste a full calendar link starting with https:// or webcal://');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(target);
+  } catch {
+    throw new Error('That link doesn’t look like a valid calendar web address.');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '::1' ||
+    host.startsWith('10.') ||
+    host.startsWith('192.168.') ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+  ) {
+    throw new Error('Calendar link must point to a real online calendar (like Google or iCloud).');
+  }
+
+  const res = await fetch(parsed.toString(), {
+    headers: { 'User-Agent': 'HavenPersonalAssistant/1.0', Accept: 'text/calendar, text/plain, */*' },
+    signal: AbortSignal.timeout(12000),
+  });
+  if (!res.ok) {
+    throw new Error(`Could not load that calendar link (server replied ${res.status}). Check that sharing is turned on.`);
+  }
+  const rawBody = await res.text();
+  if (!rawBody.includes('BEGIN:VCALENDAR')) {
+    throw new Error('That link didn’t return an iCal (.ics) calendar feed. Make sure you copied the Secret iCal address.');
+  }
+
+  // RFC 5545 line unfolding (CRLF/LF followed by space or tab continues previous line)
+  const unfolded = rawBody.replace(/\r\n[ \t]/g, '').replace(/\n[ \t]/g, '');
+  const blocks = unfolded.split('BEGIN:VEVENT').slice(1);
+  const parsedEvents: Array<{ sortMs: number; event: CalendarEvent }> = [];
+
+  for (let i = 0; i < blocks.length; i++) {
+    const body = blocks[i].split('END:VEVENT')[0] || '';
+    const lines = body.split(/\r?\n/);
+    let uid = `ics-${i}`;
+    let summary = '';
+    let dtStart = '';
+    let dtEnd = '';
+    let location = '';
+    let description = '';
+
+    for (const line of lines) {
+      const colonIdx = line.indexOf(':');
+      if (colonIdx === -1) continue;
+      const keyPart = line.slice(0, colonIdx).toUpperCase();
+      const val = line.slice(colonIdx + 1).trim();
+      const baseKey = keyPart.split(';')[0];
+      if (baseKey === 'UID') uid = val;
+      else if (baseKey === 'SUMMARY') summary = unescapeIcsText(val);
+      else if (baseKey === 'DTSTART') dtStart = val;
+      else if (baseKey === 'DTEND') dtEnd = val;
+      else if (baseKey === 'LOCATION') location = unescapeIcsText(val);
+      else if (baseKey === 'DESCRIPTION') description = unescapeIcsText(val).slice(0, 140);
+    }
+
+    if (!summary || !dtStart) continue;
+    const startInfo = parseIcsDate(dtStart);
+    const endInfo = dtEnd ? parseIcsDate(dtEnd) : { date: null, label: '' };
+    parsedEvents.push({
+      sortMs: startInfo.date ? startInfo.date.getTime() : 0,
+      event: {
+        id: uid.slice(0, 64),
+        title: summary,
+        start: startInfo.label,
+        end: endInfo.label,
+        ...(location ? { location } : {}),
+        ...(description ? { notes: description } : {}),
+      },
+    });
+  }
+
+  const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
+  const upcoming = parsedEvents
+    .filter((e) => e.sortMs >= cutoffMs)
+    .sort((a, b) => a.sortMs - b.sortMs)
+    .slice(0, 15)
+    .map((e) => e.event);
+
+  const fallbackRecent = parsedEvents
+    .sort((a, b) => b.sortMs - a.sortMs)
+    .slice(0, 8)
+    .map((e) => e.event);
+
+  return {
+    normalizedUrl: parsed.toString(),
+    events: upcoming.length > 0 ? upcoming : fallbackRecent,
+  };
+}
+
+export function detectImapHost(email: string): string {
+  const domain = (email.split('@')[1] || '').toLowerCase().trim();
+  if (domain === 'gmail.com' || domain === 'googlemail.com') return 'imap.gmail.com';
+  if (domain === 'icloud.com' || domain === 'me.com' || domain === 'mac.com') return 'imap.mail.me.com';
+  if (domain === 'yahoo.com' || domain === 'ymail.com') return 'imap.mail.yahoo.com';
+  if (domain === 'outlook.com' || domain === 'hotmail.com' || domain === 'live.com') return 'outlook.office365.com';
+  if (domain === 'fastmail.com' || domain === 'fastmail.fm') return 'imap.fastmail.com';
+  return domain ? `imap.${domain}` : 'imap.gmail.com';
+}
+
+function decodeMimeWords(input: string): string {
+  return input.replace(/=\?([^?]+)\?([BQ])\?([^?]+)\?=/gi, (_m, _charset, enc, text) => {
+    try {
+      if (enc.toUpperCase() === 'B') {
+        return Buffer.from(text, 'base64').toString('utf8');
+      }
+      const qp = text.replace(/_/g, ' ').replace(/=([0-9A-F]{2})/gi, (_: string, hex: string) =>
+        String.fromCharCode(parseInt(hex, 16))
+      );
+      return qp;
+    } catch {
+      return text;
+    }
+  });
+}
+
+function escapeImapQuoted(s: string): string {
+  return `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+/**
+ * Lightweight, zero-dependency, strictly READ-ONLY (EXAMINE) TLS IMAP client.
+ * Connects directly to Gmail, iCloud Mail, Yahoo, or Outlook using an App Password
+ * to fetch the user's real latest inbox headers right on-device.
+ */
+export async function fetchRealImapInbox(params: {
+  email: string;
+  appPassword: string;
+  host?: string;
+  port?: number;
+}): Promise<{ host: string; emails: EmailSnippet[] }> {
+  const email = params.email.trim();
+  const appPassword = params.appPassword.replace(/\s+/g, '');
+  if (!email.includes('@') || appPassword.length < 4) {
+    throw new Error('Please enter your email address and App Password.');
+  }
+  const host = (params.host || '').trim() || detectImapHost(email);
+  const port = params.port || 993;
+
+  return new Promise((resolve, reject) => {
+    const socket = tls.connect({ host, port, servername: host, rejectUnauthorized: true });
+    socket.setEncoding('utf8');
+    socket.setTimeout(12000);
+
+    let buffer = '';
+    let settled = false;
+    let stage: 'greeting' | 'login' | 'examine' | 'fetch' | 'done' = 'greeting';
+    let fetchChunk = '';
+
+    const fail = (msg: string) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      reject(new Error(msg));
+    };
+
+    const succeed = (emails: EmailSnippet[]) => {
+      if (settled) return;
+      settled = true;
+      try {
+        socket.write('A4 LOGOUT\r\n');
+      } catch {
+        // ignore
+      }
+      socket.end();
+      resolve({ host, emails });
+    };
+
+    socket.on('timeout', () => fail(`Timed out reaching ${host}. Check your internet connection or email provider.`));
+    socket.on('error', (err) => fail(`Couldn’t connect to ${host}: ${err.message}`));
+
+    socket.on('data', (chunk: string) => {
+      buffer += chunk;
+
+      if (stage === 'greeting') {
+        if (buffer.includes('\r\n')) {
+          buffer = '';
+          stage = 'login';
+          socket.write(`A1 LOGIN ${escapeImapQuoted(email)} ${escapeImapQuoted(appPassword)}\r\n`);
+        }
+        return;
+      }
+
+      if (stage === 'login') {
+        if (/^A1 OK/m.test(buffer)) {
+          buffer = '';
+          stage = 'examine';
+          socket.write('A2 EXAMINE INBOX\r\n');
+        } else if (/^A1 (NO|BAD)/m.test(buffer)) {
+          fail(
+            'Sign-in was declined. For Gmail or iCloud, make sure you’re using an App Password (not your regular password).'
+          );
+        }
+        return;
+      }
+
+      if (stage === 'examine') {
+        if (/^A2 OK/m.test(buffer)) {
+          const existsMatch = buffer.match(/\*\s+(\d+)\s+EXISTS/i);
+          const total = existsMatch ? parseInt(existsMatch[1], 10) : 0;
+          buffer = '';
+          if (total <= 0) {
+            succeed([]);
+            return;
+          }
+          const start = Math.max(1, total - 7);
+          stage = 'fetch';
+          socket.write(`A3 FETCH ${start}:${total} (BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])\r\n`);
+        } else if (/^A2 (NO|BAD)/m.test(buffer)) {
+          fail('Signed in, but could not open your Inbox.');
+        }
+        return;
+      }
+
+      if (stage === 'fetch') {
+        fetchChunk += chunk;
+        if (/^A3 OK/m.test(fetchChunk)) {
+          stage = 'done';
+          const emails: EmailSnippet[] = [];
+          const records = fetchChunk.split(/\*\s+\d+\s+FETCH\s+/i).slice(1);
+          for (let i = 0; i < records.length; i++) {
+            const rec = records[i];
+            const unfolded = rec.replace(/\r\n[ \t]+/g, ' ');
+            const fromRaw = unfolded.match(/^From:\s*(.+)$/im)?.[1] || 'Unknown sender';
+            const subjRaw = unfolded.match(/^Subject:\s*(.+)$/im)?.[1] || '(No subject)';
+            const dateRaw = unfolded.match(/^Date:\s*(.+)$/im)?.[1] || '';
+
+            const from = decodeMimeWords(fromRaw).replace(/<[^>]+>/g, '').replace(/"/g, '').trim();
+            const subject = decodeMimeWords(subjRaw).trim();
+            let receivedAt = dateRaw.slice(0, 16);
+            const parsedDate = new Date(dateRaw);
+            if (!Number.isNaN(parsedDate.getTime())) {
+              receivedAt = parsedDate.toLocaleString('en-US', {
+                month: 'short',
+                day: 'numeric',
+                hour: 'numeric',
+                minute: '2-digit',
+              });
+            }
+            emails.unshift({
+              id: `imap-${Date.now()}-${i}`,
+              from: from || 'Unknown sender',
+              subject: subject || '(No subject)',
+              receivedAt,
+              snippet: `Email from ${from || 'sender'}`,
+            });
+          }
+          succeed(emails.slice(0, 8));
+        } else if (/^A3 (NO|BAD)/m.test(fetchChunk)) {
+          fail('Signed in, but could not read recent email headers.');
+        }
+      }
+    });
+  });
+}

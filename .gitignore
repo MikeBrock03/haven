@@ -1,0 +1,24 @@
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Build outputs
+dist/
+**/dist/
+
+# Private secrets, OAuth keys, VAPID keys, encrypted vaults, sessions, profiles & memories (NEVER commit!)
+.env
+**/.env
+*.enc
+**/*.enc
+.haven-*
+**/.haven-*
+*.haven
+*.log
+*.tsbuildinfo
+**/*.tsbuildinfo
+
+# OS & editor files
+.DS_Store
+.vscode/
+.idea/

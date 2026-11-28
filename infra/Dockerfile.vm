@@ -1,0 +1,29 @@
+# Hardened Rootless Ephemeral Browser VM Container (for GCP Confidential Space / Cloud Run / GKE Sandbox)
+FROM mcr.microsoft.com/playwright:v1.48.2-jammy
+
+# Create unprivileged browser worker user
+RUN useradd -m -u 10001 -s /usr/sbin/nologin haven \
+  && mkdir -p /tmp/haven-profile /app \
+  && chown -R haven:haven /tmp/haven-profile /app
+
+WORKDIR /app
+
+# Copy server runtime
+COPY server/package*.json ./
+RUN npm ci --omit=dev
+COPY server/src ./src
+COPY server/tsconfig.json ./
+
+# Hardening: keep user profile strictly in RAM (mount /tmp/haven-profile as tmpfs in container runtime)
+ENV NODE_ENV=production \
+    PORT=4310 \
+    VM_IDLE_TIMEOUT_SEC=300 \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+
+USER haven
+EXPOSE 4310
+
+# In production, run with:
+#   docker run --read-only --tmpfs /tmp:rw,noexec,nosuid,size=1g \
+#     --cap-drop=ALL --security-opt=no-new-privileges:true haven-vm:latest
+CMD ["npx", "tsx", "src/index.ts"]

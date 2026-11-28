@@ -1,0 +1,845 @@
+import React, { useState } from 'react';
+import {
+  Check,
+  Loader2,
+  Lock,
+  ArrowUpRight,
+  CheckCircle2,
+  X,
+  Calendar,
+  Mail,
+  Landmark,
+  CheckSquare,
+  Users,
+  FolderOpen,
+  Pill,
+  KeyRound,
+  Eye,
+  EyeOff,
+  ShieldCheck,
+  Copy,
+} from 'lucide-react';
+import type {
+  AvatarStyle,
+  BrowserFrame,
+  ChatMessage,
+  ConnectPromptCard,
+  ConnectorId,
+  CredentialPromptCard,
+  TwoFactorPromptCard,
+} from '../types';
+import { RichText } from './RichText';
+import { HavenAvatar } from './HavenAvatar';
+
+interface MessageBubbleProps {
+  message: ChatMessage;
+  isFirstInGroup: boolean;
+  isLastInGroup: boolean;
+  avatarStyle?: AvatarStyle;
+  assistantName?: string;
+  largeText?: boolean;
+  onOpenBrowser: (frame?: BrowserFrame, startTakeover?: boolean) => void;
+  onResolveApproval: (approvalId: string, decision: 'approve' | 'reject') => void;
+  onResolveCredential: (
+    promptId: string,
+    payload: { decision: 'approve' | 'reject'; username?: string; password?: string; rememberSession: boolean }
+  ) => void;
+  onResolveTwoFactor: (
+    promptId: string,
+    payload: { decision: 'submit' | 'cancel'; code?: string; trustDevice: boolean }
+  ) => void;
+  onRequestPermissionSheet: (card: ConnectPromptCard) => void;
+  onDismissConnect: (promptId: string) => void;
+  onOpenPrivacy: () => void;
+}
+
+const InlineCredentialCard: React.FC<{
+  card: CredentialPromptCard;
+  onResolve: MessageBubbleProps['onResolveCredential'];
+}> = ({ card, onResolve }) => {
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [rememberSession, setRememberSession] = useState(true);
+
+  const isSaveMode = card.mode === 'save_and_login';
+  const canSubmit = !isSaveMode || (username.trim().length > 0 && password.length > 0);
+
+  return (
+    <div className="rounded-[24px] bg-white border border-black/[0.08] shadow-[0_14px_38px_-14px_rgba(24,24,27,0.13)] overflow-hidden">
+      <div className="px-5 pt-4 pb-3.5 border-b border-black/[0.06] flex items-start gap-3">
+        <div className="h-10 w-10 rounded-2xl bg-[#F2F7F4] text-[#1D6F52] flex items-center justify-center shrink-0 mt-0.5">
+          <KeyRound className="w-[18px] h-[18px]" />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-zinc-600">
+            <Lock className="w-3.5 h-3.5 text-[#1D6F52]" />
+            <span className="truncate">{card.domain}</span>
+          </div>
+          <h3 className="text-[16.5px] font-semibold tracking-[-0.015em] text-[#18181B] mt-0.5">
+            {isSaveMode ? `Add ${card.siteName} login` : `Sign in to ${card.siteName}?`}
+          </h3>
+        </div>
+      </div>
+
+      <div className="px-5 py-4 space-y-3.5">
+        {isSaveMode && card.status === 'pending' ? (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!canSubmit) return;
+              onResolve(card.id, {
+                decision: 'approve',
+                username: username.trim(),
+                password,
+                rememberSession,
+              });
+            }}
+            className="space-y-3"
+          >
+            <p className="text-[13.5px] text-zinc-600 leading-relaxed">
+              Stored safely on this device and only ever entered on <strong className="text-[#18181B]">{card.domain}</strong>. Nobody else can see your password.
+            </p>
+
+            <div className="space-y-2.5">
+              <input
+                type="text"
+                autoComplete="username"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                placeholder={`${card.siteName} username or email`}
+                className="w-full px-3.5 py-3 rounded-xl bg-[#F5F4F0] focus:bg-white border border-black/[0.08] focus:border-[#1D6F52] text-[16px] text-[#18181B] placeholder:text-zinc-500 outline-none transition"
+              />
+
+              <div className="relative">
+                <input
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Password (locked on this device)"
+                  className="w-full pl-3.5 pr-12 py-3 rounded-xl bg-[#F5F4F0] focus:bg-white border border-black/[0.08] focus:border-[#1D6F52] text-[16px] text-[#18181B] placeholder:text-zinc-500 outline-none transition"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 h-10 w-10 rounded-lg flex items-center justify-center text-zinc-600 hover:text-zinc-900 transition"
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                >
+                  {showPassword ? <EyeOff className="w-4.5 h-4.5" /> : <Eye className="w-4.5 h-4.5" />}
+                </button>
+              </div>
+            </div>
+
+            <label className="flex items-center gap-2.5 text-[13.5px] text-zinc-700 cursor-pointer select-none pt-0.5 min-h-[40px]">
+              <input
+                type="checkbox"
+                checked={rememberSession}
+                onChange={(e) => setRememberSession(e.target.checked)}
+                className="h-4 w-4 accent-[#1D6F52] rounded shrink-0"
+              />
+              <span>Stay signed in on this device (fewer text codes)</span>
+            </label>
+
+            <div className="grid grid-cols-2 gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => onResolve(card.id, { decision: 'reject', rememberSession: false })}
+                className="min-h-[46px] px-3 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] text-[#18181B] text-[14.5px] font-semibold whitespace-nowrap transition"
+              >
+                No, cancel
+              </button>
+              <button
+                type="submit"
+                disabled={!canSubmit}
+                className="min-h-[46px] px-3 rounded-full bg-[#18181B] hover:bg-[#1D6F52] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[14.5px] font-semibold whitespace-nowrap shadow-[0_4px_14px_rgba(24,24,27,0.18)] transition"
+              >
+                Yes, sign in
+              </button>
+            </div>
+          </form>
+        ) : !isSaveMode && card.status === 'pending' ? (
+          <div className="space-y-3">
+            <div className="space-y-2 text-[14px]">
+              <div className="flex items-baseline justify-between gap-3">
+                <span className="text-zinc-600 shrink-0">Account</span>
+                <span className="font-mono text-[#18181B] font-medium text-right truncate">{card.savedUsernameMasked || 'Saved'}</span>
+              </div>
+              <div className="flex items-baseline justify-between gap-3">
+                <span className="text-zinc-600 shrink-0">Password</span>
+                <span className="font-mono text-zinc-700 text-right whitespace-nowrap">•••••••• (locked)</span>
+              </div>
+              <div className="flex items-baseline justify-between gap-3">
+                <span className="text-zinc-600 shrink-0">Protection</span>
+                <span className="text-[#174A38] font-semibold text-right">
+                  {card.hasSavedSession ? 'Stays signed in' : `Only for ${card.domain}`}
+                </span>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => onResolve(card.id, { decision: 'reject', rememberSession: false })}
+                className="min-h-[46px] px-3 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] text-[#18181B] text-[14.5px] font-semibold whitespace-nowrap transition"
+              >
+                No, cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => onResolve(card.id, { decision: 'approve', rememberSession: true })}
+                className="min-h-[46px] px-3 rounded-full bg-[#18181B] hover:bg-[#1D6F52] text-white text-[14.5px] font-semibold whitespace-nowrap shadow-[0_4px_14px_rgba(24,24,27,0.18)] transition flex items-center justify-center gap-1.5"
+              >
+                <Check className="w-4 h-4 stroke-[2.3] shrink-0" />
+                <span>Yes, sign in</span>
+              </button>
+            </div>
+          </div>
+        ) : card.status === 'approved' ? (
+          <div className="inline-flex items-center gap-1.5 text-[13.5px] font-semibold text-[#174A38]">
+            <CheckCircle2 className="w-4 h-4" />
+            <span>Signed in safely · Password stays private on your device</span>
+          </div>
+        ) : (
+          <div className="inline-flex items-center gap-1.5 text-[13.5px] text-zinc-600 font-medium">
+            <X className="w-4 h-4" />
+            <span>Cancelled · Nothing entered</span>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+const InlineTwoFactorCard: React.FC<{
+  card: TwoFactorPromptCard;
+  onResolve: MessageBubbleProps['onResolveTwoFactor'];
+}> = ({ card, onResolve }) => {
+  const [code, setCode] = useState('');
+  const [trustDevice, setTrustDevice] = useState(true);
+
+  return (
+    <div className="rounded-[24px] bg-white border border-black/[0.08] shadow-[0_14px_38px_-14px_rgba(24,24,27,0.13)] overflow-hidden">
+      <div className="px-5 pt-4 pb-3.5 border-b border-black/[0.06] flex items-start gap-3">
+        <div className="h-10 w-10 rounded-2xl bg-[#F2F7F4] text-[#1D6F52] flex items-center justify-center shrink-0 mt-0.5">
+          <ShieldCheck className="w-5 h-5" />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-zinc-400">
+            <Lock className="w-3 h-3 text-[#1D6F52]" />
+            <span className="truncate">{card.domain}</span>
+          </div>
+          <h3 className="text-[15.5px] font-semibold tracking-[-0.015em] text-[#18181B] mt-0.5">
+            {card.siteName} security code
+          </h3>
+        </div>
+      </div>
+
+      <div className="px-5 py-4 space-y-3">
+        {card.status === 'pending' ? (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!code.trim()) return;
+              onResolve(card.id, { decision: 'submit', code: code.trim(), trustDevice });
+            }}
+            className="space-y-3"
+          >
+            <p className="text-[12.5px] text-zinc-500 leading-relaxed">{card.promptText}</p>
+            <input
+              type="text"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+              placeholder="123456"
+              className="w-full px-4 py-3 rounded-xl bg-[#F5F4F0] focus:bg-white border border-transparent focus:border-black/[0.18] text-center font-mono text-[19px] tracking-[0.26em] text-[#18181B] placeholder:text-zinc-300 outline-none transition"
+            />
+            <label className="flex items-center gap-2 text-[12px] text-zinc-500 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={trustDevice}
+                onChange={(e) => setTrustDevice(e.target.checked)}
+                className="h-3.5 w-3.5 accent-[#1D6F52]"
+              />
+              <span>Remember this private browser on {card.siteName}</span>
+            </label>
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => onResolve(card.id, { decision: 'cancel', trustDevice: false })}
+                className="py-2.5 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] text-zinc-700 text-[13.5px] font-medium transition"
+              >
+                No, cancel
+              </button>
+              <button
+                type="submit"
+                disabled={!code.trim()}
+                className="py-2.5 rounded-full bg-[#18181B] hover:bg-[#1D6F52] disabled:bg-black/[0.1] disabled:text-zinc-400 text-white text-[13.5px] font-medium transition"
+              >
+                Yes, submit code
+              </button>
+            </div>
+          </form>
+        ) : card.status === 'submitted' ? (
+          <div className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-[#1D6F52]">
+            <CheckCircle2 className="w-4 h-4" />
+            <span>Code entered privately · Never saved</span>
+          </div>
+        ) : (
+          <div className="inline-flex items-center gap-1.5 text-[12.5px] text-zinc-400">
+            <X className="w-4 h-4" />
+            <span>Sign-in cancelled</span>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export function ConnectorIcon({ id, className = 'w-4 h-4' }: { id: ConnectorId; className?: string }) {
+  switch (id) {
+    case 'calendar':
+      return <Calendar className={className} />;
+    case 'gmail':
+      return <Mail className={className} />;
+    case 'plaid':
+      return <Landmark className={className} />;
+    case 'reminders':
+      return <CheckSquare className={className} />;
+    case 'contacts':
+      return <Users className={className} />;
+    case 'drive':
+      return <FolderOpen className={className} />;
+    case 'pharmacy':
+      return <Pill className={className} />;
+  }
+}
+
+function prettyHost(url?: string): string {
+  if (!url) return 'Private browser';
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.replace(/^www\./, '');
+    if (
+      (host.includes('google.com') && parsed.pathname.startsWith('/search')) ||
+      host.includes('search.brave.com') ||
+      host.includes('duckduckgo.com')
+    ) {
+      return 'Private web search';
+    }
+    return host;
+  } catch {
+    return url;
+  }
+}
+
+export const MessageBubble: React.FC<MessageBubbleProps> = ({
+  message,
+  isFirstInGroup,
+  isLastInGroup,
+  avatarStyle = 'doorway',
+  assistantName = 'Haven',
+  largeText = false,
+  onOpenBrowser,
+  onResolveApproval,
+  onResolveCredential,
+  onResolveTwoFactor,
+  onRequestPermissionSheet,
+  onDismissConnect,
+  onOpenPrivacy,
+}) => {
+  const [expandedCard, setExpandedCard] = useState(false);
+  const [copiedText, setCopiedText] = useState(false);
+
+  const handleCopyReply = async () => {
+    if (!message.text) return;
+    try {
+      await navigator.clipboard.writeText(message.text);
+      setCopiedText(true);
+      window.setTimeout(() => setCopiedText(false), 1800);
+    } catch {
+      // ignore
+    }
+  };
+
+  const time = new Date(message.timestamp).toLocaleTimeString([], {
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+
+  if (message.sender === 'user') {
+    const cornerClass =
+      isFirstInGroup && isLastInGroup
+        ? 'rounded-[22px] rounded-br-[6px]'
+        : isFirstInGroup
+          ? 'rounded-[22px] rounded-br-[8px]'
+          : isLastInGroup
+            ? 'rounded-[22px] rounded-tr-[8px] rounded-br-[6px]'
+            : 'rounded-[22px] rounded-r-[8px]';
+
+    return (
+      <div className={`flex flex-col items-end animate-msg ${isFirstInGroup ? 'mt-4' : 'mt-1'}`}>
+        <div className="relative max-w-[82%] sm:max-w-[72%]">
+          <div
+            className={`${cornerClass} bg-[#18181B] text-[#FAFAFA] px-4 py-2.5 ${
+              largeText ? 'text-[18px] leading-[1.5]' : 'text-[15.5px] leading-[1.46]'
+            } break-words [overflow-wrap:anywhere] shadow-[0_1px_2px_rgba(24,24,27,0.12)]`}
+          >
+            <RichText text={message.text} />
+          </div>
+          {message.reaction && (
+            <span
+              title={`${assistantName} reacted ${message.reaction}`}
+              className="animate-msg absolute -bottom-2.5 -left-2 inline-flex items-center justify-center h-[22px] min-w-[22px] px-1.5 rounded-full bg-white border border-black/[0.08] shadow-[0_2px_8px_rgba(24,24,27,0.12)] text-[11.5px] leading-none select-none"
+            >
+              {message.reaction}
+            </span>
+          )}
+        </div>
+        {isLastInGroup && (
+          <span
+            className={`${message.reaction ? 'mt-2.5' : 'mt-1'} mr-1.5 ${
+              largeText ? 'text-[13px]' : 'text-[12px]'
+            } text-zinc-600 tabular-nums select-none`}
+          >
+            {time}
+          </span>
+        )}
+      </div>
+    );
+  }
+
+  const havenCorner =
+    isFirstInGroup && isLastInGroup
+      ? 'rounded-[22px] rounded-bl-[6px]'
+      : isFirstInGroup
+        ? 'rounded-[22px] rounded-bl-[8px]'
+        : isLastInGroup
+          ? 'rounded-[22px] rounded-tl-[8px] rounded-bl-[6px]'
+          : 'rounded-[22px] rounded-l-[8px]';
+
+  const hasRichAttachment =
+    (message.kind === 'browser_progress' && Boolean(message.browserSteps?.length || message.frame)) ||
+    (message.kind === 'approval' && Boolean(message.approval)) ||
+    (message.kind === 'connect_prompt' && Boolean(message.connectPrompt)) ||
+    (message.kind === 'credential_prompt' && Boolean(message.credentialPrompt)) ||
+    (message.kind === 'two_factor_prompt' && Boolean(message.twoFactorPrompt)) ||
+    (message.kind === 'receipt' && Boolean(message.receipt));
+
+  return (
+    <div className={`animate-msg ${isFirstInGroup ? 'mt-4' : 'mt-1'}`}>
+      {message.isProactive && (
+        <div className="ml-[40px] mb-1 inline-flex items-center gap-1.5 text-[12px] font-medium text-[#1D6F52]">
+          <span className="h-1.5 w-1.5 rounded-full bg-[#1D6F52]" />
+          <span>{assistantName} checked in</span>
+        </div>
+      )}
+
+      <div className="flex items-end gap-2.5">
+        <div className="w-7 shrink-0 flex justify-center">
+          {isLastInGroup ? <HavenAvatar size="sm" styleVariant={avatarStyle} /> : null}
+        </div>
+
+        <div className="flex-1 min-w-0 max-w-[86%] sm:max-w-[78%] space-y-2">
+          {/* Native DM Text Bubble */}
+          {message.text && (
+            <div
+              className={`inline-block max-w-full ${havenCorner} bg-[#F1F0EB] px-4 py-2.5 ${
+                largeText ? 'text-[18px] leading-[1.52]' : 'text-[15.5px] leading-[1.48]'
+              } text-[#18181B] break-words [overflow-wrap:anywhere]`}
+            >
+              <RichText text={message.text} />
+            </div>
+          )}
+
+          {/* Encrypted In-Chat Site Login Card (Zero Browser Time!) */}
+          {message.kind === 'credential_prompt' && message.credentialPrompt && (
+            <InlineCredentialCard
+              card={message.credentialPrompt}
+              onResolve={onResolveCredential}
+            />
+          )}
+
+          {/* In-Chat 2FA Security Code Card (iOS SMS AutoFill Ready!) */}
+          {message.kind === 'two_factor_prompt' && message.twoFactorPrompt && (
+            <InlineTwoFactorCard
+              card={message.twoFactorPrompt}
+              onResolve={onResolveTwoFactor}
+            />
+          )}
+
+          {/* Just-in-Time Apple-Style Inline Connection Card */}
+          {message.kind === 'connect_prompt' && message.connectPrompt && (() => {
+            const card = message.connectPrompt;
+            return (
+              <div className="rounded-[24px] bg-white border border-black/[0.08] shadow-[0_12px_34px_-14px_rgba(24,24,27,0.11)] p-4 sm:p-5 space-y-3.5">
+                <div className="flex items-start gap-3.5">
+                  <div className="h-11 w-11 rounded-2xl bg-[#F4F3EE] text-[#18181B] flex items-center justify-center shrink-0">
+                    <ConnectorIcon id={card.connectorId} className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-[15.5px] font-semibold tracking-[-0.015em] text-[#18181B]">
+                      Connect {card.name}
+                    </h3>
+                    <p className="text-[12px] text-zinc-500 mt-0.5">{card.providerLabel}</p>
+                  </div>
+                </div>
+
+                <p className="text-[13.5px] text-zinc-600 leading-relaxed">
+                  {card.permissionSummary.replace(/\bHaven\b/g, assistantName)}
+                </p>
+
+                <div className="inline-flex items-center gap-1.5 text-[11.5px] text-[#1D6F52] font-medium">
+                  <Lock className="w-3 h-3" />
+                  <span>{card.accessLevel}</span>
+                </div>
+
+                {card.status === 'pending' ? (
+                  <div className="pt-1 space-y-2">
+                    <button
+                      type="button"
+                      onClick={() => onRequestPermissionSheet(card)}
+                      className="w-full py-2.5 rounded-full bg-[#18181B] hover:bg-[#27272A] active:scale-[0.99] text-white text-[14px] font-medium shadow-[0_4px_14px_rgba(24,24,27,0.16)] transition"
+                    >
+                      Connect {card.name}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onDismissConnect(card.id)}
+                      className="w-full py-1 text-[12.5px] text-zinc-400 hover:text-zinc-700 transition"
+                    >
+                      Not now
+                    </button>
+                  </div>
+                ) : card.status === 'connected' ? (
+                  <div className="pt-2 border-t border-black/[0.05] inline-flex items-center gap-1.5 text-[12.5px] font-medium text-[#1D6F52]">
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>{card.name} connected privately</span>
+                  </div>
+                ) : (
+                  <div className="pt-2 border-t border-black/[0.05] text-[12.5px] text-zinc-400">
+                    Skipped for now
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          {/* Inline Live Browser Preview Attachment — auto-collapses into a serene 1-line pill once done! */}
+          {message.kind === 'browser_progress' && (message.browserSteps?.length || message.frame) && (() => {
+            const isFinished =
+              Boolean(message.browserCompleted) ||
+              (Boolean(message.browserSteps?.length) &&
+                message.browserSteps!.every((s) => s.status === 'done'));
+
+            if (isFinished && !expandedCard) {
+              const hostLabel = prettyHost(message.frame?.url);
+              const count = message.browserSteps?.length || 1;
+              return (
+                <button
+                  type="button"
+                  onClick={() => setExpandedCard(true)}
+                  className="inline-flex items-center gap-1.5 max-w-full px-3 py-1.5 rounded-full bg-[#F5F4F0] hover:bg-[#ECEAE3] text-[12px] text-zinc-500 hover:text-zinc-800 transition"
+                >
+                  <Lock className="w-3 h-3 text-[#1D6F52] shrink-0" />
+                  <span className="truncate">
+                    Checked <span className="font-medium text-zinc-700">{hostLabel}</span>
+                    {count > 1 ? ` · ${count} steps` : ''}
+                  </span>
+                  <span className="text-zinc-400 shrink-0">&rsaquo;</span>
+                </button>
+              );
+            }
+
+            return (
+              <div className="rounded-[22px] bg-white border border-black/[0.07] shadow-[0_6px_24px_-8px_rgba(24,24,27,0.08)] overflow-hidden">
+                {message.frame && (
+                  <div
+                    onClick={() => onOpenBrowser(message.frame, false)}
+                    className="group relative bg-[#E9E8E3] cursor-pointer overflow-hidden border-b border-black/[0.06]"
+                  >
+                    <div className="flex items-center justify-between px-3.5 py-2 bg-white/95 backdrop-blur-sm border-b border-black/[0.05]">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <Lock className="w-3 h-3 text-[#1D6F52] shrink-0" />
+                        <span className="text-[12px] font-medium text-zinc-700 truncate">
+                          {prettyHost(message.frame.url)}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2.5 shrink-0">
+                        {isFinished && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setExpandedCard(false);
+                            }}
+                            className="text-[11.5px] font-medium text-zinc-400 hover:text-zinc-800 transition"
+                          >
+                            Hide
+                          </button>
+                        )}
+                        {!isFinished && (
+                          <span className="inline-flex items-center gap-0.5 text-[11.5px] font-medium text-zinc-400 group-hover:text-zinc-900 transition">
+                            <span>Watch live</span>
+                            <ArrowUpRight className="w-3 h-3" />
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="relative overflow-hidden">
+                      <img
+                        src={message.frame.screenshotDataUrl}
+                        alt="Private browser preview"
+                        className="w-full max-h-52 object-cover object-top transition duration-500 ease-out group-hover:scale-[1.015]"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {message.browserSteps && (
+                  <div className="px-4 py-3 space-y-2 bg-white">
+                    {message.browserSteps.map((step) => (
+                      <div key={step.id} className="flex items-center justify-between gap-3 text-[12.5px]">
+                        <div className="flex items-center gap-2 min-w-0">
+                          {step.status === 'running' && (
+                            <Loader2 className="w-3.5 h-3.5 text-[#1D6F52] animate-spin shrink-0" />
+                          )}
+                          {step.status === 'done' && (
+                            <span className="h-3.5 w-3.5 rounded-full bg-[#1D6F52]/12 text-[#1D6F52] flex items-center justify-center shrink-0">
+                              <Check className="w-2.5 h-2.5 stroke-[2.75]" />
+                            </span>
+                          )}
+                          {step.status === 'paused' && (
+                            <span className="h-2 w-2 rounded-full bg-amber-500 mx-0.5 shrink-0" />
+                          )}
+                          <span
+                            className={`truncate ${
+                              step.status === 'done' ? 'text-zinc-500' : 'text-zinc-800 font-medium'
+                            }`}
+                          >
+                            {step.label}
+                          </span>
+                        </div>
+                        {step.privacyTag && (
+                          <span className="shrink-0 inline-flex items-center gap-1 text-[11px] text-[#1D6F52] font-medium">
+                            <Lock className="w-2.5 h-2.5" />
+                            {step.privacyTag}
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          {/* Apple-Pay-Inspired Confirmation Card */}
+          {message.kind === 'approval' && message.approval && (() => {
+            const appr = message.approval;
+            const isRealPayment =
+              appr.riskLevel === 'payment' &&
+              Boolean(appr.amount) &&
+              !/^\$?0(\.00)?$/.test(appr.amount!.trim());
+            return (
+              <div className="rounded-[24px] bg-white border border-black/[0.08] shadow-[0_14px_38px_-14px_rgba(24,24,27,0.13)] overflow-hidden">
+                <div className="px-5 pt-4 pb-3.5 flex items-start justify-between gap-4 border-b border-black/[0.06]">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-zinc-400">
+                      <Lock className="w-3 h-3 text-[#1D6F52]" />
+                      <span>{appr.merchantOrSite}</span>
+                    </div>
+                    <h3 className="text-[16px] font-semibold tracking-[-0.015em] text-[#18181B] mt-0.5">
+                      {appr.title}
+                    </h3>
+                  </div>
+                  {isRealPayment && appr.amount && (
+                    <div className="text-right shrink-0">
+                      <div className="text-[20px] font-semibold tracking-[-0.025em] text-[#18181B] tabular-nums leading-none mt-1">
+                        {appr.amount}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {appr.screenshotDataUrl && (
+                  <div
+                    onClick={() => onOpenBrowser(undefined, false)}
+                    className="mx-5 mt-3.5 rounded-2xl overflow-hidden border border-black/[0.07] cursor-pointer bg-[#F5F4F0]"
+                  >
+                    <img
+                      src={appr.screenshotDataUrl}
+                      alt="Action preview before confirming"
+                      className="w-full max-h-36 object-cover object-top"
+                    />
+                  </div>
+                )}
+
+                {appr.details.length > 0 && (
+                  <div className="px-5 py-3.5 space-y-2.5">
+                    {appr.details.map((row, idx) =>
+                      row.label === 'Message' || row.value.length > 52 ? (
+                        <div key={idx} className="space-y-1 text-[13.5px]">
+                          <div className="text-zinc-500 font-medium">{row.label}</div>
+                          <div className="rounded-xl bg-[#F7F5F0] border border-black/[0.05] px-3 py-2 text-[#18181B] leading-relaxed whitespace-pre-wrap">
+                            {row.value}
+                          </div>
+                        </div>
+                      ) : (
+                        <div key={idx} className="flex items-baseline justify-between gap-6 text-[13.5px]">
+                          <span className="text-zinc-500 shrink-0">{row.label}</span>
+                          <span className="text-[#18181B] font-medium text-right">{row.value}</span>
+                        </div>
+                      )
+                    )}
+                  </div>
+                )}
+
+                <div className="px-5 pb-4 pt-2">
+                  {appr.status === 'pending' ? (
+                    <div className="space-y-2.5">
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() => onResolveApproval(appr.id, 'reject')}
+                          className="min-h-[46px] px-3 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] text-[#18181B] text-[14.5px] font-semibold transition"
+                        >
+                          No, cancel
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onResolveApproval(appr.id, 'approve')}
+                          className="min-h-[46px] px-3 rounded-full bg-[#18181B] hover:bg-[#1D6F52] active:scale-[0.99] text-white text-[14.5px] font-semibold tracking-[-0.01em] shadow-[0_4px_14px_rgba(24,24,27,0.2)] transition flex items-center justify-center gap-1.5"
+                        >
+                          <Check className="w-4 h-4 stroke-[2.2]" />
+                          <span>
+                            {isRealPayment ? `Yes · ${appr.amount}` : 'Yes, confirm'}
+                          </span>
+                        </button>
+                      </div>
+                      {appr.screenshotDataUrl && (
+                        <div className="flex items-center justify-center text-[12.5px] text-zinc-500 pt-0.5">
+                          <button
+                            type="button"
+                            onClick={() => onOpenBrowser(undefined, true)}
+                            className="min-h-[40px] px-3 hover:text-[#18181B] transition font-medium"
+                          >
+                            Open browser instead
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="pt-2 border-t border-black/[0.05] flex items-center justify-between text-[13px]">
+                      {appr.status === 'approved' ? (
+                        <span className="inline-flex items-center gap-1.5 text-[#1D6F52] font-semibold">
+                          <CheckCircle2 className="w-4 h-4" />
+                          Confirmed by you
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1.5 text-zinc-500 font-medium">
+                          <X className="w-4 h-4" />
+                          {appr.screenshotDataUrl ? 'Cancelled · Browser cleared' : 'Cancelled · Nothing changed'}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Receipt Card */}
+          {message.kind === 'receipt' && message.receipt && (
+            <div className="rounded-[24px] bg-white border border-black/[0.08] shadow-[0_10px_32px_-12px_rgba(24,24,27,0.1)] overflow-hidden">
+              <div className="px-5 pt-4 pb-3.5 flex items-center justify-between gap-3 border-b border-black/[0.06]">
+                <div className="flex items-center gap-2">
+                  <span className="h-5 w-5 rounded-full bg-[#1D6F52] text-white flex items-center justify-center shrink-0">
+                    <Check className="w-3 h-3 stroke-[2.75]" />
+                  </span>
+                  <span className="text-[14.5px] font-semibold tracking-[-0.015em] text-[#18181B]">
+                    {message.receipt.title}
+                  </span>
+                </div>
+                <span className="font-mono text-[12px] font-medium text-zinc-600 bg-[#F4F3EE] px-2.5 py-1 rounded-full">
+                  {message.receipt.confirmationCode}
+                </span>
+              </div>
+
+              <div className="p-5 space-y-4">
+                <div className="grid grid-cols-2 gap-x-6 gap-y-3">
+                  {message.receipt.items.map((it, i) => (
+                    <div key={i}>
+                      <div className="text-[11px] text-zinc-400">{it.label}</div>
+                      <div className="text-[13.5px] font-medium text-[#18181B] mt-0.5 tabular-nums">
+                        {it.value}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                {message.frame && (
+                  <div
+                    onClick={() => onOpenBrowser(message.frame, false)}
+                    className="group relative rounded-2xl overflow-hidden border border-black/[0.07] cursor-pointer"
+                  >
+                    <img
+                      src={message.frame.screenshotDataUrl}
+                      alt="Confirmation screen"
+                      className="w-full max-h-44 object-cover object-top transition duration-300 group-hover:scale-[1.01]"
+                    />
+                    <div className="absolute bottom-2.5 right-2.5 px-2.5 py-1 rounded-full bg-black/70 backdrop-blur-md text-white text-[11px] font-medium">
+                      View receipt
+                    </div>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={onOpenPrivacy}
+                  className="w-full pt-3 border-t border-black/[0.06] flex items-center justify-between text-[12px] text-zinc-500 hover:text-zinc-800 transition text-left"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <Lock className="w-3 h-3 text-[#1D6F52]" />
+                    <span>Filled privately · Nothing saved</span>
+                  </span>
+                  <span>Details &rsaquo;</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {isLastInGroup && !hasRichAttachment && (
+        <div className="ml-[40px] mt-1.5 flex items-center gap-3 select-none">
+          <span className={`${largeText ? 'text-[13px]' : 'text-[12px]'} text-zinc-600 tabular-nums`}>
+            {time}
+          </span>
+          {message.text && message.text.length >= 24 && !message.id.startsWith('welcome-') && (
+            <button
+              type="button"
+              onClick={() => void handleCopyReply()}
+              className="h-[44px] inline-flex items-center gap-1.5 px-3.5 rounded-full bg-[#F5F4F0] hover:bg-[#EAE8E0] text-zinc-700 text-[13px] font-semibold transition"
+              aria-label="Copy reply"
+            >
+              {copiedText ? (
+                <>
+                  <Check className="w-3 h-3 text-[#1D6F52]" />
+                  <span className="text-[#174A38]">Copied</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3 h-3" />
+                  <span>Copy</span>
+                </>
+              )}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};

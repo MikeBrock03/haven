@@ -1,0 +1,608 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { v4 as uuid } from 'uuid';
+
+export type ConnectorId =
+  | 'calendar'
+  | 'gmail'
+  | 'plaid'
+  | 'reminders'
+  | 'contacts'
+  | 'drive'
+  | 'pharmacy';
+
+export interface ConnectorDefinition {
+  id: ConnectorId;
+  name: string;
+  providerLabel: string;
+  shortDesc: string;
+  permissionSummary: string;
+  accessLevel: string;
+  connected: boolean;
+  connectedAt: string | null;
+  sourceLabel?: string;
+  itemCount: number;
+}
+
+export interface CalendarEvent {
+  id: string;
+  title: string;
+  start: string;
+  end: string;
+  location?: string;
+  notes?: string;
+}
+
+export interface EmailSnippet {
+  id: string;
+  threadId?: string;
+  from: string;
+  fromEmail?: string;
+  subject: string;
+  receivedAt: string;
+  snippet: string;
+  actionable?: boolean;
+}
+
+export interface BankTransaction {
+  id: string;
+  merchant: string;
+  amount: string;
+  date: string;
+  category: string;
+  account: string;
+  flag?: string;
+}
+
+export interface ReminderItem {
+  id: string;
+  title: string;
+  due: string;
+  dueAt?: string;
+  done: boolean;
+}
+
+export interface ContactItem {
+  id: string;
+  name: string;
+  relation: string;
+  phone?: string;
+  email?: string;
+  address?: string;
+  birthday?: string;
+}
+
+export interface DriveFileItem {
+  id: string;
+  name: string;
+  kind: string;
+  updatedAt: string;
+  summary: string;
+}
+
+export interface PrescriptionItem {
+  id: string;
+  medication: string;
+  pharmacy: string;
+  refillDue: string;
+  refillsLeft: number;
+}
+
+export interface ConnectorsSnapshot {
+  connectors: ConnectorDefinition[];
+  nudgedKeys: string[];
+}
+
+interface PersistedConnectorsData {
+  enabled: Record<ConnectorId, boolean>;
+  connectedAt: Partial<Record<ConnectorId, string>>;
+  sourceLabels?: Partial<Record<ConnectorId, string>>;
+  calendarIcsUrl?: string;
+  nudgedKeys: string[];
+  events: CalendarEvent[];
+  emails: EmailSnippet[];
+  transactions: BankTransaction[];
+  reminders: ReminderItem[];
+  contacts: ContactItem[];
+  driveFiles: DriveFileItem[];
+  prescriptions: PrescriptionItem[];
+}
+
+const CONNECTORS_FILE = path.resolve(process.cwd(), '.haven-connectors-v2.enc');
+const SALT = 'haven-local-connectors-salt-v2';
+const PASSPHRASE = process.env.HAVEN_VAULT_PASSPHRASE || 'haven-user-device-key-local';
+
+function deriveKey(): Buffer {
+  return crypto.scryptSync(PASSPHRASE, SALT, 32);
+}
+
+function encryptJson(data: unknown): string {
+  const key = deriveKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(Buffer.from(JSON.stringify(data), 'utf8')), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return JSON.stringify({
+    alg: 'AES-256-GCM',
+    iv: iv.toString('base64'),
+    tag: tag.toString('base64'),
+    ciphertext: encrypted.toString('base64'),
+  });
+}
+
+function decryptJson<T>(raw: string): T {
+  const payload = JSON.parse(raw) as { iv: string; tag: string; ciphertext: string };
+  const key = deriveKey();
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(payload.iv, 'base64'));
+  decipher.setAuthTag(Buffer.from(payload.tag, 'base64'));
+  const decrypted = Buffer.concat([
+    decipher.update(Buffer.from(payload.ciphertext, 'base64')),
+    decipher.final(),
+  ]);
+  return JSON.parse(decrypted.toString('utf8')) as T;
+}
+
+export const ACTIVE_CONNECTOR_IDS: ConnectorId[] = ['calendar', 'gmail', 'plaid', 'reminders'];
+
+const FAKE_DEMO_IDS = new Set([
+  'evt-flight-sfo',
+  'evt-dentist',
+  'mail-united',
+  'mail-sfmta',
+  'mail-pge',
+  'tx-netflix',
+  'tx-gym-1',
+  'tx-gym-2',
+  'tx-trader',
+  'tx-costco',
+  'rem-1',
+  'rem-2',
+  'con-mom',
+  'con-sarah',
+  'drv-lease',
+  'drv-ins',
+  'rx-1',
+]);
+
+export const CONNECTOR_META: Record<
+  ConnectorId,
+  Omit<ConnectorDefinition, 'connected' | 'connectedAt' | 'itemCount'>
+> = {
+  calendar: {
+    id: 'calendar',
+    name: 'Google Calendar',
+    providerLabel: 'Sign in with Google',
+    shortDesc: 'Check appointments and add, move, or cancel events for you',
+    permissionSummary: 'Haven checks your Google Calendar and can add or update events whenever you ask.',
+    accessLevel: 'Read & create events · Asks before changes',
+  },
+  gmail: {
+    id: 'gmail',
+    name: 'Gmail',
+    providerLabel: 'Sign in with Google',
+    shortDesc: 'Read important emails, reply, send messages, or clean up trash',
+    permissionSummary: 'Haven reads important emails and can send replies or delete messages — always asking Yes or No first.',
+    accessLevel: 'Read, send & delete · Always asks Yes or No',
+  },
+  plaid: {
+    id: 'plaid',
+    name: 'Banks & Cards',
+    providerLabel: 'Bank-grade read-only via Plaid',
+    shortDesc: 'Spot upcoming bills, subscriptions, and duplicate charges',
+    permissionSummary: 'Link your bank safely through Plaid without sharing your bank password. Can never move or spend money.',
+    accessLevel: 'View only via Plaid · Can never move money',
+  },
+  reminders: {
+    id: 'reminders',
+    name: 'Reminders',
+    providerLabel: 'Saved privately on this device',
+    shortDesc: 'Errands, phone calls, and follow-ups you ask Haven to remember',
+    permissionSummary: 'Haven saves and checks off reminders you ask for right inside chat.',
+    accessLevel: 'Private on your device · Clear anytime',
+  },
+  contacts: {
+    id: 'contacts',
+    name: 'Contacts',
+    providerLabel: 'Apple & Google Contacts',
+    shortDesc: 'Family birthdays, addresses, and phone numbers',
+    permissionSummary: 'Haven can look up addresses and numbers when you need them.',
+    accessLevel: 'View only · Never messages anyone without you',
+  },
+  drive: {
+    id: 'drive',
+    name: 'Files & Docs',
+    providerLabel: 'Google Drive & iCloud',
+    shortDesc: 'Leases, insurance cards, receipts, and itineraries',
+    permissionSummary: 'Haven can search your saved documents when you ask.',
+    accessLevel: 'View only · Stays private on your device',
+  },
+  pharmacy: {
+    id: 'pharmacy',
+    name: 'Prescriptions',
+    providerLabel: 'Pharmacy & Health',
+    shortDesc: 'Refill reminders before you run low',
+    permissionSummary: 'Haven keeps track of prescription refill dates so you never run out.',
+    accessLevel: 'Private & encrypted · Turn off anytime',
+  },
+};
+
+function createDefaultData(): PersistedConnectorsData {
+  return {
+    enabled: {
+      calendar: false,
+      gmail: false,
+      plaid: false,
+      reminders: false,
+      contacts: false,
+      drive: false,
+      pharmacy: false,
+    },
+    connectedAt: {},
+    sourceLabels: {},
+    nudgedKeys: [],
+    events: [],
+    emails: [],
+    transactions: [],
+    reminders: [],
+    contacts: [],
+    driveFiles: [],
+    prescriptions: [],
+  };
+}
+
+export class LocalConnectorsStore {
+  private data: PersistedConnectorsData = createDefaultData();
+  private listeners = new Set<(snap: ConnectorsSnapshot) => void>();
+
+  constructor() {
+    this.load();
+  }
+
+  private load() {
+    try {
+      if (fs.existsSync(CONNECTORS_FILE)) {
+        const loaded = decryptJson<Partial<PersistedConnectorsData>>(
+          fs.readFileSync(CONNECTORS_FILE, 'utf8')
+        );
+        const def = createDefaultData();
+        const events = (loaded.events || []).filter((e) => !FAKE_DEMO_IDS.has(e.id));
+        const emails = (loaded.emails || []).filter((e) => !FAKE_DEMO_IDS.has(e.id));
+        const transactions = (loaded.transactions || []).filter((t) => !FAKE_DEMO_IDS.has(t.id));
+        const reminders = (loaded.reminders || []).filter((r) => !FAKE_DEMO_IDS.has(r.id));
+        const contacts = (loaded.contacts || []).filter((c) => !FAKE_DEMO_IDS.has(c.id));
+        const driveFiles = (loaded.driveFiles || []).filter((d) => !FAKE_DEMO_IDS.has(d.id));
+        const prescriptions = (loaded.prescriptions || []).filter((p) => !FAKE_DEMO_IDS.has(p.id));
+        const sourceLabels = loaded.sourceLabels || {};
+
+        const enabled: Record<ConnectorId, boolean> = {
+          calendar: Boolean(loaded.enabled?.calendar && (events.length > 0 || sourceLabels.calendar || loaded.calendarIcsUrl)),
+          gmail: Boolean(loaded.enabled?.gmail && (emails.length > 0 || sourceLabels.gmail)),
+          plaid: Boolean(loaded.enabled?.plaid && (transactions.length > 0 || sourceLabels.plaid)),
+          reminders: Boolean(loaded.enabled?.reminders || reminders.length > 0),
+          contacts: false,
+          drive: false,
+          pharmacy: false,
+        };
+
+        const cleanedConnectedAt: Partial<Record<ConnectorId, string>> = {};
+        for (const id of Object.keys(enabled) as ConnectorId[]) {
+          if (enabled[id] && loaded.connectedAt?.[id]) {
+            cleanedConnectedAt[id] = loaded.connectedAt[id];
+          }
+        }
+
+        const dirty =
+          events.length !== (loaded.events || []).length ||
+          emails.length !== (loaded.emails || []).length ||
+          transactions.length !== (loaded.transactions || []).length ||
+          reminders.length !== (loaded.reminders || []).length ||
+          Boolean(loaded.enabled?.calendar) !== enabled.calendar ||
+          Boolean(loaded.enabled?.gmail) !== enabled.gmail ||
+          Boolean(loaded.enabled?.plaid) !== enabled.plaid ||
+          Boolean(loaded.enabled?.contacts) ||
+          Boolean(loaded.enabled?.drive) ||
+          Boolean(loaded.enabled?.pharmacy);
+
+        this.data = {
+          ...def,
+          enabled,
+          connectedAt: cleanedConnectedAt,
+          sourceLabels,
+          calendarIcsUrl: loaded.calendarIcsUrl,
+          nudgedKeys: (loaded.nudgedKeys || []).filter(
+            (k) =>
+              ![
+                'plaid-dup-peak-fitness',
+                'cal-sfo-flight-parking',
+                'gmail-sfmta-pge-bills',
+                'contacts-mom-birthday',
+                'rx-lisinopril-refill',
+                'rem-call-mom',
+              ].includes(k)
+          ),
+          events,
+          emails,
+          transactions,
+          reminders,
+          contacts,
+          driveFiles,
+          prescriptions,
+        };
+        if (dirty) this.persist();
+        return;
+      }
+    } catch {
+      // default
+    }
+    this.data = createDefaultData();
+    this.persist();
+  }
+
+  reloadFromDisk(): ConnectorsSnapshot {
+    this.load();
+    this.emit();
+    return this.getSnapshot();
+  }
+
+  private persist() {
+    try {
+      fs.writeFileSync(CONNECTORS_FILE, encryptJson(this.data), { mode: 0o600 });
+    } catch (err) {
+      console.error('[Connectors] Failed to save:', err);
+    }
+  }
+
+  onChange(fn: (snap: ConnectorsSnapshot) => void): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  private emit() {
+    const snap = this.getSnapshot();
+    for (const fn of this.listeners) fn(snap);
+  }
+
+  private countFor(id: ConnectorId): number {
+    switch (id) {
+      case 'calendar':
+        return this.data.events.length;
+      case 'gmail':
+        return this.data.emails.length;
+      case 'plaid':
+        return this.data.transactions.length;
+      case 'reminders':
+        return this.data.reminders.filter((r) => !r.done).length;
+      case 'contacts':
+        return this.data.contacts.length;
+      case 'drive':
+        return this.data.driveFiles.length;
+      case 'pharmacy':
+        return this.data.prescriptions.length;
+    }
+  }
+
+  getSnapshot(): ConnectorsSnapshot {
+    return {
+      connectors: ACTIVE_CONNECTOR_IDS.map((id) => ({
+        ...CONNECTOR_META[id],
+        connected: Boolean(this.data.enabled[id]),
+        connectedAt: this.data.connectedAt[id] || null,
+        sourceLabel: this.data.sourceLabels?.[id],
+        itemCount: this.data.enabled[id] ? this.countFor(id) : 0,
+      })),
+      nudgedKeys: [...this.data.nudgedKeys],
+    };
+  }
+
+  getCalendarIcsUrl(): string | null {
+    return this.data.calendarIcsUrl || null;
+  }
+
+  isConnected(id: ConnectorId): boolean {
+    return Boolean(this.data.enabled[id]);
+  }
+
+  getConnectedIds(): ConnectorId[] {
+    return ACTIVE_CONNECTOR_IDS.filter((id) => this.data.enabled[id]);
+  }
+
+  setEnabled(id: ConnectorId, enabled: boolean): ConnectorsSnapshot {
+    if (!enabled) {
+      return this.disconnect(id);
+    }
+    this.data.enabled[id] = true;
+    this.data.connectedAt[id] = new Date().toISOString();
+    this.persist();
+    this.emit();
+    return this.getSnapshot();
+  }
+
+  disconnect(id: ConnectorId): ConnectorsSnapshot {
+    this.data.enabled[id] = false;
+    delete this.data.connectedAt[id];
+    if (this.data.sourceLabels) delete this.data.sourceLabels[id];
+    if (id === 'calendar') {
+      this.data.events = [];
+      delete this.data.calendarIcsUrl;
+    } else if (id === 'gmail') {
+      this.data.emails = [];
+    } else if (id === 'plaid') {
+      this.data.transactions = [];
+    } else if (id === 'reminders') {
+      this.data.reminders = [];
+    }
+    this.persist();
+    this.emit();
+    return this.getSnapshot();
+  }
+
+  connectRealCalendar(events: CalendarEvent[], sourceLabel: string, icsUrl?: string): ConnectorsSnapshot {
+    this.data.events = events;
+    this.data.enabled.calendar = true;
+    this.data.connectedAt.calendar = new Date().toISOString();
+    this.data.sourceLabels = { ...(this.data.sourceLabels || {}), calendar: sourceLabel };
+    if (icsUrl) this.data.calendarIcsUrl = icsUrl;
+    this.persist();
+    this.emit();
+    return this.getSnapshot();
+  }
+
+  connectRealEmail(emails: EmailSnippet[], sourceLabel: string): ConnectorsSnapshot {
+    this.data.emails = emails;
+    this.data.enabled.gmail = true;
+    this.data.connectedAt.gmail = new Date().toISOString();
+    this.data.sourceLabels = { ...(this.data.sourceLabels || {}), gmail: sourceLabel };
+    this.persist();
+    this.emit();
+    return this.getSnapshot();
+  }
+
+  getEvents(): CalendarEvent[] {
+    return [...this.data.events];
+  }
+
+  getEmails(): EmailSnippet[] {
+    return [...this.data.emails];
+  }
+
+  replaceRealGoogleData(events: CalendarEvent[], emails: EmailSnippet[], accountEmail?: string) {
+    const labelSuffix = accountEmail ? ` (${accountEmail})` : '';
+    this.data.events = events;
+    this.data.enabled.calendar = true;
+    this.data.connectedAt.calendar = this.data.connectedAt.calendar || new Date().toISOString();
+    this.data.sourceLabels = {
+      ...(this.data.sourceLabels || {}),
+      calendar: `Google Calendar${labelSuffix}`,
+    };
+
+    this.data.emails = emails;
+    this.data.enabled.gmail = true;
+    this.data.connectedAt.gmail = this.data.connectedAt.gmail || new Date().toISOString();
+    this.data.sourceLabels = {
+      ...(this.data.sourceLabels || {}),
+      gmail: `Gmail${labelSuffix}`,
+    };
+    this.persist();
+    this.emit();
+  }
+
+  replaceRealTransactions(transactions: BankTransaction[], sourceLabel = 'Plaid Bank Link') {
+    this.data.transactions = transactions;
+    this.data.enabled.plaid = true;
+    this.data.connectedAt.plaid = new Date().toISOString();
+    this.data.sourceLabels = { ...(this.data.sourceLabels || {}), plaid: sourceLabel };
+    this.persist();
+    this.emit();
+  }
+
+  addReminder(title: string, due = 'Soon', dueAt?: string): ReminderItem {
+    const item: ReminderItem = {
+      id: `rem-${uuid().slice(0, 8)}`,
+      title: title.trim(),
+      due: due.trim(),
+      ...(dueAt ? { dueAt } : {}),
+      done: false,
+    };
+    this.data.reminders.unshift(item);
+    this.data.enabled.reminders = true;
+    this.data.connectedAt.reminders = this.data.connectedAt.reminders || new Date().toISOString();
+    this.data.sourceLabels = { ...(this.data.sourceLabels || {}), reminders: 'On this device' };
+    this.persist();
+    this.emit();
+    return item;
+  }
+
+  /**
+   * Finds concrete un-nudged proactive opportunities STRICTLY from REAL personal user data.
+   * Skips public holiday observances (e.g. Black Friday / US Holidays) and zero fabricated demo trips!
+   */
+  findNextProactiveTrigger(): { key: string; summary: string } | null {
+    if (this.data.enabled.calendar && this.data.events.length > 0) {
+      const personalEvent = this.data.events.find(
+        (ev) => !/\b(observance|public holiday|holidays in|national holiday)\b/i.test(ev.notes || '')
+      );
+      if (personalEvent) {
+        const key = `real-cal-${personalEvent.id}`;
+        if (!this.data.nudgedKeys.includes(key)) {
+          return {
+            key,
+            summary: `Your connected calendar has an upcoming event: "${personalEvent.title}" on ${personalEvent.start}${personalEvent.location ? ` at ${personalEvent.location}` : ''}.`,
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  markNudged(key: string) {
+    if (!this.data.nudgedKeys.includes(key)) {
+      this.data.nudgedKeys.push(key);
+      this.persist();
+      this.emit();
+    }
+  }
+
+  toPromptContext(): string {
+    const sections: string[] = [];
+
+    if (this.data.enabled.calendar) {
+      const isGoogleCal = Boolean(this.data.sourceLabels?.calendar?.includes('Google'));
+      sections.push(
+        `CALENDAR (${isGoogleCal ? 'connected via Google — can read, add, and remove events' : 'connected view-only'} — ${this.data.sourceLabels?.calendar || 'live feed'}):\n` +
+          (this.data.events.length
+            ? this.data.events
+                .map(
+                  (e) =>
+                    `- ${e.title} | ${e.start}${e.end ? ` → ${e.end}` : ''}${e.location ? ` | ${e.location}` : ''}${e.notes ? ` (${e.notes})` : ''}`
+                )
+                .join('\n')
+            : '(Connected — no upcoming events listed)')
+      );
+    }
+    if (this.data.enabled.gmail) {
+      sections.push(
+        `GMAIL (connected via Google — can read, send, reply, and delete emails — ${this.data.sourceLabels?.gmail || 'live inbox'}):\n` +
+          (this.data.emails.length
+            ? this.data.emails
+                .map(
+                  (m) =>
+                    `- ${m.from}${m.fromEmail ? ` <${m.fromEmail}>` : ''}: "${m.subject}" (${m.receivedAt})${m.snippet ? ` — ${m.snippet}` : ''}`
+                )
+                .join('\n')
+            : '(Connected — inbox has no recent messages)')
+      );
+    }
+    if (this.data.enabled.plaid && this.data.transactions.length > 0) {
+      sections.push(
+        'BANK & CARDS VIA PLAID (connected, read-only):\n' +
+          this.data.transactions
+            .map(
+              (t) =>
+                `- ${t.date}: ${t.merchant} ${t.amount} (${t.category}, ${t.account})${t.flag ? ` [FLAG: ${t.flag}]` : ''}`
+            )
+            .join('\n')
+      );
+    }
+    if (this.data.enabled.reminders && this.data.reminders.some((r) => !r.done)) {
+      sections.push(
+        'REMINDERS (saved on this device):\n' +
+          this.data.reminders
+            .filter((r) => !r.done)
+            .map((r) => `- ${r.title} (Due: ${r.due})`)
+            .join('\n')
+      );
+    }
+
+    const disconnected = (['calendar', 'gmail', 'plaid'] as ConnectorId[])
+      .filter((id) => !this.data.enabled[id])
+      .map((id) => `${id} (${CONNECTOR_META[id].name}: ${CONNECTOR_META[id].shortDesc})`);
+
+    const connectedBlock = sections.length ? sections.join('\n\n') : '(No external apps connected yet)';
+    const availableBlock = disconnected.length
+      ? `NOT CONNECTED YET (do NOT invent data for these — offer to connect only if user asks for their personal data):\n- ${disconnected.join('\n- ')}`
+      : '(Calendar, Email, and Banks connected)';
+
+    return `${connectedBlock}\n\n${availableBlock}`;
+  }
+}

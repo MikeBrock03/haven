@@ -1,0 +1,234 @@
+import React, { useEffect, useState } from 'react';
+import { Check, Type } from 'lucide-react';
+import type { AvatarStyle, UserProfile } from '../types';
+import { AVATAR_OPTIONS, HavenAvatar } from './HavenAvatar';
+
+interface PersonalizeViewProps {
+  profile: UserProfile;
+  onSave: (patch: Partial<UserProfile>) => Promise<void>;
+  onBackToChat: () => void;
+}
+
+export const PersonalizeView: React.FC<PersonalizeViewProps> = ({
+  profile,
+  onSave,
+  onBackToChat,
+}) => {
+  const [userName, setUserName] = useState(profile.userName);
+  const [assistantName, setAssistantName] = useState(profile.assistantName || 'Haven');
+  const [avatarStyle, setAvatarStyle] = useState<AvatarStyle>(profile.avatarStyle || 'doorway');
+  const [textSize, setTextSize] = useState<'normal' | 'large'>(profile.textSize || 'normal');
+  const [saving, setSaving] = useState(false);
+  const [savedNotice, setSavedNotice] = useState(false);
+
+  useEffect(() => {
+    setUserName(profile.userName);
+    setAssistantName(profile.assistantName || 'Haven');
+    setAvatarStyle(profile.avatarStyle || 'doorway');
+    setTextSize(profile.textSize || 'normal');
+  }, [profile]);
+
+  const isLarge = textSize === 'large';
+  const displayAssistant = assistantName.trim() || 'Haven';
+  const hasUnsavedNames =
+    userName.trim() !== profile.userName || displayAssistant !== (profile.assistantName || 'Haven');
+
+  const flashSaved = () => {
+    setSavedNotice(true);
+    window.setTimeout(() => setSavedNotice(false), 2000);
+  };
+
+  const handleSelectAvatar = async (nextStyle: AvatarStyle) => {
+    setAvatarStyle(nextStyle);
+    await onSave({ avatarStyle: nextStyle });
+    flashSaved();
+  };
+
+  const handleSelectTextSize = async (nextSize: 'normal' | 'large') => {
+    setTextSize(nextSize);
+    await onSave({ textSize: nextSize });
+    flashSaved();
+  };
+
+  const handleSaveAll = async (returnToChat = false) => {
+    setSaving(true);
+    try {
+      await onSave({
+        userName: userName.trim(),
+        assistantName: displayAssistant,
+        avatarStyle,
+        textSize,
+      });
+      flashSaved();
+      if (returnToChat) onBackToChat();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="flex-1 flex flex-col min-h-0 bg-white">
+      <div className="flex-1 overflow-y-auto px-5 sm:px-7 py-4 pb-6 space-y-5">
+        {savedNotice && (
+          <div className="flex justify-end">
+            <span className="animate-msg inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#EEF6F1] text-[#0F4D36] text-[13px] font-semibold">
+              <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+              <span>Saved</span>
+            </span>
+          </div>
+        )}
+
+        {/* 6 Animated Avatar Styles (Pure visual icon + name, zero descriptions, zero motion preview button) */}
+        <section className="space-y-3">
+          <div>
+            <h2 className={`font-display font-bold text-[#17171A] ${isLarge ? 'text-[22px]' : 'text-[20px]'}`}>
+              {`${displayAssistant}’s look`}
+            </h2>
+            <p className={`text-zinc-600 mt-0.5 ${isLarge ? 'text-[15.5px]' : 'text-[14px]'}`}>
+              Tap a character — your choice saves right away.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+            {AVATAR_OPTIONS.map((opt) => {
+              const selected = avatarStyle === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => void handleSelectAvatar(opt.id)}
+                  className={`relative rounded-[22px] p-4 min-h-[112px] flex flex-col items-center justify-center text-center transition border-2 ${
+                    selected
+                      ? 'bg-[#EEF6F1] border-[#146C4B] shadow-[0_6px_20px_-8px_rgba(20,108,75,0.28)]'
+                      : 'bg-[#F7F5F0] border-black/[0.05] hover:border-black/[0.16]'
+                  }`}
+                >
+                  {selected && (
+                    <span className="absolute top-2.5 right-2.5 h-6 w-6 rounded-full bg-[#146C4B] text-white flex items-center justify-center">
+                      <Check className="w-3.5 h-3.5 stroke-[2.6]" />
+                    </span>
+                  )}
+                  <HavenAvatar size="lg" styleVariant={opt.id} mood="idle" />
+                  <div className={`font-semibold text-[#17171A] mt-2.5 ${isLarge ? 'text-[16px]' : 'text-[14.5px]'}`}>
+                    {opt.name}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* Reading Text Size */}
+        <section className="rounded-[24px] bg-[#F7F5F0] border border-black/[0.06] p-5 space-y-3">
+          <div className="flex items-center gap-2">
+            <Type className="w-5 h-5 text-[#146C4B]" />
+            <h3 className={`font-semibold text-[#17171A] ${isLarge ? 'text-[18px]' : 'text-[16px]'}`}>
+              Reading text size
+            </h3>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <button
+              type="button"
+              onClick={() => void handleSelectTextSize('normal')}
+              className={`rounded-2xl p-4 min-h-[80px] text-left border-2 transition ${
+                textSize === 'normal'
+                  ? 'bg-white border-[#146C4B] shadow-sm'
+                  : 'bg-white/70 border-black/[0.06] hover:border-black/[0.16]'
+              }`}
+            >
+              <div className="text-[16px] font-semibold text-[#17171A]">Aa Standard</div>
+              <div className="text-[13px] text-zinc-600 mt-1">Everyday reading size</div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleSelectTextSize('large')}
+              className={`rounded-2xl p-4 min-h-[80px] text-left border-2 transition ${
+                textSize === 'large'
+                  ? 'bg-white border-[#146C4B] shadow-sm'
+                  : 'bg-white/70 border-black/[0.06] hover:border-black/[0.16]'
+              }`}
+            >
+              <div className="text-[20px] font-semibold text-[#17171A]">AA Large</div>
+              <div className="text-[14px] text-zinc-700 mt-0.5">Bigger &amp; easier to read</div>
+            </button>
+          </div>
+        </section>
+
+        {/* Names Section */}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void handleSaveAll(false);
+          }}
+          className="rounded-[24px] bg-[#F7F5F0] border border-black/[0.06] p-5 space-y-4"
+        >
+          <div className="space-y-1.5">
+            <label
+              htmlFor="haven-user-name"
+              className={`block font-semibold text-[#17171A] ${isLarge ? 'text-[17.5px]' : 'text-[15.5px]'}`}
+            >
+              What should I call you?
+            </label>
+            <input
+              id="haven-user-name"
+              type="text"
+              value={userName}
+              onChange={(e) => setUserName(e.target.value)}
+              placeholder="e.g. Margaret, Michael, Mom"
+              maxLength={40}
+              className={`w-full px-4 py-3.5 rounded-2xl bg-white border border-black/[0.15] focus:border-[#146C4B] text-[#17171A] placeholder:text-zinc-500 outline-none transition ${
+                isLarge ? 'text-[18px]' : 'text-[16px]'
+              }`}
+            />
+          </div>
+
+          <div className="space-y-1.5 pt-1">
+            <label
+              htmlFor="haven-assistant-name"
+              className={`block font-semibold text-[#17171A] ${isLarge ? 'text-[17.5px]' : 'text-[15.5px]'}`}
+            >
+              Assistant’s name
+            </label>
+            <input
+              id="haven-assistant-name"
+              type="text"
+              value={assistantName}
+              onChange={(e) => setAssistantName(e.target.value)}
+              placeholder="Haven"
+              maxLength={32}
+              className={`w-full px-4 py-3.5 rounded-2xl bg-white border border-black/[0.15] focus:border-[#146C4B] text-[#17171A] placeholder:text-zinc-500 outline-none transition ${
+                isLarge ? 'text-[18px]' : 'text-[16px]'
+              }`}
+            />
+          </div>
+        </form>
+      </div>
+
+      {/* Always-Visible Sticky Bottom Done / Save Bar */}
+      <div className="shrink-0 px-5 sm:px-7 py-3 pb-[max(0.85rem,env(safe-area-inset-bottom))] bg-white/95 backdrop-blur-md border-t border-black/[0.08]">
+        <button
+          type="button"
+          disabled={saving}
+          onClick={() => void handleSaveAll(true)}
+          className={`w-full min-h-[52px] rounded-full font-semibold transition flex items-center justify-center gap-2 shadow-[0_8px_24px_-8px_rgba(23,23,26,0.28)] ${
+            savedNotice && !hasUnsavedNames
+              ? 'bg-[#146C4B] text-white'
+              : 'bg-[#17171A] hover:bg-[#146C4B] text-white'
+          } ${isLarge ? 'text-[18px]' : 'text-[16px]'}`}
+        >
+          {saving ? (
+            <span>Saving…</span>
+          ) : hasUnsavedNames ? (
+            <span>Save Changes</span>
+          ) : (
+            <>
+              <Check className="w-5 h-5 stroke-[2.5]" />
+              <span>Done · Back to Messages</span>
+            </>
+          )}
+        </button>
+      </div>
+    </div>
+  );
+};

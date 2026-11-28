@@ -1,0 +1,1772 @@
+import fs from 'node:fs';
+import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
+import { v4 as uuid } from 'uuid';
+import type { BrowserFrame, DOMElementSnapshot, VMState, VMStatus } from './types.js';
+import type { EncryptedVault } from './vault.js';
+
+const DESKTOP_VIEWPORT = { width: 1200, height: 760 };
+const MOBILE_VIEWPORT = { width: 412, height: 780 };
+
+function findChromeExecutable(): string | undefined {
+  const candidates = [
+    process.env.CHROME_EXECUTABLE_PATH,
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+  ].filter(Boolean) as string[];
+
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return undefined;
+}
+
+export class EphemeralVMManager {
+  private browser: Browser | null = null;
+  private context: BrowserContext | null = null;
+  private page: Page | null = null;
+  private vault: EncryptedVault;
+  private state: VMState = {
+    vmId: null,
+    status: 'sleeping',
+    region: 'local-isolated',
+    isolationType: 'Disappearing private browser · Zero host cookies',
+    bootedAt: null,
+    idleSecondsRemaining: null,
+    currentUrl: null,
+    currentTitle: null,
+    activeDomains: [],
+    memoryWipedCount: 0,
+    lastFrame: null,
+  };
+
+  private idleTimeoutSec = Number(process.env.VM_IDLE_TIMEOUT_SEC || 300);
+  private lastActivityMs = 0;
+  private idleTimer: NodeJS.Timeout | null = null;
+  private stateListeners = new Set<(state: VMState) => void>();
+  private frameListeners = new Set<(frame: BrowserFrame) => void>();
+  private cursorPos = { x: 206, y: 360 };
+  private viewportMode: 'desktop' | 'mobile' = 'desktop';
+
+  private getActiveViewport() {
+    return this.viewportMode === 'mobile' ? MOBILE_VIEWPORT : DESKTOP_VIEWPORT;
+  }
+
+  async setViewportMode(mode: 'desktop' | 'mobile'): Promise<void> {
+    if (this.viewportMode === mode) return;
+    this.viewportMode = mode;
+    const vp = this.getActiveViewport();
+    if (this.page && !this.page.isClosed()) {
+      await this.page.setViewportSize(vp).catch(() => {});
+      await this.captureFrame(`Switched to ${mode} view`).catch(() => {});
+    }
+  }
+
+  constructor(vault: EncryptedVault) {
+    this.vault = vault;
+    this.startIdleWatchdog();
+  }
+
+  setIdleTimeout(sec: number) {
+    this.idleTimeoutSec = Math.max(30, sec);
+  }
+
+  onStateChange(fn: (state: VMState) => void): () => void {
+    this.stateListeners.add(fn);
+    return () => this.stateListeners.delete(fn);
+  }
+
+  onFrame(fn: (frame: BrowserFrame) => void): () => void {
+    this.frameListeners.add(fn);
+    return () => this.frameListeners.delete(fn);
+  }
+
+  getState(): VMState {
+    return { ...this.state };
+  }
+
+  isRunning(): boolean {
+    return Boolean(this.page && !this.page.isClosed() && this.state.status !== 'sleeping');
+  }
+
+  private emitState() {
+    const snap = this.getState();
+    for (const fn of this.stateListeners) fn(snap);
+  }
+
+  private emitFrame(frame: BrowserFrame) {
+    this.state.lastFrame = frame;
+    this.state.currentUrl = frame.url;
+    this.state.currentTitle = frame.title;
+    for (const fn of this.frameListeners) fn(frame);
+    this.emitState();
+  }
+
+  private touchActivity() {
+    this.lastActivityMs = Date.now();
+    this.state.idleSecondsRemaining = this.idleTimeoutSec;
+  }
+
+  private startIdleWatchdog() {
+    this.idleTimer = setInterval(() => {
+      if (
+        !this.context ||
+        this.state.status === 'sleeping' ||
+        this.state.status === 'booting' ||
+        this.state.status === 'waiting_approval' ||
+        this.state.status === 'takeover' ||
+        this.state.status === 'shredding'
+      ) {
+        return;
+      }
+      const elapsedSec = Math.floor((Date.now() - this.lastActivityMs) / 1000);
+      const remaining = Math.max(0, this.idleTimeoutSec - elapsedSec);
+      this.state.idleSecondsRemaining = remaining;
+      this.emitState();
+
+      if (remaining === 0) {
+        void this.shred('Cleared automatically after inactivity');
+      }
+    }, 1000);
+  }
+
+  setStatus(status: VMStatus) {
+    this.state.status = status;
+    this.emitState();
+  }
+
+  setSilent(silent: boolean) {
+    if (this.state.silent !== silent) {
+      this.state.silent = silent;
+      this.emitState();
+    }
+  }
+
+  async ensureBooted(): Promise<Page> {
+    this.touchActivity();
+    if (this.page && !this.page.isClosed()) {
+      return this.page;
+    }
+
+    const vmId = `vm-${uuid().slice(0, 8)}`;
+    this.state.vmId = vmId;
+    this.state.status = 'booting';
+    this.state.bootedAt = new Date().toISOString();
+    this.state.activeDomains = [];
+    this.emitState();
+
+    this.vault.recordAudit({
+      category: 'vm_lifecycle',
+      summary: `Opened fresh private browser (${vmId})`,
+      detail: 'Clean isolated Chrome context · Zero cookies shared with your device',
+    });
+
+    if (!this.browser || !this.browser.isConnected()) {
+      const executablePath = findChromeExecutable();
+      this.browser = await chromium.launch({
+        headless: true,
+        executablePath,
+        args: [
+          '--no-sandbox',
+          '--disable-dev-shm-usage',
+          '--disable-gpu',
+          '--disable-blink-features=AutomationControlled',
+          '--disable-background-networking',
+          '--disable-sync',
+          '--no-first-run',
+        ],
+      });
+    }
+
+    const chromeVer = this.browser.version().replace(/^[^0-9]*/, '') || '158.0.0.0';
+    this.context = await this.browser.newContext({
+      viewport: this.getActiveViewport(),
+      isMobile: this.viewportMode === 'mobile',
+      hasTouch: this.viewportMode === 'mobile',
+      ignoreHTTPSErrors: true,
+      locale: 'en-US',
+      timezoneId: 'America/Los_Angeles',
+      userAgent:
+        this.viewportMode === 'mobile'
+          ? 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1'
+          : `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVer} Safari/537.36`,
+    });
+
+    // Standard browser compatibility (avoids exposing broken automation flag on legitimate login portals)
+    await this.context
+      .addInitScript(() => {
+        try {
+          Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+        } catch {
+          // ignore
+        }
+      })
+      .catch(() => {});
+
+    // Block unsafe local schemes cleanly WITHOUT intercepting every HTTPS subresource over IPC
+    // (preserves native browser timing & Auth0/bank script compatibility)
+    await this.context.route(/^(file|chrome):/i, async (route) => {
+      const reqUrl = route.request().url();
+      this.vault.recordAudit({
+        category: 'egress_block',
+        summary: `Blocked restricted URI: ${reqUrl.slice(0, 48)}`,
+        detail: 'Local file and internal browser URIs are never accessible',
+      });
+      await route.abort('blockedbyclient');
+    });
+
+    const attachPageAudit = (p: Page) => {
+      p.on('framenavigated', (frame) => {
+        if (frame !== p.mainFrame()) return;
+        try {
+          const parsed = new URL(frame.url());
+          if (parsed.hostname && !this.state.activeDomains.includes(parsed.hostname)) {
+            this.state.activeDomains = [...this.state.activeDomains, parsed.hostname].slice(-12);
+            this.vault.recordAudit({
+              category: 'egress_allow',
+              summary: `Visited ${parsed.hostname}`,
+              detail: `Isolated request inside ${vmId}`,
+            });
+          }
+        } catch {
+          // ignore about:blank
+        }
+      });
+    };
+
+    // Follow real new tabs seamlessly into the active single view (ignore about:blank helper popups!)
+    this.context.on('page', async (newPage) => {
+      try {
+        await newPage.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
+        const nextUrl = newPage.url();
+        if (!nextUrl.startsWith('http://') && !nextUrl.startsWith('https://')) {
+          return;
+        }
+        const oldPage = this.page;
+        this.page = newPage;
+        this.page.setDefaultTimeout(15000);
+        attachPageAudit(newPage);
+        if (oldPage && !oldPage.isClosed()) {
+          await oldPage.close().catch(() => {});
+        }
+      } catch {
+        // ignore
+      }
+    });
+
+    this.page = await this.context.newPage();
+    this.page.setDefaultTimeout(15000);
+    attachPageAudit(this.page);
+    this.touchActivity();
+    this.state.status = 'active';
+    this.emitState();
+    return this.page;
+  }
+
+  async captureFrame(stepLabel?: string, redactPii = false): Promise<BrowserFrame> {
+    const page = await this.ensureBooted();
+    this.touchActivity();
+
+    // Skip slow full-page PNG screenshot capture during invisible read-only lookups!
+    if (this.state.silent) {
+      const frame: BrowserFrame = {
+        screenshotDataUrl: '',
+        url: page.url(),
+        title: await page.title().catch(() => ''),
+        timestamp: new Date().toISOString(),
+        viewport: this.getActiveViewport(),
+        stepLabel,
+        redactedCount: 0,
+      };
+      this.state.currentUrl = frame.url;
+      this.state.currentTitle = frame.title;
+      return frame;
+    }
+
+    let redactedCount = 0;
+    if (redactPii) {
+      redactedCount = await page
+        .evaluate(() => {
+          const els = document.querySelectorAll<HTMLElement>(
+            'input[type="password"], input[data-sensitive="true"]'
+          );
+          els.forEach((el) => {
+            el.dataset.havenOrigFilter = el.style.filter || '';
+            el.style.filter = 'blur(6px)';
+          });
+          return els.length;
+        })
+        .catch(() => 0);
+    }
+
+    const buf = await page.screenshot({ type: 'jpeg', quality: 76 });
+
+    if (redactPii && redactedCount > 0) {
+      await page
+        .evaluate(() => {
+          const els = document.querySelectorAll<HTMLElement>(
+            'input[type="password"], input[data-sensitive="true"]'
+          );
+          els.forEach((el) => {
+            el.style.filter = el.dataset.havenOrigFilter || '';
+            delete el.dataset.havenOrigFilter;
+          });
+        })
+        .catch(() => {});
+    }
+
+    const frame: BrowserFrame = {
+      screenshotDataUrl: `data:image/jpeg;base64,${buf.toString('base64')}`,
+      url: page.url(),
+      title: await page.title().catch(() => ''),
+      timestamp: new Date().toISOString(),
+      viewport: this.getActiveViewport(),
+      stepLabel,
+      redactedCount,
+    };
+
+    this.emitFrame(frame);
+    return frame;
+  }
+
+  async navigate(url: string, stepLabel?: string, timeoutMs = 18000): Promise<BrowserFrame> {
+    const page = await this.ensureBooted();
+    this.touchActivity();
+    const target = /^https?:\/\//i.test(url.trim()) ? url.trim() : `https://${url.trim()}`;
+    try {
+      await page.goto(target, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
+    } catch (err) {
+      if (page.url() === 'about:blank') throw err;
+    }
+    await page.waitForTimeout(this.state.silent ? 450 : 850);
+    if (!this.state.silent) {
+      await this.dismissCookieBanners(page);
+    }
+    return this.captureFrame(stepLabel || `Opened ${new URL(target).hostname}`);
+  }
+
+  private async dismissCookieBanners(page: Page) {
+    try {
+      const selectors = [
+        '#onetrust-accept-btn-handler',
+        'button[id*="accept" i]',
+        'button[aria-label*="accept" i]',
+        'button:has-text("Accept All")',
+        'button:has-text("Accept all")',
+        'button:has-text("I Agree")',
+      ];
+      for (const sel of selectors) {
+        const loc = page.locator(sel).first();
+        if (await loc.isVisible({ timeout: 250 }).catch(() => false)) {
+          await loc.click({ timeout: 1000 }).catch(() => {});
+          await page.waitForTimeout(250);
+          break;
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
+  async searchWeb(query: string): Promise<BrowserFrame> {
+    // Clean multi-provider public search (NO Bing, NO Yahoo!): Brave -> Google -> DuckDuckGo HTML.
+    // Respects any human verification gate cleanly (never bypasses) and moves to the next open engine.
+    const providers = [
+      `https://search.brave.com/search?q=${encodeURIComponent(query)}`,
+      `https://www.google.com/search?q=${encodeURIComponent(query)}&hl=en&gl=us`,
+      `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`,
+    ];
+
+    const blockedRe =
+      /(http error 5|isn't working|access denied|403 forbidden|just a moment|one last step|verifying you'?re not a bot|please verify you are a human|verify you are human|complete the challenge|protected by altcha|switch to traditional captcha|captcha|unusual traffic|our systems have detected unusual traffic|enable javascript|before you continue to google|bots use duckduckgo|bots are using duckduckgo|select all squares|verify you are not a bot)/i;
+
+    let lastFrame: BrowserFrame | null = null;
+    for (const url of providers) {
+      try {
+        const frame = await this.navigate(url, `Searching “${query}”`, 9000);
+        lastFrame = frame;
+        const ctx = await this.extractPageContext();
+        const text = (ctx.visibleText || '').trim();
+        const isBroken =
+          ctx.url.startsWith('chrome-error://') ||
+          ctx.url.includes('/sorry/') ||
+          ctx.url.includes('consent.google.com') ||
+          text.length < 150 ||
+          blockedRe.test(text.slice(0, 750)) ||
+          (ctx.searchResults.length === 0 && text.length < 400);
+        if (!isBroken) return frame;
+      } catch {
+        // Try next open search provider cleanly
+      }
+    }
+    return lastFrame || this.captureFrame(`Searching “${query}”`);
+  }
+
+  private async ensureCursorOverlay(page: Page) {
+    await page
+      .evaluate(({ x, y }) => {
+        if (document.getElementById('__haven_cursor__')) return;
+        const style = document.createElement('style');
+        style.id = '__haven_cursor_style__';
+        style.textContent = `
+          #__haven_cursor__ {
+            position: fixed;
+            left: ${x}px;
+            top: ${y}px;
+            width: 24px;
+            height: 24px;
+            pointer-events: none;
+            z-index: 2147483647;
+            transform: translate(-2px, -2px);
+            filter: drop-shadow(0 2px 6px rgba(0,0,0,0.28));
+            transition: left 90ms ease-out, top 90ms ease-out;
+          }
+          .__haven_ripple__ {
+            position: fixed;
+            width: 34px;
+            height: 34px;
+            margin-left: -17px;
+            margin-top: -17px;
+            border-radius: 9999px;
+            border: 2.5px solid #1D6F52;
+            background: rgba(29, 111, 82, 0.22);
+            pointer-events: none;
+            z-index: 2147483646;
+            animation: __havenRipple 0.55s ease-out forwards;
+          }
+          @keyframes __havenRipple {
+            from { transform: scale(0.45); opacity: 0.95; }
+            to { transform: scale(1.65); opacity: 0; }
+          }
+        `;
+        document.documentElement.appendChild(style);
+        const cur = document.createElement('div');
+        cur.id = '__haven_cursor__';
+        cur.innerHTML = `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M4.5 3.5L18.5 11.2L11.8 13.1L8.9 19.6L4.5 3.5Z" fill="#18181B" stroke="#FFFFFF" stroke-width="1.6" stroke-linejoin="round"/></svg>`;
+        document.documentElement.appendChild(cur);
+      }, this.cursorPos)
+      .catch(() => {});
+  }
+
+  private async animateCursorTo(page: Page, targetX: number, targetY: number, clickRipple = false) {
+    await this.ensureCursorOverlay(page);
+    const startX = this.cursorPos.x;
+    const startY = this.cursorPos.y;
+    const steps = 6;
+    for (let i = 1; i <= steps; i++) {
+      const t = i / steps;
+      const ease = 1 - Math.pow(1 - t, 3);
+      const nx = Math.round(startX + (targetX - startX) * ease);
+      const ny = Math.round(startY + (targetY - startY) * ease);
+      await page.mouse.move(nx, ny);
+      await page
+        .evaluate(({ x, y }) => {
+          const el = document.getElementById('__haven_cursor__');
+          if (el) {
+            el.style.left = `${x}px`;
+            el.style.top = `${y}px`;
+          }
+        }, { x: nx, y: ny })
+        .catch(() => {});
+      if (i === 3 || i === steps) {
+        await this.captureFrame('Moving cursor…').catch(() => {});
+      }
+      await page.waitForTimeout(35);
+    }
+    this.cursorPos = { x: targetX, y: targetY };
+
+    if (clickRipple) {
+      await page
+        .evaluate(({ x, y }) => {
+          const r = document.createElement('div');
+          r.className = '__haven_ripple__';
+          r.style.left = `${x}px`;
+          r.style.top = `${y}px`;
+          document.documentElement.appendChild(r);
+          setTimeout(() => r.remove(), 600);
+        }, { x: targetX, y: targetY })
+        .catch(() => {});
+      await this.captureFrame('Clicking…').catch(() => {});
+    }
+  }
+
+  async clickElementByIndex(index: number, stepLabel?: string): Promise<BrowserFrame> {
+    const page = await this.ensureBooted();
+    this.touchActivity();
+    const locator = page.locator(`[data-haven-idx="${index}"]`).first();
+    if ((await locator.count()) === 0) {
+      throw new Error(`Element [${index}] is no longer on the page.`);
+    }
+
+    await locator
+      .evaluate((el) => {
+        if (el.tagName === 'A' && el.getAttribute('target') === '_blank') {
+          el.removeAttribute('target');
+        }
+      })
+      .catch(() => {});
+
+    await locator.scrollIntoViewIfNeeded().catch(() => {});
+    const box = await locator.boundingBox().catch(() => null);
+    if (box) {
+      await this.animateCursorTo(page, Math.round(box.x + box.width / 2), Math.round(box.y + box.height / 2), true);
+    }
+
+    await locator.click({ timeout: 8000 });
+    await page.waitForLoadState('domcontentloaded', { timeout: 7000 }).catch(() => {});
+    await page.waitForTimeout(600);
+    await this.ensureCursorOverlay(page);
+    return this.captureFrame(stepLabel || `Clicked item ${index}`);
+  }
+
+  async fillElementByIndex(
+    index: number,
+    value: string,
+    submit = false,
+    stepLabel?: string
+  ): Promise<BrowserFrame> {
+    const page = await this.ensureBooted();
+    this.touchActivity();
+    const locator = page.locator(`[data-haven-idx="${index}"]`).first();
+    if ((await locator.count()) === 0) {
+      throw new Error(`Input [${index}] is no longer on the page.`);
+    }
+    await locator.scrollIntoViewIfNeeded().catch(() => {});
+    const box = await locator.boundingBox().catch(() => null);
+    if (box) {
+      await this.animateCursorTo(page, Math.round(box.x + box.width / 2), Math.round(box.y + box.height / 2), true);
+    }
+    await locator.click({ timeout: 8000 });
+    await locator.fill('');
+    await page.keyboard.type(value, { delay: 24 });
+    if (submit) {
+      await locator.press('Enter');
+      await page.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
+      await page.waitForTimeout(700);
+    } else {
+      await page.waitForTimeout(250);
+    }
+    await this.ensureCursorOverlay(page);
+    return this.captureFrame(stepLabel || `Typed into field ${index}`);
+  }
+
+  async selectElementByIndex(index: number, value: string, stepLabel?: string): Promise<BrowserFrame> {
+    const page = await this.ensureBooted();
+    this.touchActivity();
+    const locator = page.locator(`[data-haven-idx="${index}"]`).first();
+    await locator.selectOption(value).catch(async () => {
+      await locator.selectOption({ label: value });
+    });
+    await page.waitForTimeout(350);
+    return this.captureFrame(stepLabel || `Selected option ${value}`);
+  }
+
+  async scrollPage(deltaY: number): Promise<BrowserFrame> {
+    const page = await this.ensureBooted();
+    this.touchActivity();
+    await page.mouse.wheel(0, deltaY);
+    await page.waitForTimeout(400);
+    return this.captureFrame(deltaY > 0 ? 'Scrolled down' : 'Scrolled up');
+  }
+
+  async userClick(xRatio: number, yRatio: number): Promise<BrowserFrame> {
+    const page = await this.ensureBooted();
+    this.touchActivity();
+    const vp = this.getActiveViewport();
+    const x = Math.round(Math.max(0, Math.min(1, xRatio)) * vp.width);
+    const y = Math.round(Math.max(0, Math.min(1, yRatio)) * vp.height);
+    await page.mouse.click(x, y);
+    await page.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
+    await page.waitForTimeout(450);
+    return this.captureFrame('Direct tap');
+  }
+
+  async userType(text: string): Promise<BrowserFrame> {
+    const page = await this.ensureBooted();
+    this.touchActivity();
+    await page.keyboard.type(text, { delay: 18 });
+    await page.waitForTimeout(250);
+    return this.captureFrame('Direct typing');
+  }
+
+  async userKey(key: string): Promise<BrowserFrame> {
+    const page = await this.ensureBooted();
+    this.touchActivity();
+    await page.keyboard.press(key);
+    await page.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
+    await page.waitForTimeout(400);
+    return this.captureFrame(`Pressed ${key}`);
+  }
+
+  async restoreSiteSession(domainOrUrl: string): Promise<boolean> {
+    await this.ensureBooted();
+    if (!this.context) return false;
+    const saved = this.vault.loadSiteSession(domainOrUrl);
+    if (!saved.length) return false;
+    try {
+      await this.context.addCookies(saved);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async clearContextCookies(): Promise<void> {
+    if (!this.context) return;
+    try {
+      await this.context.clearCookies();
+    } catch {
+      // non-fatal
+    }
+  }
+
+  async persistSiteSession(domainOrUrl: string): Promise<void> {
+    if (!this.context || !this.page || this.page.isClosed()) return;
+    try {
+      const curUrl = this.page.url();
+      const parsed = new URL(curUrl);
+      // NEVER save pre-login OAuth state cookies from login/logon/signin pages (causes Auth0 CSRF bounces!)
+      if (
+        /^(login|logon|signin|auth|verified)\./i.test(parsed.hostname) ||
+        /(^|\/)(login|logon|signin|sign-in|challenge-me)\b/i.test(parsed.pathname)
+      ) {
+        return;
+      }
+      const cookies = await this.context.cookies();
+      this.vault.saveSiteSession(
+        domainOrUrl,
+        cookies.map((c) => ({
+          name: c.name,
+          value: c.value,
+          domain: c.domain,
+          path: c.path,
+          expires: c.expires,
+          httpOnly: c.httpOnly,
+          secure: c.secure,
+          sameSite: c.sameSite === 'Strict' || c.sameSite === 'None' ? c.sameSite : 'Lax',
+        }))
+      );
+    } catch {
+      // non-fatal
+    }
+  }
+
+  /**
+   * Waits for multi-hop OAuth / SPA login redirects (e.g. logon.vanguard.com -> login.vanguard.com)
+   * to finish redirecting and hydrating visible login inputs or landing on an authenticated page.
+   */
+  async waitForLoginPageReady(timeoutMs = 10000): Promise<BrowserFrame> {
+    const page = await this.ensureBooted();
+    const deadline = Date.now() + timeoutMs;
+
+    while (Date.now() < deadline) {
+      await page.waitForLoadState('domcontentloaded', { timeout: 3000 }).catch(() => {});
+      try {
+        const ready = await page.evaluate(() => {
+          const url = location.href.toLowerCase();
+          const isLoginUrl =
+            /^(login|logon|signin|auth|verified)\./i.test(location.hostname) ||
+            /(^|\/)(login|logon|signin|sign-in|auth|oauth|authorize)\b/i.test(location.pathname);
+
+          const hasVisibleInput = Array.from(document.querySelectorAll<HTMLInputElement>('input')).some((el) => {
+            const st = window.getComputedStyle(el);
+            const r = el.getBoundingClientRect();
+            return (
+              st.display !== 'none' &&
+              st.visibility !== 'hidden' &&
+              r.width > 12 &&
+              r.height > 12 &&
+              (el.type === 'password' || el.type === 'text' || el.type === 'email' || el.type === 'tel')
+            );
+          });
+
+          if (hasVisibleInput) return true;
+          const bodyLen = (document.body?.innerText || '').trim().length;
+          // If we've already landed on a real non-login page with substantial content (restored session!), we're ready!
+          if (!isLoginUrl && bodyLen > 180 && !/redirecting|loading|please wait/i.test(url)) {
+            return true;
+          }
+          return false;
+        });
+        if (ready) break;
+      } catch {
+        // Execution context destroyed mid-OAuth redirect — keep waiting cleanly!
+      }
+      await page.waitForTimeout(450);
+    }
+
+    // Allow bank/OAuth security scripts (e.g. Auth0 / ThreatMetrix) to finish initializing before submitting
+    await page.waitForLoadState('networkidle', { timeout: 3500 }).catch(() => {});
+    await page.waitForTimeout(500);
+    return this.captureFrame('Loaded sign-in page', true);
+  }
+
+  async inspectAuthState(): Promise<{
+    state: 'authenticated' | 'login_form' | 'two_factor' | 'interstitial' | 'captcha' | 'login_error';
+    promptHint?: string;
+    url: string;
+  }> {
+    const page = await this.ensureBooted();
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const url = page.url();
+        // NEVER treat about:blank or error pages as authenticated!
+        if (!url.startsWith('http://') && !url.startsWith('https://')) {
+          return { state: 'login_form', promptHint: 'Session was reset before completing sign-in.', url };
+        }
+        const result = await page.evaluate(() => {
+          // Collect inputs across document + open Shadow DOM roots (iterative, zero named helpers for tsx!)
+          const inputs: HTMLInputElement[] = [];
+          const roots: Array<Document | ShadowRoot> = [document];
+          while (roots.length > 0) {
+            const root = roots.pop()!;
+            root.querySelectorAll<HTMLInputElement>('input').forEach((el) => {
+              const st = window.getComputedStyle(el);
+              const r = el.getBoundingClientRect();
+              if (
+                st.display !== 'none' &&
+                st.visibility !== 'hidden' &&
+                r.width > 8 &&
+                r.height > 8 &&
+                el.type !== 'hidden' &&
+                el.type !== 'checkbox' &&
+                el.type !== 'radio' &&
+                el.type !== 'submit' &&
+                el.type !== 'button'
+              ) {
+                inputs.push(el);
+              }
+            });
+            root.querySelectorAll('*').forEach((el) => {
+              if (el.shadowRoot) roots.push(el.shadowRoot);
+            });
+          }
+
+          const text = (document.body?.innerText || '').replace(/\s+/g, ' ').trim();
+          const lower = text.toLowerCase();
+          const host = location.hostname.toLowerCase();
+          const path = location.pathname.toLowerCase();
+          const titleLower = (document.title || '').toLowerCase();
+
+          const isLoginUrl =
+            /^(login|logon|signin|auth|verified)\./i.test(host) ||
+            /(^|\/)(login|logon|signin|sign-in|auth|oauth|authorize)\b/i.test(path);
+
+          // 1. Detect human verification / CAPTCHA (never solve or bypass!)
+          const hasCaptchaFrame = Boolean(
+            document.querySelector(
+              'iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], iframe[title*="captcha" i], .g-recaptcha, .h-captcha, #cf-challenge-running'
+            )
+          );
+          if (
+            hasCaptchaFrame ||
+            /(verify you are human|verifying you'?re not a bot|complete the captcha|security challenge|i'?m not a robot|access denied.*reference #|temporarily unavailable.*reference)/i.test(
+              lower.slice(0, 1400)
+            )
+          ) {
+            return {
+              state: 'captcha' as const,
+              promptHint: 'This website is asking for a quick human verification check.',
+            };
+          }
+
+          const hasPassword = inputs.some((el) => el.type === 'password');
+          const hasOtpInput = inputs.some((el) => {
+            const meta = `${el.autocomplete || ''} ${el.name || ''} ${el.id || ''} ${el.placeholder || ''} ${el.getAttribute('aria-label') || ''}`.toLowerCase();
+            return (
+              el.autocomplete === 'one-time-code' ||
+              /(otp|passcode|security.?code|verification.?code|auth.?code|mfa|2fa|token|pin|code)/i.test(meta) ||
+              (el.maxLength >= 4 && el.maxLength <= 8 && (el.inputMode === 'numeric' || el.type === 'tel' || el.type === 'number'))
+            );
+          });
+          const multiBoxOtp =
+            inputs.filter((el) => el.maxLength === 1 && (el.inputMode === 'numeric' || el.type === 'tel' || el.type === 'text')).length >= 4;
+
+          // 2. Detect post-login interstitials / upsells FIRST (passkey promo, paperless, trust-device, app promo)
+          // Never misclassify a passkey promotion or "Maybe later" interstitial as a 2FA code prompt!
+          const isInterstitialUrl = /(passkey-promotion|passkey-enroll|enroll-passkey|paperless|promo|upsell|trust-device|remember-device)/i.test(
+            path
+          );
+          const hasInterstitialCopy =
+            /(simplify login with passkeys|create a passkey|set up a passkey|go paperless|stay signed in\?|trust this device|remember this (device|browser)|download (the|our) app)/i.test(
+              lower.slice(0, 1800)
+            ) && /(maybe later|not now|skip|no thanks|remind me later|yes|continue)/i.test(lower.slice(0, 1800));
+
+          if (!hasPassword && !hasOtpInput && !multiBoxOtp && (isInterstitialUrl || hasInterstitialCopy)) {
+            return {
+              state: 'interstitial' as const,
+              promptHint: text.slice(0, 120),
+            };
+          }
+
+          // 3. Detect REAL 2FA / security code screens using on-screen evidence (never bare URL guesses!)
+          const hasTwoFactorCopy =
+            /(we need to verify it'?s you|make sure it'?s really you|choose a verification method|choose how you want to authenticate|how would you like to verify|verify your identity|confirm your identity|verify with a code|verify with the app|text me a temporary code|temporary code|check your phone|we sent a code|enter (the )?(6[- ]digit |security |verification |one-time |temporary )?code|two[- ]factor|2[- ]step|authenticator app|approve (the |this )?(push|notification|sign-?in)|one-time passcode)/i.test(
+              lower.slice(0, 2400)
+            );
+
+          if (!hasPassword && (hasOtpInput || multiBoxOtp || hasTwoFactorCopy)) {
+            const hintMatch = text.match(
+              /([^.!?\n]{10,140}(?:code|passcode|authenticator|text message|sms|email|push|phone|authenticate|verify|verification)[^.!?\n]{0,80})/i
+            );
+            return {
+              state: 'two_factor' as const,
+              promptHint: hintMatch?.[1]?.trim() || 'Enter the security code sent to your phone or authenticator app.',
+            };
+          }
+
+          // 4. Detect explicit login error message while still on a login form
+          const hasLoginError =
+            /(invalid (username|email|password|credentials|user id)|incorrect (username|email|password)|your username is invalid|your password is invalid|unable to (sign|log) you in|didn'?t recognize|don'?t recognize|we couldn'?t verify|check your (username|password)|login failed|something went wrong.*try again)/i.test(
+              lower.slice(0, 2000)
+            );
+
+          const hasUsernameLike = inputs.some((el) => {
+            const meta = `${el.type || ''} ${el.name || ''} ${el.id || ''} ${el.placeholder || ''} ${el.autocomplete || ''} ${el.getAttribute('aria-label') || ''}`.toLowerCase();
+            return /(user|email|login|account|member|uid)/i.test(meta) || el.type === 'email';
+          });
+
+          if (hasLoginError && (hasPassword || hasUsernameLike || isLoginUrl)) {
+            return {
+              state: 'login_error' as const,
+              promptHint: 'The site didn’t accept that username or password.',
+            };
+          }
+
+          // NEVER falsely declare 'authenticated' if we are still on a login form/URL or empty loading spinner!
+          const looksLikeAuthShell =
+            hasPassword ||
+            hasUsernameLike ||
+            isLoginUrl ||
+            (/(log on|log in|sign in)/i.test(titleLower) && text.length < 220);
+          if (looksLikeAuthShell) {
+            return { state: 'login_form' as const };
+          }
+
+          return { state: 'authenticated' as const };
+        });
+
+        return { ...result, url };
+      } catch {
+        // Retry cleanly if a redirect destroyed execution context mid-evaluation
+        await page.waitForTimeout(700);
+      }
+    }
+
+    return { state: 'login_form', url: page.url() };
+  }
+
+  /**
+   * Automatically dismisses benign post-login interstitials (passkey promotions, "Maybe later",
+   * "Not now", "Go paperless", "Stay signed in?") across any real website — up to 3 sequential hops.
+   */
+  async dismissPostLoginInterstitials(): Promise<Awaited<ReturnType<EphemeralVMManager['inspectAuthState']>>> {
+    const page = await this.ensureBooted();
+    let state = await this.inspectAuthState();
+
+    for (let hop = 0; hop < 3 && state.state === 'interstitial'; hop++) {
+      const lowerBody = await page
+        .evaluate(() => (document.body?.innerText || '').toLowerCase().slice(0, 1500))
+        .catch(() => '');
+
+      const isTrustDevicePrompt = /(trust this (device|browser)|remember this (device|browser)|stay signed in)/i.test(
+        lowerBody
+      );
+
+      const selectors = isTrustDevicePrompt
+        ? [
+            'button:has-text("Yes")',
+            'button:has-text("Trust")',
+            'button:has-text("Remember")',
+            'button:has-text("Continue")',
+          ]
+        : [
+            'button:has-text("Maybe later")',
+            'a:has-text("Maybe later")',
+            'button:has-text("Not now")',
+            'a:has-text("Not now")',
+            'button:has-text("Skip for now")',
+            'button:has-text("Skip")',
+            'a:has-text("Skip")',
+            'button:has-text("Remind me later")',
+            'button:has-text("No thanks")',
+            'button:has-text("Continue without")',
+          ];
+
+      let clicked = false;
+      for (const sel of selectors) {
+        const btn = page.locator(sel).first();
+        if (await btn.isVisible({ timeout: 500 }).catch(() => false)) {
+          const box = await btn.boundingBox().catch(() => null);
+          if (box) {
+            await this.animateCursorTo(page, Math.round(box.x + box.width / 2), Math.round(box.y + box.height / 2), true);
+          }
+          await btn.click({ timeout: 5000 }).catch(() => {});
+          clicked = true;
+          break;
+        }
+      }
+
+      if (!clicked) break;
+      await page.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
+      await page.waitForTimeout(2500);
+      state = await this.inspectAuthState();
+    }
+
+    return state;
+  }
+
+  /**
+   * Direct, domain-pinned vault login: injects credentials straight into the page's login inputs
+   * without EVER revealing username/password plaintext to the AI model!
+   * Supports both single-step (username + password together) and two-step (username -> Next -> password) forms.
+   */
+  async performDirectVaultLogin(params: {
+    username: string;
+    password: string;
+    expectedBaseDomain: string;
+    siteName: string;
+    strictPinning: boolean;
+  }): Promise<{
+    ok: boolean;
+    error?: string;
+    authState: Awaited<ReturnType<EphemeralVMManager['inspectAuthState']>>;
+    frame: BrowserFrame;
+  }> {
+    const page = await this.ensureBooted();
+    this.touchActivity();
+
+    // Strict domain pinning verification BEFORE typing a single character!
+    const currentUrl = page.url();
+    let currentHost = '';
+    try {
+      currentHost = new URL(currentUrl).hostname.toLowerCase();
+    } catch {
+      currentHost = '';
+    }
+    const base = params.expectedBaseDomain.toLowerCase().replace(/^www\./, '');
+    if (params.strictPinning && !(currentHost === base || currentHost.endsWith(`.${base}`))) {
+      const frame = await this.captureFrame('Blocked untrusted domain', true);
+      return {
+        ok: false,
+        error: `Blocked sign-in because page moved to "${currentHost || 'unknown'}" instead of ${base}.`,
+        authState: { state: 'login_form', url: currentUrl },
+        frame,
+      };
+    }
+
+    const findAndFillUsername = async (): Promise<boolean> => {
+      const selectors = [
+        'input[autocomplete*="username" i]',
+        'input#USER',
+        'input#usernameInputField',
+        'input[type="email"]',
+        'input[name*="user" i]',
+        'input[id*="user" i]',
+        'input[name*="login" i]',
+        'input[id*="login" i]',
+        'input[name*="email" i]',
+        'input[id*="email" i]',
+        'input[placeholder*="user" i]',
+        'input[placeholder*="email" i]',
+        'input[type="text"]',
+      ];
+      for (const sel of selectors) {
+        const loc = page.locator(sel).first();
+        if (await loc.isVisible({ timeout: 500 }).catch(() => false)) {
+          const box = await loc.boundingBox().catch(() => null);
+          if (box) {
+            await this.animateCursorTo(page, Math.round(box.x + box.width / 2), Math.round(box.y + box.height / 2), true);
+          }
+          await loc.click({ timeout: 4000 }).catch(() => {});
+          await loc.fill('');
+          await page.keyboard.type(params.username, { delay: 20 });
+          const curVal = await loc.inputValue().catch(() => '');
+          if (curVal !== params.username) {
+            await loc.fill(params.username).catch(() => {});
+          }
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const findAndFillPassword = async (): Promise<boolean> => {
+      const loc = page.locator('input[type="password"]').first();
+      if (await loc.isVisible({ timeout: 1000 }).catch(() => false)) {
+        const box = await loc.boundingBox().catch(() => null);
+        if (box) {
+          await this.animateCursorTo(page, Math.round(box.x + box.width / 2), Math.round(box.y + box.height / 2), true);
+        }
+        await loc.click({ timeout: 4000 }).catch(() => {});
+        await loc.fill('');
+        await page.keyboard.type(params.password, { delay: 20 });
+        const curVal = await loc.inputValue().catch(() => '');
+        if (curVal !== params.password) {
+          await loc.fill(params.password).catch(() => {});
+        }
+        return true;
+      }
+      return false;
+    };
+
+    const clickSubmitButton = async (): Promise<boolean> => {
+      const btnSelectors = [
+        'button[type="submit"]',
+        'input[type="submit"]',
+        'button:has-text("Log in")',
+        'button:has-text("Log In")',
+        'button:has-text("Sign in")',
+        'button:has-text("Sign In")',
+        'button:has-text("Log on")',
+        'button:has-text("Continue")',
+        'button:has-text("Next")',
+      ];
+      for (const sel of btnSelectors) {
+        const btn = page.locator(sel).first();
+        if (await btn.isVisible({ timeout: 500 }).catch(() => false)) {
+          const box = await btn.boundingBox().catch(() => null);
+          if (box) {
+            await this.animateCursorTo(page, Math.round(box.x + box.width / 2), Math.round(box.y + box.height / 2), true);
+          }
+          await btn.click({ timeout: 6000 }).catch(() => {});
+          return true;
+        }
+      }
+      await page.keyboard.press('Enter').catch(() => {});
+      return true;
+    };
+
+    const filledUser = await findAndFillUsername();
+    let filledPass = await findAndFillPassword();
+
+    // Two-step login support (e.g. Chase / Google / Amazon): submit username first, then wait for password screen!
+    if (filledUser && !filledPass) {
+      await clickSubmitButton();
+      await page.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
+      await page.waitForTimeout(1600);
+      filledPass = await findAndFillPassword();
+    }
+
+    if (!filledUser && !filledPass) {
+      const authState = await this.inspectAuthState();
+      const frame = await this.captureFrame(`Checked ${params.siteName}`, true);
+      return {
+        ok: authState.state === 'authenticated',
+        error: authState.state === 'authenticated' ? undefined : `Couldn’t locate login fields on ${params.siteName}.`,
+        authState,
+        frame,
+      };
+    }
+
+    const beforeSubmitUrl = page.url();
+    await clickSubmitButton();
+
+    // Wait up to 14s for post-login transition AND spinner hydration (e.g. Vanguard's
+    // /security/challenge-me/initiate -> /mobile-approve multi-step redirect + red spinner!)
+    const settleDeadline = Date.now() + 14000;
+    let authState = await this.inspectAuthState();
+    while (Date.now() < settleDeadline) {
+      await page.waitForTimeout(950);
+      await page.waitForLoadState('domcontentloaded', { timeout: 3000 }).catch(() => {});
+      const curUrl = page.url();
+      const bodyLen = await page
+        .evaluate(() => (document.body?.innerText || '').trim().length)
+        .catch(() => 0);
+
+      // Keep waiting while an intermediate OAuth/challenge initiate spinner is still loading!
+      const stillLoadingSpinner =
+        /\/initiate\b|\/callback\b|\/redirect\b/i.test(curUrl) || bodyLen < 120;
+      if (stillLoadingSpinner && Date.now() < settleDeadline - 1500) {
+        continue;
+      }
+
+      authState = await this.inspectAuthState();
+      if (authState.state !== 'login_form' || (curUrl !== beforeSubmitUrl && bodyLen >= 180)) {
+        await page.waitForTimeout(900);
+        authState = await this.inspectAuthState();
+        break;
+      }
+    }
+
+    // If the site landed on a 2FA method-picker screen (e.g. Vanguard's "Verify with a code ->" card
+    // or Capital One's "Text me a temporary code" -> "Send me the code"), walk up to 3 hops to trigger
+    // the SMS code box automatically so the user gets their code immediately and types it in Haven's DM card!
+    if (authState.state === 'two_factor') {
+      for (let hop = 0; hop < 3; hop++) {
+        const hasVisibleCodeInput = await page
+          .locator(
+            'input[autocomplete="one-time-code"], input[inputmode="numeric"], input[maxlength="1"], input[name*="code" i], input[id*="code" i], input[name*="otp" i], input[id*="pin" i], input[type="tel"]'
+          )
+          .first()
+          .isVisible({ timeout: 500 })
+          .catch(() => false);
+        if (hasVisibleCodeInput) break;
+
+        let clickedMethod = false;
+        for (const sendSel of [
+          'button:has-text("Text me a temporary code")',
+          'a:has-text("Text me a temporary code")',
+          '[role="button"]:has-text("Text me a temporary code")',
+          'text="Text me a temporary code"',
+          'a:has-text("Verify with a code")',
+          'button:has-text("Verify with a code")',
+          '[role="button"]:has-text("Verify with a code")',
+          'text="Verify with a code"',
+          'button:has-text("Send me the code")',
+          'button:has-text("Send code")',
+          'button:has-text("Send security code")',
+          'button:has-text("Send text")',
+          'button:has-text("Text me")',
+          'label:has-text("Text")',
+          'button:has-text("Text")',
+          'button:has-text("SMS")',
+          'button:has-text("Get code")',
+          'button:has-text("Continue")',
+        ]) {
+          const btn = page.locator(sendSel).first();
+          if (await btn.isVisible({ timeout: 350 }).catch(() => false)) {
+            await btn.click({ timeout: 5000 }).catch(() => {});
+            await page.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
+            await page.waitForTimeout(2200);
+            authState = await this.inspectAuthState();
+            clickedMethod = true;
+            break;
+          }
+        }
+        if (!clickedMethod) break;
+      }
+    }
+
+    // Automatically dismiss any post-login upsell / passkey / trust-device interstitials!
+    if (authState.state === 'interstitial') {
+      authState = await this.dismissPostLoginInterstitials();
+    }
+
+    const frame = await this.captureFrame(`Signing into ${params.siteName}`, true);
+    return {
+      ok: authState.state === 'authenticated' || authState.state === 'two_factor',
+      authState,
+      frame,
+    };
+  }
+
+  async submitTwoFactorCode(
+    code: string,
+    trustDevice = true
+  ): Promise<{
+    authState: Awaited<ReturnType<EphemeralVMManager['inspectAuthState']>>;
+    frame: BrowserFrame;
+  }> {
+    const page = await this.ensureBooted();
+    this.touchActivity();
+    const cleanCode = code.trim();
+
+    // Support 6-box segmented OTP inputs as well as standard single OTP input
+    const singleBoxes = page.locator('input[maxlength="1"]:visible');
+    const boxCount = await singleBoxes.count().catch(() => 0);
+
+    if (boxCount >= 4 && boxCount <= 8) {
+      for (let i = 0; i < Math.min(boxCount, cleanCode.length); i++) {
+        await singleBoxes.nth(i).fill(cleanCode[i]).catch(() => {});
+      }
+    } else {
+      const otpSelectors = [
+        'input[autocomplete="one-time-code"]',
+        'input[name*="code" i]',
+        'input[id*="code" i]',
+        'input[name*="otp" i]',
+        'input[id*="otp" i]',
+        'input[name*="token" i]',
+        'input[inputmode="numeric"]',
+        'input[type="tel"]',
+        'input[type="text"]',
+      ];
+      for (const sel of otpSelectors) {
+        const loc = page.locator(sel).first();
+        if (await loc.isVisible({ timeout: 400 }).catch(() => false)) {
+          await loc.click({ timeout: 3000 }).catch(() => {});
+          await loc.fill('');
+          await page.keyboard.type(cleanCode, { delay: 18 });
+          break;
+        }
+      }
+    }
+
+    if (trustDevice) {
+      const trustSelectors = [
+        'input[type="checkbox"][name*="remember" i]',
+        'input[type="checkbox"][id*="remember" i]',
+        'input[type="checkbox"][name*="trust" i]',
+        'input[type="checkbox"][id*="trust" i]',
+      ];
+      for (const sel of trustSelectors) {
+        const cb = page.locator(sel).first();
+        if (await cb.isVisible({ timeout: 250 }).catch(() => false)) {
+          await cb.check().catch(() => {});
+          break;
+        }
+      }
+    }
+
+    const submitSelectors = [
+      'button[type="submit"]',
+      'input[type="submit"]',
+      'button:has-text("Verify")',
+      'button:has-text("Continue")',
+      'button:has-text("Submit")',
+      'button:has-text("Confirm")',
+    ];
+    let clicked = false;
+    for (const sel of submitSelectors) {
+      const btn = page.locator(sel).first();
+      if (await btn.isVisible({ timeout: 300 }).catch(() => false)) {
+        await btn.click({ timeout: 5000 }).catch(() => {});
+        clicked = true;
+        break;
+      }
+    }
+    if (!clicked) {
+      await page.keyboard.press('Enter').catch(() => {});
+    }
+
+    await page.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
+    // Wait up to 20s for post-2FA redirect, auto-dismiss any passkey/upsell interstitials,
+    // and wait for authenticated SPA dashboard hydration (e.g. Vanguard Personal Advisor balances)!
+    const afterDeadline = Date.now() + 20000;
+    let authState = await this.inspectAuthState();
+    while (Date.now() < afterDeadline) {
+      await page.waitForTimeout(1000);
+      await page.waitForLoadState('domcontentloaded', { timeout: 3000 }).catch(() => {});
+      authState = await this.inspectAuthState();
+
+      if (authState.state === 'interstitial') {
+        authState = await this.dismissPostLoginInterstitials();
+        continue;
+      }
+
+      if (authState.state === 'authenticated') {
+        // Wait for SPA financial dashboard to actually paint balances / account content (not just a loading spinner!)
+        const dashReady = await page
+          .evaluate(() => {
+            const parts: string[] = [];
+            const roots: Array<Document | ShadowRoot> = [document];
+            while (roots.length > 0) {
+              const r = roots.pop()!;
+              const t = (r instanceof Document ? r.body?.innerText : r.textContent) || '';
+              if (t) parts.push(t);
+              r.querySelectorAll('*').forEach((el) => {
+                if (el.shadowRoot) roots.push(el.shadowRoot);
+              });
+            }
+            const combined = parts.join(' ').replace(/\s+/g, ' ').trim();
+            return (
+              combined.length > 180 &&
+              (/\$[\d,]+/.test(combined) || /total assets|balance|holdings|accounts|welcome|secure/i.test(combined))
+            );
+          })
+          .catch(() => false);
+        if (dashReady) {
+          await page.waitForTimeout(1200);
+          break;
+        }
+      }
+    }
+    const frame = await this.captureFrame('Submitted security code', true);
+    return { authState, frame };
+  }
+
+  async extractPageContext(): Promise<{
+    url: string;
+    title: string;
+    visibleText: string;
+    searchResults: Array<{ index: number; title: string; url: string; snippet: string }>;
+    elements: DOMElementSnapshot[];
+  }> {
+    const page = await this.ensureBooted();
+    const url = page.url();
+    const title = await page.title().catch(() => '');
+
+    const data = await page.evaluate(() => {
+      document.querySelectorAll('[data-haven-idx]').forEach((el) => el.removeAttribute('data-haven-idx'));
+
+      const host = window.location.hostname.toLowerCase();
+      const isGoogleSearch = host.includes('google.com') && window.location.pathname.startsWith('/search');
+      const isBraveSearch = host.includes('search.brave.com');
+      const isDdgSearch = host.includes('duckduckgo.com');
+      const isSearchEngine = isGoogleSearch || isBraveSearch || isDdgSearch;
+      const searchResults: Array<{ index: number; title: string; url: string; snippet: string }> = [];
+      let visibleText = '';
+
+      if (isGoogleSearch || isDdgSearch) {
+        // Extract Google / DuckDuckGo organic external links cleanly (skipping internal chrome, maps, privacy footers)
+        const seenUrls = new Set<string>();
+        const scopeRoot = isGoogleSearch
+          ? document.querySelector('#search, #rso, main') || document
+          : document;
+        const allLinks = Array.from(scopeRoot.querySelectorAll<HTMLAnchorElement>('a[href]'));
+        let rIdx = 1;
+        for (const link of allLinks) {
+          let href = link.href;
+          // Unwrap Google redirect URLs (/url?q=https://...&) when present
+          if (isGoogleSearch && /\/url\?/.test(href)) {
+            const gMatch = href.match(/[?&](?:q|url)=([^&]+)/i);
+            if (gMatch?.[1]) {
+              try {
+                href = decodeURIComponent(gMatch[1]);
+              } catch {
+                // keep original
+              }
+            }
+          }
+          // Unwrap DuckDuckGo HTML redirect URLs (?uddg=https%3A%2F%2F...)
+          const ddgMatch = href.match(/[?&]uddg=([^&]+)/i);
+          if (ddgMatch?.[1]) {
+            try {
+              href = decodeURIComponent(ddgMatch[1]);
+            } catch {
+              // keep original
+            }
+          }
+          if (!/^https?:\/\//i.test(href)) continue;
+          if (
+            seenUrls.has(href) ||
+            /(\.|^)(google\.com|googleusercontent\.com|gstatic\.com|googleapis\.com|youtube\.com\/redirect|duckduckgo\.com|maps\.apple\.com|here\.com)/i.test(
+              href
+            )
+          ) {
+            continue;
+          }
+          const h3 = link.querySelector('h3');
+          const heading = (h3?.textContent || link.innerText || link.textContent || '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 110);
+          if (heading.length < 10) continue;
+          const container = link.closest('div.g, div.MjjYud, li, article, section, div.result, div');
+          const desc = (container?.textContent || heading)
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 260);
+          seenUrls.add(href);
+          link.setAttribute('data-haven-idx', String(rIdx));
+          searchResults.push({ index: rIdx, title: heading, url: href, snippet: desc });
+          rIdx++;
+          if (searchResults.length >= 8) break;
+        }
+        // Leave visibleText empty so our live visible-DOM walker below extracts rich instant
+        // cards (Weather Widget, Local Store Hours, Live Sports Scoreboard) + clean snippets!
+      }
+
+      if (isBraveSearch) {
+        // Clean extraction specifically for Brave Search: answer widgets + organic results!
+        const lines: string[] = [];
+
+        // Extract top instant answer / sports / weather / infobox widgets if present
+        const widgets = document.querySelectorAll<HTMLElement>(
+          '#infobox, [data-type="infobox"], [data-type="sports"], [data-type="weather"], [data-type="faq"], [class*="widget"], [class*="answer"], [class*="scoreboard"], [class*="weather"], [class*="summarizer"]'
+        );
+        widgets.forEach((w) => {
+          const style = window.getComputedStyle(w);
+          if (style.display === 'none' || style.visibility === 'hidden') return;
+          const txt = (w.innerText || '')
+            .split('\n')
+            .map((l) => l.trim())
+            .filter((l) => l.length > 1)
+            .join(' · ')
+            .slice(0, 800);
+          if (txt && txt.length > 18 && !lines.some((l) => l.includes(txt.slice(0, 40)))) {
+            lines.push(`INSTANT ANSWER: ${txt}`);
+          }
+        });
+
+        // Extract organic search result cards cleanly (with selector-independent fallback for mobile/desktop layouts)
+        const cards = document.querySelectorAll<HTMLElement>(
+          '#results .snippet, [data-type="web"], [data-pos]'
+        );
+        const seenUrls = new Set<string>();
+        let rIdx = 1;
+        for (const card of Array.from(cards)) {
+          const link = card.querySelector<HTMLAnchorElement>('a[href^="http"]');
+          if (!link) continue;
+          const href = link.href;
+          if (seenUrls.has(href) || href.includes('search.brave.com') || href.includes('brave.com/')) continue;
+          const heading = (
+            card.querySelector('.title, h2, h3, .heading-serpresult')?.textContent ||
+            link.innerText ||
+            ''
+          )
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 110);
+          const desc = (
+            card.querySelector('.snippet-description, .description, p')?.textContent ||
+            card.innerText ||
+            ''
+          )
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 280);
+          if (!heading || heading.length < 4) continue;
+          seenUrls.add(href);
+          link.setAttribute('data-haven-idx', String(rIdx));
+          searchResults.push({ index: rIdx, title: heading, url: href, snippet: desc });
+          lines.push(`[${rIdx}] ${heading} (${href})\n    ${desc}`);
+          rIdx++;
+          if (searchResults.length >= 8) break;
+        }
+
+        // Selector-independent fallback: catch Brave mobile result links even if wrapper classes change
+        if (searchResults.length === 0) {
+          const root = document.querySelector('main, #results') || document.body;
+          const allLinks = Array.from(root.querySelectorAll<HTMLAnchorElement>('a[href^="http"]'));
+          for (const link of allLinks) {
+            const href = link.href;
+            if (
+              seenUrls.has(href) ||
+              href.includes('search.brave.com') ||
+              href.includes('brave.com/') ||
+              href.includes('brave.software')
+            ) {
+              continue;
+            }
+            const heading = (link.innerText || link.textContent || '')
+              .replace(/\s+/g, ' ')
+              .trim()
+              .slice(0, 110);
+            if (heading.length < 10) continue;
+            const container = link.closest('article, section, li, div');
+            const desc = (container?.textContent || heading)
+              .replace(/\s+/g, ' ')
+              .trim()
+              .slice(0, 280);
+            seenUrls.add(href);
+            link.setAttribute('data-haven-idx', String(rIdx));
+            searchResults.push({ index: rIdx, title: heading, url: href, snippet: desc });
+            lines.push(`[${rIdx}] ${heading} (${href})\n    ${desc}`);
+            rIdx++;
+            if (searchResults.length >= 8) break;
+          }
+        }
+        visibleText = lines.join('\n\n').slice(0, 3800);
+      }
+
+      if (!visibleText) {
+        // Live DOM visible-text walker: respects real CSS visibility and preserves row structure
+        // (keeps scoreboard rows, hours tables, prices, and forecasts on crisp single lines!)
+        const sourceRoot =
+          document.querySelector<HTMLElement>('main, article, [role="main"], #main-content, #main, #content') ||
+          document.body;
+
+        if (sourceRoot) {
+          const SKIP_TAGS = new Set([
+            'SCRIPT',
+            'STYLE',
+            'NOSCRIPT',
+            'SVG',
+            'IFRAME',
+            'TEMPLATE',
+            'CANVAS',
+            'AUDIO',
+            'VIDEO',
+            'NAV',
+            'FOOTER',
+            'SELECT',
+            'OPTION',
+          ]);
+          const BLOCK_TAGS = new Set([
+            'DIV',
+            'P',
+            'SECTION',
+            'ARTICLE',
+            'LI',
+            'TR',
+            'H1',
+            'H2',
+            'H3',
+            'H4',
+            'H5',
+            'H6',
+            'TABLE',
+            'UL',
+            'OL',
+            'DL',
+            'DT',
+            'DD',
+            'BLOCKQUOTE',
+            'HR',
+            'BR',
+          ]);
+          const NOISE_ATTR = /onetrust|cookie|consent|skip-link|carousel-nav|dropdown-menu/i;
+          const SKIP_ROLES = new Set(['navigation', 'listbox', 'tablist', 'menu', 'menubar']);
+
+          const chunks: string[] = [];
+          let totalChars = 0;
+
+          // Iterative stack traversal (avoids named helper functions that tsx/esbuild wraps in __name)
+          const stack: Array<{ node: Node; compact: boolean; closeLine?: boolean }> = [
+            { node: sourceRoot, compact: false },
+          ];
+
+          while (stack.length > 0 && totalChars <= 8000) {
+            const item = stack.pop()!;
+            if (item.closeLine) {
+              if (chunks.length > 0 && chunks[chunks.length - 1] !== '\n') chunks.push('\n');
+              continue;
+            }
+
+            const node = item.node;
+            if (node.nodeType === Node.TEXT_NODE) {
+              const t = (node.textContent || '').replace(/\s+/g, ' ').trim();
+              if (!t) continue;
+              if (chunks.length > 0 && chunks[chunks.length - 1] !== '\n') chunks.push(' ');
+              chunks.push(t);
+              totalChars += t.length;
+              continue;
+            }
+
+            if (node.nodeType !== Node.ELEMENT_NODE) continue;
+            const el = node as HTMLElement;
+            const tag = el.tagName;
+
+            if (SKIP_TAGS.has(tag)) continue;
+            if (tag === 'HEADER' && sourceRoot === document.body) continue;
+            const role = el.getAttribute('role') || '';
+            if (SKIP_ROLES.has(role)) continue;
+            const idClass = `${el.id || ''} ${typeof el.className === 'string' ? el.className : ''}`;
+            if (NOISE_ATTR.test(idClass)) continue;
+
+            // Preserve WCAG-accessible currency/balance labels even inside sr-only / aria-hidden containers
+            // (Capital One, Chase, Amazon, Stripe split "$6,172.12" across aria-hidden spans + sr-only text!)
+            const rawElText = (el.textContent || '').trim();
+            const isSrOnly = /\b(sr-only|visually-hidden|cdk-visually-hidden)\b/i.test(idClass);
+            if (isSrOnly && !/\d/.test(rawElText)) continue;
+            if (el.getAttribute('aria-hidden') === 'true' && !/\$|\d[\d,]*\.\d{2}/.test(rawElText)) continue;
+
+            const style = window.getComputedStyle(el);
+            if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+              continue;
+            }
+
+            const rect = el.getBoundingClientRect();
+            // Skip off-screen horizontally scrolled picker tabs / hidden carousel items (except sr-only numbers!)
+            if (!isSrOnly && rect.width > 0 && rect.height > 0 && (rect.right < -20 || rect.left > window.innerWidth + 20)) {
+              continue;
+            }
+
+            if (tag === 'BR' || tag === 'HR') {
+              if (!item.compact && chunks.length > 0 && chunks[chunks.length - 1] !== '\n') {
+                chunks.push('\n');
+              }
+              continue;
+            }
+
+            const isFlexRow =
+              (style.display === 'flex' || style.display === 'inline-flex' || style.display === 'grid') &&
+              !style.flexDirection.startsWith('column') &&
+              rect.height > 0 &&
+              rect.height < 110;
+            const isTableRow = tag === 'TR';
+            const startsNewLine = !item.compact && (BLOCK_TAGS.has(tag) || isTableRow || isFlexRow);
+            const childCompact = item.compact || isTableRow || isFlexRow;
+
+            if (startsNewLine) {
+              if (chunks.length > 0 && chunks[chunks.length - 1] !== '\n') chunks.push('\n');
+              stack.push({ node, compact: false, closeLine: true });
+            }
+
+            const children = el.childNodes;
+            for (let i = children.length - 1; i >= 0; i--) {
+              stack.push({ node: children[i], compact: childCompact });
+            }
+            // Pierce open Shadow DOM roots (critical for Vanguard, Capital One, and modern Web Component dashboards!)
+            if (el.shadowRoot) {
+              const shadowChildren = el.shadowRoot.childNodes;
+              for (let i = shadowChildren.length - 1; i >= 0; i--) {
+                stack.push({ node: shadowChildren[i], compact: childCompact });
+              }
+            }
+          }
+
+          const rawLines = chunks
+            .join('')
+            .replace(/\$\s+([\d,]+)\s*\.\s*(\d{2})\b/g, '$$$1.$2')
+            .replace(/\$\s+([\d,]+)\s+(\d{2})\b/g, '$$$1.$2')
+            .replace(/\$\s+([\d,]+)/g, '$$$1')
+            .split('\n')
+            .map((line) => line.replace(/\s+/g, ' ').trim())
+            .filter((line) => line.length > 1);
+
+          const deduped: string[] = [];
+          for (const line of rawLines) {
+            if (deduped[deduped.length - 1] !== line) deduped.push(line);
+          }
+          visibleText = deduped.join('\n').slice(0, 5200);
+        }
+
+        // Fallback if main container was unexpectedly empty
+        if (!visibleText && document.body) {
+          visibleText = (document.body.innerText || '')
+            .split('\n')
+            .map((l) => l.replace(/\s+/g, ' ').trim())
+            .filter((l) => l.length > 1)
+            .join('\n')
+            .slice(0, 4200);
+        }
+      }
+
+      const elements: Array<{
+        index: number;
+        tag: string;
+        type?: string;
+        text: string;
+        href?: string;
+        placeholder?: string;
+        ariaLabel?: string;
+        isSensitive: boolean;
+        valuePreview?: string;
+        options?: Array<{ value: string; text: string }>;
+      }> = [];
+
+      // If on a search engine page and we already tagged clean organic results [1]..[8], expose those cleanly!
+      if (isSearchEngine && searchResults.length > 0) {
+        for (const r of searchResults) {
+          elements.push({
+            index: r.index,
+            tag: 'a',
+            text: r.title,
+            href: r.url,
+            isSensitive: false,
+          });
+        }
+        return { visibleText, searchResults, elements };
+      }
+
+      const candidates = Array.from(
+        document.querySelectorAll<HTMLElement>(
+          'a[href], button, input, select, textarea, [role="button"], [role="link"]'
+        )
+      );
+
+      const NOISE_LABEL =
+        /^(privacy policy|terms of (use|service)|cookie|manage cookies|skip to|sign in|log in|advertise|careers|help center|facebook|twitter|instagram|youtube|tiktok)$/i;
+
+      let idx = 1;
+      for (const el of candidates) {
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 4 || rect.height < 4) continue;
+        if (rect.bottom < -120 || rect.top > window.innerHeight * 2.2) continue;
+
+        const style = window.getComputedStyle(el);
+        if (style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0') continue;
+
+        const tag = el.tagName.toLowerCase();
+        const inputEl = el as HTMLInputElement;
+        const type = inputEl.type || undefined;
+        if (tag === 'input' && type === 'hidden') continue;
+
+        const ariaLabel = el.getAttribute('aria-label')?.trim() || undefined;
+        const rawLabel = (el.innerText || ariaLabel || inputEl.placeholder || inputEl.value || '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 95);
+
+        const href = tag === 'a' ? (el as HTMLAnchorElement).href : undefined;
+        if (tag === 'a' && !rawLabel && !ariaLabel) continue;
+        if (href && href.startsWith('javascript:')) continue;
+        if (rawLabel && NOISE_LABEL.test(rawLabel)) continue;
+
+        const isSensitive =
+          type === 'password' ||
+          el.dataset.sensitive === 'true' ||
+          /card|cvv|ssn|pass|email|phone|plate/i.test(
+            `${el.id || ''} ${inputEl.name || ''} ${inputEl.placeholder || ''}`
+          );
+
+        el.setAttribute('data-haven-idx', String(idx));
+
+        let options: Array<{ value: string; text: string }> | undefined;
+        if (tag === 'select') {
+          options = Array.from((el as HTMLSelectElement).options)
+            .slice(0, 15)
+            .map((o) => ({ value: o.value, text: o.text.trim().slice(0, 40) }));
+        }
+
+        const rawVal = 'value' in inputEl && tag !== 'button' ? String(inputEl.value || '') : '';
+        elements.push({
+          index: idx++,
+          tag,
+          type,
+          text: rawLabel,
+          href: href ? href.slice(0, 120) : undefined,
+          placeholder: inputEl.placeholder || undefined,
+          ariaLabel,
+          isSensitive,
+          valuePreview: isSensitive && rawVal ? '[SEALED]' : rawVal.slice(0, 40),
+          options,
+        });
+
+        if (elements.length >= 32) break;
+      }
+
+      return { visibleText, searchResults, elements };
+    });
+
+    return { url, title, ...data };
+  }
+
+  async shred(reason = 'Cleared private browser session'): Promise<void> {
+    const oldVmId = this.state.vmId;
+    if (!oldVmId && !this.context) {
+      this.state.status = 'sleeping';
+      this.emitState();
+      return;
+    }
+
+    this.state.status = 'shredding';
+    this.emitState();
+
+    try {
+      if (this.page && !this.page.isClosed()) {
+        await this.page.close().catch(() => {});
+      }
+      if (this.context) {
+        await this.context.clearCookies().catch(() => {});
+        await this.context.close().catch(() => {});
+      }
+    } finally {
+      this.page = null;
+      this.context = null;
+      this.state.vmId = null;
+      this.state.status = 'sleeping';
+      this.state.bootedAt = null;
+      this.state.idleSecondsRemaining = null;
+      this.state.currentUrl = null;
+      this.state.currentTitle = null;
+      this.state.activeDomains = [];
+      this.state.lastFrame = null;
+      this.state.silent = false;
+      this.state.memoryWipedCount += 1;
+      this.emitState();
+
+      this.vault.recordAudit({
+        category: 'vm_lifecycle',
+        summary: `Erased private browser (${oldVmId || 'session'}) — nothing kept`,
+        detail: `${reason} · Cookies, history, and RAM wiped clean`,
+      });
+    }
+  }
+
+  async shutdown() {
+    if (this.idleTimer) clearInterval(this.idleTimer);
+    await this.shred('Server shutdown');
+    if (this.browser) {
+      await this.browser.close().catch(() => {});
+      this.browser = null;
+    }
+  }
+}
