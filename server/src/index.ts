@@ -188,22 +188,6 @@ app.post('/api/auth/verify', (req, res) => {
   });
 });
 
-app.post('/api/auth/pin', (req, res) => {
-  if (!isAuthorizedRequest(req)) {
-    res.status(401).json({ error: 'pin_required', pinRequired: true });
-    return;
-  }
-  const { newPin } = req.body as { newPin?: string };
-  const clean = String(newPin || '').trim();
-  if (clean.length < 6 || clean.length > 24) {
-    res.status(400).json({ error: 'Passcode must be at least 6 characters long.' });
-    return;
-  }
-  saveEnvVarsLocally({ HAVEN_ACCESS_PIN: clean });
-  accessPin = clean;
-  res.json({ ok: true });
-});
-
 // Require Private Access PIN on ALL remote /api/* endpoints (with unified rate-limit protection!)
 app.use('/api', (req, res, next) => {
   if (
@@ -236,6 +220,18 @@ app.use('/api', (req, res, next) => {
     recordPinFailure(ip);
   }
   res.status(401).json({ error: 'pin_required', pinRequired: true });
+});
+
+app.post('/api/auth/pin', (req, res) => {
+  const { newPin } = req.body as { newPin?: string };
+  const clean = String(newPin || '').trim();
+  if (clean.length < 6 || clean.length > 24) {
+    res.status(400).json({ error: 'Passcode must be at least 6 characters long.' });
+    return;
+  }
+  saveEnvVarsLocally({ HAVEN_ACCESS_PIN: clean });
+  accessPin = clean;
+  res.json({ ok: true });
 });
 
 let engineConfig: EngineConfig = {
