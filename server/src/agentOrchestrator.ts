@@ -33,6 +33,7 @@ import {
 } from './realIntegrations.js';
 import {
   addCalendarDays,
+  formatCalendarEventWindow,
   formatDayAndTimeInZone,
   getZonedParts,
   sanitizeTimeZone,
@@ -483,8 +484,9 @@ export function resolveReminderDue(
       }
     }
 
-    // Parse explicit clock time (e.g. "4pm", "4:30 pm", "noon", "midnight") in user's actual timezone!
+    // Parse explicit clock time (e.g. "4pm", "4:30 pm", "17:00", "noon", "midnight") in user's actual timezone!
     const timeMatch = combined.match(/\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b/i);
+    const time24Match = !timeMatch ? combined.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/) : null;
     let hr = 9;
     let min = 0;
     let explicitTime = false;
@@ -495,6 +497,10 @@ export function resolveReminderDue(
       const isPm = /^p/i.test(timeMatch[3]);
       if (isPm && hr < 12) hr += 12;
       if (!isPm && hr === 12) hr = 0;
+      explicitTime = true;
+    } else if (time24Match) {
+      hr = Number(time24Match[1]);
+      min = Number(time24Match[2]);
       explicitTime = true;
     } else if (/\bnoon\b|\bmidday\b/.test(combined)) {
       hr = 12;
@@ -1760,24 +1766,76 @@ export class AgentOrchestrator {
         if (!hasOrigin) {
           shouldOfferLocationPrompt = true;
         } else {
-          // Resolve destination from matching calendar event OR explicit address/place in message
-          let destinationQuery = '';
-          const normMsg = text.toLowerCase();
+          // 1. Cleanly extract any explicit destination from the user's message first
+          //    (handles both numbered street addresses truncated before trailing clauses AND named places/landmarks!)
+          const stripTrailingClause = (raw: string) =>
+            raw
+              .split(
+                /\b(?:if|when|by|before|after|on|today|tomorrow|tonight|so|to\s+make|to\s+get|to\s+arrive|from\s+here|right\s+now|please)\b|[?!,;]/i
+              )[0]
+              .replace(/\b(?:at|for|in)\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?\b.*$/i, '')
+              .replace(/[."”']+$/g, '')
+              .trim();
+
+          let explicitDest = '';
+          const addrInText = text.match(/\b(\d{1,5}\s+[A-Za-z][A-Za-z0-9.'\-\s]{2,48})/);
+          if (addrInText?.[1]) {
+            explicitDest = stripTrailingClause(addrInText[1]);
+          } else {
+            const placeAfterPrep = text.match(
+              /\b(?:drive\s+to|walk\s+to|get\s+to|directions\s+to|commute\s+to|leave\s+for|how\s+far\s+is|distance\s+to|head\s+to|go\s+to)\s+(?:the\s+)?([A-Za-z0-9][A-Za-z0-9.'&\-\s]{2,50})/i
+            );
+            if (placeAfterPrep?.[1]) {
+              const cleaned = stripTrailingClause(placeAfterPrep[1]);
+              if (cleaned && !/^(my\s+)?(meeting|appointment|event|next\s+event|class|dinner|lunch|there|it)$/i.test(cleaned)) {
+                explicitDest = cleaned;
+              }
+            }
+          }
+
+          // 2. Match a calendar event ONLY via specific non-stopword whole words (or explicit "my meeting/appointment" when no different destination was named!)
+          const TRAVEL_STOPWORDS = new Set([
+            'the', 'and', 'for', 'its', 'when', 'what', 'time', 'should', 'leave', 'make', 'meeting',
+            'appointment', 'event', 'how', 'long', 'does', 'take', 'drive', 'driving', 'walk', 'walking',
+            'get', 'park', 'from', 'near', 'nearby', 'today', 'tomorrow', 'tonight', 'directions',
+            'commute', 'far', 'there', 'here', 'going', 'need', 'want', 'arrive', 'start', 'until',
+            'before', 'after', 'about', 'much', 'away', 'minutes', 'hours', 'miles', 'route', 'traffic',
+            'best', 'way', 'check', 'tell', 'please', 'could', 'would', 'can', 'where', 'with', 'this',
+            'that', 'your', 'have', 'will', 'into', 'onto', 'over', 'just', 'really', 'right', 'now',
+            'weather', 'local', 'around', 'close', 'open',
+          ]);
+          const normWords = text
+            .toLowerCase()
+            .split(/[^a-z0-9]+/)
+            .filter((t) => t.length >= 3 && !TRAVEL_STOPWORDS.has(t));
+
           const matchingCalEvent = this.connectors.getEvents().find((ev) => {
-            const hay = `${ev.title} ${ev.location || ''}`.toLowerCase();
-            const tokens = normMsg.split(/[^a-z0-9]+/).filter((t) => t.length >= 3 && !['the', 'and', 'for', 'its', 'when', 'what', 'time', 'should', 'leave', 'make', 'meeting'].includes(t));
-            return tokens.some((tok) => hay.includes(tok));
+            const hayWords = new Set(
+              `${ev.title} ${ev.location || ''}`
+                .toLowerCase()
+                .split(/[^a-z0-9]+/)
+                .filter((w) => w.length >= 3)
+            );
+            return normWords.some((tok) => hayWords.has(tok));
           });
+
+          let destinationQuery = '';
           if (matchingCalEvent?.location?.trim()) {
             destinationQuery = matchingCalEvent.location.trim();
           } else if (matchingCalEvent?.title) {
-            const addrInTitle = matchingCalEvent.title.match(/\b\d{1,5}\s+[A-Za-z0-9.\s]{2,40}/);
-            if (addrInTitle) destinationQuery = addrInTitle[0].trim();
+            const addrInTitle = matchingCalEvent.title.match(/\b\d{1,5}\s+[A-Za-z][A-Za-z0-9.'\-\s]{2,40}/);
+            if (addrInTitle) destinationQuery = stripTrailingClause(addrInTitle[0]);
           }
-          if (!destinationQuery) {
-            const addrInText = text.match(/\b\d{1,5}\s+[A-Za-z0-9.\s]{2,45}/);
-            if (addrInText) destinationQuery = addrInText[0].trim();
+          if (!destinationQuery && explicitDest) {
+            destinationQuery = explicitDest;
+          } else if (
+            !destinationQuery &&
+            /\b(my\s+(?:next\s+)?(?:meeting|appointment|event))\b/i.test(text)
+          ) {
+            const nextEv = this.connectors.getEvents()[0];
+            if (nextEv?.location?.trim()) destinationQuery = nextEv.location.trim();
           }
+
           if (destinationQuery) {
             try {
               const est = await estimateTravelTime(
@@ -1999,6 +2057,7 @@ export class AgentOrchestrator {
         config,
         memoryContext,
         connectorsContext,
+        offerLocationPrompt: shouldOfferLocationPrompt,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -3014,7 +3073,7 @@ export class AgentOrchestrator {
         const listPreview = events.length
           ? `\n\nHere’s what I see coming up:\n${events
               .slice(0, 5)
-              .map((e) => `- **${e.title}** (${e.start})`)
+              .map((e) => `- **${e.title}** (${formatCalendarEventWindow(e.startIso || e.start, e.end, userTimeZone)})`)
               .join('\n')}`
           : '';
         this.pushMessage({
@@ -3025,10 +3084,11 @@ export class AgentOrchestrator {
         return;
       }
 
+      const targetWhen = formatCalendarEventWindow(target.startIso || target.start, target.end, userTimeZone);
       const approvalId = uuid();
       const details: Array<{ label: string; value: string }> = [
         { label: 'Event', value: target.title },
-        { label: 'When', value: target.start },
+        { label: 'When', value: targetWhen },
       ];
       if (target.location) details.push({ label: 'Location', value: target.location });
 
@@ -3344,6 +3404,7 @@ export class AgentOrchestrator {
     config: EngineConfig;
     memoryContext: string;
     connectorsContext: string;
+    offerLocationPrompt?: boolean;
   }) {
     const {
       goal,
@@ -3357,6 +3418,7 @@ export class AgentOrchestrator {
       config,
       memoryContext,
       connectorsContext,
+      offerLocationPrompt,
     } = params;
     const maxSteps = taskKind === 'lookup' ? 3 : 5;
     const isSilentLookup = taskKind === 'lookup' && !existingProgress;
@@ -3902,6 +3964,7 @@ export class AgentOrchestrator {
         text:
           finalAnswer ||
           "I checked online, though I couldn’t confirm an exact answer for that right now — want me to look at a specific site?",
+        ...(offerLocationPrompt ? { locationPrompt: true } : {}),
       });
 
       // Automatically close & erase the private browser once the lookup finishes so the chat stays serene!
@@ -4239,6 +4302,7 @@ export class AgentOrchestrator {
         sender: 'haven',
         kind: 'text',
         text: synthesized,
+        ...(offerLocationPrompt ? { locationPrompt: true } : {}),
       });
     };
 

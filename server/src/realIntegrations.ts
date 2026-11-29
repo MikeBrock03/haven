@@ -4,7 +4,7 @@ import path from 'node:path';
 import tls from 'node:tls';
 import type { BankAccount, BankTransaction, CalendarEvent, EmailSnippet } from './connectors.js';
 import { decryptAesGcmJson, encryptAesGcmJson, writeFileSafe } from './cryptoHelper.js';
-import { sanitizeTimeZone } from './timeUtils.js';
+import { sanitizeTimeZone, zonedWallClockToDate } from './timeUtils.js';
 
 interface GoogleOAuthTokenRecord {
   accessToken: string;
@@ -1050,44 +1050,65 @@ export async function exchangePlaidPublicToken(
   };
 }
 
-function formatEventDateLabel(dt: Date, hasTime: boolean, tzid?: string): string {
+function formatEventDateLabel(dt: Date, hasTime: boolean, displayTimeZone: string): string {
+  const tz = sanitizeTimeZone(displayTimeZone);
   const opts: Intl.DateTimeFormatOptions = hasTime
     ? {
+        timeZone: tz,
         weekday: 'short',
         month: 'short',
         day: 'numeric',
         hour: 'numeric',
         minute: '2-digit',
+        timeZoneName: 'short',
       }
     : {
+        timeZone: 'UTC',
         weekday: 'short',
         month: 'short',
         day: 'numeric',
       };
-  if (tzid) {
-    try {
-      return dt.toLocaleString('en-US', { ...opts, timeZone: tzid });
-    } catch {
-      // Fallback to local timezone if TZID is non-IANA (e.g. Windows zone name)
-    }
-  }
   return hasTime ? dt.toLocaleString('en-US', opts) : dt.toLocaleDateString('en-US', opts);
 }
 
-function parseIcsDate(raw: string, tzid?: string): { date: Date | null; hasTime: boolean; label: string } {
+function parseIcsDate(
+  raw: string,
+  tzid?: string,
+  userTimeZone?: string
+): { date: Date | null; hasTime: boolean; allDayDate?: string; label: string } {
   const clean = raw.trim();
+  const displayTz = sanitizeTimeZone(userTimeZone);
   const m = clean.match(/^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})?(Z)?)?/);
   if (!m) return { date: null, hasTime: false, label: clean };
   const [, y, mo, d, hh, mm, ss, z] = m;
   const hasTime = Boolean(hh);
-  const iso = hasTime
-    ? `${y}-${mo}-${d}T${hh}:${mm}:${ss || '00'}${z ? 'Z' : ''}`
-    : `${y}-${mo}-${d}T12:00:00`;
-  const dt = new Date(iso);
+  let dt: Date;
+  if (!hasTime) {
+    // All-day date (YYYYMMDD): anchor at UTC noon for sorting, preserve exact YYYY-MM-DD so connectors format cleanly without UTC day-shift!
+    dt = new Date(Date.UTC(Number(y), Number(mo) - 1, Number(d), 12, 0, 0));
+    const allDayDate = `${y}-${mo}-${d}`;
+    return { date: dt, hasTime: false, allDayDate, label: formatEventDateLabel(dt, false, displayTz) };
+  }
+  if (z) {
+    dt = new Date(Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(hh), Number(mm), Number(ss || '0')));
+  } else {
+    // Floating or explicit TZID wall-clock time (e.g. Apple iCloud DTSTART;TZID=America/Los_Angeles:20261129T170000)
+    // Resolve in the event's TZID (or user's timezone) using zonedWallClockToDate — NEVER Cloud Run's UTC clock!
+    const sourceTz = sanitizeTimeZone(tzid || displayTz);
+    dt = zonedWallClockToDate(
+      {
+        year: Number(y),
+        month: Number(mo),
+        day: Number(d),
+        hour: Number(hh),
+        minute: Number(mm),
+        second: Number(ss || '0'),
+      },
+      sourceTz
+    );
+  }
   if (Number.isNaN(dt.getTime())) return { date: null, hasTime, label: clean };
-  // If an explicit non-UTC TZID was provided on a floating local wall-clock time, display in that TZID or preserve wall time
-  const label = formatEventDateLabel(dt, hasTime, z ? tzid : undefined);
-  return { date: dt, hasTime, label };
+  return { date: dt, hasTime, label: formatEventDateLabel(dt, true, displayTz) };
 }
 
 /**
@@ -1145,10 +1166,14 @@ function unescapeIcsText(s: string): string {
  * Works immediately with Google Calendar Secret iCal URLs, Apple iCloud Calendar links,
  * and Outlook Calendar links — zero Google Cloud OAuth setup required!
  */
-export async function fetchRealIcsCalendar(rawUrl: string): Promise<{
+export async function fetchRealIcsCalendar(
+  rawUrl: string,
+  userTimeZone?: string
+): Promise<{
   normalizedUrl: string;
   events: CalendarEvent[];
 }> {
+  const displayTz = sanitizeTimeZone(userTimeZone);
   let target = rawUrl.trim();
   if (/^webcal:\/\//i.test(target)) {
     target = target.replace(/^webcal:\/\//i, 'https://');
@@ -1228,21 +1253,27 @@ export async function fetchRealIcsCalendar(rawUrl: string): Promise<{
     }
 
     if (!summary || !dtStart) continue;
-    const startInfo = parseIcsDate(dtStart, dtStartTz);
-    const endInfo = dtEnd ? parseIcsDate(dtEnd, dtEndTz) : { date: null, hasTime: false, label: '' };
+    const startInfo = parseIcsDate(dtStart, dtStartTz, displayTz);
+    const endInfo = dtEnd
+      ? parseIcsDate(dtEnd, dtEndTz || dtStartTz, displayTz)
+      : { date: null, hasTime: false, allDayDate: undefined, label: '' };
     let effectiveStart = startInfo.date;
+    let effectiveEnd = endInfo.date;
+    let effectiveAllDay = startInfo.allDayDate;
     let effectiveStartLabel = startInfo.label;
     let effectiveEndLabel = endInfo.label;
 
     if (rrule && effectiveStart && effectiveStart.getTime() < cutoffMs) {
       const durationMs =
-        endInfo.date && effectiveStart ? Math.max(0, endInfo.date.getTime() - effectiveStart.getTime()) : 0;
+        effectiveEnd && effectiveStart ? Math.max(0, effectiveEnd.getTime() - effectiveStart.getTime()) : 0;
       const nextDate = advanceRecurringDate(effectiveStart, rrule, cutoffMs);
       if (nextDate) {
         effectiveStart = nextDate;
-        effectiveStartLabel = formatEventDateLabel(nextDate, startInfo.hasTime);
+        effectiveAllDay = startInfo.hasTime ? undefined : nextDate.toISOString().slice(0, 10);
+        effectiveStartLabel = formatEventDateLabel(nextDate, startInfo.hasTime, displayTz);
         if (durationMs > 0) {
-          effectiveEndLabel = formatEventDateLabel(new Date(nextDate.getTime() + durationMs), endInfo.hasTime);
+          effectiveEnd = new Date(nextDate.getTime() + durationMs);
+          effectiveEndLabel = formatEventDateLabel(effectiveEnd, endInfo.hasTime, displayTz);
         }
       }
     }
@@ -1252,9 +1283,13 @@ export async function fetchRealIcsCalendar(rawUrl: string): Promise<{
       event: {
         id: uid.slice(0, 64),
         title: summary,
-        start: effectiveStartLabel,
-        ...(effectiveStart ? { startIso: effectiveStart.toISOString() } : {}),
-        end: effectiveEndLabel,
+        start: effectiveAllDay || effectiveStartLabel,
+        ...(effectiveAllDay
+          ? { startIso: effectiveAllDay }
+          : effectiveStart
+            ? { startIso: effectiveStart.toISOString() }
+            : {}),
+        end: startInfo.hasTime && effectiveEnd ? effectiveEnd.toISOString() : effectiveEndLabel,
         ...(location ? { location } : {}),
         ...(description ? { notes: description } : {}),
       },

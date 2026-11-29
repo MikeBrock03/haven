@@ -1184,7 +1184,7 @@ app.post('/api/connect/calendar/ics', async (req, res) => {
     return;
   }
   try {
-    const { normalizedUrl, events } = await fetchRealIcsCalendar(url);
+    const { normalizedUrl, events } = await fetchRealIcsCalendar(url, ws.profile.getTimeZone());
     const host = new URL(normalizedUrl).hostname.replace(/^www\./, '').toLowerCase();
     const sourceLabel = host.includes('google')
       ? 'Google Calendar'
@@ -1219,7 +1219,7 @@ app.post('/api/connect/calendar/refresh', async (_req, res) => {
     return;
   }
   try {
-    const { normalizedUrl, events } = await fetchRealIcsCalendar(icsUrl);
+    const { normalizedUrl, events } = await fetchRealIcsCalendar(icsUrl, ws.profile.getTimeZone());
     const existing = ws.connectors.getSnapshot().connectors.find((c) => c.id === 'calendar');
     const snap = ws.connectors.connectRealCalendar(
       events,

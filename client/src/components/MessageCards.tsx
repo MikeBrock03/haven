@@ -514,7 +514,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                 ) : (
                   <>
                     <MapPin className="w-4 h-4 shrink-0" />
-                    <span>Share my location for exact travel time</span>
+                    <span>Share my location</span>
                   </>
                 )}
               </button>

@@ -1,6 +1,6 @@
 import type { ConnectorId } from './connectors.js';
 import type { MemoryCategory } from './memoryStore.js';
-import { sanitizeTimeZone } from './timeUtils.js';
+import { getZonedParts, sanitizeTimeZone } from './timeUtils.js';
 import type { DOMElementSnapshot, EngineConfig } from './types.js';
 
 export type GoogleActionIntent =
@@ -861,7 +861,7 @@ export async function synthesizeWebAnswer(
   }
 
   const notesBlock = sections.join('\n\n');
-  const currentYear = new Date().getFullYear();
+  const currentYear = getZonedParts(new Date(), sanitizeTimeZone(params.userTimeZone)).year;
   const ageHint = buildVerifiedAgeHint(params.goal, notesBlock);
 
   const res = await postChatCompletion(
@@ -963,7 +963,7 @@ export async function assessAndSynthesizeLookup(
     ? unvisited.map((r) => `[${r.index}] ${r.title} (${r.url}) — ${r.snippet.slice(0, 120)}`).join('\n')
     : '(None)';
 
-  const currentYear = new Date().getFullYear();
+  const currentYear = getZonedParts(new Date(), sanitizeTimeZone(params.userTimeZone)).year;
   // Fast, focused JSON verifier ONLY — actual user-facing prose is written cleanly in pure markdown by synthesizeWebAnswer()!
   const systemPrompt = `You are Haven verifying whether the gathered web evidence contains real information to answer the user's question.
 
@@ -986,10 +986,17 @@ ${sections.join('\n\n') || '(No pages extracted yet)'}
 UNVISITED SEARCH RESULTS:
 ${unvisitedBlock}`;
 
+  const synthCtx = {
+    goal: params.goal,
+    pages: params.pages,
+    userTimeZone: params.userTimeZone,
+    locationLabel: params.locationLabel,
+  };
+
   try {
     // On final attempt, skip the JSON verifier round-trip and go straight to dedicated pure-markdown synthesis!
     if (params.isFinalAttempt) {
-      const answer = await synthesizeWebAnswer(config, { goal: params.goal, pages: params.pages });
+      const answer = await synthesizeWebAnswer(config, synthCtx);
       return { answered: true, answer, nextAction: null };
     }
 
@@ -1027,9 +1034,7 @@ ${unvisitedBlock}`;
     }
 
     // Decoupled pure-markdown synthesis whenever evidence is ready (eliminates JSON-cramped walls of prose!)
-    const answer = answered
-      ? await synthesizeWebAnswer(config, { goal: params.goal, pages: params.pages })
-      : '';
+    const answer = answered ? await synthesizeWebAnswer(config, synthCtx) : '';
 
     return {
       answered,
@@ -1038,7 +1043,7 @@ ${unvisitedBlock}`;
       nextAction,
     };
   } catch {
-    const fallback = await synthesizeWebAnswer(config, { goal: params.goal, pages: params.pages });
+    const fallback = await synthesizeWebAnswer(config, synthCtx);
     return { answered: true, answer: fallback, nextAction: null };
   }
 }

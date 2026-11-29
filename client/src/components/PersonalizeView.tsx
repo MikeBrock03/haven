@@ -229,8 +229,23 @@ export const PersonalizeView: React.FC<PersonalizeViewProps> = ({
           <div className="rounded-2xl bg-white border border-black/[0.07] p-3.5 space-y-2.5">
             <div className="flex items-center justify-between gap-2 text-[13.5px]">
               <span className="text-zinc-600">Timezone</span>
-              <span className="font-semibold text-[#17171A]">
-                {profile.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/Los_Angeles'}
+              <span className="font-semibold text-[#17171A] text-right">
+                {(() => {
+                  const tz = profile.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/Los_Angeles';
+                  try {
+                    const longName =
+                      new Intl.DateTimeFormat('en-US', { timeZone: tz, timeZoneName: 'long' })
+                        .formatToParts(new Date())
+                        .find((p) => p.type === 'timeZoneName')?.value || tz;
+                    const shortName =
+                      new Intl.DateTimeFormat('en-US', { timeZone: tz, timeZoneName: 'short' })
+                        .formatToParts(new Date())
+                        .find((p) => p.type === 'timeZoneName')?.value || '';
+                    return shortName && !longName.includes(shortName) ? `${longName} (${shortName})` : longName;
+                  } catch {
+                    return tz;
+                  }
+                })()}
               </span>
             </div>
             <div className="flex items-center justify-between gap-2 text-[13.5px]">
@@ -239,6 +254,11 @@ export const PersonalizeView: React.FC<PersonalizeViewProps> = ({
                 {profile.currentLocation?.label || 'Not shared yet'}
               </span>
             </div>
+            {profile.currentLocation && profile.homeLocation?.trim() && (
+              <p className="text-[12px] text-zinc-500">
+                Using your live current area over your saved home neighborhood.
+              </p>
+            )}
 
             {onShareLocation && (
               <div className="flex items-center gap-2 pt-1">

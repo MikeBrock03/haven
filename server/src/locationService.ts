@@ -82,7 +82,6 @@ async function geocodePlace(
       q: clean,
       limit: '1',
       addressdetails: '1',
-      countrycodes: 'us',
     });
     if (bias) {
       // ±0.35° (~24 miles) biases ambiguous street names like "525 Guerrero" cleanly to the user's metro area
@@ -196,19 +195,20 @@ export async function estimateTravelTime(
   const dest = await geocodePlace(destinationQuery, { lat: oLat, lon: oLon });
   if (!dest) return null;
 
-  const drive = await queryOsrmDuration('driving', oLat, oLon, dest.lat, dest.lon);
-
   const straightMiles = haversineMiles(oLat, oLon, dest.lat, dest.lon);
-  // Skip absurd cross-continent matches if a bare street name matched a wrong city > 150 miles away
-  if (straightMiles > 200) return null;
+  // Check distance BEFORE calling OSRM so distant mismatches (>150 mi) skip the routing request completely
+  if (straightMiles > 150) return null;
+
+  const drive = await queryOsrmDuration('driving', oLat, oLon, dest.lat, dest.lon);
 
   const roadMiles = drive?.miles ?? Math.round(straightMiles * 1.25 * 10) / 10;
   // Add realistic ~30% urban traffic cushion to OSRM free-flow driving time
   const driveMinutes = drive
     ? Math.max(3, Math.round(drive.minutes * 1.3))
     : Math.max(3, Math.round((roadMiles / 18) * 60));
-  // Public OSRM demo only hosts the driving graph (returns driving times on /foot), so compute realistic 3.0 mph walking time (~20 min/mile)
-  const walkMiles = Math.round(straightMiles * 1.15 * 10) / 10;
+  // Public OSRM demo only hosts the driving graph (returns driving times on /foot), so compute realistic 3.0 mph walking time
+  // anchored to roadMiles (prevents cutting straight across bays/rivers!)
+  const walkMiles = Math.round(Math.max(straightMiles * 1.15, roadMiles * 0.92) * 10) / 10;
   const walkMinutes = Math.max(2, Math.round(walkMiles * 20));
 
   return {

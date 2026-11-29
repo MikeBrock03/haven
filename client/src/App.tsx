@@ -803,7 +803,9 @@ export default function App() {
     await apiFetch('/api/push/test', { method: 'POST' });
   };
 
-  const handleShareLocation = async (): Promise<{ ok: boolean; label?: string; error?: string }> => {
+  const handleShareLocation = async (opts?: {
+    resumeInChat?: boolean;
+  }): Promise<{ ok: boolean; label?: string; error?: string }> => {
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
       showBanner(assistantNameRef.current, 'This browser does not support location sharing — you can type your neighborhood in Personalize.');
       return { ok: false, error: 'Location is not supported by this browser.' };
@@ -832,6 +834,14 @@ export default function App() {
             if (data.profile) setProfile(data.profile);
             const label = data.profile?.currentLocation?.label || 'your current area';
             showBanner(assistantNameRef.current, `Location updated — near ${label}.`);
+            if (opts?.resumeInChat) {
+              // Automatically re-answer the user's last travel/weather/nearby question now that location is saved!
+              const lastUser = [...messages].reverse().find((m) => m.sender === 'user')?.text?.trim();
+              const followUp = lastUser
+                ? `${lastUser} (using my current location)`
+                : 'Using my current location, can you update that answer?';
+              void sendMessage(followUp);
+            }
             resolve({ ok: true, label });
           } catch {
             showBanner(assistantNameRef.current, 'Could not reach Haven to save your location.');
@@ -846,7 +856,7 @@ export default function App() {
           showBanner(assistantNameRef.current, msg);
           resolve({ ok: false, error: msg });
         },
-        { enableHighAccuracy: false, timeout: 10000, maximumAge: 300000 }
+        { enableHighAccuracy: false, timeout: 10000, maximumAge: 30000 }
       );
     });
   };
@@ -1679,7 +1689,7 @@ export default function App() {
                       onDismissConnect={(id) => void handleResolveConnect(id, 'dismiss')}
                       onOpenPrivacy={() => openPrivacyTo('story')}
                       hasLocation={Boolean(profile.currentLocation || profile.homeLocation?.trim())}
-                      onShareLocation={handleShareLocation}
+                      onShareLocation={() => handleShareLocation({ resumeInChat: true })}
                     />
                   );
                 })}
