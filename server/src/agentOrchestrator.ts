@@ -2835,22 +2835,27 @@ export class AgentOrchestrator {
       const emailRe = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
       const extractAddr = (s: string) => s.match(emailRe)?.[0] || '';
 
-      // 1. Try explicit email from model action, then current user message, then last 4 user messages in conversation!
+      // 1. Prefer an explicit email address in the model's action or current user message FIRST
+      const directCurrentAddr = extractAddr(resolvedTo) || extractAddr(rawUserText);
+      const priorHavenMsg = [...this.messages]
+        .reverse()
+        .find((m) => m.sender === 'haven' && m.kind === 'text');
+      const isFollowUpToEmailPrompt = Boolean(
+        priorHavenMsg &&
+          /what email address should i send it to|what would you like me to say in the email to/i.test(
+            priorHavenMsg.text
+          )
+      );
       const recentUserTexts = this.messages
         .filter((m) => m.sender === 'user')
-        .slice(-5)
+        .slice(-3)
         .reverse()
         .map((m) => m.text);
-      const foundDirectAddr =
-        extractAddr(resolvedTo) ||
-        extractAddr(rawUserText) ||
-        recentUserTexts.map(extractAddr).find(Boolean) ||
-        '';
 
-      if (foundDirectAddr) {
-        resolvedTo = foundDirectAddr;
+      if (directCurrentAddr) {
+        resolvedTo = directCurrentAddr;
       } else {
-        // 2. Otherwise resolve by matching a recent email sender (e.g., "reply to Dr. Patel")
+        // 2. Next, resolve by matching a recent Gmail sender (e.g., "reply to Dr. Patel")
         const query = action.replyToQuery || resolvedTo || rawUserText;
         const ranked = emails
           .map((em) => ({
@@ -2866,12 +2871,20 @@ export class AgentOrchestrator {
           if (!resolvedSubject) {
             resolvedSubject = /^re:/i.test(match.subject) ? match.subject : `Re: ${match.subject}`;
           }
+        } else if (isFollowUpToEmailPrompt) {
+          // 3. Only fall back to an address from the immediately preceding email-prompt exchange
+          const followUpAddr =
+            extractAddr(priorHavenMsg?.text || '') || recentUserTexts.map(extractAddr).find(Boolean) || '';
+          if (followUpAddr) {
+            resolvedTo = followUpAddr;
+          }
         }
       }
 
-      // Recover quoted body from the user's current or preceding email request if model omitted it
+      // Recover quoted body from the current turn (or immediately preceding email request if answering Haven's address prompt)
       if (!resolvedBody || resolvedBody === resolvedTo) {
-        for (const ut of [rawUserText, ...recentUserTexts]) {
+        const bodyCandidates = isFollowUpToEmailPrompt ? [rawUserText, ...recentUserTexts] : [rawUserText];
+        for (const ut of bodyCandidates) {
           const quoted = ut.match(/(?:says?|saying|body|message|write|text)\s*[:\-]?\s*["“']([^"”']{2,400})["”']/i);
           if (quoted?.[1]?.trim()) {
             resolvedBody = quoted[1].trim();

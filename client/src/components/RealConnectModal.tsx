@@ -863,7 +863,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                             )}
                           </div>
                           <span className="text-[12.5px] text-zinc-600 mt-0.5">
-                            {alreadySaved ? 'Connected on device' : bank.badge}
+                            {alreadySaved ? 'Connected privately' : bank.badge}
                           </span>
                         </button>
                       );
@@ -872,7 +872,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
 
                   {savedBanks.length > 0 && (
                     <p className="text-[13px] text-[#146C4B] font-medium text-center">
-                      {savedBanks.length} {savedBanks.length === 1 ? 'account' : 'accounts'} connected privately on this device
+                      {savedBanks.length} {savedBanks.length === 1 ? 'account' : 'accounts'} connected in your private workspace
                     </p>
                   )}
                 </>
@@ -913,12 +913,12 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                           <div className="min-w-0">
                             <div className="text-[13.5px] font-semibold text-[#0F4D36] flex items-center gap-1.5">
                               <CheckCircle2 className="w-4 h-4 text-[#146C4B] shrink-0" />
-                              <span>Connected on this device</span>
+                              <span>Connected privately</span>
                             </div>
                             <div className="text-[12.5px] text-[#174A38] mt-0.5 leading-snug">
                               {savedEntry.hasSavedSession
                                 ? 'Saved session · Ready in chat'
-                                : 'Login locked on this device'}
+                                : 'Login locked in your workspace'}
                             </div>
                           </div>
                           {onDeleteVaultEntry && (
@@ -929,7 +929,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                                 setBusy(true);
                                 try {
                                   await onDeleteVaultEntry(savedEntry.id);
-                                  setSuccessMsg(`Removed ${selectedBank.siteName} from this device.`);
+                                  setSuccessMsg(`Removed ${selectedBank.siteName} from your workspace.`);
                                   setSelectedBank(null);
                                 } finally {
                                   setBusy(false);
@@ -1001,7 +1001,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                       onClick={() => setShowVaultLoginForm((v) => !v)}
                       className="w-full min-h-[44px] flex items-center justify-between text-[13.5px] font-semibold text-zinc-700 hover:text-[#17171A]"
                     >
-                      <span>Or lock login privately on this device</span>
+                      <span>Or lock login in your private workspace</span>
                       {showVaultLoginForm ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
                     </button>
 
@@ -1024,7 +1024,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                             required
                             value={bankPassword}
                             onChange={(e) => setBankPassword(e.target.value)}
-                            placeholder="Password (locked on this device)"
+                            placeholder="Password (encrypted in your workspace)"
                             className="w-full pl-3.5 pr-12 py-2.5 rounded-xl bg-white border border-black/[0.14] text-[16px] outline-none"
                           />
                           <button
@@ -1041,7 +1041,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                           disabled={busy}
                           className="w-full min-h-[46px] rounded-full bg-[#1C1917] hover:bg-[#146C4B] text-white text-[14.5px] font-semibold"
                         >
-                          Save privately on this device
+                          Save in private workspace
                         </button>
                       </form>
                     )}

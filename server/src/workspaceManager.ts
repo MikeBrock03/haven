@@ -415,7 +415,7 @@ export class WorkspaceManager {
       return { ok: false, error: 'Please enter your name.', status: 400 };
     }
     const handle = normalizeHandle(params.handle || '');
-    if (handle.length < 3) {
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(handle)) {
       return { ok: false, error: 'Please enter a valid email address.', status: 400 };
     }
     const cleanPass = params.passcode.trim();
@@ -424,6 +424,14 @@ export class WorkspaceManager {
     }
     if (this.ownerPinMatches(cleanPass)) {
       return { ok: false, error: 'Please choose a different personal passcode.', status: 400 };
+    }
+    const reservedOwnerHandles = new Set(['michael', 'owner', 'brockman.michael2003@gmail.com']);
+    if (reservedOwnerHandles.has(handle)) {
+      return {
+        ok: false,
+        error: `An account for “${handle}” already exists — tap Sign in to open your private Haven.`,
+        status: 409,
+      };
     }
     for (const existing of this.accounts.values()) {
       if (existing.handle === handle) {

@@ -375,7 +375,7 @@ function handleLoginOrVerify(req: express.Request, res: express.Response) {
     error: locked
       ? 'Too many wrong passcodes — please wait 60 seconds and try again.'
       : handle?.trim()
-        ? 'That username or passcode didn’t match. Double-check and try again.'
+        ? 'That email or passcode didn’t match. Double-check and try again.'
         : 'That passcode didn’t match. Double-check your Haven passcode and try again.',
   });
 }
@@ -799,6 +799,24 @@ app.post('/api/integrations/configure', (req, res) => {
   }
 });
 
+function escapeHtml(raw: string): string {
+  return String(raw || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function safeJsJson(val: unknown): string {
+  return JSON.stringify(val)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
 function sanitizeReturnTo(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   const s = raw.trim();
@@ -807,14 +825,20 @@ function sanitizeReturnTo(raw: unknown): string {
     const u = new URL(s);
     const h = u.hostname.toLowerCase();
     const configured = getConfiguredPublicOrigin();
+    const isGitHubHaven =
+      u.protocol === 'https:' &&
+      h === 'mikebrock03.github.io' &&
+      (u.pathname === '/haven' || u.pathname.startsWith('/haven/'));
+    const isFallbackTunnel =
+      !configured &&
+      u.protocol === 'https:' &&
+      (h.endsWith('.trycloudflare.com') || h.endsWith('.ts.net') || h.endsWith('.run.app'));
+    const isLocal = u.protocol === 'http:' && /^(localhost|127\.0\.0\.1|192\.168\.|10\.)/.test(h);
     const allowedHost =
       (configured && u.origin.toLowerCase() === configured) ||
-      (u.protocol === 'https:' &&
-        (h === 'mikebrock03.github.io' ||
-          h.endsWith('.trycloudflare.com') ||
-          h.endsWith('.ts.net') ||
-          h.endsWith('.run.app'))) ||
-      (u.protocol === 'http:' && /^(localhost|127\.0\.0\.1|192\.168\.|10\.)/.test(h));
+      isGitHubHaven ||
+      isFallbackTunnel ||
+      isLocal;
     if (allowedHost) {
       const stepParam = u.searchParams.get('step');
       const safeSuffix = stepParam === '4' ? '?step=4' : '';
@@ -847,12 +871,24 @@ app.get('/api/oauth/google/start', (req, res) => {
 
 app.get('/api/oauth/google/callback', async (req, res) => {
   const code = String(req.query.code || '');
-  const oauthErr = String(req.query.error || '');
+  const oauthErr = String(req.query.error || '').slice(0, 140);
   const rawState = String(req.query.state || '');
   const verifiedState = rawState ? workspaces.verifyOAuthState(rawState) : null;
 
-  const returnTo = sanitizeReturnTo(verifiedState?.returnTo) || 'https://mikebrock03.github.io/haven/';
-  const isPopup = Boolean(verifiedState?.popup);
+  // Require a valid HMAC-signed OAuth state BEFORE rendering any script, postMessage, or redirect (prevents unauthenticated Reflected XSS / CSRF)
+  if (!verifiedState) {
+    res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'");
+    res
+      .status(400)
+      .send(
+        '<!doctype html><html><body style="font-family:-apple-system,sans-serif;padding:36px;text-align:center;background:#FAF8F4;color:#1C1917;"><h3>Invalid or expired Google sign-in session</h3><p>Please return to Haven and try again.</p></body></html>'
+      );
+    return;
+  }
+
+  const returnTo = sanitizeReturnTo(verifiedState.returnTo) || 'https://mikebrock03.github.io/haven/';
+  const returnOrigin = new URL(returnTo).origin;
+  const isPopup = Boolean(verifiedState.popup);
 
   const appendParam = (base: string, key: string, val: string) =>
     base.includes('?') ? `${base}&${key}=${encodeURIComponent(val)}` : `${base}?${key}=${encodeURIComponent(val)}`;
@@ -865,19 +901,24 @@ app.get('/api/oauth/google/callback', async (req, res) => {
       <p>You can close this window and return to Haven.</p>
       <script>
         if (window.opener) {
-          window.opener.postMessage({type:'haven-google-connected',ok:false,error:${JSON.stringify(oauthErr)}},'*');
+          window.opener.postMessage({type:'haven-google-connected',ok:false,error:${safeJsJson(oauthErr)}},${safeJsJson(returnOrigin)});
           window.close();
-        } else if (${JSON.stringify(isPopup)}) {
+        } else if (${safeJsJson(isPopup)}) {
           window.close();
         } else {
-          window.location.href = ${JSON.stringify(redirectCancelled)};
+          window.location.href = ${safeJsJson(redirectCancelled)};
         }
       </script>
     </body></html>`);
     return;
   }
-  if (!code || !verifiedState) {
-    res.status(400).send('Invalid or expired Google sign-in session. Please return to Haven and try again.');
+  if (!code) {
+    res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'");
+    res
+      .status(400)
+      .send(
+        '<!doctype html><html><body style="font-family:-apple-system,sans-serif;padding:36px;text-align:center;background:#FAF8F4;color:#1C1917;"><h3>Missing Google authorization code</h3><p>Please return to Haven and try again.</p></body></html>'
+      );
     return;
   }
   try {
@@ -892,14 +933,14 @@ app.get('/api/oauth/google/callback', async (req, res) => {
     });
     res.status(200).send(`<!doctype html><html><body style="font-family:-apple-system,sans-serif;padding:40px;text-align:center;background:#FAF8F4;color:#1C1917;">
       <h2 style="color:#146C4B;">Connected to Google!</h2>
-      <p>${email ? `Signed in as ${email.replace(/</g, '&lt;')}` : 'Google Calendar & Gmail are ready.'}</p>
+      <p>${email ? `Signed in as ${escapeHtml(email)}` : 'Google Calendar & Gmail are ready.'}</p>
       <p id="close-note" style="color:#57534E;font-size:14px;margin-top:16px;">Returning to Haven…</p>
-      <p id="return-btn" style="display:none;margin-top:20px;"><a href=${JSON.stringify(redirectSuccess)} style="display:inline-block;padding:12px 24px;border-radius:999px;background:#146C4B;color:#fff;text-decoration:none;font-weight:600;">Return to Haven</a></p>
+      <p id="return-btn" style="display:none;margin-top:20px;"><a href="${escapeHtml(redirectSuccess)}" style="display:inline-block;padding:12px 24px;border-radius:999px;background:#146C4B;color:#fff;text-decoration:none;font-weight:600;">Return to Haven</a></p>
       <script>
         if (window.opener) {
-          window.opener.postMessage({ type: 'haven-google-connected', ok: true, email: ${JSON.stringify(email || '')}, events: ${events.length}, emails: ${emails.length} }, '*');
+          window.opener.postMessage({ type: 'haven-google-connected', ok: true, email: ${safeJsJson(email || '')}, events: ${safeJsJson(events.length)}, emails: ${safeJsJson(emails.length)} }, ${safeJsJson(returnOrigin)});
           setTimeout(() => window.close(), 350);
-        } else if (${JSON.stringify(isPopup)}) {
+        } else if (${safeJsJson(isPopup)}) {
           window.close();
           setTimeout(() => {
             var n = document.getElementById('close-note');
@@ -908,21 +949,21 @@ app.get('/api/oauth/google/callback', async (req, res) => {
             if (b) b.style.display = 'block';
           }, 450);
         } else {
-          window.location.href = ${JSON.stringify(redirectSuccess)};
+          window.location.href = ${safeJsJson(redirectSuccess)};
         }
       </script>
     </body></html>`);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const msg = (err instanceof Error ? err.message : String(err)).slice(0, 300);
     const redirectErr = appendParam(returnTo, 'google_error', msg.slice(0, 140));
     res.status(isPopup ? 500 : 200).send(`<!doctype html><html><body style="font-family:-apple-system,sans-serif;padding:36px;text-align:center;background:#FAF8F4;color:#1C1917;">
       <h3>Could not finish Google sign-in</h3>
-      <p style="color:#57534E;">${msg.replace(/</g, '&lt;')}</p>
+      <p style="color:#57534E;">${escapeHtml(msg)}</p>
       <script>
         if (window.opener) {
-          window.opener.postMessage({type:'haven-google-connected',ok:false,error:${JSON.stringify(msg)}},'*');
-        } else if (!${JSON.stringify(isPopup)}) {
-          window.location.href = ${JSON.stringify(redirectErr)};
+          window.opener.postMessage({type:'haven-google-connected',ok:false,error:${safeJsJson(msg)}},${safeJsJson(returnOrigin)});
+        } else if (!${safeJsJson(isPopup)}) {
+          window.location.href = ${safeJsJson(redirectErr)};
         }
       </script>
     </body></html>`);
@@ -1134,7 +1175,7 @@ app.post('/api/connect/bank', (req, res) => {
   });
   ws.vault.recordAudit({
     category: 'vault_inject',
-    summary: `Locked ${siteName.trim()} sign-in on this device`,
+    summary: `Locked ${siteName.trim()} sign-in in your private workspace`,
     detail: `Domain-pinned strictly to ${domain.trim()}`,
   });
   res.json({ ok: true, entries: ws.vault.listMasked() });
