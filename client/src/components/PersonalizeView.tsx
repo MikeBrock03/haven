@@ -1,23 +1,29 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Type } from 'lucide-react';
+import { Check, Loader2, MapPin, Type } from 'lucide-react';
 import type { AvatarStyle, UserProfile } from '../types';
 import { AVATAR_OPTIONS, HavenAvatar } from './HavenAvatar';
 
 interface PersonalizeViewProps {
   profile: UserProfile;
   onSave: (patch: Partial<UserProfile>) => Promise<void>;
+  onShareLocation?: () => Promise<{ ok: boolean; label?: string; error?: string }>;
+  onClearLocation?: () => Promise<void>;
   onBackToChat: () => void;
 }
 
 export const PersonalizeView: React.FC<PersonalizeViewProps> = ({
   profile,
   onSave,
+  onShareLocation,
+  onClearLocation,
   onBackToChat,
 }) => {
   const [userName, setUserName] = useState(profile.userName);
   const [assistantName, setAssistantName] = useState(profile.assistantName || 'Haven');
   const [avatarStyle, setAvatarStyle] = useState<AvatarStyle>(profile.avatarStyle || 'doorway');
   const [textSize, setTextSize] = useState<'normal' | 'large'>(profile.textSize || 'normal');
+  const [homeLocation, setHomeLocation] = useState(profile.homeLocation || '');
+  const [locBusy, setLocBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
 
@@ -26,12 +32,15 @@ export const PersonalizeView: React.FC<PersonalizeViewProps> = ({
     setAssistantName(profile.assistantName || 'Haven');
     setAvatarStyle(profile.avatarStyle || 'doorway');
     setTextSize(profile.textSize || 'normal');
+    setHomeLocation(profile.homeLocation || '');
   }, [profile]);
 
   const isLarge = textSize === 'large';
   const displayAssistant = assistantName.trim() || 'Haven';
   const hasUnsavedNames =
-    userName.trim() !== profile.userName || displayAssistant !== (profile.assistantName || 'Haven');
+    userName.trim() !== profile.userName ||
+    displayAssistant !== (profile.assistantName || 'Haven') ||
+    homeLocation.trim() !== (profile.homeLocation || '');
 
   const flashSaved = () => {
     setSavedNotice(true);
@@ -58,6 +67,7 @@ export const PersonalizeView: React.FC<PersonalizeViewProps> = ({
         assistantName: displayAssistant,
         avatarStyle,
         textSize,
+        homeLocation: homeLocation.trim(),
       });
       flashSaved();
       if (returnToChat) onBackToChat();
@@ -203,6 +213,101 @@ export const PersonalizeView: React.FC<PersonalizeViewProps> = ({
             />
           </div>
         </form>
+
+        {/* Location & Timezone Section (Encrypted in Private Workspace) */}
+        <section className="rounded-[24px] bg-[#F7F5F0] border border-black/[0.06] p-5 space-y-3.5">
+          <div className="flex items-center gap-2">
+            <MapPin className="w-5 h-5 text-[#146C4B]" />
+            <h3 className={`font-semibold text-[#17171A] ${isLarge ? 'text-[18px]' : 'text-[16px]'}`}>
+              Location &amp; Timezone
+            </h3>
+          </div>
+          <p className={`text-zinc-600 leading-snug ${isLarge ? 'text-[15px]' : 'text-[13.5px]'}`}>
+            Helps {displayAssistant} give exact calendar times, local weather, and real travel times for when to leave. Everything stays encrypted in your private workspace.
+          </p>
+
+          <div className="rounded-2xl bg-white border border-black/[0.07] p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2 text-[13.5px]">
+              <span className="text-zinc-600">Timezone</span>
+              <span className="font-semibold text-[#17171A]">
+                {profile.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/Los_Angeles'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2 text-[13.5px]">
+              <span className="text-zinc-600">Current area</span>
+              <span className="font-semibold text-[#146C4B] text-right">
+                {profile.currentLocation?.label || 'Not shared yet'}
+              </span>
+            </div>
+
+            {onShareLocation && (
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={locBusy}
+                  onClick={async () => {
+                    setLocBusy(true);
+                    try {
+                      await onShareLocation();
+                    } finally {
+                      setLocBusy(false);
+                    }
+                  }}
+                  className="flex-1 min-h-[44px] px-4 rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:opacity-60 text-white text-[14px] font-semibold flex items-center justify-center gap-2 transition"
+                >
+                  {locBusy ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Checking location…</span>
+                    </>
+                  ) : (
+                    <>
+                      <MapPin className="w-4 h-4" />
+                      <span>{profile.currentLocation ? 'Update current location' : 'Share current location'}</span>
+                    </>
+                  )}
+                </button>
+                {profile.currentLocation && onClearLocation && (
+                  <button
+                    type="button"
+                    disabled={locBusy}
+                    onClick={async () => {
+                      setLocBusy(true);
+                      try {
+                        await onClearLocation();
+                      } finally {
+                        setLocBusy(false);
+                      }
+                    }}
+                    className="min-h-[44px] px-4 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 text-[13.5px] font-semibold transition"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-1.5 pt-1">
+            <label
+              htmlFor="haven-home-location"
+              className={`block font-semibold text-[#17171A] ${isLarge ? 'text-[16.5px]' : 'text-[14.5px]'}`}
+            >
+              Or enter your home neighborhood / city (optional)
+            </label>
+            <input
+              id="haven-home-location"
+              type="text"
+              value={homeLocation}
+              onChange={(e) => setHomeLocation(e.target.value)}
+              placeholder="e.g. Mission District, San Francisco, CA"
+              maxLength={120}
+              className={`w-full px-4 py-3 rounded-2xl bg-white border border-black/[0.15] focus:border-[#146C4B] text-[#17171A] placeholder:text-zinc-500 outline-none transition ${
+                isLarge ? 'text-[17px]' : 'text-[15.5px]'
+              }`}
+            />
+          </div>
+        </section>
       </div>
 
       {/* Always-Visible Sticky Bottom Done / Save Bar */}

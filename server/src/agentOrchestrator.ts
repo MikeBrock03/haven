@@ -17,6 +17,7 @@ import {
   type GoogleActionIntent,
 } from './llmProviders.js';
 import { analyzeLinkSafety, probeDomainMetadataSafely } from './linkSafety.js';
+import { estimateTravelTime } from './locationService.js';
 import type { EncryptedMemoryStore } from './memoryStore.js';
 import type { LocalProfileStore } from './profileStore.js';
 import type { PushNotificationService } from './pushService.js';
@@ -30,6 +31,13 @@ import {
   syncGoogleCalendarAndGmail,
   trashGoogleEmail,
 } from './realIntegrations.js';
+import {
+  addCalendarDays,
+  formatDayAndTimeInZone,
+  getZonedParts,
+  sanitizeTimeZone,
+  zonedWallClockToDate,
+} from './timeUtils.js';
 import type { ChatMessage, EngineConfig } from './types.js';
 import { normalizeBaseDomain, type EncryptedVault } from './vault.js';
 import type { EphemeralVMManager } from './vmManager.js';
@@ -357,22 +365,55 @@ export function isScamVerificationQuestion(text: string): boolean {
 export function resolveReminderDue(
   rawDue: string,
   userText: string,
-  now = new Date()
+  now = new Date(),
+  userTimeZone?: string
 ): { dueLabel: string; dueAt: string } {
+  const tz = sanitizeTimeZone(userTimeZone);
   const combined = `${rawDue || ''} ${userText || ''}`.toLowerCase();
-  const target = new Date(now.getTime());
-  let matchedDate = false;
+  let target: Date;
 
   // Relative offset ("in 30 minutes", "in 2 hours")
   const relMin = combined.match(/\bin\s+(\d+)\s*(?:min|mins|minute|minutes)\b/);
   const relHr = combined.match(/\bin\s+(\d+)\s*(?:hr|hrs|hour|hours)\b/);
   if (relMin) {
-    target.setMinutes(target.getMinutes() + Number(relMin[1]));
-    matchedDate = true;
+    target = new Date(now.getTime() + Number(relMin[1]) * 60_000);
   } else if (relHr) {
-    target.setHours(target.getHours() + Number(relHr[1]));
-    matchedDate = true;
+    target = new Date(now.getTime() + Number(relHr[1]) * 60 * 60_000);
   } else {
+    const nowZ = getZonedParts(now, tz);
+    let wallDate = { year: nowZ.year, month: nowZ.month, day: nowZ.day };
+    let matchedDate = false;
+
+    // 0. Exact ISO-8601 date-time with offset or date (e.g. "2026-11-29T14:00:00-08:00")
+    const isoWithOffset = (rawDue || '').trim().match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?(Z|[+-]\d{2}:\d{2})?$/);
+    if (isoWithOffset) {
+      if (isoWithOffset[7]) {
+        const parsedIso = new Date(isoWithOffset[0]);
+        if (!Number.isNaN(parsedIso.getTime())) {
+          return {
+            dueLabel: formatDayAndTimeInZone(parsedIso, tz, true),
+            dueAt: parsedIso.toISOString(),
+          };
+        }
+      } else {
+        const dt = zonedWallClockToDate(
+          {
+            year: Number(isoWithOffset[1]),
+            month: Number(isoWithOffset[2]),
+            day: Number(isoWithOffset[3]),
+            hour: Number(isoWithOffset[4]),
+            minute: Number(isoWithOffset[5]),
+            second: Number(isoWithOffset[6] || 0),
+          },
+          tz
+        );
+        return {
+          dueLabel: formatDayAndTimeInZone(dt, tz, true),
+          dueAt: dt.toISOString(),
+        };
+      }
+    }
+
     // 1. Explicit calendar date ("Dec 12", "December 12th", "Jan 5, 2027", "12/12")
     const monthNames = [
       'jan(?:uary)?',
@@ -401,28 +442,30 @@ export function resolveReminderDue(
       const dayNum = Number(mdMatch[2]);
       const explicitYear = mdMatch[3] ? Number(mdMatch[3]) : null;
       if (mIdx >= 0 && dayNum >= 1 && dayNum <= 31) {
-        let yr = explicitYear || now.getFullYear();
-        target.setFullYear(yr, mIdx, dayNum);
-        if (!explicitYear && target.getTime() < now.getTime() - 12 * 60 * 60 * 1000) {
-          target.setFullYear(yr + 1, mIdx, dayNum);
+        let yr = explicitYear || nowZ.year;
+        const candidate = zonedWallClockToDate({ year: yr, month: mIdx + 1, day: dayNum, hour: 12, minute: 0 }, tz);
+        if (!explicitYear && candidate.getTime() < now.getTime() - 12 * 60 * 60 * 1000) {
+          yr += 1;
         }
+        wallDate = { year: yr, month: mIdx + 1, day: dayNum };
         matchedDate = true;
       }
     } else if (slashMatch) {
-      const mIdx = Number(slashMatch[1]) - 1;
+      const monthNum = Number(slashMatch[1]);
       const dayNum = Number(slashMatch[2]);
       const rawYr = slashMatch[3] ? Number(slashMatch[3]) : null;
       const explicitYear = rawYr ? (rawYr < 100 ? 2000 + rawYr : rawYr) : null;
-      if (mIdx >= 0 && mIdx <= 11 && dayNum >= 1 && dayNum <= 31) {
-        const yr = explicitYear || now.getFullYear();
-        target.setFullYear(yr, mIdx, dayNum);
-        if (!explicitYear && target.getTime() < now.getTime() - 12 * 60 * 60 * 1000) {
-          target.setFullYear(yr + 1, mIdx, dayNum);
+      if (monthNum >= 1 && monthNum <= 12 && dayNum >= 1 && dayNum <= 31) {
+        let yr = explicitYear || nowZ.year;
+        const candidate = zonedWallClockToDate({ year: yr, month: monthNum, day: dayNum, hour: 12, minute: 0 }, tz);
+        if (!explicitYear && candidate.getTime() < now.getTime() - 12 * 60 * 60 * 1000) {
+          yr += 1;
         }
+        wallDate = { year: yr, month: monthNum, day: dayNum };
         matchedDate = true;
       }
     } else if (/\btomorrow\b|\bmañana\b/.test(combined)) {
-      target.setDate(target.getDate() + 1);
+      wallDate = addCalendarDays(wallDate, 1);
       matchedDate = true;
     } else if (/\btoday\b|\btonight\b|\bhoy\b/.test(combined)) {
       matchedDate = true;
@@ -430,66 +473,61 @@ export function resolveReminderDue(
       const weekdays = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
       for (let i = 0; i < weekdays.length; i++) {
         if (new RegExp(`\\b${weekdays[i]}\\b`).test(combined)) {
-          const curDay = target.getDay();
-          let delta = (i - curDay + 7) % 7;
+          let delta = (i - nowZ.weekday + 7) % 7;
           const saidNext = new RegExp(`\\bnext\\s+${weekdays[i]}\\b`).test(combined);
           if (delta === 0 && (saidNext || !/\bthis\b/.test(combined))) delta = 7;
-          target.setDate(target.getDate() + delta);
+          wallDate = addCalendarDays(wallDate, delta);
           matchedDate = true;
           break;
         }
       }
     }
 
-    // Parse explicit clock time (e.g. "4pm", "4:30 pm", "noon", "midnight")
+    // Parse explicit clock time (e.g. "4pm", "4:30 pm", "noon", "midnight") in user's actual timezone!
     const timeMatch = combined.match(/\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b/i);
+    let hr = 9;
+    let min = 0;
+    let explicitTime = false;
+
     if (timeMatch) {
-      let hr = Number(timeMatch[1]);
-      const min = Number(timeMatch[2] || '0');
+      hr = Number(timeMatch[1]);
+      min = Number(timeMatch[2] || '0');
       const isPm = /^p/i.test(timeMatch[3]);
       if (isPm && hr < 12) hr += 12;
       if (!isPm && hr === 12) hr = 0;
-      target.setHours(hr, min, 0, 0);
-      if (!matchedDate && target.getTime() <= now.getTime()) {
-        target.setDate(target.getDate() + 1);
-      }
-      matchedDate = true;
+      explicitTime = true;
     } else if (/\bnoon\b|\bmidday\b/.test(combined)) {
-      target.setHours(12, 0, 0, 0);
-      if (!matchedDate && target.getTime() <= now.getTime()) target.setDate(target.getDate() + 1);
-      matchedDate = true;
+      hr = 12;
+      explicitTime = true;
     } else if (/\bmidnight\b/.test(combined)) {
-      target.setHours(0, 0, 0, 0);
-      if (!matchedDate && target.getTime() <= now.getTime()) target.setDate(target.getDate() + 1);
-      matchedDate = true;
+      hr = 0;
+      explicitTime = true;
     } else if (/\bmorning\b/.test(combined)) {
-      target.setHours(9, 0, 0, 0);
-      matchedDate = true;
+      hr = 9;
     } else if (/\bafternoon\b/.test(combined)) {
-      target.setHours(14, 0, 0, 0);
-      matchedDate = true;
+      hr = 14;
     } else if (/\bevening\b|\btonight\b/.test(combined)) {
-      target.setHours(19, 0, 0, 0);
-      matchedDate = true;
+      hr = 19;
     } else if (matchedDate) {
-      target.setHours(9, 0, 0, 0);
+      hr = 9;
     } else {
       // Fallback: 1 hour from now
-      target.setHours(target.getHours() + 1, 0, 0, 0);
+      target = new Date(now.getTime() + 60 * 60_000);
+      return {
+        dueLabel: formatDayAndTimeInZone(target, tz, true),
+        dueAt: target.toISOString(),
+      };
+    }
+
+    target = zonedWallClockToDate({ ...wallDate, hour: hr, minute: min }, tz);
+    if (explicitTime && !matchedDate && target.getTime() <= now.getTime()) {
+      wallDate = addCalendarDays(wallDate, 1);
+      target = zonedWallClockToDate({ ...wallDate, hour: hr, minute: min }, tz);
     }
   }
 
-  const dayStr = target.toLocaleDateString('en-US', {
-    weekday: 'short',
-    month: 'short',
-    day: 'numeric',
-  });
-  const timeStr = target.toLocaleTimeString('en-US', {
-    hour: 'numeric',
-    minute: '2-digit',
-  });
   return {
-    dueLabel: `${dayStr} at ${timeStr}`,
+    dueLabel: formatDayAndTimeInZone(target, tz, true),
     dueAt: target.toISOString(),
   };
 }
@@ -1100,7 +1138,9 @@ export class AgentOrchestrator {
     if (!p.onboardingCompleted) return;
     if (!opts?.ignoreIdleCooldown && Date.now() - this.lastActivityAt < 9000) return;
 
-    const trigger = this.connectors.findNextProactiveTrigger();
+    const userTz = this.profile.getTimeZone();
+    const userLocLabel = this.profile.getLocationSummary();
+    const trigger = this.connectors.findNextProactiveTrigger(userTz);
     if (!trigger) return;
 
     this.isBusy = true;
@@ -1117,6 +1157,8 @@ export class AgentOrchestrator {
         userName: p.userName,
         assistantName: p.assistantName,
         recentUserLanguageSample: lastUserMsg ? redact(lastUserMsg) : undefined,
+        userTimeZone: userTz,
+        locationLabel: userLocLabel,
       });
 
       this.pushMessage({
@@ -1480,6 +1522,7 @@ export class AgentOrchestrator {
           const feed = directNews[0];
           const sourceName = feed.title.replace(/\s+Top Headlines$/i, '').trim() || 'News';
           const dateLabel = new Date().toLocaleDateString('en-US', {
+            timeZone: this.profile.getTimeZone(),
             weekday: 'long',
             month: 'short',
             day: 'numeric',
@@ -1585,7 +1628,7 @@ export class AgentOrchestrator {
         /\b(calendar|schedule|appointment|meeting|event|events|email|emails|gmail|inbox|mail|reply|trash)\b/i.test(text);
       if (mentionsGoogleData && hasGoogleOAuthTokens(this.dataDir)) {
         try {
-          const synced = await syncGoogleCalendarAndGmail(this.dataDir);
+          const synced = await syncGoogleCalendarAndGmail(this.dataDir, this.profile.getTimeZone());
           this.connectors.replaceRealGoogleData(synced.events, synced.emails, synced.email);
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err);
@@ -1697,10 +1740,76 @@ export class AgentOrchestrator {
         }
       }
 
+      const userTimeZone = this.profile.getTimeZone();
+      const userProfileSnap = this.profile.get();
+      const userLocationLabel = this.profile.getLocationSummary();
+
+      // 1.7 If user asks a travel/leave-time/distance/nearby question (or follows up with an address right after a leave-time question),
+      // compute REAL travel time from their current/home location — or offer 1-tap Share Location if none is saved yet!
+      const prevTwoMsgs = historyBefore.slice(-3).map((m) => m.content).join(' ');
+      const travelKeywordsRe =
+        /\b(when should i leave|what time should i leave|how far|how long.*(get|take|drive|walk)|drive time|walk time|travel time|directions to|make it on time|commute|eta|nearby|near me|around here|close to me|weather here|local weather)\b/i;
+      const asksTravelOrNearby =
+        travelKeywordsRe.test(text) ||
+        (travelKeywordsRe.test(prevTwoMsgs) && /\b\d{1,5}\s+[a-z]{3,}/i.test(text));
+      let liveTravelContext = '';
+      let shouldOfferLocationPrompt = false;
+
+      if (asksTravelOrNearby && !this.isPublicWebInfoQuery(text)) {
+        const hasOrigin = Boolean(userProfileSnap.currentLocation || userProfileSnap.homeLocation?.trim());
+        if (!hasOrigin) {
+          shouldOfferLocationPrompt = true;
+        } else {
+          // Resolve destination from matching calendar event OR explicit address/place in message
+          let destinationQuery = '';
+          const normMsg = text.toLowerCase();
+          const matchingCalEvent = this.connectors.getEvents().find((ev) => {
+            const hay = `${ev.title} ${ev.location || ''}`.toLowerCase();
+            const tokens = normMsg.split(/[^a-z0-9]+/).filter((t) => t.length >= 3 && !['the', 'and', 'for', 'its', 'when', 'what', 'time', 'should', 'leave', 'make', 'meeting'].includes(t));
+            return tokens.some((tok) => hay.includes(tok));
+          });
+          if (matchingCalEvent?.location?.trim()) {
+            destinationQuery = matchingCalEvent.location.trim();
+          } else if (matchingCalEvent?.title) {
+            const addrInTitle = matchingCalEvent.title.match(/\b\d{1,5}\s+[A-Za-z0-9.\s]{2,40}/);
+            if (addrInTitle) destinationQuery = addrInTitle[0].trim();
+          }
+          if (!destinationQuery) {
+            const addrInText = text.match(/\b\d{1,5}\s+[A-Za-z0-9.\s]{2,45}/);
+            if (addrInText) destinationQuery = addrInText[0].trim();
+          }
+          if (destinationQuery) {
+            try {
+              const est = await estimateTravelTime(
+                userProfileSnap.currentLocation
+                  ? {
+                      lat: userProfileSnap.currentLocation.lat,
+                      lon: userProfileSnap.currentLocation.lon,
+                      label: userProfileSnap.currentLocation.label,
+                    }
+                  : { addressText: userProfileSnap.homeLocation },
+                destinationQuery
+              );
+              if (est) {
+                liveTravelContext =
+                  `\nLIVE TRAVEL ESTIMATE (verified from user's location):\n` +
+                  `- Origin: ${est.originLabel}\n` +
+                  `- Destination: ${est.destinationLabel}\n` +
+                  `- Distance: ${est.distanceMiles} miles\n` +
+                  `- Driving: ~${est.driveMinutes} min${est.approx ? ' (approx)' : ''} (suggest leaving ~${est.driveMinutes + 10} min before start for parking/buffer)\n` +
+                  `- Walking: ~${est.walkMinutes} min`;
+              }
+            } catch {
+              // non-fatal
+            }
+          }
+        }
+      }
+
       const currentUrl = this.vm.isRunning() ? this.vm.getState().currentUrl : null;
       const profileContext = this.profile.toPromptContext();
-      const rawMemoryContext = `${profileContext}\n${this.memory.toPromptContext()}`;
-      const rawConnectorsContext = this.connectors.toPromptContext(this.getSavedBankNames());
+      const rawMemoryContext = `${profileContext}\n${this.memory.toPromptContext()}${liveTravelContext}`;
+      const rawConnectorsContext = this.connectors.toPromptContext(this.getSavedBankNames(), userTimeZone);
       const rawUserMessage = options?.internalPrompt || text;
       const rawHistory = options?.skipPushUser ? historyBefore.slice(0, -1) : historyBefore;
 
@@ -1723,6 +1832,8 @@ export class AgentOrchestrator {
         currentBrowserUrl: currentUrl,
         memoryContext,
         connectorsContext,
+        userTimeZone,
+        locationLabel: userLocationLabel,
       });
 
       const safeReply = String(decision.reply || '').trim();
@@ -1730,7 +1841,7 @@ export class AgentOrchestrator {
       let resolvedReminderNote: { title: string; dueLabel: string; dueAt: string } | null = null;
       if (decision.saveReminder?.title && !decision.googleAction) {
         const cleanTitle = cleanReminderTitle(decision.saveReminder.title);
-        const resolved = resolveReminderDue(decision.saveReminder.due || '', text);
+        const resolved = resolveReminderDue(decision.saveReminder.due || '', text, new Date(), userTimeZone);
         this.connectors.addReminder(cleanTitle, resolved.dueLabel, resolved.dueAt);
         this.memory.add({
           category: 'plan',
@@ -1864,6 +1975,7 @@ export class AgentOrchestrator {
           sender: 'haven',
           kind: 'text',
           text: finalChatReply,
+          ...(shouldOfferLocationPrompt ? { locationPrompt: true } : {}),
         });
         return;
       }
@@ -2686,6 +2798,8 @@ export class AgentOrchestrator {
     const answer = await synthesizeWebAnswer(config, {
       goal: originalGoal,
       pages: [{ url: ctx.url, title: ctx.title || site.siteName, text: safeText }],
+      userTimeZone: this.profile.getTimeZone(),
+      locationLabel: this.profile.getLocationSummary(),
     });
 
     const finalFrame = await this.vm.captureFrame(`Signed in · ${site.siteName}`, config.redactPiiBeforeModel);
@@ -2787,9 +2901,10 @@ export class AgentOrchestrator {
       return;
     }
 
+    const userTimeZone = this.profile.getTimeZone();
     const syncAfterMutation = async () => {
       try {
-        const synced = await syncGoogleCalendarAndGmail(this.dataDir);
+        const synced = await syncGoogleCalendarAndGmail(this.dataDir, userTimeZone);
         this.connectors.replaceRealGoogleData(synced.events, synced.emails, synced.email);
       } catch {
         // non-fatal
@@ -2813,12 +2928,17 @@ export class AgentOrchestrator {
 
     if (action.type === 'create_calendar_event') {
       const title = cleanReminderTitle(action.title);
-      const resolved = resolveReminderDue(action.dateTimeText || '', rawUserText);
+      const resolved = resolveReminderDue(action.dateTimeText || '', rawUserText, new Date(), userTimeZone);
       const startMs = new Date(resolved.dueAt).getTime();
       const durationMin = Math.min(480, Math.max(15, Number(action.durationMinutes) || 60));
       const endDate = new Date(startMs + durationMin * 60_000);
       const endIso = endDate.toISOString();
-      const endTimeLabel = endDate.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+      const endTimeLabel = endDate.toLocaleTimeString('en-US', {
+        timeZone: userTimeZone,
+        hour: 'numeric',
+        minute: '2-digit',
+        timeZoneName: 'short',
+      });
 
       const approvalId = uuid();
       const details: Array<{ label: string; value: string }> = [
@@ -2855,7 +2975,8 @@ export class AgentOrchestrator {
               location: action.location,
               notes: action.notes,
             },
-            this.dataDir
+            this.dataDir,
+            userTimeZone
           );
           await syncAfterMutation();
           this.pushMessage({
@@ -3336,6 +3457,8 @@ export class AgentOrchestrator {
             availableResults: [],
             visitedUrls: cleanFeed.map((p) => p.url),
             isFinalAttempt: true,
+            userTimeZone: this.profile.getTimeZone(),
+            locationLabel: this.profile.getLocationSummary(),
           });
           if (feedAns.answered && feedAns.answer) {
             this.pushMessage({ sender: 'haven', kind: 'text', text: feedAns.answer });
@@ -3363,6 +3486,8 @@ export class AgentOrchestrator {
             availableResults: [],
             visitedUrls: quickRef.map((p) => p.url),
             isFinalAttempt: true,
+            userTimeZone: this.profile.getTimeZone(),
+            locationLabel: this.profile.getLocationSummary(),
           });
           if (check.answered && check.answer) {
             this.pushMessage({ sender: 'haven', kind: 'text', text: check.answer });
@@ -3684,6 +3809,8 @@ export class AgentOrchestrator {
           availableResults,
           visitedUrls,
           isFinalAttempt,
+          userTimeZone: this.profile.getTimeZone(),
+          locationLabel: this.profile.getLocationSummary(),
         });
 
         if (assessment.answered && assessment.answer) {
@@ -3756,7 +3883,12 @@ export class AgentOrchestrator {
         // Nothing left to inspect — finalize cleanly on next pass
         if (!finalAnswer && validPages.length > 0) {
           this.setActivity('✍️ Writing your reply…');
-          finalAnswer = await synthesizeWebAnswer(config, { goal, pages: validPages });
+          finalAnswer = await synthesizeWebAnswer(config, {
+            goal,
+            pages: validPages,
+            userTimeZone: this.profile.getTimeZone(),
+            locationLabel: this.profile.getLocationSummary(),
+          });
           break;
         }
       }
@@ -3810,6 +3942,8 @@ export class AgentOrchestrator {
           connectorsContext,
           stepNumber: stepNum,
           maxSteps,
+          userTimeZone: this.profile.getTimeZone(),
+          locationLabel: this.profile.getLocationSummary(),
         });
 
         const act = plan.action;
@@ -3823,7 +3957,12 @@ export class AgentOrchestrator {
             gatheredPages.length > 0 &&
             (candidateMsg.length < 35 ||
               /check the (official )?site|step in yourself|put in|i opened the page|sources provided/i.test(candidateMsg))
-              ? await synthesizeWebAnswer(config, { goal, pages: gatheredPages })
+              ? await synthesizeWebAnswer(config, {
+                  goal,
+                  pages: gatheredPages,
+                  userTimeZone: this.profile.getTimeZone(),
+                  locationLabel: this.profile.getLocationSummary(),
+                })
               : candidateMsg;
 
           this.pushMessage({
@@ -4092,6 +4231,8 @@ export class AgentOrchestrator {
       const synthesized = await synthesizeWebAnswer(config, {
         goal,
         pages: gatheredPages,
+        userTimeZone: this.profile.getTimeZone(),
+        locationLabel: this.profile.getLocationSummary(),
       });
 
       this.pushMessage({

@@ -9,6 +9,7 @@ import type { PushSubscription } from 'web-push';
 import { WebSocketServer } from 'ws';
 import { CONNECTOR_META, type ConnectorId } from './connectors.js';
 import { listAvailableModels, testEngineConnection } from './llmProviders.js';
+import { reverseGeocodeLocation } from './locationService.js';
 import type { MemoryCategory } from './memoryStore.js';
 import {
   buildGoogleOAuthUrl,
@@ -642,10 +643,17 @@ app.get('/api/bootstrap', async (req, res) => {
 
 app.post('/api/chat', async (req, res) => {
   const ws = getReqWorkspace(res);
-  const { text, viewport } = req.body as { text?: string; viewport?: 'mobile' | 'desktop' };
+  const { text, viewport, timeZone } = req.body as {
+    text?: string;
+    viewport?: 'mobile' | 'desktop';
+    timeZone?: string;
+  };
   if (!text?.trim()) {
     res.status(400).json({ error: 'Message text is required' });
     return;
+  }
+  if (typeof timeZone === 'string' && timeZone.trim() && timeZone.trim() !== ws.profile.getTimeZone()) {
+    ws.profile.update({ timeZone: timeZone.trim() });
   }
   if (viewport === 'mobile' || viewport === 'desktop') {
     await ws.vm.setViewportMode(viewport);
@@ -929,7 +937,12 @@ app.get('/api/oauth/google/callback', async (req, res) => {
   try {
     const ws = workspaces.getOrCreateRuntime(verifiedState.wid);
     const baseUrl = resolvePublicBaseUrl(req);
-    const { email, events, emails } = await exchangeGoogleAuthCode(code, baseUrl, ws.dataDir);
+    const { email, events, emails } = await exchangeGoogleAuthCode(
+      code,
+      baseUrl,
+      ws.dataDir,
+      ws.profile.getTimeZone()
+    );
     ws.connectors.replaceRealGoogleData(events, emails, email, { forceCalendar: true });
     ws.vault.recordAudit({
       category: 'egress_allow',
@@ -978,7 +991,7 @@ app.get('/api/oauth/google/callback', async (req, res) => {
 app.post('/api/oauth/google/sync', async (_req, res) => {
   const ws = getReqWorkspace(res);
   try {
-    const { email, events, emails } = await syncGoogleCalendarAndGmail(ws.dataDir);
+    const { email, events, emails } = await syncGoogleCalendarAndGmail(ws.dataDir, ws.profile.getTimeZone());
     ws.connectors.replaceRealGoogleData(events, emails, email);
     res.json({
       ok: true,
@@ -1086,6 +1099,48 @@ app.post('/api/profile', (req, res) => {
   const ws = getReqWorkspace(res);
   const updated = ws.profile.update(req.body || {});
   res.json({ ok: true, profile: updated });
+});
+
+// Privacy-first opt-in Location & Timezone API (reverse-geocodes neighborhood/city, encrypted per workspace!)
+app.post('/api/location', async (req, res) => {
+  const ws = getReqWorkspace(res);
+  const { lat, lon, timeZone, homeLocation, clear } = (req.body || {}) as {
+    lat?: number;
+    lon?: number;
+    timeZone?: string;
+    homeLocation?: string;
+    clear?: boolean;
+  };
+  try {
+    const patch: Record<string, unknown> = {};
+    if (typeof timeZone === 'string' && timeZone.trim()) {
+      patch.timeZone = timeZone.trim();
+    }
+    if (typeof homeLocation === 'string') {
+      patch.homeLocation = homeLocation.trim().slice(0, 120);
+    }
+    if (clear) {
+      patch.currentLocation = null;
+    } else if (lat !== undefined || lon !== undefined) {
+      const nLat = Number(lat);
+      const nLon = Number(lon);
+      if (!Number.isFinite(nLat) || !Number.isFinite(nLon) || nLat < -90 || nLat > 90 || nLon < -180 || nLon > 180) {
+        res.status(400).json({ error: 'Invalid location coordinates.' });
+        return;
+      }
+      const label = await reverseGeocodeLocation(nLat, nLon);
+      patch.currentLocation = {
+        lat: Math.round(nLat * 100000) / 100000,
+        lon: Math.round(nLon * 100000) / 100000,
+        label,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+    const updated = ws.profile.update(patch);
+    res.json({ ok: true, profile: updated });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
 });
 
 // Encrypted Local Memory API

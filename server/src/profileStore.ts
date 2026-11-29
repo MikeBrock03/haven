@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { decryptAesGcmJson, encryptAesGcmJson, writeFileSafe } from './cryptoHelper.js';
-import type { AvatarStyle, UserProfile } from './types.js';
+import { DEFAULT_USER_TIMEZONE, sanitizeTimeZone } from './timeUtils.js';
+import type { AvatarStyle, UserLocation, UserProfile } from './types.js';
 
 const SALT = 'haven-profile-salt-v1';
 
@@ -13,7 +14,23 @@ const DEFAULT_PROFILE: UserProfile = {
   avatarStyle: 'doorway',
   textSize: 'normal',
   onboardingCompleted: false,
+  timeZone: DEFAULT_USER_TIMEZONE,
+  homeLocation: '',
+  currentLocation: null,
 };
+
+function sanitizeUserLocation(raw: unknown): UserLocation | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const lat = Number(obj.lat);
+  const lon = Number(obj.lon);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+    return null;
+  }
+  const label = typeof obj.label === 'string' && obj.label.trim() ? obj.label.trim().slice(0, 100) : 'Current location';
+  const updatedAt = typeof obj.updatedAt === 'string' && obj.updatedAt ? obj.updatedAt : new Date().toISOString();
+  return { lat, lon, label, updatedAt };
+}
 
 function encryptJson(data: unknown): string {
   return encryptAesGcmJson(data, SALT);
@@ -48,6 +65,9 @@ export class LocalProfileStore {
             parsed.avatarStyle && VALID_STYLES.has(parsed.avatarStyle) ? parsed.avatarStyle : 'doorway',
           textSize: parsed.textSize === 'large' ? 'large' : 'normal',
           onboardingCompleted: Boolean(parsed.onboardingCompleted),
+          timeZone: sanitizeTimeZone(parsed.timeZone),
+          homeLocation: typeof parsed.homeLocation === 'string' ? parsed.homeLocation.trim().slice(0, 120) : '',
+          currentLocation: sanitizeUserLocation(parsed.currentLocation),
         };
         return;
       }
@@ -99,8 +119,34 @@ export class LocalProfileStore {
     if (typeof patch.onboardingCompleted === 'boolean') {
       this.profile.onboardingCompleted = patch.onboardingCompleted;
     }
+    if (typeof patch.timeZone === 'string' && patch.timeZone.trim()) {
+      this.profile.timeZone = sanitizeTimeZone(patch.timeZone);
+    }
+    if (typeof patch.homeLocation === 'string') {
+      this.profile.homeLocation = patch.homeLocation.trim().slice(0, 120);
+    }
+    if (patch.currentLocation === null) {
+      this.profile.currentLocation = null;
+    } else if (patch.currentLocation !== undefined) {
+      const cleanLoc = sanitizeUserLocation(patch.currentLocation);
+      if (cleanLoc) this.profile.currentLocation = cleanLoc;
+    }
     this.persist();
     return this.get();
+  }
+
+  getTimeZone(): string {
+    return sanitizeTimeZone(this.profile.timeZone);
+  }
+
+  getLocationSummary(): string | null {
+    if (this.profile.currentLocation?.label) {
+      return this.profile.currentLocation.label;
+    }
+    if (this.profile.homeLocation?.trim()) {
+      return this.profile.homeLocation.trim();
+    }
+    return null;
   }
 
   toPromptContext(): string {
@@ -109,6 +155,12 @@ export class LocalProfileStore {
       bits.push(
         `You are texting directly with ${this.profile.userName}. ALWAYS address them directly as "you" and "your" — NEVER refer to them in the third person (never write "${this.profile.userName}'s", "he", "she", or "they" when talking to them).`
       );
+    }
+    bits.push(`User timezone: ${this.getTimeZone()}.`);
+    if (this.profile.currentLocation?.label) {
+      bits.push(`User current location: Near ${this.profile.currentLocation.label}.`);
+    } else if (this.profile.homeLocation?.trim()) {
+      bits.push(`User home area: ${this.profile.homeLocation.trim()}.`);
     }
     return bits.join(' ');
   }

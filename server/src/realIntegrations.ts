@@ -4,6 +4,7 @@ import path from 'node:path';
 import tls from 'node:tls';
 import type { BankAccount, BankTransaction, CalendarEvent, EmailSnippet } from './connectors.js';
 import { decryptAesGcmJson, encryptAesGcmJson, writeFileSafe } from './cryptoHelper.js';
+import { sanitizeTimeZone } from './timeUtils.js';
 
 interface GoogleOAuthTokenRecord {
   accessToken: string;
@@ -196,18 +197,22 @@ export function buildGoogleOAuthUrl(baseUrl: string, state?: string): string | n
 }
 
 async function fetchGoogleCalendarAndGmailWithToken(
-  accessToken: string
+  accessToken: string,
+  userTimeZone?: string
 ): Promise<{ email?: string; events: CalendarEvent[]; emails: EmailSnippet[] }> {
   const authHeader = { Authorization: `Bearer ${accessToken}` };
+  const tz = sanitizeTimeZone(userTimeZone);
 
-  // Fetch userinfo, upcoming calendar events, and Gmail message IDs in parallel for speed!
+  // Fetch userinfo, upcoming calendar events (in user's real local timezone!), and Gmail message IDs in parallel!
   const [infoRes, calRes, msgListRes] = await Promise.all([
     fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
       headers: authHeader,
       signal: AbortSignal.timeout(10000),
     }).catch(() => null),
     fetch(
-      `https://www.googleapis.com/calendar/v3/calendars/primary/events?timeMin=${encodeURIComponent(new Date().toISOString())}&maxResults=15&singleEvents=true&orderBy=startTime`,
+      `https://www.googleapis.com/calendar/v3/calendars/primary/events?timeMin=${encodeURIComponent(
+        new Date().toISOString()
+      )}&timeZone=${encodeURIComponent(tz)}&maxResults=15&singleEvents=true&orderBy=startTime`,
       { headers: authHeader, signal: AbortSignal.timeout(12000) }
     ).catch(() => null),
     fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=10&q=in:inbox', {
@@ -314,7 +319,8 @@ async function fetchGoogleCalendarAndGmailWithToken(
 export async function exchangeGoogleAuthCode(
   code: string,
   baseUrl: string,
-  dataDir: string = process.cwd()
+  dataDir: string = process.cwd(),
+  userTimeZone?: string
 ): Promise<{ email?: string; events: CalendarEvent[]; emails: EmailSnippet[] }> {
   const clientId = process.env.GOOGLE_CLIENT_ID || '';
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET || '';
@@ -351,7 +357,7 @@ export async function exchangeGoogleAuthCode(
   };
   saveGoogleTokens(initialRecord, dataDir);
 
-  const synced = await fetchGoogleCalendarAndGmailWithToken(tokenData.access_token);
+  const synced = await fetchGoogleCalendarAndGmailWithToken(tokenData.access_token, userTimeZone);
   if (synced.email && synced.email !== initialRecord.email) {
     saveGoogleTokens({ ...initialRecord, email: synced.email }, dataDir);
   }
@@ -362,14 +368,15 @@ export async function exchangeGoogleAuthCode(
 }
 
 export async function syncGoogleCalendarAndGmail(
-  dataDir: string = process.cwd()
+  dataDir: string = process.cwd(),
+  userTimeZone?: string
 ): Promise<{
   email?: string;
   events: CalendarEvent[];
   emails: EmailSnippet[];
 }> {
   const token = await getValidGoogleAccessToken(dataDir);
-  return fetchGoogleCalendarAndGmailWithToken(token);
+  return fetchGoogleCalendarAndGmailWithToken(token, userTimeZone);
 }
 
 export async function createGoogleCalendarEvent(
@@ -380,10 +387,11 @@ export async function createGoogleCalendarEvent(
     location?: string;
     notes?: string;
   },
-  dataDir: string = process.cwd()
+  dataDir: string = process.cwd(),
+  userTimeZone?: string
 ): Promise<CalendarEvent> {
   const token = await getValidGoogleAccessToken(dataDir);
-  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/Los_Angeles';
+  const timeZone = sanitizeTimeZone(userTimeZone);
   const res = await fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events', {
     method: 'POST',
     headers: {

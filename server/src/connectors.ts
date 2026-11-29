@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { v4 as uuid } from 'uuid';
 import { decryptAesGcmJson, encryptAesGcmJson, writeFileSafe } from './cryptoHelper.js';
+import { formatCalendarEventWindow, sanitizeTimeZone } from './timeUtils.js';
 
 export type ConnectorId =
   | 'calendar'
@@ -555,8 +556,9 @@ export class LocalConnectorsStore {
    * 1. Due Reminders saved on this device (fires within 15 minutes of dueAt or when overdue)
    * 2. Upcoming personal calendar events (within next 24h, skipping public holiday observances)
    */
-  findNextProactiveTrigger(): { key: string; summary: string } | null {
+  findNextProactiveTrigger(userTimeZone?: string): { key: string; summary: string } | null {
     const nowMs = Date.now();
+    const tz = sanitizeTimeZone(userTimeZone);
 
     // 1. Check user-set Reminders first so every reminder actually notifies when due!
     if (this.data.enabled.reminders && this.data.reminders.length > 0) {
@@ -587,9 +589,10 @@ export class LocalConnectorsStore {
         if (Number.isNaN(startMs)) continue;
         // Only proactively nudge events happening within the next 24 hours (not weeks away!)
         if (startMs < nowMs - 60 * 60_000 || startMs > nowMs + 24 * 60 * 60_000) continue;
+        const humanWindow = formatCalendarEventWindow(ev.startIso || ev.start, ev.end, tz);
         return {
           key,
-          summary: `Your connected calendar has an upcoming event: "${ev.title}" on ${ev.start}${ev.location ? ` at ${ev.location}` : ''}.`,
+          summary: `Your connected calendar has an upcoming event: "${ev.title}" on ${humanWindow}${ev.location ? ` at ${ev.location}` : ''}.`,
         };
       }
     }
@@ -604,19 +607,20 @@ export class LocalConnectorsStore {
     }
   }
 
-  toPromptContext(savedBankNames: string[] = []): string {
+  toPromptContext(savedBankNames: string[] = [], userTimeZone?: string): string {
     const sections: string[] = [];
+    const tz = sanitizeTimeZone(userTimeZone);
 
     if (this.data.enabled.calendar) {
       const isGoogleCal = Boolean(this.data.sourceLabels?.calendar?.includes('Google'));
       sections.push(
-        `CALENDAR (${isGoogleCal ? 'connected via Google — can read, add, and remove events' : 'connected view-only'} — ${this.data.sourceLabels?.calendar || 'live feed'}):\n` +
+        `CALENDAR (${isGoogleCal ? 'connected via Google — can read, add, and remove events' : 'connected view-only'} — all times converted to your local timezone ${tz} — ${this.data.sourceLabels?.calendar || 'live feed'}):\n` +
           (this.data.events.length
             ? this.data.events
-                .map(
-                  (e) =>
-                    `- ${e.title} | ${e.start}${e.end ? ` → ${e.end}` : ''}${e.location ? ` | ${e.location}` : ''}${e.notes ? ` (${e.notes})` : ''}`
-                )
+                .map((e) => {
+                  const humanWindow = formatCalendarEventWindow(e.startIso || e.start, e.end, tz);
+                  return `- ${e.title} | ${humanWindow}${e.location ? ` | ${e.location}` : ''}${e.notes ? ` (${e.notes})` : ''}`;
+                })
                 .join('\n')
             : '(Connected — no upcoming events listed)')
       );

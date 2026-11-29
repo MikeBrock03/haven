@@ -1,5 +1,6 @@
 import type { ConnectorId } from './connectors.js';
 import type { MemoryCategory } from './memoryStore.js';
+import { sanitizeTimeZone } from './timeUtils.js';
 import type { DOMElementSnapshot, EngineConfig } from './types.js';
 
 export type GoogleActionIntent =
@@ -72,9 +73,11 @@ export interface ExtractedMemory {
   detail?: string;
 }
 
-export function getCurrentContextLine(): string {
+export function getCurrentContextLine(userTimeZone?: string, locationLabel?: string | null): string {
+  const tz = sanitizeTimeZone(userTimeZone);
   const now = new Date();
   const formatted = now.toLocaleString('en-US', {
+    timeZone: tz,
     weekday: 'long',
     month: 'long',
     day: 'numeric',
@@ -83,7 +86,10 @@ export function getCurrentContextLine(): string {
     minute: '2-digit',
     timeZoneName: 'short',
   });
-  return `CURRENT DATE & TIME: ${formatted} · USER REGION: United States (use US conventions: "football" means NFL & US college football unless user says "soccer"; currency is USD; miles/Fahrenheit).`;
+  const locBit = locationLabel?.trim()
+    ? `USER LOCATION: Near ${locationLabel.trim()} (use this to personalize travel times, weather, and nearby recommendations)`
+    : `USER LOCATION: Not shared yet (if they ask when to leave, travel time, or what's nearby, briefly mention they can tap "Share my location" below or tell you their neighborhood/starting area — never guess where they are)`;
+  return `CURRENT DATE & TIME: ${formatted} (${tz}) · ${locBit} · USER REGION: United States (use US conventions: "football" means NFL & US college football unless user says "soccer"; currency is USD; miles/Fahrenheit).`;
 }
 
 function getHeaders(config: EngineConfig): Record<string, string> {
@@ -344,6 +350,8 @@ export async function routeUserTurn(
     currentBrowserUrl: string | null;
     memoryContext: string;
     connectorsContext: string;
+    userTimeZone?: string;
+    locationLabel?: string | null;
   }
 ): Promise<RouteDecision> {
   const model = await resolveActiveModel(config);
@@ -357,7 +365,7 @@ export async function routeUserTurn(
   // Keep system prompt 100% STATIC so Ollama hits its KV prompt cache (~0.3s instead of ~12s re-eval!)
   // All dynamic context (clock, memory, connectors, recent turns) goes cleanly in the user message.
   const langDirective = detectExplicitLanguageHint(params.userMessage);
-  const userTurnPrompt = `${getCurrentContextLine()}
+  const userTurnPrompt = `${getCurrentContextLine(params.userTimeZone, params.locationLabel)}
 
 THINGS HAVEN REMEMBERS:
 ${params.memoryContext}
@@ -636,6 +644,8 @@ export async function planBrowserStep(
     connectorsContext: string;
     stepNumber: number;
     maxSteps: number;
+    userTimeZone?: string;
+    locationLabel?: string | null;
   }
 ): Promise<BrowserActionPlan> {
   const model = await resolveActiveModel(config);
@@ -656,7 +666,7 @@ export async function planBrowserStep(
     })
     .join('\n');
 
-  const promptText = `${getCurrentContextLine()}
+  const promptText = `${getCurrentContextLine(params.userTimeZone, params.locationLabel)}
 USER REQUEST: ${params.goal}
 TASK TYPE: ${params.taskKind.toUpperCase()}
 STEP: ${params.stepNumber} of ${params.maxSteps}${params.stepNumber >= params.maxSteps ? ' (FINAL STEP — emit "done" summarizing what you found!)' : ''}
@@ -825,6 +835,8 @@ export async function synthesizeWebAnswer(
   params: {
     goal: string;
     pages: Array<{ url: string; title: string; text: string }>;
+    userTimeZone?: string;
+    locationLabel?: string | null;
   }
 ): Promise<string> {
   const model = await resolveActiveModel(config);
@@ -865,7 +877,7 @@ export async function synthesizeWebAnswer(
         },
         {
           role: 'user',
-          content: `${getCurrentContextLine()} (CURRENT YEAR: ${currentYear})${ageHint}\n\nUSER ASKED: ${params.goal}\n\nLIVE WEB PAGE NOTES:\n${notesBlock}\n\nWrite a crisp, scannable, factually faithful DM reply grounded ONLY in the notes above:`,
+          content: `${getCurrentContextLine(params.userTimeZone, params.locationLabel)} (CURRENT YEAR: ${currentYear})${ageHint}\n\nUSER ASKED: ${params.goal}\n\nLIVE WEB PAGE NOTES:\n${notesBlock}\n\nWrite a crisp, scannable, factually faithful DM reply grounded ONLY in the notes above:`,
         },
       ],
     },
@@ -922,6 +934,8 @@ export async function assessAndSynthesizeLookup(
     availableResults: Array<{ index: number; title: string; url: string; snippet: string }>;
     visitedUrls: string[];
     isFinalAttempt: boolean;
+    userTimeZone?: string;
+    locationLabel?: string | null;
   }
 ): Promise<LookupAssessment> {
   const model = await resolveActiveModel(config);
@@ -962,7 +976,7 @@ RULES:
 Respond ONLY with JSON:
 {"answered":true|false,"missing":"...","nextAction":{"type":"open_result","index":2}|{"type":"search","query":"..."}|null}`;
 
-  const userPrompt = `${getCurrentContextLine()} (CURRENT YEAR: ${currentYear})
+  const userPrompt = `${getCurrentContextLine(params.userTimeZone, params.locationLabel)} (CURRENT YEAR: ${currentYear})
 USER QUESTION: ${params.goal}
 FINAL ATTEMPT: ${params.isFinalAttempt ? 'YES' : 'NO'}
 
@@ -1072,6 +1086,8 @@ export async function generateProactiveMessage(
     userName?: string;
     assistantName?: string;
     recentUserLanguageSample?: string;
+    userTimeZone?: string;
+    locationLabel?: string | null;
   }
 ): Promise<string> {
   const model = await resolveActiveModel(config);
@@ -1101,7 +1117,7 @@ Keep it 2 short sentences max. Sound like a helpful family friend — never form
         },
         {
           role: 'user',
-          content: `WHAT YOU JUST NOTICED:\n${params.triggerSummary}\n\nWHAT YOU KNOW ABOUT THEM:\n${params.memoryContext}\n\nWrite one short, friendly proactive text.`,
+          content: `${getCurrentContextLine(params.userTimeZone, params.locationLabel)}\n\nWHAT YOU JUST NOTICED:\n${params.triggerSummary}\n\nWHAT YOU KNOW ABOUT THEM:\n${params.memoryContext}\n\nWrite one short, friendly proactive text using the exact date/time shown above (never shift timezones).`,
         },
       ],
     },

@@ -18,6 +18,7 @@ import {
   EyeOff,
   ShieldCheck,
   Copy,
+  MapPin,
 } from 'lucide-react';
 import type {
   AvatarStyle,
@@ -53,6 +54,8 @@ interface MessageBubbleProps {
   onRequestPermissionSheet: (card: ConnectPromptCard) => void;
   onDismissConnect: (promptId: string) => void;
   onOpenPrivacy: () => void;
+  hasLocation?: boolean;
+  onShareLocation?: () => Promise<{ ok: boolean; label?: string; error?: string }>;
 }
 
 const InlineCredentialCard: React.FC<{
@@ -379,9 +382,12 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   onRequestPermissionSheet,
   onDismissConnect,
   onOpenPrivacy,
+  hasLocation = false,
+  onShareLocation,
 }) => {
   const [expandedCard, setExpandedCard] = useState(false);
   const [copiedText, setCopiedText] = useState(false);
+  const [sharingLoc, setSharingLoc] = useState(false);
 
   const handleCopyReply = async () => {
     if (!message.text) return;
@@ -481,6 +487,37 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
               } text-[#18181B] break-words [overflow-wrap:anywhere]`}
             >
               <RichText text={message.text} />
+            </div>
+          )}
+
+          {/* Opt-In 1-Tap Share Location Pill for Travel / Nearby Questions */}
+          {message.locationPrompt && !hasLocation && onShareLocation && (
+            <div>
+              <button
+                type="button"
+                disabled={sharingLoc}
+                onClick={async () => {
+                  setSharingLoc(true);
+                  try {
+                    await onShareLocation();
+                  } finally {
+                    setSharingLoc(false);
+                  }
+                }}
+                className="inline-flex items-center gap-2 min-h-[44px] px-4 rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:opacity-60 text-white text-[14px] font-semibold shadow-sm transition active:scale-[0.98]"
+              >
+                {sharingLoc ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Checking location…</span>
+                  </>
+                ) : (
+                  <>
+                    <MapPin className="w-4 h-4 shrink-0" />
+                    <span>Share my location for exact travel time</span>
+                  </>
+                )}
+              </button>
             </div>
           )}
 

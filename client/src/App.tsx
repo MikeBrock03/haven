@@ -435,6 +435,61 @@ export default function App() {
             body: JSON.stringify({ mode }),
           }).catch(() => {});
 
+          // Silently sync browser's real IANA timezone (e.g. America/Los_Angeles) so calendar times, reminders & clock are ALWAYS exact!
+          try {
+            const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+            if (browserTz && browserTz !== data.profile?.timeZone) {
+              apiFetch('/api/profile', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ timeZone: browserTz }),
+              })
+                .then((r) => (r.ok ? r.json() : null))
+                .then((pData) => {
+                  if (!disposed && pData?.profile) setProfile(pData.profile);
+                })
+                .catch(() => {});
+            }
+          } catch {
+            // ignore
+          }
+
+          // If user already granted browser location permission, quietly refresh their neighborhood once per session (zero popup/nag!)
+          if (typeof navigator !== 'undefined' && navigator.geolocation && navigator.permissions?.query) {
+            navigator.permissions
+              .query({ name: 'geolocation' as PermissionName })
+              .then((perm) => {
+                if (perm.state !== 'granted' || disposed) return;
+                const lastUpdated = data.profile?.currentLocation?.updatedAt
+                  ? new Date(data.profile.currentLocation.updatedAt).getTime()
+                  : 0;
+                if (Date.now() - lastUpdated < 15 * 60_000) return;
+                navigator.geolocation.getCurrentPosition(
+                  (pos) => {
+                    if (disposed) return;
+                    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+                    apiFetch('/api/location', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        lat: pos.coords.latitude,
+                        lon: pos.coords.longitude,
+                        timeZone: tz,
+                      }),
+                    })
+                      .then((r) => (r.ok ? r.json() : null))
+                      .then((lData) => {
+                        if (!disposed && lData?.profile) setProfile(lData.profile);
+                      })
+                      .catch(() => {});
+                  },
+                  () => {},
+                  { enableHighAccuracy: false, timeout: 8000, maximumAge: 600000 }
+                );
+              })
+              .catch(() => {});
+          }
+
           // If returning from full-tab iOS Safari Google OAuth triggered from an in-chat connect card, resume it automatically!
           if (returnedGoogleSuccess) {
             returnedGoogleSuccess = false;
@@ -748,17 +803,88 @@ export default function App() {
     await apiFetch('/api/push/test', { method: 'POST' });
   };
 
+  const handleShareLocation = async (): Promise<{ ok: boolean; label?: string; error?: string }> => {
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      showBanner(assistantNameRef.current, 'This browser does not support location sharing — you can type your neighborhood in Personalize.');
+      return { ok: false, error: 'Location is not supported by this browser.' };
+    }
+    return new Promise((resolve) => {
+      navigator.geolocation.getCurrentPosition(
+        async (pos) => {
+          try {
+            const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+            const res = await apiFetch('/api/location', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                lat: pos.coords.latitude,
+                lon: pos.coords.longitude,
+                timeZone: tz,
+              }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              const msg = data.error || 'Could not save your location right now.';
+              showBanner(assistantNameRef.current, msg);
+              resolve({ ok: false, error: msg });
+              return;
+            }
+            if (data.profile) setProfile(data.profile);
+            const label = data.profile?.currentLocation?.label || 'your current area';
+            showBanner(assistantNameRef.current, `Location updated — near ${label}.`);
+            resolve({ ok: true, label });
+          } catch {
+            showBanner(assistantNameRef.current, 'Could not reach Haven to save your location.');
+            resolve({ ok: false, error: 'Network error saving location.' });
+          }
+        },
+        (err) => {
+          const msg =
+            err.code === 1
+              ? 'Location access was blocked in your browser settings — you can enable it there or type your neighborhood in Personalize.'
+              : 'Could not determine your location right now — please try again.';
+          showBanner(assistantNameRef.current, msg);
+          resolve({ ok: false, error: msg });
+        },
+        { enableHighAccuracy: false, timeout: 10000, maximumAge: 300000 }
+      );
+    });
+  };
+
+  const handleClearLocation = async () => {
+    try {
+      const res = await apiFetch('/api/location', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clear: true }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.profile) {
+        setProfile(data.profile);
+        showBanner(assistantNameRef.current, 'Cleared your live location.');
+      }
+    } catch {
+      // ignore
+    }
+  };
+
   const sendMessage = async (textOverride?: string) => {
     const body = (textOverride ?? input).trim();
     if (!body || waitingReply) return;
     setWaitingReply(true);
     setActiveView('chat');
     const viewport = window.innerWidth < 640 ? 'mobile' : 'desktop';
+    let timeZone: string | undefined;
+    try {
+      timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    } catch {
+      // ignore
+    }
     try {
       const res = await apiFetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: body, viewport }),
+        body: JSON.stringify({ text: body, viewport, ...(timeZone ? { timeZone } : {}) }),
       });
       if (res.status === 401) {
         clearSessionAuth();
@@ -1552,6 +1678,8 @@ export default function App() {
                       onRequestPermissionSheet={handleOpenRealConnectFromCard}
                       onDismissConnect={(id) => void handleResolveConnect(id, 'dismiss')}
                       onOpenPrivacy={() => openPrivacyTo('story')}
+                      hasLocation={Boolean(profile.currentLocation || profile.homeLocation?.trim())}
+                      onShareLocation={handleShareLocation}
                     />
                   );
                 })}
@@ -1645,6 +1773,8 @@ export default function App() {
           <PersonalizeView
             profile={profile}
             onSave={handleSaveProfile}
+            onShareLocation={handleShareLocation}
+            onClearLocation={handleClearLocation}
             onBackToChat={() => setActiveView('chat')}
           />
         ) : (

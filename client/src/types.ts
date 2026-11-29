@@ -2,12 +2,22 @@ export type OpenSourceProvider = 'local_ollama' | 'private_vpc';
 
 export type AvatarStyle = 'doorway' | 'pebble' | 'sunbeam' | 'sprout' | 'owl' | 'cloud';
 
+export interface UserLocation {
+  lat: number;
+  lon: number;
+  label: string;
+  updatedAt: string;
+}
+
 export interface UserProfile {
   userName: string;
   assistantName: string;
   avatarStyle: AvatarStyle;
   textSize: 'normal' | 'large';
   onboardingCompleted: boolean;
+  timeZone?: string;
+  homeLocation?: string;
+  currentLocation?: UserLocation | null;
 }
 
 export type ConnectorId =
@@ -179,6 +189,7 @@ export interface ChatMessage {
   frame?: BrowserFrame;
   approval?: ApprovalRequest;
   connectPrompt?: ConnectPromptCard;
+  locationPrompt?: boolean;
   credentialPrompt?: CredentialPromptCard;
   twoFactorPrompt?: TwoFactorPromptCard;
   receipt?: ReceiptCard;
