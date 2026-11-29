@@ -461,7 +461,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
               <div className="space-y-2.5 sm:space-y-4 lg:space-y-6 text-center lg:text-left">
                 <div className="inline-flex items-center justify-center lg:justify-start gap-2 text-[14px] font-semibold text-[#146C4B]">
                   <Lock className="w-4 h-4 shrink-0" />
-                  <span>Private on your device · Your data stays yours</span>
+                  <span>Private encrypted workspace · Your data stays yours</span>
                 </div>
 
                 {/* Clean 2-Line Color-Aligned Headline (Zero Mid-Line Color Split, Zero Orphan!) */}

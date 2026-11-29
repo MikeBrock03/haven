@@ -1302,8 +1302,8 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
             <div className="space-y-3.5">
               <p className="text-[14px] text-zinc-700 leading-relaxed">
                 {integrations.plaidConfigured
-                  ? 'Link your accounts securely through Google or Plaid — everything stays private on your device and you can disconnect anytime.'
-                  : 'Link your calendar, email, or banks privately on your device — you stay in control and can disconnect anytime.'}
+                  ? 'Link your accounts securely through Google or Plaid — everything stays encrypted in your private workspace and you can disconnect anytime.'
+                  : 'Link your calendar, email, or banks inside your private encrypted workspace — you stay in control and can disconnect anytime.'}
               </p>
 
               <div className="rounded-[22px] bg-white border border-black/[0.07] divide-y divide-black/[0.06] overflow-hidden">

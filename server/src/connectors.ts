@@ -168,7 +168,7 @@ export const CONNECTOR_META: Record<
     providerLabel: 'Private on-device website sign-in',
     shortDesc: 'Check balances, bills, subscriptions, and recent charges',
     permissionSummary: 'Connect your bank privately on this device. Haven always asks Yes or No before checking or taking any action.',
-    accessLevel: 'Private on your device · Never moves money without your Yes',
+    accessLevel: 'Private & encrypted · Never moves money without your Yes',
   },
   reminders: {
     id: 'reminders',
@@ -176,7 +176,7 @@ export const CONNECTOR_META: Record<
     providerLabel: 'Saved privately on this device',
     shortDesc: 'Errands, phone calls, and follow-ups you ask Haven to remember',
     permissionSummary: 'Haven saves and checks off reminders you ask for right inside chat.',
-    accessLevel: 'Private on your device · Clear anytime',
+    accessLevel: 'Private & encrypted · Clear anytime',
   },
   contacts: {
     id: 'contacts',
@@ -192,7 +192,7 @@ export const CONNECTOR_META: Record<
     providerLabel: 'Google Drive & iCloud',
     shortDesc: 'Leases, insurance cards, receipts, and itineraries',
     permissionSummary: 'Haven can search your saved documents when you ask.',
-    accessLevel: 'View only · Stays private on your device',
+    accessLevel: 'View only · Private in your workspace',
   },
   pharmacy: {
     id: 'pharmacy',

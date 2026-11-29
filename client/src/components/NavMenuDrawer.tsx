@@ -232,7 +232,7 @@ export const NavMenuDrawer: React.FC<NavMenuDrawerProps> = ({
 
           <div className="flex items-center justify-center gap-1.5 text-[13px] text-zinc-600 font-medium">
             <Lock className="w-3.5 h-3.5 text-[#1D6F52]" />
-            <span>Private on your device · Never shared</span>
+            <span>Encrypted &amp; isolated · Never sold or shared</span>
           </div>
         </div>
       </aside>

@@ -76,7 +76,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
             Things {assistantName} remembers
           </h2>
           <p className={`text-zinc-600 mt-1 leading-relaxed ${largeText ? 'text-[16px]' : 'text-[14.5px]'}`}>
-            Important dates, family notes, and preferences — stored privately on your device.
+            Important dates, family notes, and preferences — stored privately in your encrypted workspace.
           </p>
         </div>
         <button
@@ -92,7 +92,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
       {/* Reassurance Badge */}
       <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-full bg-[#F5F4F0] text-[13px] font-medium text-zinc-700">
         <Lock className="w-3.5 h-3.5 text-[#1D6F52]" />
-        <span>Stored privately on your device · Never shared</span>
+        <span>Encrypted in your private workspace · Never sold</span>
       </div>
 
       {/* Add Memory Form */}

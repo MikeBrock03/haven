@@ -1,7 +1,7 @@
 {
   "name": "Haven",
   "short_name": "Haven",
-  "description": "Your private personal assistant — as simple as texting, private on your device.",
+  "description": "Your private personal assistant — as simple as texting, encrypted and isolated.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

@@ -997,7 +997,7 @@ export class AgentOrchestrator {
           sender: 'haven',
           kind: 'text',
           timestamp: new Date().toISOString(),
-          text: "I can answer everyday questions, remember important dates and plans, or look things up online for you — and everything stays private on your device.",
+          text: "I can answer everyday questions, remember important dates and plans, or look things up online for you — all inside your private, encrypted workspace.",
         }
       );
     }
@@ -1628,7 +1628,7 @@ export class AgentOrchestrator {
           kind: 'connect_prompt',
           text:
             safeReply ||
-            `I can check that for you right away — just tap below to connect ${meta.name}. It’s private and stays on your device.`,
+            `I can check that for you right away — just tap below to connect ${meta.name}. It stays private in your encrypted workspace.`,
           connectPrompt: {
             id: promptId,
             connectorId: suggestedId,
