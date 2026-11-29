@@ -361,14 +361,21 @@ export class WorkspaceManager {
     return null;
   }
 
+  isInviteRequired(): boolean {
+    return process.env.HAVEN_REQUIRE_INVITE === 'true';
+  }
+
   registerTester(params: {
     name: string;
     handle: string;
     passcode: string;
-    inviteCode: string;
+    inviteCode?: string;
   }): { ok: true; account: WorkspaceAccountRecord; token: string } | { ok: false; error: string; status: number } {
-    if (!this.inviteCodeMatches(params.inviteCode)) {
-      return { ok: false, error: 'That friend invite code didn’t match. Ask Michael for his Haven invite link.', status: 403 };
+    if (this.isInviteRequired() && !this.inviteCodeMatches(params.inviteCode || '')) {
+      return { ok: false, error: 'That invite code didn’t match. Double-check and try again.', status: 403 };
+    }
+    if (this.accounts.size >= 200) {
+      return { ok: false, error: 'Haven preview is currently at capacity — please check back soon.', status: 503 };
     }
     const displayName = params.name.trim().slice(0, 40);
     if (!displayName) {

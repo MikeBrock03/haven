@@ -125,6 +125,22 @@ app.use(express.json({ limit: '2mb' }));
 
 // Unified rate limiter across ALL remote auth endpoints (/api/auth/*, /api/*, /ws)
 const authFailures = new Map<string, { count: number; lockedUntil: number }>();
+// Per-IP hourly registration throttle (protects open self-signup from bot spam while effortless for real visitors!)
+const registerTimestamps = new Map<string, number[]>();
+
+function isRegisterThrottled(ip: string): boolean {
+  const now = Date.now();
+  const recent = (registerTimestamps.get(ip) || []).filter((ts) => now - ts < 60 * 60 * 1000);
+  registerTimestamps.set(ip, recent);
+  return recent.length >= 6;
+}
+
+function recordRegistration(ip: string): void {
+  const now = Date.now();
+  const recent = (registerTimestamps.get(ip) || []).filter((ts) => now - ts < 60 * 60 * 1000);
+  recent.push(now);
+  registerTimestamps.set(ip, recent);
+}
 
 function getClientIp(req: http.IncomingMessage): string {
   const cfIp = req.headers['cf-connecting-ip'];
@@ -238,7 +254,13 @@ app.get('/api/auth/status', (req, res) => {
   }
 
   if (!hasHeaderCred) {
-    res.json({ ok: true, pinRequired: true, unlocked: false, multiUser: true });
+    res.json({
+      ok: true,
+      pinRequired: true,
+      unlocked: false,
+      multiUser: true,
+      inviteRequired: workspaces.isInviteRequired(),
+    });
     return;
   }
 
@@ -301,7 +323,7 @@ function handleLoginOrVerify(req: express.Request, res: express.Response) {
 app.post('/api/auth/verify', handleLoginOrVerify);
 app.post('/api/auth/login', handleLoginOrVerify);
 
-// Isolated friend / tester workspace registration (requires friend invite code + rate-limited!)
+// Isolated public self-signup workspace registration (open to any visitor, rate-limited per IP!)
 app.post('/api/auth/register', (req, res) => {
   const ip = getClientIp(req);
   const waitSec = getLockoutRemainingSec(ip);
@@ -309,6 +331,13 @@ app.post('/api/auth/register', (req, res) => {
     res.status(429).json({
       ok: false,
       error: `Too many attempts — please wait ${waitSec} seconds and try again.`,
+    });
+    return;
+  }
+  if (!isDirectLocalRequest(req) && isRegisterThrottled(ip)) {
+    res.status(429).json({
+      ok: false,
+      error: 'Too many new accounts from this network recently — please try again later or sign in.',
     });
     return;
   }
@@ -335,6 +364,9 @@ app.post('/api/auth/register', (req, res) => {
   }
 
   authFailures.delete(ip);
+  if (!isDirectLocalRequest(req)) {
+    recordRegistration(ip);
+  }
   res.status(201).json({
     ok: true,
     unlocked: true,

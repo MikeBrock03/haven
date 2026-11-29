@@ -753,6 +753,9 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                   </>
                 )}
               </button>
+              <p className="text-[12.5px] text-zinc-500 text-center leading-snug px-2">
+                Preview tip: if Google shows an unverified app notice, tap <strong>Advanced</strong> → <strong>Go to Haven</strong> to finish signing in.
+              </p>
             </div>
           )}
 

@@ -192,9 +192,7 @@ export default function App() {
   const [pendingConnectPrompt, setPendingConnectPrompt] = useState<ConnectPromptCard | null>(null);
   const [serverOffline, setServerOffline] = useState(false);
   const [pinRequired, setPinRequired] = useState(false);
-  const [authMode, setAuthMode] = useState<'signin' | 'register'>(() =>
-    consumePendingInviteCode() ? 'register' : 'signin'
-  );
+  const [authMode, setAuthMode] = useState<'signin' | 'register'>('register');
   const [loginHandle, setLoginHandle] = useState('');
   const [pinInput, setPinInput] = useState('');
   const [regName, setRegName] = useState('');
@@ -1021,7 +1019,7 @@ export default function App() {
 
   const handleRegisterTester = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!regName.trim() || !regPasscode.trim() || !regInvite.trim() || pinBusy) return;
+    if (!regName.trim() || !regPasscode.trim() || pinBusy) return;
     setPinBusy(true);
     setPinError(null);
     try {
@@ -1032,7 +1030,7 @@ export default function App() {
           name: regName.trim(),
           handle: (regHandle.trim() || regName.trim()).toLowerCase(),
           passcode: regPasscode.trim(),
-          inviteCode: regInvite.trim(),
+          ...(regInvite.trim() ? { inviteCode: regInvite.trim() } : {}),
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -1112,6 +1110,20 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
+                setAuthMode('register');
+                setPinError(null);
+              }}
+              className={`min-h-[44px] rounded-full text-[14px] font-semibold transition ${
+                authMode === 'register'
+                  ? 'bg-white text-[#1C1917] shadow-sm'
+                  : 'text-[#57534E] hover:text-[#1C1917]'
+              }`}
+            >
+              Get started
+            </button>
+            <button
+              type="button"
+              onClick={() => {
                 setAuthMode('signin');
                 setPinError(null);
               }}
@@ -1122,20 +1134,6 @@ export default function App() {
               }`}
             >
               Sign in
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setAuthMode('register');
-                setPinError(null);
-              }}
-              className={`min-h-[44px] rounded-full text-[14px] font-semibold transition ${
-                authMode === 'register'
-                  ? 'bg-white text-[#1C1917] shadow-sm'
-                  : 'text-[#57534E] hover:text-[#1C1917]'
-              }`}
-            >
-              I’m new (Invite)
             </button>
           </div>
 
@@ -1171,9 +1169,6 @@ export default function App() {
               >
                 {pinBusy ? 'Signing in…' : 'Unlock Haven'}
               </button>
-              <p className="text-[12.5px] text-[#78716C] text-center leading-snug pt-1">
-                Host passcode is on your Mac under <strong>Menu → Privacy &amp; How It Works → On iPhone</strong>.
-              </p>
             </form>
           ) : (
             <form onSubmit={handleRegisterTester} className="space-y-2.5 text-left">
@@ -1211,23 +1206,24 @@ export default function App() {
                 placeholder="Private passcode (6+ chars)"
                 className="w-full px-4 py-3 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none transition"
               />
-              <input
-                type="text"
-                required
-                value={regInvite}
-                onChange={(e) => setRegInvite(e.target.value.toUpperCase())}
-                placeholder="Friend invite code (e.g. HAVEN-1234)"
-                className="w-full px-4 py-3 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] font-mono text-[#1C1917] outline-none transition"
-              />
               <button
                 type="submit"
-                disabled={pinBusy || !regName.trim() || regPasscode.trim().length < 6 || !regInvite.trim()}
+                disabled={pinBusy || !regName.trim() || regPasscode.trim().length < 6}
                 className="w-full min-h-[52px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[16px] font-semibold shadow-sm transition mt-1"
               >
                 {pinBusy ? 'Setting up your Haven…' : 'Create My Private Haven'}
               </button>
             </form>
           )}
+          <div className="pt-1 text-[12px] text-[#78716C] flex items-center justify-center gap-3">
+            <a href="./privacy.html" target="_blank" rel="noreferrer" className="hover:text-[#146C4B] underline-offset-2 hover:underline">
+              Privacy Policy
+            </a>
+            <span>·</span>
+            <a href="./terms.html" target="_blank" rel="noreferrer" className="hover:text-[#146C4B] underline-offset-2 hover:underline">
+              Terms
+            </a>
+          </div>
         </div>
       </div>
     );

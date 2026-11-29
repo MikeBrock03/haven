@@ -289,9 +289,7 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
   const phoneUrl = isOwner && accessPin
     ? `${basePhoneUrl}${basePhoneUrl.includes('?') ? '&' : '?'}pin=${encodeURIComponent(accessPin)}`
     : basePhoneUrl;
-  const friendInviteUrl = inviteCode
-    ? `${basePhoneUrl}${basePhoneUrl.includes('?') ? '&' : '?'}invite=${encodeURIComponent(inviteCode)}`
-    : '';
+  const friendInviteUrl = basePhoneUrl;
 
   const copyPhoneUrl = async () => {
     try {
@@ -739,8 +737,8 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                 )}
               </div>
 
-              {/* 5.5 INVITE FRIENDS TO TEST (Owner-Only — Isolated Private Workspaces!) */}
-              {isOwner && inviteCode && (
+              {/* 5.5 SHARE HAVEN (Owner-Only — Open Self-Signup, Isolated Private Workspaces!) */}
+              {isOwner && (
                 <div className="rounded-[26px] bg-white border border-black/[0.05] p-5 space-y-3.5 shadow-[0_4px_20px_-8px_rgba(24,24,27,0.06)]">
                   <div className="flex items-start gap-3">
                     <div className="h-10 w-10 rounded-2xl bg-[#EEF6F1] text-[#146C4B] flex items-center justify-center shrink-0">
@@ -748,20 +746,14 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                     </div>
                     <div>
                       <h4 className="text-[16px] font-semibold tracking-[-0.015em] text-[#18181B]">
-                        Invite friends to test Haven
+                        Share Haven with anyone
                       </h4>
                       <p className="text-[13.5px] text-zinc-600 leading-relaxed mt-1">
-                        Every friend gets their own completely isolated Haven workspace (own chat, memory, vault, and Google sign-in). They can never see your personal data.
+                        Anyone who visits this link can create their own private Haven workspace right away — no invite code needed. They can never see your personal data.
                       </p>
                     </div>
                   </div>
                   <div className="rounded-2xl bg-[#F5F4F0] p-3.5 space-y-2.5">
-                    <div className="flex items-center justify-between text-[12.5px]">
-                      <span className="text-zinc-600 font-medium">Friend invite code</span>
-                      <span className="font-mono font-bold text-[14px] text-[#146C4B] tracking-wider">
-                        {inviteCode}
-                      </span>
-                    </div>
                     <div className="flex items-center gap-2 bg-white rounded-xl border border-black/[0.07] pl-3 pr-1.5 py-1">
                       <span className="font-mono text-[12px] text-[#18181B] truncate flex-1">
                         {friendInviteUrl}
@@ -778,7 +770,7 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                     {testers.filter((t) => t.role === 'tester').length > 0 && (
                       <div className="pt-1 space-y-1.5">
                         <div className="text-[11.5px] font-semibold text-zinc-500 uppercase tracking-wide">
-                          Active friend workspaces ({testers.filter((t) => t.role === 'tester').length})
+                          Active workspaces ({testers.filter((t) => t.role === 'tester').length})
                         </div>
                         {testers
                           .filter((t) => t.role === 'tester')
