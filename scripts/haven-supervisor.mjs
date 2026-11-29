@@ -378,7 +378,13 @@ async function watchdogTick() {
       log(`Public tunnel health check failed (${publicFailStreak}/3) on ${currentPublicUrl}`);
       if (publicFailStreak >= 3) {
         publicFailStreak = 0;
-        log('Public tunnel appears wedged (e.g. sleep/network change) — auto-restarting tunnel!');
+        if (currentMode === 'tailscale_funnel') {
+          log('Permanent Tailscale Funnel check failed 3x — kickstarting com.haven.tailscaled & re-enabling Funnel!');
+          await kickstartLaunchAgent('com.haven.tailscaled');
+          await new Promise((r) => setTimeout(r, 3000));
+        } else {
+          log('Public tunnel appears wedged (e.g. sleep/network change) — auto-restarting tunnel!');
+        }
         void startTunnel();
       }
     }
