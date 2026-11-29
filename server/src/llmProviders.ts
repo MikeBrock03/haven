@@ -224,7 +224,51 @@ export async function listAvailableModels(config: EngineConfig): Promise<string[
   }
 }
 
+function ollamaOnlyOpts(config: EngineConfig): Record<string, unknown> {
+  return config.provider === 'local_ollama' ? { keep_alive: -1 } : {};
+}
+
+function getFallbackCloudModel(config: EngineConfig, currentModel: string): string | null {
+  if (config.provider === 'local_ollama') return null;
+  if (/api\.groq\.com/i.test(config.baseUrl) && currentModel !== 'llama-3.1-8b-instant') {
+    return 'llama-3.1-8b-instant';
+  }
+  return null;
+}
+
+async function postChatCompletion(
+  config: EngineConfig,
+  body: Record<string, unknown>,
+  timeoutMs: number
+): Promise<Response> {
+  const endpoint = chatCompletionsUrl(config.baseUrl);
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: getHeaders(config),
+    body: JSON.stringify({ ...ollamaOnlyOpts(config), ...body }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  // If Groq's 70B free tier hits transient 429 burst limits, seamlessly fall back to open-source Llama 3.1 8B Instant!
+  if (res.status === 429) {
+    const fbModel = getFallbackCloudModel(config, String(body.model || config.model));
+    if (fbModel) {
+      return fetch(endpoint, {
+        method: 'POST',
+        headers: getHeaders(config),
+        body: JSON.stringify({ ...ollamaOnlyOpts(config), ...body, model: fbModel }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    }
+  }
+  return res;
+}
+
 async function resolveActiveModel(config: EngineConfig): Promise<string> {
+  // For cloud open-source endpoints (Groq, Together, OpenRouter, etc.), use configured model directly
+  // (avoids extra latency and prevents accidentally selecting non-chat models like Whisper!)
+  if (config.provider !== 'local_ollama') {
+    return config.model || 'llama-3.3-70b-versatile';
+  }
   const available = await listAvailableModels(config);
   if (!available.length) return config.model;
   if (available.includes(config.model)) return config.model;
@@ -307,12 +351,10 @@ ${params.userMessage}${langDirective ? `\n\n${langDirective}` : ''}`;
   let lastErr: Error | null = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: getHeaders(config),
-        body: JSON.stringify({
+      const res = await postChatCompletion(
+        config,
+        {
           model,
-          keep_alive: -1,
           temperature: attempt === 0 ? 0.25 : 0.0,
           max_tokens: 420,
           response_format: { type: 'json_object' },
@@ -320,9 +362,9 @@ ${params.userMessage}${langDirective ? `\n\n${langDirective}` : ''}`;
             { role: 'system', content: ROUTER_SYSTEM_PROMPT },
             { role: 'user', content: userTurnPrompt },
           ],
-        }),
-        signal: AbortSignal.timeout(45000),
-      });
+        },
+        45000
+      );
 
       if (!res.ok) {
         const errText = await res.text();
@@ -344,12 +386,10 @@ ${params.userMessage}${langDirective ? `\n\n${langDirective}` : ''}`;
     // Graceful plain-text chat fallback so users NEVER get an empty reply if JSON formatting fails!
     let fallbackReply = '';
     try {
-      const fbRes = await fetch(endpoint, {
-        method: 'POST',
-        headers: getHeaders(config),
-        body: JSON.stringify({
+      const fbRes = await postChatCompletion(
+        config,
+        {
           model,
-          keep_alive: -1,
           temperature: 0.2,
           max_tokens: 260,
           messages: [
@@ -360,9 +400,9 @@ ${params.userMessage}${langDirective ? `\n\n${langDirective}` : ''}`;
             },
             { role: 'user', content: params.userMessage },
           ],
-        }),
-        signal: AbortSignal.timeout(25000),
-      });
+        },
+        25000
+      );
       if (fbRes.ok) {
         const fbJson = (await fbRes.json()) as { choices?: Array<{ message?: { content?: string } }> };
         fallbackReply = fbJson.choices?.[0]?.message?.content?.trim() || '';
@@ -478,12 +518,10 @@ ${params.userMessage}${langDirective ? `\n\n${langDirective}` : ''}`;
   // automatically synthesize a crisp plain-text reply in the user's exact language so we NEVER return an empty message!
   if (finalMode === 'chat' && !rawReply && !suggestConnector && !saveReminder && !googleAction) {
     try {
-      const fbRes = await fetch(endpoint, {
-        method: 'POST',
-        headers: getHeaders(config),
-        body: JSON.stringify({
+      const fbRes = await postChatCompletion(
+        config,
+        {
           model,
-          keep_alive: -1,
           temperature: 0.2,
           max_tokens: 260,
           messages: [
@@ -494,9 +532,9 @@ ${params.userMessage}${langDirective ? `\n\n${langDirective}` : ''}`;
             },
             { role: 'user', content: params.userMessage },
           ],
-        }),
-        signal: AbortSignal.timeout(25000),
-      });
+        },
+        25000
+      );
       if (fbRes.ok) {
         const fbJson = (await fbRes.json()) as { choices?: Array<{ message?: { content?: string } }> };
         rawReply = fbJson.choices?.[0]?.message?.content?.trim() || '';
@@ -794,12 +832,10 @@ export async function synthesizeWebAnswer(
   const currentYear = new Date().getFullYear();
   const ageHint = buildVerifiedAgeHint(params.goal, notesBlock);
 
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: getHeaders(config),
-    body: JSON.stringify({
+  const res = await postChatCompletion(
+    config,
+    {
       model,
-      keep_alive: -1,
       temperature: 0.15,
       max_tokens: 340,
       messages: [
@@ -812,9 +848,9 @@ export async function synthesizeWebAnswer(
           content: `${getCurrentContextLine()} (CURRENT YEAR: ${currentYear})${ageHint}\n\nUSER ASKED: ${params.goal}\n\nLIVE WEB PAGE NOTES:\n${notesBlock}\n\nWrite a crisp, scannable, factually faithful DM reply grounded ONLY in the notes above:`,
         },
       ],
-    }),
-    signal: AbortSignal.timeout(55000),
-  });
+    },
+    55000
+  );
 
   if (!res.ok) {
     throw new Error(`Synthesis error (${res.status})`);

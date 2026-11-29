@@ -6,7 +6,7 @@ import type { PushSubscription } from 'web-push';
 const require = createRequire(import.meta.url);
 const webpush = require('web-push') as typeof import('web-push');
 
-const VAPID_FILE = path.resolve(process.cwd(), '.haven-vapid.json');
+const VAPID_FILE = path.resolve(process.env.HAVEN_DATA_DIR || process.cwd(), '.haven-vapid.json');
 
 interface VapidKeys {
   publicKey: string;

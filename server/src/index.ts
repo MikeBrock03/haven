@@ -27,22 +27,29 @@ import type { EngineConfig } from './types.js';
 import { WorkspaceManager, type WorkspaceRuntime } from './workspaceManager.js';
 
 const PORT = Number(process.env.PORT || 4310);
+const DATA_ROOT = path.resolve(process.env.HAVEN_DATA_DIR || process.cwd());
+fs.mkdirSync(DATA_ROOT, { recursive: true, mode: 0o700 });
+const IS_CLOUD_RUN = Boolean(process.env.K_SERVICE);
 
-// Ensure a Private Access PIN exists for owner remote protection (auto-bypassed on direct Mac localhost!)
+// Ensure a Private Access PIN exists for owner remote protection (auto-bypassed ONLY on direct Mac localhost!)
 function ensureAccessPin(): string {
   const existing = (process.env.HAVEN_ACCESS_PIN || '').trim();
   if (existing) return existing;
   const generated = String(crypto.randomInt(100000, 999999));
-  try {
-    saveEnvVarsLocally({ HAVEN_ACCESS_PIN: generated });
-  } catch {
-    process.env.HAVEN_ACCESS_PIN = generated;
+  if (!IS_CLOUD_RUN && !process.env.HAVEN_DATA_DIR) {
+    try {
+      saveEnvVarsLocally({ HAVEN_ACCESS_PIN: generated });
+    } catch {
+      process.env.HAVEN_ACCESS_PIN = generated;
+    }
   }
   return generated;
 }
 const initialOwnerPin = ensureAccessPin();
 
 function isDirectLocalRequest(req: http.IncomingMessage): boolean {
+  // NEVER bypass auth on Cloud Run / cloud reverse proxies!
+  if (IS_CLOUD_RUN) return false;
   // Traffic arriving via Cloudflare Tunnel, Tailscale Funnel, or any reverse proxy always sets proxy headers
   if (
     req.headers['cf-connecting-ip'] ||
@@ -103,7 +110,7 @@ let engineConfig: EngineConfig = {
 };
 
 const workspaces = new WorkspaceManager({
-  rootDir: process.cwd(),
+  rootDir: DATA_ROOT,
   getConfig: () => engineConfig,
   ownerPin: initialOwnerPin,
 });

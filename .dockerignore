@@ -1,0 +1,16 @@
+node_modules
+**/node_modules
+dist
+**/dist
+.git
+.env
+**/.env
+*.enc
+**/*.enc
+.haven-*
+**/.haven-*
+workspaces
+**/workspaces
+*.haven
+*.log
+.DS_Store

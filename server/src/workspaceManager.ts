@@ -121,24 +121,52 @@ export class WorkspaceManager {
 
     fs.mkdirSync(this.workspacesDir, { recursive: true, mode: 0o700 });
 
-    // Persist stable session signing secret & friend invite code in local gitignored server/.env
-    let secret = (process.env.HAVEN_SESSION_SECRET || '').trim();
-    let invite = (process.env.HAVEN_INVITE_CODE || '').trim();
+    // Persist stable session signing secret & invite code (on local Mac in server/.env, AND in persistent DATA_ROOT!)
+    const secretsFile = path.join(this.rootDir, '.haven-runtime-secrets.enc');
+    let persistedSecrets: { sessionSecret?: string; inviteCode?: string; ownerPin?: string } = {};
+    try {
+      if (fs.existsSync(secretsFile)) {
+        persistedSecrets = decryptJson(fs.readFileSync(secretsFile, 'utf8'));
+      }
+    } catch {
+      // ignore
+    }
+
+    let secret = (process.env.HAVEN_SESSION_SECRET || persistedSecrets.sessionSecret || '').trim();
+    let invite = (process.env.HAVEN_INVITE_CODE || persistedSecrets.inviteCode || '').trim();
+    if (!process.env.HAVEN_ACCESS_PIN && persistedSecrets.ownerPin) {
+      this.ownerPin = persistedSecrets.ownerPin;
+    }
+
     const envUpdates: Record<string, string> = {};
+    let secretsDirty = false;
     if (secret.length < 32) {
       secret = crypto.randomBytes(32).toString('hex');
       envUpdates.HAVEN_SESSION_SECRET = secret;
+      secretsDirty = true;
     }
     if (invite.length < 6) {
       const codeNum = crypto.randomInt(1000, 9999);
       invite = `HAVEN-${codeNum}`;
       envUpdates.HAVEN_INVITE_CODE = invite;
+      secretsDirty = true;
     }
-    if (Object.keys(envUpdates).length > 0) {
+    if (secretsDirty || !fs.existsSync(secretsFile)) {
       try {
-        saveEnvVarsLocally(envUpdates);
+        fs.writeFileSync(
+          secretsFile,
+          encryptJson({ sessionSecret: secret, inviteCode: invite, ownerPin: this.ownerPin }),
+          { mode: 0o600 }
+        );
       } catch (err) {
-        console.error('[Workspaces] Could not persist env secrets:', err);
+        console.error('[Workspaces] Could not persist runtime secrets file:', err);
+      }
+      if (!process.env.K_SERVICE && !process.env.HAVEN_DATA_DIR && Object.keys(envUpdates).length > 0) {
+        try {
+          saveEnvVarsLocally(envUpdates);
+        } catch {
+          // non-fatal
+        }
       }
     }
     this.sessionSecret = secret;
@@ -429,8 +457,23 @@ export class WorkspaceManager {
     const clean = newPasscode.trim();
     if (clean.length < 6 || clean.length > 32) return false;
     if (workspaceId === 'owner') {
-      saveEnvVarsLocally({ HAVEN_ACCESS_PIN: clean });
+      if (!process.env.K_SERVICE && !process.env.HAVEN_DATA_DIR) {
+        try {
+          saveEnvVarsLocally({ HAVEN_ACCESS_PIN: clean });
+        } catch {
+          // non-fatal
+        }
+      }
       this.setOwnerPin(clean);
+      try {
+        fs.writeFileSync(
+          path.join(this.rootDir, '.haven-runtime-secrets.enc'),
+          encryptJson({ sessionSecret: this.sessionSecret, inviteCode: this.inviteCode, ownerPin: clean }),
+          { mode: 0o600 }
+        );
+      } catch {
+        // non-fatal
+      }
       return true;
     }
     if (this.ownerPinMatches(clean)) return false;
