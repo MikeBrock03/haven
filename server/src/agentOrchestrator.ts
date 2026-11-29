@@ -24,7 +24,9 @@ import {
   createGoogleCalendarEvent,
   deleteGoogleCalendarEvent,
   hasGoogleOAuthTokens,
+  hasPlaidItems,
   sendGoogleEmail,
+  syncAllPlaidItems,
   syncGoogleCalendarAndGmail,
   trashGoogleEmail,
 } from './realIntegrations.js';
@@ -927,6 +929,7 @@ export class AgentOrchestrator {
   private pendingConnects = new Map<string, PendingConnectPrompt>();
   private pendingCredentials = new Map<string, PendingCredentialPrompt>();
   private pendingTwoFactors = new Map<string, PendingTwoFactorPrompt>();
+  private lastPlaidSyncMs = 0;
   private pendingManualSignIn: {
     site: SiteLoginTarget;
     originalGoal: string;
@@ -1570,6 +1573,22 @@ export class AgentOrchestrator {
             });
             return;
           }
+        }
+      }
+
+      // 1.6 If Plaid bank accounts are linked and the user asks about balances, cards, spending, bills, or transactions,
+      // refresh live Plaid balances & transactions (at most once per 60s) so Haven always reports up-to-date numbers!
+      const mentionsBankData =
+        /\b(bank|balance|balances|checking|savings|credit card|debit card|card|transactions?|spending|spent|charge|charges|charged|bill|bills|subscription|subscriptions|statement|capital one|chase|bank of america|wells fargo|citi|amex|discover|vanguard|fidelity)\b/i.test(
+          text
+        );
+      if (mentionsBankData && hasPlaidItems(this.dataDir) && Date.now() - this.lastPlaidSyncMs > 60_000) {
+        try {
+          const synced = await syncAllPlaidItems(this.dataDir);
+          this.connectors.replaceRealPlaidData(synced.accounts, synced.transactions, synced.institutionNames);
+          this.lastPlaidSyncMs = Date.now();
+        } catch {
+          // Non-fatal: continue with last synced Plaid snapshot
         }
       }
 

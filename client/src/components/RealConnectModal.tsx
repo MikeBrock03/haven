@@ -32,12 +32,17 @@ interface PlaidLinkHandler {
   destroy?: () => void;
 }
 
+interface PlaidLinkMetadata {
+  institution?: { name?: string; institution_id?: string } | null;
+}
+
 declare global {
   interface Window {
     Plaid?: {
       create: (config: {
         token: string;
-        onSuccess: (publicToken: string, metadata?: unknown) => void;
+        receivedRedirectUri?: string;
+        onSuccess: (publicToken: string, metadata?: PlaidLinkMetadata) => void;
         onExit?: (err?: { display_message?: string; error_message?: string } | null) => void;
       }) => PlaidLinkHandler;
     };
@@ -205,6 +210,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
 
   // Bank picker & sign-in state (ZERO Plaid Client ID / Sandbox Secret in consumer UI!)
   const [selectedBank, setSelectedBank] = useState<BankOption | null>(null);
+  const [showWebsiteBankFallback, setShowWebsiteBankFallback] = useState(false);
   const [showVaultLoginForm, setShowVaultLoginForm] = useState(false);
   const [customBankName, setCustomBankName] = useState('');
   const [customBankDomain, setCustomBankDomain] = useState('');
@@ -229,7 +235,14 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
 
   // Listen for official Google OAuth popup completion
   useEffect(() => {
+    const allowedOrigins = new Set<string>([window.location.origin]);
+    try {
+      allowedOrigins.add(new URL(apiUrl('/'), window.location.href).origin);
+    } catch {
+      // ignore
+    }
     const onMsg = (ev: MessageEvent) => {
+      if (!allowedOrigins.has(ev.origin)) return;
       const data = ev.data as {
         type?: string;
         ok?: boolean;
@@ -261,6 +274,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
     setSuccessMsg(null);
     setCalPreview(null);
     setSelectedBank(null);
+    setShowWebsiteBankFallback(false);
     setShowVaultLoginForm(false);
   }, [mode]);
 
@@ -345,7 +359,20 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
     setError(null);
     setSuccessMsg(null);
     try {
-      const res = await apiFetch('/api/plaid/link-token', { method: 'POST' });
+      try {
+        await onBeforeExternalRedirect?.();
+      } catch {
+        // non-fatal
+      }
+      const redirectUri =
+        window.location.protocol === 'https:'
+          ? `${window.location.origin}${window.location.pathname}`
+          : undefined;
+      const res = await apiFetch('/api/plaid/link-token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(redirectUri ? { redirectUri } : {}),
+      });
       const data = await res.json();
       if (!res.ok || !data.link_token) {
         setError(data.error || 'Could not start Plaid right now.');
@@ -357,22 +384,38 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
         setBusy(false);
         return;
       }
+      try {
+        sessionStorage.setItem('haven_plaid_link_token', data.link_token);
+      } catch {
+        // ignore storage restrictions
+      }
       const handler = window.Plaid.create({
         token: data.link_token,
-        onSuccess: async (publicToken: string) => {
+        onSuccess: async (publicToken: string, metadata?: PlaidLinkMetadata) => {
           try {
+            try {
+              sessionStorage.removeItem('haven_plaid_link_token');
+            } catch {
+              // ignore
+            }
             const ex = await apiFetch('/api/plaid/exchange', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ public_token: publicToken }),
+              body: JSON.stringify({
+                public_token: publicToken,
+                institution: metadata?.institution || undefined,
+              }),
             });
             const exData = await ex.json();
             if (!ex.ok) {
               setError(exData.error || 'Could not finish linking your bank.');
             } else {
               if (exData.connectors) onConnectorsUpdated(exData.connectors);
+              const accts = exData.accountsCount ?? 0;
+              const txs = exData.transactionsCount ?? exData.count ?? 0;
+              const bankName = exData.institutionName ? `${exData.institutionName} connected! ` : 'Bank connected! ';
               setSuccessMsg(
-                `Bank connected! Loaded ${exData.count ?? 0} recent transactions strictly view-only.`
+                `${bankName}Loaded ${accts} ${accts === 1 ? 'account' : 'accounts'} and ${txs} recent transactions strictly view-only.`
               );
               onConnectedSuccess?.('plaid');
             }
@@ -390,6 +433,29 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
       handler.open();
     } catch {
       setError('Could not reach Plaid right now.');
+      setBusy(false);
+    }
+  };
+
+  const handleSyncPlaidNow = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      const res = await apiFetch('/api/plaid/sync', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || 'Could not sync Plaid right now — try connecting again.');
+        return;
+      }
+      if (data.connectors) onConnectorsUpdated(data.connectors);
+      setSuccessMsg(
+        `Synced ${data.accountsCount ?? 0} accounts and ${data.transactionsCount ?? 0} recent transactions.`
+      );
+    } catch {
+      setError('Could not sync Plaid right now.');
+    } finally {
       setBusy(false);
     }
   };
@@ -763,44 +829,56 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
             </div>
           )}
 
-          {/* ==================== MODE 2: BANKS & CARDS (1-TAP PLAID WHEN READY, OR EFFORTLESS BANK PICKER + LIVE WEBSITE SIGN-IN!) ==================== */}
+          {/* ==================== MODE 2: BANKS & CARDS (1-TAP PLAID WHEN READY, PLUS WEBSITE SIGN-IN FALLBACK) ==================== */}
           {normalizedMode === 'plaid' && (
             <div className="space-y-4">
               {plaidConnector?.connected && (
-                <div className="rounded-2xl bg-[#EEF6F1] border border-[#146C4B]/20 p-4 flex items-center justify-between gap-3">
+                <div className="rounded-2xl bg-[#EEF6F1] border border-[#146C4B]/20 p-4 flex flex-col gap-3">
                   <div className="min-w-0">
                     <div className="text-[14.5px] font-semibold text-[#0F4D36] flex items-center gap-1.5">
                       <CheckCircle2 className="w-4 h-4 text-[#146C4B] shrink-0" />
                       <span>Connected via Plaid</span>
                     </div>
-                    <div className="text-[13px] text-[#174A38] mt-0.5">
+                    <div className="text-[13px] text-[#174A38] mt-0.5 leading-snug">
+                      {plaidConnector.sourceLabel ? `${plaidConnector.sourceLabel} · ` : ''}
                       {plaidConnector.itemCount} recent transactions synced view-only
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void handleDisconnect(['plaid'])}
-                    className="min-h-[44px] px-4 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 text-[13.5px] font-semibold shrink-0 transition"
-                  >
-                    Disconnect
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleSyncPlaidNow()}
+                      className="min-h-[44px] px-4 rounded-full bg-white hover:bg-[#FAF9F6] border border-[#146C4B]/25 text-[#0F4D36] text-[13.5px] font-semibold flex items-center gap-1.5 transition"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
+                      <span>Sync now</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleDisconnect(['plaid'])}
+                      className="min-h-[44px] px-4 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 text-[13.5px] font-semibold transition"
+                    >
+                      Disconnect
+                    </button>
+                  </div>
                 </div>
               )}
 
-              {integrations.plaidConfigured ? (
+              {integrations.plaidConfigured && !showWebsiteBankFallback && !selectedBank ? (
                 <>
                   <div className="rounded-[22px] bg-[#F7F5F0] border border-black/[0.06] p-4 space-y-2.5 text-[14px] text-zinc-700">
                     <div className="flex items-start gap-2.5">
                       <ShieldCheck className="w-[18px] h-[18px] text-[#146C4B] shrink-0 mt-0.5" />
                       <span>
-                        Links securely through <strong>Plaid</strong> (used by Chase, Bank of America, Capital One, Vanguard &amp; 12,000+ banks) — <strong>no bank password given to {assistantName}</strong>.
+                        Links securely through <strong>Plaid</strong> (used by Chase, Capital One, Bank of America, Vanguard &amp; 12,000+ banks) — <strong>no bank password given to {assistantName}</strong>.
                       </span>
                     </div>
                     <div className="flex items-start gap-2.5">
                       <Lock className="w-[18px] h-[18px] text-[#146C4B] shrink-0 mt-0.5" />
                       <span>
-                        <strong>Strictly view-only:</strong> spots bills, subscriptions, and duplicate charges — can never move or spend money.
+                        <strong>Strictly view-only:</strong> checks balances, spots bills, subscriptions, and duplicate charges — can never move or spend money.
                       </span>
                     </div>
                   </div>
@@ -819,13 +897,42 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                     ) : (
                       <>
                         <Landmark className="w-5 h-5" />
-                        <span>Connect bank with Plaid</span>
+                        <span>{plaidConnector?.connected ? 'Add another bank with Plaid' : 'Connect bank with Plaid'}</span>
                       </>
                     )}
                   </button>
+
+                  {integrations.plaidEnv === 'sandbox' && (
+                    <p className="text-[12.5px] text-zinc-500 text-center leading-snug px-2">
+                      Plaid Sandbox mode active — pick any bank and sign in with test credentials{' '}
+                      <code className="px-1.5 py-0.5 rounded bg-black/[0.05] text-zinc-700">user_good</code> /{' '}
+                      <code className="px-1.5 py-0.5 rounded bg-black/[0.05] text-zinc-700">pass_good</code>.
+                    </p>
+                  )}
+
+                  {onStartInteractiveBank && (
+                    <div className="pt-1 border-t border-black/[0.06] text-center">
+                      <button
+                        type="button"
+                        onClick={() => setShowWebsiteBankFallback(true)}
+                        className="min-h-[44px] px-3 text-[13.5px] font-medium text-zinc-600 hover:text-[#17171A] underline underline-offset-2"
+                      >
+                        Or sign in directly on your bank’s website instead
+                      </button>
+                    </div>
+                  )}
                 </>
               ) : !selectedBank ? (
                 <>
+                  {integrations.plaidConfigured && (
+                    <button
+                      type="button"
+                      onClick={() => setShowWebsiteBankFallback(false)}
+                      className="min-h-[40px] px-3.5 rounded-full bg-[#F7F5F0] hover:bg-[#EFECE4] text-[13px] font-semibold text-zinc-700 inline-flex items-center gap-1.5"
+                    >
+                      <span>← Back to Plaid Link</span>
+                    </button>
+                  )}
                   <div className="rounded-[20px] bg-[#F7F5F0] border border-black/[0.06] px-4 py-3 flex items-start gap-2.5 text-[13.5px] text-zinc-700">
                     <ShieldCheck className="w-[18px] h-[18px] text-[#146C4B] shrink-0 mt-0.5" />
                     <span>

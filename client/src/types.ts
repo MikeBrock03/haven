@@ -217,6 +217,7 @@ export interface IntegrationReadiness {
   hasGoogleOAuthTokens?: boolean;
   plaidConfigured: boolean;
   plaidEnv: string;
+  hasPlaidItems?: boolean;
   lanUrls: string[];
   publicUrl: string | null;
 }

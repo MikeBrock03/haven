@@ -46,6 +46,20 @@ export interface EmailSnippet {
   actionable?: boolean;
 }
 
+export interface BankAccount {
+  id: string;
+  name: string;
+  officialName?: string;
+  institution?: string;
+  mask?: string;
+  type: string;
+  subtype?: string;
+  currentBalance: number | null;
+  availableBalance: number | null;
+  limit?: number | null;
+  currency: string;
+}
+
 export interface BankTransaction {
   id: string;
   merchant: string;
@@ -103,6 +117,7 @@ interface PersistedConnectorsData {
   nudgedKeys: string[];
   events: CalendarEvent[];
   emails: EmailSnippet[];
+  accounts: BankAccount[];
   transactions: BankTransaction[];
   reminders: ReminderItem[];
   contacts: ContactItem[];
@@ -220,6 +235,7 @@ function createDefaultData(): PersistedConnectorsData {
     nudgedKeys: [],
     events: [],
     emails: [],
+    accounts: [],
     transactions: [],
     reminders: [],
     contacts: [],
@@ -248,6 +264,7 @@ export class LocalConnectorsStore {
         const def = createDefaultData();
         const events = (loaded.events || []).filter((e) => !FAKE_DEMO_IDS.has(e.id));
         const emails = (loaded.emails || []).filter((e) => !FAKE_DEMO_IDS.has(e.id));
+        const accounts = Array.isArray(loaded.accounts) ? loaded.accounts : [];
         const transactions = (loaded.transactions || []).filter((t) => !FAKE_DEMO_IDS.has(t.id));
         const reminders = (loaded.reminders || []).filter((r) => !FAKE_DEMO_IDS.has(r.id));
         const contacts = (loaded.contacts || []).filter((c) => !FAKE_DEMO_IDS.has(c.id));
@@ -258,7 +275,7 @@ export class LocalConnectorsStore {
         const enabled: Record<ConnectorId, boolean> = {
           calendar: Boolean(loaded.enabled?.calendar && (events.length > 0 || sourceLabels.calendar || loaded.calendarIcsUrl)),
           gmail: Boolean(loaded.enabled?.gmail && (emails.length > 0 || sourceLabels.gmail)),
-          plaid: Boolean(loaded.enabled?.plaid && (transactions.length > 0 || sourceLabels.plaid)),
+          plaid: Boolean(loaded.enabled?.plaid && (accounts.length > 0 || transactions.length > 0 || sourceLabels.plaid)),
           reminders: Boolean(loaded.enabled?.reminders || reminders.length > 0),
           contacts: false,
           drive: false,
@@ -303,6 +320,7 @@ export class LocalConnectorsStore {
           ),
           events,
           emails,
+          accounts,
           transactions,
           reminders,
           contacts,
@@ -408,6 +426,7 @@ export class LocalConnectorsStore {
     } else if (id === 'gmail') {
       this.data.emails = [];
     } else if (id === 'plaid') {
+      this.data.accounts = [];
       this.data.transactions = [];
     } else if (id === 'reminders') {
       this.data.reminders = [];
@@ -477,6 +496,30 @@ export class LocalConnectorsStore {
       ...(this.data.sourceLabels || {}),
       gmail: `Gmail${labelSuffix}`,
     };
+    this.persist();
+    this.emit();
+  }
+
+  getBankAccounts(): BankAccount[] {
+    return [...(this.data.accounts || [])];
+  }
+
+  replaceRealPlaidData(
+    accounts: BankAccount[],
+    transactions: BankTransaction[],
+    institutionNames: string[] = []
+  ) {
+    const cleanInsts = Array.from(new Set(institutionNames.map((n) => n.trim()).filter(Boolean)));
+    const sourceLabel = cleanInsts.length
+      ? `${cleanInsts.join(', ')} (${accounts.length} ${accounts.length === 1 ? 'account' : 'accounts'})`
+      : accounts.length
+        ? `Plaid (${accounts.length} ${accounts.length === 1 ? 'account' : 'accounts'})`
+        : 'Plaid Bank Link';
+    this.data.accounts = accounts;
+    this.data.transactions = transactions;
+    this.data.enabled.plaid = true;
+    this.data.connectedAt.plaid = new Date().toISOString();
+    this.data.sourceLabels = { ...(this.data.sourceLabels || {}), plaid: sourceLabel };
     this.persist();
     this.emit();
   }
@@ -591,16 +634,38 @@ export class LocalConnectorsStore {
             : '(Connected — inbox has no recent messages)')
       );
     }
-    if (this.data.enabled.plaid && this.data.transactions.length > 0) {
-      sections.push(
-        'BANK & CARDS VIA PLAID (connected, read-only):\n' +
-          this.data.transactions
-            .map(
-              (t) =>
-                `- ${t.date}: ${t.merchant} ${t.amount} (${t.category}, ${t.account})${t.flag ? ` [FLAG: ${t.flag}]` : ''}`
-            )
-            .join('\n')
+    if (this.data.enabled.plaid) {
+      const acctLines = (this.data.accounts || []).map((a) => {
+        const cur =
+          typeof a.currentBalance === 'number'
+            ? `$${a.currentBalance.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+            : 'N/A';
+        const avail =
+          typeof a.availableBalance === 'number'
+            ? `, available $${a.availableBalance.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+            : '';
+        const lim =
+          typeof a.limit === 'number'
+            ? `, limit $${a.limit.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+            : '';
+        const instPrefix = a.institution ? `${a.institution} · ` : '';
+        const maskSuffix = a.mask ? ` (···${a.mask})` : '';
+        const kind = a.subtype || a.type;
+        return `- ${instPrefix}${a.name}${maskSuffix} [${kind}]: balance ${cur}${avail}${lim}`;
+      });
+      const txLines = this.data.transactions.map(
+        (t) =>
+          `- ${t.date}: ${t.merchant} ${t.amount} (${t.category}, ${t.account})${t.flag ? ` [FLAG: ${t.flag}]` : ''}`
       );
+      if (acctLines.length > 0 || txLines.length > 0) {
+        sections.push(
+          `BANK & CARDS VIA PLAID (connected, read-only — ${this.data.sourceLabels?.plaid || 'Plaid'}):\n` +
+            (acctLines.length ? `Accounts & Balances:\n${acctLines.join('\n')}\n` : '') +
+            (txLines.length
+              ? `Recent Transactions:\n${txLines.join('\n')}`
+              : 'Recent Transactions: (none synced yet)')
+        );
+      }
     }
     if (this.data.enabled.reminders && this.data.reminders.some((r) => !r.done)) {
       sections.push(

@@ -20,7 +20,10 @@ import {
   fetchRealImapInbox,
   getIntegrationReadiness,
   hasGoogleOAuthTokens,
+  hasPlaidItems,
+  removeAllPlaidItems,
   saveEnvVarsLocally,
+  syncAllPlaidItems,
   syncGoogleCalendarAndGmail,
 } from './realIntegrations.js';
 import type { EngineConfig } from './types.js';
@@ -607,6 +610,7 @@ app.get('/api/bootstrap', async (req, res) => {
       // Never expose host private home LAN IPs or Cloud Run link-local 169.254.x.x addresses!
       lanUrls: isOwner && !IS_CLOUD_RUN ? readiness.lanUrls : [],
       hasGoogleOAuthTokens: hasGoogleOAuthTokens(ws.dataDir),
+      hasPlaidItems: hasPlaidItems(ws.dataDir),
     },
     ...(isOwner
       ? {
@@ -751,6 +755,7 @@ app.get('/api/integrations/status', (req, res) => {
     ...readiness,
     lanUrls: ws.role === 'owner' ? readiness.lanUrls : [],
     hasGoogleOAuthTokens: hasGoogleOAuthTokens(ws.dataDir),
+    hasPlaidItems: hasPlaidItems(ws.dataDir),
   });
 });
 
@@ -833,7 +838,7 @@ function sanitizeReturnTo(raw: unknown): string {
       !configured &&
       u.protocol === 'https:' &&
       (h.endsWith('.trycloudflare.com') || h.endsWith('.ts.net') || h.endsWith('.run.app'));
-    const isLocal = u.protocol === 'http:' && /^(localhost|127\.0\.0\.1|192\.168\.|10\.)/.test(h);
+    const isLocal = u.protocol === 'http:' && /^(localhost|127\.0\.0\.1)$|^192\.168\.|^10\./.test(h);
     const allowedHost =
       (configured && u.origin.toLowerCase() === configured) ||
       isGitHubHaven ||
@@ -987,9 +992,29 @@ app.post('/api/oauth/google/sync', async (_req, res) => {
   }
 });
 
-app.post('/api/plaid/link-token', async (_req, res) => {
+function sanitizePlaidRedirectUri(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const cleaned = sanitizeReturnTo(raw);
+  if (!cleaned) return '';
   try {
-    const token = await createPlaidLinkToken();
+    const u = new URL(cleaned);
+    // Plaid OAuth redirect_uri MUST be HTTPS and have no query string
+    if (u.protocol !== 'https:') return '';
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return '';
+  }
+}
+
+app.post('/api/plaid/link-token', async (req, res) => {
+  const ws = getReqWorkspace(res);
+  const { redirectUri } = (req.body || {}) as { redirectUri?: string };
+  const safeRedirectUri = sanitizePlaidRedirectUri(redirectUri);
+  try {
+    const token = await createPlaidLinkToken({
+      workspaceId: ws.id,
+      redirectUri: safeRedirectUri || undefined,
+    });
     res.json(token);
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
@@ -998,15 +1023,50 @@ app.post('/api/plaid/link-token', async (_req, res) => {
 
 app.post('/api/plaid/exchange', async (req, res) => {
   const ws = getReqWorkspace(res);
-  const { public_token } = req.body as { public_token?: string };
+  const { public_token, institution } = req.body as {
+    public_token?: string;
+    institution?: { name?: string; institution_id?: string };
+  };
   if (!public_token) {
     res.status(400).json({ error: 'public_token required' });
     return;
   }
   try {
-    const txs = await exchangePlaidPublicToken(public_token);
-    ws.connectors.replaceRealTransactions(txs);
-    res.json({ ok: true, count: txs.length, connectors: ws.connectors.getSnapshot() });
+    const synced = await exchangePlaidPublicToken(public_token, ws.dataDir, institution);
+    ws.connectors.replaceRealPlaidData(synced.accounts, synced.transactions, synced.institutionNames);
+    ws.vault.recordAudit({
+      category: 'egress_allow',
+      summary: `Connected ${synced.institutionName} via Plaid (read-only)`,
+      detail: `Loaded ${synced.accounts.length} accounts and ${synced.transactions.length} recent transactions`,
+    });
+    res.json({
+      ok: true,
+      count: synced.transactions.length,
+      accountsCount: synced.accounts.length,
+      transactionsCount: synced.transactions.length,
+      institutionName: synced.institutionName,
+      connectors: ws.connectors.getSnapshot(),
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+app.post('/api/plaid/sync', async (_req, res) => {
+  const ws = getReqWorkspace(res);
+  if (!hasPlaidItems(ws.dataDir)) {
+    res.status(400).json({ error: 'No bank connected via Plaid yet.' });
+    return;
+  }
+  try {
+    const synced = await syncAllPlaidItems(ws.dataDir);
+    ws.connectors.replaceRealPlaidData(synced.accounts, synced.transactions, synced.institutionNames);
+    res.json({
+      ok: true,
+      accountsCount: synced.accounts.length,
+      transactionsCount: synced.transactions.length,
+      connectors: ws.connectors.getSnapshot(),
+    });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
   }
@@ -1285,7 +1345,7 @@ app.post('/api/connect/bank/interactive-save', async (req, res) => {
   }
 });
 
-app.post('/api/connectors/:id/disconnect', (req, res) => {
+app.post('/api/connectors/:id/disconnect', async (req, res) => {
   const ws = getReqWorkspace(res);
   const id = req.params.id as ConnectorId;
   if (!(id in CONNECTOR_META)) {
@@ -1295,6 +1355,9 @@ app.post('/api/connectors/:id/disconnect', (req, res) => {
   const snap = ws.connectors.disconnect(id);
   if ((id === 'calendar' || id === 'gmail') && !ws.connectors.isConnected('calendar') && !ws.connectors.isConnected('gmail')) {
     clearGoogleOAuthTokens(ws.dataDir);
+  }
+  if (id === 'plaid') {
+    await removeAllPlaidItems(ws.dataDir).catch(() => {});
   }
   ws.vault.recordAudit({
     category: 'vm_lifecycle',
@@ -1314,6 +1377,9 @@ app.post('/api/connectors/:id', (req, res) => {
   }
   if (!enabled) {
     const snap = ws.connectors.disconnect(id);
+    if (id === 'plaid') {
+      void removeAllPlaidItems(ws.dataDir).catch(() => {});
+    }
     res.json({ ok: true, connectors: snap });
     return;
   }

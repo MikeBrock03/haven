@@ -260,6 +260,69 @@ export default function App() {
         qs.delete('google_error');
         const nextQ = qs.toString();
         window.history.replaceState({}, '', `${window.location.pathname}${nextQ ? `?${nextQ}` : ''}${window.location.hash}`);
+      } else if (qs.get('oauth_state_id')) {
+        // Resume Plaid OAuth Link flow cleanly after returning from Capital One / Chase / BofA OAuth!
+        const savedToken = sessionStorage.getItem('haven_plaid_link_token') || '';
+        const receivedRedirectUri = window.location.href;
+        if (savedToken) {
+          let attempts = 0;
+          const tryResumePlaid = () => {
+            attempts += 1;
+            const plaid = (window as unknown as {
+              Plaid?: {
+                create: (cfg: {
+                  token: string;
+                  receivedRedirectUri: string;
+                  onSuccess: (publicToken: string, metadata?: { institution?: { name?: string; institution_id?: string } | null }) => void;
+                  onExit?: () => void;
+                }) => { open: () => void };
+              };
+            }).Plaid;
+            if (plaid?.create) {
+              const handler = plaid.create({
+                token: savedToken,
+                receivedRedirectUri,
+                onSuccess: async (publicToken, metadata) => {
+                  try {
+                    sessionStorage.removeItem('haven_plaid_link_token');
+                    const ex = await apiFetch('/api/plaid/exchange', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        public_token: publicToken,
+                        institution: metadata?.institution || undefined,
+                      }),
+                    });
+                    const exData = await ex.json().catch(() => ({}));
+                    if (ex.ok && exData.connectors) {
+                      setConnectors(exData.connectors);
+                      showBanner(
+                        assistantNameRef.current,
+                        `${exData.institutionName || 'Bank'} connected via Plaid! Loaded ${exData.accountsCount ?? 0} accounts.`
+                      );
+                    }
+                  } finally {
+                    const cleanQs = new URLSearchParams(window.location.search);
+                    cleanQs.delete('oauth_state_id');
+                    const nextQ = cleanQs.toString();
+                    window.history.replaceState({}, '', `${window.location.pathname}${nextQ ? `?${nextQ}` : ''}${window.location.hash}`);
+                  }
+                },
+                onExit: () => {
+                  sessionStorage.removeItem('haven_plaid_link_token');
+                  const cleanQs = new URLSearchParams(window.location.search);
+                  cleanQs.delete('oauth_state_id');
+                  const nextQ = cleanQs.toString();
+                  window.history.replaceState({}, '', `${window.location.pathname}${nextQ ? `?${nextQ}` : ''}${window.location.hash}`);
+                },
+              });
+              handler.open();
+            } else if (attempts < 20) {
+              window.setTimeout(tryResumePlaid, 250);
+            }
+          };
+          tryResumePlaid();
+        }
       }
     } catch {
       // ignore
