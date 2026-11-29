@@ -255,6 +255,16 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
     }
   }, [needsAuth, profile.userName, profile.assistantName, profile.avatarStyle]);
 
+  // Official connections & centered backup modal
+  const [connectModal, setConnectModal] = useState<RealConnectMode | null>(null);
+  const [restoreModalOpen, setRestoreModalOpen] = useState(false);
+  const [restorePhrase, setRestorePhrase] = useState('');
+  const [restoreJson, setRestoreJson] = useState('');
+  const [restoreFileName, setRestoreFileName] = useState('');
+  const [restoreBusy, setRestoreBusy] = useState(false);
+  const [restoreErr, setRestoreErr] = useState<string | null>(null);
+  const [enteringChat, setEnteringChat] = useState(false);
+
   // Close open dialogs cleanly on Escape key
   useEffect(() => {
     if (!signInOpen && !restoreModalOpen) return;
@@ -267,16 +277,6 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [signInOpen, restoreModalOpen, loginBusy, restoreBusy]);
-
-  // Official connections & centered backup modal
-  const [connectModal, setConnectModal] = useState<RealConnectMode | null>(null);
-  const [restoreModalOpen, setRestoreModalOpen] = useState(false);
-  const [restorePhrase, setRestorePhrase] = useState('');
-  const [restoreJson, setRestoreJson] = useState('');
-  const [restoreFileName, setRestoreFileName] = useState('');
-  const [restoreBusy, setRestoreBusy] = useState(false);
-  const [restoreErr, setRestoreErr] = useState<string | null>(null);
-  const [enteringChat, setEnteringChat] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const stageTimersRef = useRef<number[]>([]);
