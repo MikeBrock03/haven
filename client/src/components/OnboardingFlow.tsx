@@ -41,6 +41,18 @@ interface OnboardingFlowProps {
   connectors: ConnectorDefinition[];
   integrations: IntegrationReadiness;
   vault: VaultEntryMeta[];
+  needsAuth?: boolean;
+  openSignInInitially?: boolean;
+  authNotice?: string | null;
+  onRegisterWorkspace?: (params: {
+    name: string;
+    handle: string;
+    passcode: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  onSignInWorkspace?: (params: {
+    handle?: string;
+    passcode: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
   onSaveProfile: (patch: Partial<UserProfile>) => Promise<void>;
   onConnectorsUpdated: (snap: ConnectorsSnapshot) => void;
   onVaultUpdated: (entries: VaultEntryMeta[]) => void;
@@ -163,6 +175,11 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   connectors,
   integrations,
   vault,
+  needsAuth = false,
+  openSignInInitially = false,
+  authNotice = null,
+  onRegisterWorkspace,
+  onSignInWorkspace,
   onSaveProfile,
   onConnectorsUpdated,
   onVaultUpdated,
@@ -183,16 +200,41 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
     return false;
   })();
 
-  const [step, setStep] = useState<number>(resumingStep4 ? 4 : 1);
+  const [step, setStep] = useState<number>(resumingStep4 && !needsAuth ? 4 : 1);
   const [storyIdx, setStoryIdx] = useState<number>(0);
   const [demoStage, setDemoStage] = useState<'prompt' | 'working' | 'done' | 'dismissed'>('prompt');
   const [userTookOver, setUserTookOver] = useState<boolean>(false);
 
   // Starts blank on fresh onboarding; restores typed name if returning from iOS Safari Google OAuth on Step 4!
   const [userName, setUserName] = useState(resumingStep4 ? profile.userName || '' : '');
+  const [regHandle, setRegHandle] = useState('');
+  const [regPasscode, setRegPasscode] = useState('');
+  const [regBusy, setRegBusy] = useState(false);
+  const [regError, setRegError] = useState<string | null>(null);
+
+  // Returning-user Sign In modal (opens right over the warm editorial Step 1 backdrop!)
+  const [signInOpen, setSignInOpen] = useState<boolean>(openSignInInitially);
+  const [loginHandle, setLoginHandle] = useState('');
+  const [loginPasscode, setLoginPasscode] = useState('');
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [loginError, setLoginError] = useState<string | null>(authNotice);
+
   const [assistantName, setAssistantName] = useState(profile.assistantName || 'Haven');
   const [avatarStyle, setAvatarStyle] = useState<AvatarStyle>(profile.avatarStyle || 'doorway');
   const [textSize, setTextSize] = useState<'normal' | 'large'>(profile.textSize || 'normal');
+
+  useEffect(() => {
+    if (openSignInInitially && needsAuth) {
+      setSignInOpen(true);
+    }
+  }, [openSignInInitially, needsAuth]);
+
+  useEffect(() => {
+    if (authNotice) {
+      setLoginError(authNotice);
+      if (needsAuth) setSignInOpen(true);
+    }
+  }, [authNotice, needsAuth]);
 
   // Official connections & centered backup modal
   const [connectModal, setConnectModal] = useState<RealConnectMode | null>(null);
@@ -289,7 +331,68 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
 
   const handleSelectTextSize = (size: 'normal' | 'large') => {
     setTextSize(size);
-    void onSaveProfile({ textSize: size });
+    if (!needsAuth) {
+      void onSaveProfile({ textSize: size });
+    }
+  };
+
+  const handleStep2Submit = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!needsAuth) {
+      setStep(3);
+      return;
+    }
+    if (!onRegisterWorkspace || regBusy) return;
+    if (!cleanUser) {
+      setRegError('Please enter your first name.');
+      return;
+    }
+    if (regPasscode.trim().length < 6) {
+      setRegError('Choose a private passcode that is at least 6 characters long.');
+      return;
+    }
+    setRegBusy(true);
+    setRegError(null);
+    try {
+      const derivedHandle = (regHandle.trim() || cleanUser).toLowerCase().replace(/[^a-z0-9._-]/g, '');
+      const result = await onRegisterWorkspace({
+        name: cleanUser,
+        handle: derivedHandle || 'havenuser',
+        passcode: regPasscode.trim(),
+      });
+      if (!result.ok) {
+        setRegError(result.error || 'Could not create your private Haven. Try a different username.');
+        return;
+      }
+      if (textSize === 'large') {
+        void onSaveProfile({ textSize: 'large' });
+      }
+      setRegPasscode('');
+      setStep(3);
+    } finally {
+      setRegBusy(false);
+    }
+  };
+
+  const handleSignInSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onSignInWorkspace || !loginPasscode.trim() || loginBusy) return;
+    setLoginBusy(true);
+    setLoginError(null);
+    try {
+      const result = await onSignInWorkspace({
+        handle: loginHandle.trim() || undefined,
+        passcode: loginPasscode.trim(),
+      });
+      if (!result.ok) {
+        setLoginError(result.error || 'That passcode didn’t match. Try again.');
+        return;
+      }
+      setLoginPasscode('');
+      setSignInOpen(false);
+    } finally {
+      setLoginBusy(false);
+    }
   };
 
   const handleFinish = async () => {
@@ -398,34 +501,51 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
             </button>
           )}
 
-          {/* De-Escalated Warm-Stone Segmented Text-Size Control */}
-          <div
-            className="inline-flex items-center p-1 rounded-full bg-[#ECE8DF] border border-black/[0.05] shrink-0"
-            role="group"
-            aria-label="Reading text size"
-          >
-            <button
-              type="button"
-              onClick={() => handleSelectTextSize('normal')}
-              className={`min-h-[44px] px-3 sm:px-3.5 rounded-full text-[13.5px] font-semibold whitespace-nowrap transition outline-none focus-visible:ring-2 focus-visible:ring-[#146C4B]/50 ${
-                textSize === 'normal'
-                  ? 'bg-white text-[#1C1917] shadow-xs'
-                  : 'text-[#57534E] hover:text-[#1C1917]'
-              }`}
+          {/* Right Controls: Returning-User Sign In Pill (when guest) + Text-Size Toggle */}
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {needsAuth && (
+              <button
+                type="button"
+                onClick={() => {
+                  setLoginError(null);
+                  setSignInOpen(true);
+                }}
+                className="min-h-[44px] px-3.5 sm:px-4 rounded-full bg-white hover:bg-[#F5F2EB] border border-black/[0.1] text-[#1C1917] text-[14px] font-semibold shadow-2xs whitespace-nowrap transition active:scale-[0.97]"
+              >
+                Sign in
+              </button>
+            )}
+
+            <div
+              className="inline-flex items-center p-1 rounded-full bg-[#ECE8DF] border border-black/[0.05] shrink-0"
+              role="group"
+              aria-label="Reading text size"
             >
-              Aa Standard
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSelectTextSize('large')}
-              className={`min-h-[44px] px-3 sm:px-3.5 rounded-full text-[14px] font-bold whitespace-nowrap transition outline-none focus-visible:ring-2 focus-visible:ring-[#146C4B]/50 ${
-                textSize === 'large'
-                  ? 'bg-white text-[#146C4B] shadow-xs'
-                  : 'text-[#57534E] hover:text-[#1C1917]'
-              }`}
-            >
-              AA Large
-            </button>
+              <button
+                type="button"
+                onClick={() => handleSelectTextSize('normal')}
+                className={`min-h-[44px] px-2.5 sm:px-3.5 rounded-full text-[13.5px] font-semibold whitespace-nowrap transition outline-none focus-visible:ring-2 focus-visible:ring-[#146C4B]/50 ${
+                  textSize === 'normal'
+                    ? 'bg-white text-[#1C1917] shadow-xs'
+                    : 'text-[#57534E] hover:text-[#1C1917]'
+                }`}
+              >
+                <span className="sm:hidden">Aa</span>
+                <span className="hidden sm:inline">Aa Standard</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSelectTextSize('large')}
+                className={`min-h-[44px] px-2.5 sm:px-3.5 rounded-full text-[14px] font-bold whitespace-nowrap transition outline-none focus-visible:ring-2 focus-visible:ring-[#146C4B]/50 ${
+                  textSize === 'large'
+                    ? 'bg-white text-[#146C4B] shadow-xs'
+                    : 'text-[#57534E] hover:text-[#1C1917]'
+                }`}
+              >
+                <span className="sm:hidden">AA</span>
+                <span className="hidden sm:inline">AA Large</span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -435,7 +555,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
             <div className="flex items-center justify-between text-[13.5px] font-semibold text-[#57534E]">
               <span>Step {step} of {TOTAL_STEPS}</span>
               <span>
-                {step === 2 ? 'Your name' : step === 3 ? 'Look & name' : 'Optional apps'}
+                {step === 2 ? (needsAuth ? 'Create your private Haven' : 'Your name') : step === 3 ? 'Look & name' : 'Optional apps'}
               </span>
             </div>
             <div className="h-1.5 w-full rounded-full bg-[#E8E3D9] overflow-hidden">
@@ -506,6 +626,25 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                       <Check className="w-4 h-4 text-[#146C4B] stroke-[2.5]" />
                       <span>Nothing happens until you tap Yes</span>
                     </span>
+                  </div>
+                  <div className="flex items-center gap-2 text-[13px] text-[#78716C]">
+                    <a
+                      href="./privacy.html"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="min-h-[44px] inline-flex items-center pr-2 hover:text-[#146C4B] underline-offset-2 hover:underline"
+                    >
+                      Privacy Policy
+                    </a>
+                    <span aria-hidden="true">·</span>
+                    <a
+                      href="./terms.html"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="min-h-[44px] inline-flex items-center px-2 hover:text-[#146C4B] underline-offset-2 hover:underline"
+                    >
+                      Terms
+                    </a>
                   </div>
                 </div>
               </div>
@@ -709,7 +848,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
             </div>
           )}
 
-          {/* ==================== STEP 2 — RESPECTFUL BLANK NAME STEP ==================== */}
+          {/* ==================== STEP 2 — NAME & PRIVATE WORKSPACE CREATION ==================== */}
           {step === 2 && (
             <div key="step-2" className="onboard-step w-full max-w-[480px] mx-auto my-auto">
               <div className="rounded-[32px] bg-white border border-black/[0.07] shadow-[0_26px_65px_-22px_rgba(28,25,23,0.12)] p-6 sm:p-8 text-center space-y-5">
@@ -725,55 +864,135 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                   >
                     {cleanUser ? `Nice to meet you, ${cleanUser}` : 'What should Haven call you?'}
                   </h1>
-                  <p className={`text-[#57534E] leading-relaxed ${isLarge ? 'text-[17.5px]' : 'text-[16px]'}`}>
-                    Your first name — or skip if you’d rather not share.
+                  <p className={`text-[#57534E] leading-relaxed ${isLarge ? 'text-[17px]' : 'text-[15.5px]'}`}>
+                    {needsAuth
+                      ? 'Add a quick username and private passcode so your chats, emails, and saved accounts stay completely private to you.'
+                      : 'Your first name — or skip if you’d rather not share.'}
                   </p>
                 </div>
 
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    setStep(3);
-                  }}
-                >
-                  <label htmlFor="onboard-user-name" className="sr-only">
-                    Your first name
-                  </label>
-                  <input
-                    id="onboard-user-name"
-                    type="text"
-                    autoComplete="given-name"
-                    value={userName}
-                    onChange={(e) => setUserName(e.target.value)}
-                    placeholder="Your first name"
-                    maxLength={40}
-                    className={`w-full text-center px-5 py-4 rounded-[22px] bg-[#F6F4EE] focus:bg-white border-2 border-black/[0.08] focus:border-[#146C4B] font-bold text-[#1C1917] placeholder:text-[#A8A29E] outline-none transition ${
-                      isLarge ? 'text-[24px]' : 'text-[22px]'
-                    }`}
-                  />
-                </form>
-
-                <div className="space-y-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => setStep(3)}
-                    className={`cta-sheen relative overflow-hidden w-full min-h-[54px] rounded-full text-white font-semibold shadow-[0_14px_30px_-10px_rgba(28,25,23,0.34)] transition active:scale-[0.985] flex items-center justify-center gap-2 ${
-                      cleanUser ? 'bg-[#146C4B] hover:bg-[#0F553B]' : 'bg-[#1C1917] hover:bg-[#146C4B]'
-                    } ${isLarge ? 'text-[18.5px]' : 'text-[17px]'}`}
-                  >
-                    <span>{cleanUser ? `Continue as ${cleanUser}` : 'Continue'}</span>
-                    <ArrowRight className="w-5 h-5" />
-                  </button>
-                  {!cleanUser && (
-                    <button
-                      type="button"
-                      onClick={() => setStep(3)}
-                      className="w-full min-h-[46px] rounded-full text-[15px] font-semibold text-[#57534E] hover:text-[#1C1917] transition"
-                    >
-                      Skip for now
-                    </button>
+                <form onSubmit={(e) => void handleStep2Submit(e)} className="space-y-3 text-left">
+                  {regError && (
+                    <div className="rounded-2xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-[14px] text-rose-700 flex items-center gap-2">
+                      <AlertCircle className="w-4 h-4 shrink-0" />
+                      <span>{regError}</span>
+                    </div>
                   )}
-                </div>
+
+                  <div>
+                    <label htmlFor="onboard-user-name" className="sr-only">
+                      Your first name
+                    </label>
+                    <input
+                      id="onboard-user-name"
+                      type="text"
+                      required={needsAuth}
+                      autoComplete="given-name"
+                      value={userName}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        const prevAuto = userName.trim().toLowerCase().replace(/[^a-z0-9._-]/g, '');
+                        setUserName(v);
+                        if (needsAuth && (!regHandle || regHandle === prevAuto)) {
+                          setRegHandle(v.trim().toLowerCase().replace(/[^a-z0-9._-]/g, ''));
+                        }
+                        if (regError) setRegError(null);
+                      }}
+                      placeholder="Your first name"
+                      maxLength={40}
+                      className={`w-full ${needsAuth ? 'px-4 py-3.5 text-[18px]' : 'text-center px-5 py-4 text-[22px]'} rounded-[20px] bg-[#F6F4EE] focus:bg-white border-2 border-black/[0.08] focus:border-[#146C4B] font-bold text-[#1C1917] placeholder:text-[#A8A29E] outline-none transition ${
+                        isLarge && !needsAuth ? 'text-[24px]' : ''
+                      }`}
+                    />
+                  </div>
+
+                  {needsAuth && (
+                    <>
+                      <div>
+                        <label htmlFor="onboard-handle" className="sr-only">
+                          Pick a short username
+                        </label>
+                        <input
+                          id="onboard-handle"
+                          type="text"
+                          required
+                          autoComplete="username"
+                          value={regHandle}
+                          onChange={(e) => {
+                            setRegHandle(e.target.value);
+                            if (regError) setRegError(null);
+                          }}
+                          placeholder="Pick a short username (e.g. sarah)"
+                          className="w-full px-4 py-3.5 rounded-[18px] bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] placeholder:text-[#A8A29E] outline-none transition"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="onboard-passcode" className="sr-only">
+                          Private passcode (at least 6 characters)
+                        </label>
+                        <input
+                          id="onboard-passcode"
+                          type="password"
+                          required
+                          minLength={6}
+                          autoComplete="new-password"
+                          value={regPasscode}
+                          onChange={(e) => {
+                            setRegPasscode(e.target.value);
+                            if (regError) setRegError(null);
+                          }}
+                          placeholder="Private passcode (6+ characters)"
+                          className="w-full px-4 py-3.5 rounded-[18px] bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] placeholder:text-[#A8A29E] outline-none transition"
+                        />
+                      </div>
+                    </>
+                  )}
+
+                  <div className="space-y-2 pt-1.5">
+                    <button
+                      type="submit"
+                      disabled={regBusy || (needsAuth && (!cleanUser || regPasscode.trim().length < 6))}
+                      className={`cta-sheen relative overflow-hidden w-full min-h-[54px] rounded-full text-white font-semibold shadow-[0_14px_30px_-10px_rgba(28,25,23,0.34)] disabled:bg-black/[0.12] disabled:text-zinc-500 disabled:shadow-none transition active:scale-[0.985] flex items-center justify-center gap-2 ${
+                        cleanUser ? 'bg-[#146C4B] hover:bg-[#0F553B]' : 'bg-[#1C1917] hover:bg-[#146C4B]'
+                      } ${isLarge ? 'text-[18.5px]' : 'text-[17px]'}`}
+                    >
+                      <span>
+                        {regBusy
+                          ? 'Creating your private Haven…'
+                          : needsAuth
+                            ? cleanUser
+                              ? `Continue as ${cleanUser}`
+                              : 'Create my private Haven'
+                            : cleanUser
+                              ? `Continue as ${cleanUser}`
+                              : 'Continue'}
+                      </span>
+                      {!regBusy && <ArrowRight className="w-5 h-5" />}
+                    </button>
+                    {needsAuth ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLoginError(null);
+                          setSignInOpen(true);
+                        }}
+                        className="w-full min-h-[44px] rounded-full text-[14.5px] font-semibold text-[#57534E] hover:text-[#146C4B] transition"
+                      >
+                        Already have a Haven? Sign in
+                      </button>
+                    ) : (
+                      !cleanUser && (
+                        <button
+                          type="button"
+                          onClick={() => setStep(3)}
+                          className="w-full min-h-[46px] rounded-full text-[15px] font-semibold text-[#57534E] hover:text-[#1C1917] transition"
+                        >
+                          Skip for now
+                        </button>
+                      )
+                    )}
+                  </div>
+                </form>
               </div>
             </div>
           )}
@@ -953,7 +1172,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                           {plaidConnector?.connected
                             ? `Linked · ${plaidConnector.itemCount} transactions`
                             : savedBanks.length > 0
-                              ? `${savedBanks.length} connected on this device`
+                              ? `${savedBanks.length} connected privately`
                               : integrations.plaidConfigured
                                 ? 'Bills & charges · Bank-grade via Plaid'
                                 : 'Chase, Vanguard, Capital One & more'}
@@ -1031,7 +1250,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                   <div className="flex items-start gap-2 text-[14px] text-[#57534E] leading-snug">
                     <Lock className="w-4 h-4 text-[#146C4B] shrink-0 mt-0.5" />
                     <span>
-                      Everything stays on this device — moving to a new phone later? Save a Recovery Backup anytime under{' '}
+                      Everything stays encrypted in your private workspace — save a Recovery Backup anytime under{' '}
                       <strong className="text-[#1C1917]">Menu &rarr; Privacy &amp; How It Works</strong>.
                     </span>
                   </div>
@@ -1085,18 +1304,109 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
             <span>Get started</span>
             <ArrowRight className="w-5 h-5" />
           </button>
-          <div className="flex items-center justify-center gap-3 text-[12.5px] font-medium text-[#57534E]">
+          <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-0.5 text-[12.5px] font-medium text-[#57534E]">
             <span className="inline-flex items-center gap-1">
               <Check className="w-3.5 h-3.5 text-[#146C4B] stroke-[2.5]" />
               <span>Takes 1 minute</span>
             </span>
             <span aria-hidden="true">·</span>
-            <span className="inline-flex items-center gap-1">
-              <Check className="w-3.5 h-3.5 text-[#146C4B] stroke-[2.5]" />
-              <span>Always asks first</span>
-            </span>
+            <a href="./privacy.html" target="_blank" rel="noreferrer" className="py-1 hover:text-[#146C4B] underline-offset-2 hover:underline">
+              Privacy
+            </a>
+            <span aria-hidden="true">·</span>
+            <a href="./terms.html" target="_blank" rel="noreferrer" className="py-1 hover:text-[#146C4B] underline-offset-2 hover:underline">
+              Terms
+            </a>
           </div>
         </footer>
+      )}
+
+      {/* Returning-User Sign In Modal (Clean Glass Dialog Over Editorial Backdrop!) */}
+      {signInOpen && needsAuth && (
+        <div
+          className="fixed inset-0 z-[75] flex items-end sm:items-center justify-center bg-[#141416]/45 backdrop-blur-[5px] p-0 sm:p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setSignInOpen(false);
+          }}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Sign in to Haven"
+        >
+          <div className="animate-modal w-full sm:max-w-[430px] rounded-t-[30px] sm:rounded-[30px] bg-white shadow-[0_32px_90px_-16px_rgba(0,0,0,0.34)] border border-black/[0.07] p-6 sm:p-7 space-y-4 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <HavenAvatar size="md" styleVariant={avatarStyle} mood="idle" />
+                <div>
+                  <h2 className="font-display font-bold text-[22px] text-[#1C1917] leading-tight">
+                    Sign in to Haven
+                  </h2>
+                  <p className="text-[14px] text-[#57534E] mt-0.5">
+                    Welcome back — unlock your private workspace.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSignInOpen(false)}
+                className="h-11 w-11 rounded-full bg-black/[0.06] hover:bg-black/[0.11] text-[#1C1917] flex items-center justify-center shrink-0"
+                aria-label="Close sign in"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {loginError && (
+              <div className="rounded-2xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-[14px] text-rose-700 flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{loginError}</span>
+              </div>
+            )}
+
+            <form onSubmit={(e) => void handleSignInSubmit(e)} className="space-y-3">
+              <input
+                type="text"
+                autoComplete="username"
+                value={loginHandle}
+                onChange={(e) => {
+                  setLoginHandle(e.target.value);
+                  if (loginError) setLoginError(null);
+                }}
+                placeholder="Username (optional)"
+                className="w-full px-4 py-3.5 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none transition"
+              />
+              <input
+                type="password"
+                autoComplete="current-password"
+                required
+                value={loginPasscode}
+                onChange={(e) => {
+                  setLoginPasscode(e.target.value);
+                  if (loginError) setLoginError(null);
+                }}
+                placeholder="Your Haven passcode"
+                className="w-full px-4 py-3.5 rounded-2xl bg-[#F6F4EE] focus:bg-white border-2 border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none transition"
+              />
+              <button
+                type="submit"
+                disabled={loginBusy || !loginPasscode.trim()}
+                className="w-full min-h-[52px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[16px] font-semibold shadow-sm transition"
+              >
+                {loginBusy ? 'Signing in…' : 'Unlock Haven'}
+              </button>
+            </form>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSignInOpen(false);
+                setStep(2);
+              }}
+              className="w-full min-h-[44px] rounded-full text-[14px] font-semibold text-[#57534E] hover:text-[#146C4B] transition"
+            >
+              New to Haven? Create a private account &rarr;
+            </button>
+          </div>
+        </div>
       )}
 
       {/* Official Connections Modal */}

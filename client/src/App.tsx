@@ -192,20 +192,14 @@ export default function App() {
   const [pendingConnectPrompt, setPendingConnectPrompt] = useState<ConnectPromptCard | null>(null);
   const [serverOffline, setServerOffline] = useState(false);
   const [pinRequired, setPinRequired] = useState(false);
-  const [authMode, setAuthMode] = useState<'signin' | 'register'>('register');
-  const [loginHandle, setLoginHandle] = useState('');
-  const [pinInput, setPinInput] = useState('');
-  const [regName, setRegName] = useState('');
-  const [regHandle, setRegHandle] = useState('');
-  const [regPasscode, setRegPasscode] = useState('');
+  const [signInPromptOpen, setSignInPromptOpen] = useState(false);
   const [regInvite, setRegInvite] = useState(() => consumePendingInviteCode());
   const [pinError, setPinError] = useState<string | null>(null);
-  const [pinBusy, setPinBusy] = useState(false);
   const [account, setAccount] = useState<WorkspaceAccountSummary | null>(null);
   const [serverAccessPin, setServerAccessPin] = useState('');
   const [inviteCode, setInviteCode] = useState('');
   const [testers, setTesters] = useState<WorkspaceAccountSummary[]>([]);
-  const [serverUrlInput, setServerUrlInput] = useState(() => getApiBase());
+  const [, setServerUrlInput] = useState(() => getApiBase());
   const [bootstrapTick, setBootstrapTick] = useState(0);
 
   const activeViewRef = useRef<MainView>(activeView);
@@ -269,7 +263,6 @@ export default function App() {
     const pendingInvite = consumePendingInviteCode();
     if (pendingInvite) {
       setRegInvite(pendingInvite);
-      setAuthMode('register');
     }
 
     let disposed = false;
@@ -981,62 +974,60 @@ export default function App() {
     );
   }
 
-  const handleUnlockPin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!pinInput.trim() || pinBusy) return;
-    setPinBusy(true);
+  const handleSignInWorkspace = async (params: {
+    handle?: string;
+    passcode: string;
+  }): Promise<{ ok: boolean; error?: string }> => {
     setPinError(null);
     try {
       const res = await apiFetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          handle: loginHandle.trim() || undefined,
-          pin: pinInput.trim(),
+          handle: params.handle?.trim() || undefined,
+          pin: params.passcode.trim(),
         }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setPinError(data.error || 'That passcode didn’t match. Try again.');
-        return;
+        return { ok: false, error: data.error || 'That passcode didn’t match. Try again.' };
       }
       if (data.token) {
         setSessionToken(data.token);
         setAccessPin('');
       } else {
-        setAccessPin(pinInput.trim());
+        setAccessPin(params.passcode.trim());
       }
       if (data.account) setAccount(data.account);
-      setPinInput('');
-      setPinRequired(false);
+      setSignInPromptOpen(false);
+      // Wait for bootstrap effect to hydrate profile.onboardingCompleted + flip pinRequired(false) atomically (zero flash!)
       setBootstrapTick((t) => t + 1);
+      return { ok: true };
     } catch {
-      setPinError('Could not reach your Haven server right now.');
-    } finally {
-      setPinBusy(false);
+      return { ok: false, error: 'Could not reach Haven right now — please try again.' };
     }
   };
 
-  const handleRegisterTester = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!regName.trim() || !regPasscode.trim() || pinBusy) return;
-    setPinBusy(true);
+  const handleRegisterWorkspace = async (params: {
+    name: string;
+    handle: string;
+    passcode: string;
+  }): Promise<{ ok: boolean; error?: string }> => {
     setPinError(null);
     try {
       const res = await apiFetch('/api/auth/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          name: regName.trim(),
-          handle: (regHandle.trim() || regName.trim()).toLowerCase(),
-          passcode: regPasscode.trim(),
+          name: params.name.trim(),
+          handle: (params.handle.trim() || params.name.trim()).toLowerCase(),
+          passcode: params.passcode.trim(),
           ...(regInvite.trim() ? { inviteCode: regInvite.trim() } : {}),
         }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setPinError(data.error || 'Could not create your Haven workspace.');
-        return;
+        return { ok: false, error: data.error || 'Could not create your private Haven.' };
       }
       if (data.token) {
         setSessionToken(data.token);
@@ -1044,13 +1035,12 @@ export default function App() {
       }
       clearPendingInviteCode();
       if (data.account) setAccount(data.account);
-      setRegPasscode('');
+      setSignInPromptOpen(false);
       setPinRequired(false);
       setBootstrapTick((t) => t + 1);
+      return { ok: true };
     } catch {
-      setPinError('Could not reach Haven right now — please try again.');
-    } finally {
-      setPinBusy(false);
+      return { ok: false, error: 'Could not reach Haven right now — please try again.' };
     }
   };
 
@@ -1075,169 +1065,13 @@ export default function App() {
     setInviteCode('');
     setTesters([]);
     setPinError(null);
-    setAuthMode('signin');
+    setSignInPromptOpen(true);
     setPinRequired(true);
   };
 
   const previewOnboarding =
     typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('onboarding') === '1';
-
-  // Private Multi-User Lock & Friend Signup Gate (zero friction on direct Mac localhost; remembered once signed in!)
-  if (pinRequired) {
-    return (
-      <div className="min-h-[100dvh] w-full bg-[#FAF8F4] flex items-center justify-center p-5">
-        <div className="w-full max-w-[430px] rounded-[28px] bg-white border border-black/[0.08] shadow-[0_24px_60px_-20px_rgba(24,24,27,0.14)] p-6 sm:p-7 space-y-5 text-center">
-          <div className="flex justify-center">
-            <HavenAvatar size="lg" styleVariant={profile.avatarStyle} mood="idle" />
-          </div>
-          <div className="space-y-1.5">
-            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#EEF6F1] text-[#146C4B] text-[12.5px] font-semibold">
-              <Lock className="w-3.5 h-3.5" />
-              <span>Private Haven</span>
-            </div>
-            <h1 className="font-display font-bold text-[24px] text-[#1C1917] leading-tight">
-              {authMode === 'register' ? 'Create your private Haven' : 'Sign in to Haven'}
-            </h1>
-            <p className="text-[14.5px] text-[#57534E] leading-relaxed">
-              {authMode === 'register'
-                ? 'Your chats, calendar, emails, and saved accounts stay completely private and separate from everyone else.'
-                : 'Enter your passcode to unlock your private Haven. You’ll only sign in once on this browser.'}
-            </p>
-          </div>
-
-          <div className="grid grid-cols-2 gap-1.5 p-1 rounded-full bg-[#F3F1EA]">
-            <button
-              type="button"
-              onClick={() => {
-                setAuthMode('register');
-                setPinError(null);
-              }}
-              className={`min-h-[44px] rounded-full text-[14px] font-semibold transition ${
-                authMode === 'register'
-                  ? 'bg-white text-[#1C1917] shadow-sm'
-                  : 'text-[#57534E] hover:text-[#1C1917]'
-              }`}
-            >
-              Get started
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setAuthMode('signin');
-                setPinError(null);
-              }}
-              className={`min-h-[44px] rounded-full text-[14px] font-semibold transition ${
-                authMode === 'signin'
-                  ? 'bg-white text-[#1C1917] shadow-sm'
-                  : 'text-[#57534E] hover:text-[#1C1917]'
-              }`}
-            >
-              Sign in
-            </button>
-          </div>
-
-          {pinError && (
-            <div className="rounded-xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-[13.5px] text-rose-700 text-left">
-              {pinError}
-            </div>
-          )}
-
-          {authMode === 'signin' ? (
-            <form onSubmit={handleUnlockPin} className="space-y-3 text-left">
-              <input
-                type="text"
-                autoComplete="username"
-                value={loginHandle}
-                onChange={(e) => setLoginHandle(e.target.value)}
-                placeholder="Username (optional)"
-                className="w-full px-4 py-3 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none transition"
-              />
-              <input
-                type="password"
-                autoComplete="current-password"
-                required
-                value={pinInput}
-                onChange={(e) => setPinInput(e.target.value)}
-                placeholder="Your Haven passcode"
-                className="w-full px-4 py-3.5 rounded-2xl bg-[#F6F4EE] focus:bg-white border-2 border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none transition"
-              />
-              <button
-                type="submit"
-                disabled={pinBusy || !pinInput.trim()}
-                className="w-full min-h-[52px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[16px] font-semibold shadow-sm transition"
-              >
-                {pinBusy ? 'Signing in…' : 'Unlock Haven'}
-              </button>
-            </form>
-          ) : (
-            <form onSubmit={handleRegisterTester} className="space-y-2.5 text-left">
-              <input
-                type="text"
-                required
-                autoComplete="given-name"
-                value={regName}
-                onChange={(e) => {
-                  const v = e.target.value;
-                  setRegName(v);
-                  if (!regHandle || regHandle === regName.trim().toLowerCase().replace(/[^a-z0-9._-]/g, '')) {
-                    setRegHandle(v.trim().toLowerCase().replace(/[^a-z0-9._-]/g, ''));
-                  }
-                }}
-                placeholder="Your first name (e.g. Sarah)"
-                className="w-full px-4 py-3 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none transition"
-              />
-              <input
-                type="text"
-                required
-                autoComplete="username"
-                value={regHandle}
-                onChange={(e) => setRegHandle(e.target.value)}
-                placeholder="Pick a short username (e.g. sarah)"
-                className="w-full px-4 py-3 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none transition"
-              />
-              <input
-                type="password"
-                required
-                minLength={6}
-                autoComplete="new-password"
-                value={regPasscode}
-                onChange={(e) => setRegPasscode(e.target.value)}
-                placeholder="Private passcode (6+ chars)"
-                className="w-full px-4 py-3 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none transition"
-              />
-              <button
-                type="submit"
-                disabled={pinBusy || !regName.trim() || regPasscode.trim().length < 6}
-                className="w-full min-h-[52px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[16px] font-semibold shadow-sm transition mt-1"
-              >
-                {pinBusy ? 'Setting up your Haven…' : 'Create My Private Haven'}
-              </button>
-            </form>
-          )}
-          <div className="pt-1 text-[13px] text-[#78716C] flex items-center justify-center gap-2">
-            <a
-              href="./privacy.html"
-              target="_blank"
-              rel="noreferrer"
-              className="min-h-[44px] inline-flex items-center px-3 hover:text-[#146C4B] underline-offset-2 hover:underline"
-            >
-              Privacy Policy
-            </a>
-            <span aria-hidden="true">·</span>
-            <a
-              href="./terms.html"
-              target="_blank"
-              rel="noreferrer"
-              className="min-h-[44px] inline-flex items-center px-3 hover:text-[#146C4B] underline-offset-2 hover:underline"
-            >
-              Terms
-            </a>
-          </div>
-        </div>
-      </div>
-    );
-  }
 
   // If Haven is briefly waking up or unreachable, show a clean, friendly one-tap reconnect screen
   if (serverOffline && !previewOnboarding && messages.length === 0) {
@@ -1284,7 +1118,8 @@ export default function App() {
     );
   }
 
-  if (!profile.onboardingCompleted || previewOnboarding) {
+  // Unified Editorial Onboarding + Seamless Account Setup (guests ALWAYS see the interactive showcase first!)
+  if (pinRequired || !profile.onboardingCompleted || previewOnboarding) {
     return (
       <>
         {toast && (
@@ -1301,6 +1136,11 @@ export default function App() {
           connectors={connectors.connectors}
           integrations={integrations}
           vault={vault}
+          needsAuth={pinRequired}
+          openSignInInitially={signInPromptOpen}
+          authNotice={pinError}
+          onRegisterWorkspace={handleRegisterWorkspace}
+          onSignInWorkspace={handleSignInWorkspace}
           onSaveProfile={handleSaveProfile}
           onConnectorsUpdated={setConnectors}
           onVaultUpdated={setVault}
