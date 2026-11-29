@@ -219,6 +219,7 @@ export default function App() {
   const chatScrollRef = useRef<HTMLElement>(null);
   const speechRef = useRef<BrowserSpeechRecognition | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const plaidOauthHandledRef = useRef(false);
 
   const supportsSpeech =
     typeof window !== 'undefined' &&
@@ -260,69 +261,6 @@ export default function App() {
         qs.delete('google_error');
         const nextQ = qs.toString();
         window.history.replaceState({}, '', `${window.location.pathname}${nextQ ? `?${nextQ}` : ''}${window.location.hash}`);
-      } else if (qs.get('oauth_state_id')) {
-        // Resume Plaid OAuth Link flow cleanly after returning from Capital One / Chase / BofA OAuth!
-        const savedToken = sessionStorage.getItem('haven_plaid_link_token') || '';
-        const receivedRedirectUri = window.location.href;
-        if (savedToken) {
-          let attempts = 0;
-          const tryResumePlaid = () => {
-            attempts += 1;
-            const plaid = (window as unknown as {
-              Plaid?: {
-                create: (cfg: {
-                  token: string;
-                  receivedRedirectUri: string;
-                  onSuccess: (publicToken: string, metadata?: { institution?: { name?: string; institution_id?: string } | null }) => void;
-                  onExit?: () => void;
-                }) => { open: () => void };
-              };
-            }).Plaid;
-            if (plaid?.create) {
-              const handler = plaid.create({
-                token: savedToken,
-                receivedRedirectUri,
-                onSuccess: async (publicToken, metadata) => {
-                  try {
-                    sessionStorage.removeItem('haven_plaid_link_token');
-                    const ex = await apiFetch('/api/plaid/exchange', {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({
-                        public_token: publicToken,
-                        institution: metadata?.institution || undefined,
-                      }),
-                    });
-                    const exData = await ex.json().catch(() => ({}));
-                    if (ex.ok && exData.connectors) {
-                      setConnectors(exData.connectors);
-                      showBanner(
-                        assistantNameRef.current,
-                        `${exData.institutionName || 'Bank'} connected via Plaid! Loaded ${exData.accountsCount ?? 0} accounts.`
-                      );
-                    }
-                  } finally {
-                    const cleanQs = new URLSearchParams(window.location.search);
-                    cleanQs.delete('oauth_state_id');
-                    const nextQ = cleanQs.toString();
-                    window.history.replaceState({}, '', `${window.location.pathname}${nextQ ? `?${nextQ}` : ''}${window.location.hash}`);
-                  }
-                },
-                onExit: () => {
-                  sessionStorage.removeItem('haven_plaid_link_token');
-                  const cleanQs = new URLSearchParams(window.location.search);
-                  cleanQs.delete('oauth_state_id');
-                  const nextQ = cleanQs.toString();
-                  window.history.replaceState({}, '', `${window.location.pathname}${nextQ ? `?${nextQ}` : ''}${window.location.hash}`);
-                },
-              });
-              handler.open();
-            } else if (attempts < 20) {
-              window.setTimeout(tryResumePlaid, 250);
-            }
-          };
-          tryResumePlaid();
-        }
       }
     } catch {
       // ignore
@@ -564,6 +502,179 @@ export default function App() {
     };
   }, [bootstrapTick]);
 
+  // Authenticated Plaid OAuth redirect resumption (?oauth_state_id=...):
+  // Runs ONLY after bootstrap confirms the user is signed in (never over lock screen!),
+  // surfaces errors cleanly, handles iOS storage fallback & CDN timeouts, and resumes pending in-chat Connect cards!
+  useEffect(() => {
+    if (!bootstrapped || pinRequired || plaidOauthHandledRef.current) return;
+    const qs = new URLSearchParams(window.location.search);
+    if (!qs.get('oauth_state_id')) return;
+    plaidOauthHandledRef.current = true;
+
+    const cleanOAuthParam = () => {
+      try {
+        const cleanQs = new URLSearchParams(window.location.search);
+        cleanQs.delete('oauth_state_id');
+        const nextQ = cleanQs.toString();
+        window.history.replaceState(
+          {},
+          '',
+          `${window.location.pathname}${nextQ ? `?${nextQ}` : ''}${window.location.hash}`
+        );
+      } catch {
+        // ignore
+      }
+    };
+
+    const readStoredPlaidToken = (): string => {
+      try {
+        const fromSession = window.sessionStorage.getItem('haven_plaid_link_token') || '';
+        if (fromSession) return fromSession;
+        const rawLocal = window.localStorage.getItem('haven_plaid_link_token');
+        if (rawLocal) {
+          const parsed = JSON.parse(rawLocal) as { token?: string; ts?: number };
+          if (parsed?.token && typeof parsed.ts === 'number' && Date.now() - parsed.ts < 15 * 60_000) {
+            return parsed.token;
+          }
+        }
+      } catch {
+        // ignore
+      }
+      return '';
+    };
+
+    const clearStoredPlaidToken = () => {
+      try {
+        window.sessionStorage.removeItem('haven_plaid_link_token');
+        window.localStorage.removeItem('haven_plaid_link_token');
+      } catch {
+        // ignore
+      }
+    };
+
+    const savedToken = readStoredPlaidToken();
+    const receivedRedirectUri = window.location.href;
+    if (!savedToken) {
+      cleanOAuthParam();
+      showBanner(
+        assistantNameRef.current,
+        'Your bank sign-in session expired during redirect — tap Connect bank with Plaid to try again.'
+      );
+      return;
+    }
+
+    let disposed = false;
+    let attempts = 0;
+    const tryResumePlaid = () => {
+      if (disposed) return;
+      attempts += 1;
+      const plaid = (
+        window as unknown as {
+          Plaid?: {
+            create: (cfg: {
+              token: string;
+              receivedRedirectUri: string;
+              onSuccess: (
+                publicToken: string,
+                metadata?: { institution?: { name?: string; institution_id?: string } | null }
+              ) => void;
+              onExit?: (err?: { display_message?: string; error_message?: string } | null) => void;
+            }) => { open: () => void };
+          };
+        }
+      ).Plaid;
+
+      if (plaid?.create) {
+        const handler = plaid.create({
+          token: savedToken,
+          receivedRedirectUri,
+          onSuccess: async (publicToken, metadata) => {
+            try {
+              clearStoredPlaidToken();
+              const ex = await apiFetch('/api/plaid/exchange', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  public_token: publicToken,
+                  institution: metadata?.institution || undefined,
+                }),
+              });
+              const exData = await ex.json().catch(() => ({}));
+              if (!ex.ok) {
+                showBanner(
+                  assistantNameRef.current,
+                  exData.error || 'Could not finish connecting your bank via Plaid — please try again.'
+                );
+              } else {
+                if (exData.connectors) setConnectors(exData.connectors);
+                showBanner(
+                  assistantNameRef.current,
+                  `${exData.institutionName || 'Bank'} connected via Plaid! Loaded ${exData.accountsCount ?? 0} accounts.`
+                );
+                // Resume any pending in-chat Connect card that triggered this bank OAuth flow
+                try {
+                  let savedPromptId = window.sessionStorage.getItem('haven_pending_connect_prompt') || '';
+                  if (!savedPromptId) {
+                    const rawP = window.localStorage.getItem('haven_pending_connect_prompt');
+                    if (rawP) {
+                      const parsedP = JSON.parse(rawP) as { id?: string; ts?: number };
+                      if (parsedP?.id && typeof parsedP.ts === 'number' && Date.now() - parsedP.ts < 15 * 60_000) {
+                        savedPromptId = parsedP.id;
+                      }
+                    }
+                  }
+                  window.sessionStorage.removeItem('haven_pending_connect_prompt');
+                  window.localStorage.removeItem('haven_pending_connect_prompt');
+                  if (savedPromptId) {
+                    setWaitingReply(true);
+                    void apiFetch(`/api/connect-prompt/${savedPromptId}`, {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ decision: 'allow' }),
+                    });
+                  }
+                } catch {
+                  // ignore storage errors
+                }
+              }
+            } catch {
+              showBanner(
+                assistantNameRef.current,
+                'Could not reach Haven to finish linking your bank — please tap Connect again.'
+              );
+            } finally {
+              cleanOAuthParam();
+            }
+          },
+          onExit: (err) => {
+            clearStoredPlaidToken();
+            cleanOAuthParam();
+            if (err?.display_message || err?.error_message) {
+              showBanner(
+                assistantNameRef.current,
+                err.display_message || err.error_message || 'Bank sign-in was cancelled.'
+              );
+            }
+          },
+        });
+        handler.open();
+      } else if (attempts < 32) {
+        window.setTimeout(tryResumePlaid, 250);
+      } else {
+        clearStoredPlaidToken();
+        cleanOAuthParam();
+        showBanner(
+          assistantNameRef.current,
+          'Plaid took too long to load after redirect — please tap Connect bank with Plaid to try again.'
+        );
+      }
+    };
+    tryResumePlaid();
+    return () => {
+      disposed = true;
+    };
+  }, [bootstrapped, pinRequired]);
+
   useEffect(() => {
     if (activeView !== 'chat') return;
     setUnreadProactive(false);
@@ -693,6 +804,12 @@ export default function App() {
 
   const handleResolveConnect = async (promptId: string, decision: 'allow' | 'dismiss') => {
     setPendingConnectPrompt(null);
+    try {
+      window.sessionStorage.removeItem('haven_pending_connect_prompt');
+      window.localStorage.removeItem('haven_pending_connect_prompt');
+    } catch {
+      // ignore
+    }
     if (decision === 'allow') setWaitingReply(true);
     await apiFetch(`/api/connect-prompt/${promptId}`, {
       method: 'POST',
@@ -706,6 +823,10 @@ export default function App() {
       setPendingConnectPrompt(card);
       try {
         window.sessionStorage.setItem('haven_pending_connect_prompt', card.id);
+        window.localStorage.setItem(
+          'haven_pending_connect_prompt',
+          JSON.stringify({ id: card.id, ts: Date.now() })
+        );
       } catch {
         // ignore
       }
@@ -1575,6 +1696,11 @@ export default function App() {
               const promptId = pendingConnectPrompt.id;
               setPendingConnectPrompt(null);
               setConnectModalMode(null);
+              try {
+                window.sessionStorage.removeItem('haven_pending_connect_prompt');
+              } catch {
+                // ignore
+              }
               void handleResolveConnect(promptId, 'allow');
             }
           }

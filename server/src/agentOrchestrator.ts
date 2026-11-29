@@ -1509,11 +1509,39 @@ export class AgentOrchestrator {
 
       // 1. Check if user is asking to log into / act inside a secured account (e.g. Vanguard, Capital One, any login site)
       // Handled with an in-chat encrypted credential / Yes-No confirmation card so user doesn't have to open the browser!
+      // IMPORTANT: If the user already linked that bank via Plaid (read-only balances/transactions), NEVER hijack
+      // everyday balance/spending/card queries into website password prompts unless they explicitly ask to sign in
+      // or take a write/payment/trade action!
       const loginSite = !options?.internalPrompt ? detectSiteLoginRequest(text) : null;
       if (loginSite) {
-        applyReaction('👍');
-        this.presentSiteCredentialPrompt(loginSite, text);
-        return;
+        const hasExplicitWebsiteLogin =
+          /\b(log\s*in(to)?|sign\s*in(to)?|login\s+to|signin\s+to|log\s*on(\s+to)?|website|browser)\b/i.test(text);
+        const plaidConnected = this.connectors.isConnected('plaid') || hasPlaidItems(this.dataDir);
+        const plaidAccounts = plaidConnected ? this.connectors.getBankAccounts() : [];
+        const normSite = loginSite.siteName.toLowerCase().replace(/[^a-z0-9]/g, '');
+        const plaidCoversBank =
+          plaidConnected &&
+          plaidAccounts.some((a) => {
+            const hay = `${a.institution || ''} ${a.name || ''} ${a.officialName || ''}`
+              .toLowerCase()
+              .replace(/[^a-z0-9]/g, '');
+            return Boolean(normSite && hay.includes(normSite));
+          });
+        const isFinancialSite =
+          /\b(vanguard|capitalone|fidelity|schwab|chase|bankofamerica|americanexpress|citi|wellsfargo|robinhood)\./i.test(
+            loginSite.domain
+          );
+        const shouldPreferPlaid =
+          plaidConnected &&
+          !loginSite.isActionIntent &&
+          !hasExplicitWebsiteLogin &&
+          (plaidCoversBank || (isFinancialSite && !this.findSavedBankTarget(text)));
+
+        if (!shouldPreferPlaid) {
+          applyReaction('👍');
+          this.presentSiteCredentialPrompt(loginSite, text);
+          return;
+        }
       }
 
       // 1.25 If the user already saved a bank via passwordless website sign-in (vault session) and asks a generic
@@ -1579,16 +1607,45 @@ export class AgentOrchestrator {
       // 1.6 If Plaid bank accounts are linked and the user asks about balances, cards, spending, bills, or transactions,
       // refresh live Plaid balances & transactions (at most once per 60s) so Haven always reports up-to-date numbers!
       const mentionsBankData =
-        /\b(bank|balance|balances|checking|savings|credit card|debit card|card|transactions?|spending|spent|charge|charges|charged|bill|bills|subscription|subscriptions|statement|capital one|chase|bank of america|wells fargo|citi|amex|discover|vanguard|fidelity)\b/i.test(
+        /\b(bank|balance|balances|checking|savings|credit card|debit card|card|transactions?|spending|spent|charge|charges|charged|bill|bills|subscription|subscriptions|statement|direct deposit|deposit|paycheck|refund|money in my|capital one|chase|bank of america|wells fargo|citi|amex|discover|vanguard|fidelity|schwab|robinhood)\b/i.test(
           text
         );
       if (mentionsBankData && hasPlaidItems(this.dataDir) && Date.now() - this.lastPlaidSyncMs > 60_000) {
         try {
           const synced = await syncAllPlaidItems(this.dataDir);
-          this.connectors.replaceRealPlaidData(synced.accounts, synced.transactions, synced.institutionNames);
+          if (synced.accounts.length > 0 || synced.transactions.length > 0) {
+            this.connectors.replaceRealPlaidData(synced.accounts, synced.transactions, synced.institutionNames);
+          }
           this.lastPlaidSyncMs = Date.now();
-        } catch {
-          // Non-fatal: continue with last synced Plaid snapshot
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          if (/ITEM_LOGIN_REQUIRED|INVALID_ACCESS_TOKEN/i.test(errMsg)) {
+            const meta = CONNECTOR_META.plaid;
+            const promptId = uuid();
+            const msg = this.pushMessage({
+              sender: 'haven',
+              kind: 'connect_prompt',
+              text: 'Your bank connection needs a quick refresh — tap below to sign back in through Plaid so I can read your latest balances and transactions.',
+              connectPrompt: {
+                id: promptId,
+                connectorId: 'plaid',
+                name: meta.name,
+                providerLabel: meta.providerLabel,
+                reason: meta.shortDesc,
+                permissionSummary: meta.permissionSummary,
+                accessLevel: meta.accessLevel,
+                status: 'pending',
+              },
+            });
+            this.pendingConnects.set(promptId, {
+              promptId,
+              messageId: msg.id,
+              connectorId: 'plaid',
+              originalUserMessage: text,
+            });
+            return;
+          }
+          // Non-fatal transient error: preserve cached balances & transactions
         }
       }
 

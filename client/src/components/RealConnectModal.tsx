@@ -386,18 +386,26 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
       }
       try {
         sessionStorage.setItem('haven_plaid_link_token', data.link_token);
+        localStorage.setItem(
+          'haven_plaid_link_token',
+          JSON.stringify({ token: data.link_token, ts: Date.now() })
+        );
       } catch {
         // ignore storage restrictions
       }
+      const clearStoredPlaidToken = () => {
+        try {
+          sessionStorage.removeItem('haven_plaid_link_token');
+          localStorage.removeItem('haven_plaid_link_token');
+        } catch {
+          // ignore
+        }
+      };
       const handler = window.Plaid.create({
         token: data.link_token,
         onSuccess: async (publicToken: string, metadata?: PlaidLinkMetadata) => {
           try {
-            try {
-              sessionStorage.removeItem('haven_plaid_link_token');
-            } catch {
-              // ignore
-            }
+            clearStoredPlaidToken();
             const ex = await apiFetch('/api/plaid/exchange', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -415,7 +423,9 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
               const txs = exData.transactionsCount ?? exData.count ?? 0;
               const bankName = exData.institutionName ? `${exData.institutionName} connected! ` : 'Bank connected! ';
               setSuccessMsg(
-                `${bankName}Loaded ${accts} ${accts === 1 ? 'account' : 'accounts'} and ${txs} recent transactions strictly view-only.`
+                txs > 0
+                  ? `${bankName}Loaded ${accts} ${accts === 1 ? 'account' : 'accounts'} and ${txs} recent transactions strictly view-only.`
+                  : `${bankName}Synced ${accts} ${accts === 1 ? 'account' : 'accounts'} strictly view-only.`
               );
               onConnectedSuccess?.('plaid');
             }
@@ -424,6 +434,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
           }
         },
         onExit: (err) => {
+          clearStoredPlaidToken();
           setBusy(false);
           if (err?.display_message || err?.error_message) {
             setError(err.display_message || err.error_message || null);
@@ -840,8 +851,9 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                       <span>Connected via Plaid</span>
                     </div>
                     <div className="text-[13px] text-[#174A38] mt-0.5 leading-snug">
-                      {plaidConnector.sourceLabel ? `${plaidConnector.sourceLabel} · ` : ''}
-                      {plaidConnector.itemCount} recent transactions synced view-only
+                      {plaidConnector.itemCount > 0
+                        ? `${plaidConnector.sourceLabel ? `${plaidConnector.sourceLabel} · ` : ''}${plaidConnector.itemCount} recent transactions synced view-only`
+                        : `${plaidConnector.sourceLabel || 'Bank accounts linked'} · Synced view-only`}
                     </div>
                   </div>
                   <div className="flex items-center gap-2">

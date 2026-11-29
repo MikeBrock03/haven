@@ -1337,11 +1337,13 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                               : c.name}
                           </div>
                           <div className="text-[13px] text-zinc-600 leading-snug mt-0.5">
-                            {bankLive
-                              ? `${savedBankCount} saved privately · Always asks first`
+                            {c.id === 'plaid' && c.connected && bankLive
+                              ? `${c.sourceLabel || 'Plaid'}${c.itemCount > 0 ? ` · ${c.itemCount} synced` : ''} + ${savedBankCount} saved`
                               : c.connected
                                 ? `${c.sourceLabel || c.providerLabel}${c.itemCount > 0 ? ` · ${c.itemCount} synced` : ''}`
-                                : c.shortDesc}
+                                : bankLive
+                                  ? `${savedBankCount} saved privately · Always asks first`
+                                  : c.shortDesc}
                           </div>
                         </div>
                       </div>

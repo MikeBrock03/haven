@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
 import type { BankAccount, BankTransaction, CalendarEvent, EmailSnippet } from './connectors.js';
-import { decryptAesGcmJson, encryptAesGcmJson } from './cryptoHelper.js';
+import { decryptAesGcmJson, encryptAesGcmJson, writeFileSafe } from './cryptoHelper.js';
 
 interface GoogleOAuthTokenRecord {
   accessToken: string;
@@ -20,7 +20,7 @@ function googleTokenFile(dataDir: string = process.cwd()): string {
 }
 
 function saveGoogleTokens(record: GoogleOAuthTokenRecord, dataDir: string = process.cwd()): void {
-  fs.writeFileSync(googleTokenFile(dataDir), encryptAesGcmJson(record, GOOGLE_TOKEN_SALT), { mode: 0o600 });
+  writeFileSafe(googleTokenFile(dataDir), encryptAesGcmJson(record, GOOGLE_TOKEN_SALT));
 }
 
 function loadGoogleTokens(dataDir: string = process.cwd()): GoogleOAuthTokenRecord | null {
@@ -512,6 +512,8 @@ interface StoredPlaidItem {
   accessToken: string;
   institutionName: string;
   institutionId?: string;
+  cursor?: string;
+  cachedTransactions?: BankTransaction[];
   connectedAt: string;
 }
 
@@ -539,7 +541,19 @@ function savePlaidItems(items: StoredPlaidItem[], dataDir: string = process.cwd(
     if (fs.existsSync(file)) fs.unlinkSync(file);
     return;
   }
-  fs.writeFileSync(file, encryptAesGcmJson(items, PLAID_ITEMS_SALT), { mode: 0o600 });
+  writeFileSafe(file, encryptAesGcmJson(items, PLAID_ITEMS_SALT));
+}
+
+async function parsePlaidError(res: Response): Promise<{ code: string; message: string }> {
+  try {
+    const j = (await res.json()) as { error_code?: string; display_message?: string; error_message?: string };
+    return {
+      code: String(j.error_code || `HTTP_${res.status}`),
+      message: String(j.display_message || j.error_message || `HTTP ${res.status}`),
+    };
+  } catch {
+    return { code: `HTTP_${res.status}`, message: `HTTP ${res.status}` };
+  }
 }
 
 export function hasPlaidItems(dataDir: string = process.cwd()): boolean {
@@ -685,25 +699,34 @@ export async function syncAllPlaidItems(dataDir: string = process.cwd()): Promis
     return { accounts: [], transactions: [], institutionNames: [] };
   }
 
-  const allAccounts: BankAccount[] = [];
-  const allTxMap = new Map<string, BankTransaction>();
-  const institutionNames: string[] = [];
   let itemsChanged = false;
+  const perItemResults = await Promise.all(
+    items.map(async (item) => {
+      const accountLabelMap = new Map<string, string>();
+      const itemAccounts: BankAccount[] = [];
 
-  for (const item of items) {
-    // 1. Fetch live accounts & balances
-    const accountLabelMap = new Map<string, string>();
-    const acctRes = await fetch(`${plaidBaseUrl()}/accounts/get`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ client_id, secret, access_token: item.accessToken }),
-    });
-    if (acctRes.ok) {
+      // 1. Fetch live accounts & balances
+      const acctRes = await fetch(`${plaidBaseUrl()}/accounts/get`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ client_id, secret, access_token: item.accessToken }),
+      });
+      if (!acctRes.ok) {
+        const err = await parsePlaidError(acctRes);
+        return {
+          ok: false as const,
+          errorCode: err.code,
+          errorMessage: err.message,
+          institutionName: item.institutionName || 'Connected Bank',
+          accounts: [] as BankAccount[],
+          transactions: item.cachedTransactions || [],
+        };
+      }
+
       const acctJson = (await acctRes.json()) as {
         accounts?: PlaidRawAccount[];
         item?: { institution_id?: string | null };
       };
-      // If institution name was generic, try to resolve official institution name once
       if (
         (!item.institutionName || item.institutionName === 'Connected Bank') &&
         (item.institutionId || acctJson.item?.institution_id)
@@ -727,7 +750,7 @@ export async function syncAllPlaidItems(dataDir: string = process.cwd()): Promis
       for (const a of acctJson.accounts || []) {
         const maskSuffix = a.mask ? ` ···${a.mask}` : '';
         accountLabelMap.set(a.account_id, `${bankLabel} · ${a.name}${maskSuffix}`);
-        allAccounts.push({
+        itemAccounts.push({
           id: a.account_id,
           name: a.name,
           officialName: a.official_name || undefined,
@@ -741,79 +764,170 @@ export async function syncAllPlaidItems(dataDir: string = process.cwd()): Promis
           currency: a.balances?.iso_currency_code || 'USD',
         });
       }
-    }
 
-    const bankLabel = item.institutionName || 'Connected Bank';
-    institutionNames.push(bankLabel);
-
-    // 2. Fetch recent transactions via /transactions/sync (paginated up to 5 pages)
-    let cursor: string | undefined;
-    let hasMore = true;
-    let pages = 0;
-    const itemTxs: PlaidRawTx[] = [];
-    while (hasMore && pages < 5) {
-      pages += 1;
-      const syncRes = await fetch(`${plaidBaseUrl()}/transactions/sync`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          client_id,
-          secret,
-          access_token: item.accessToken,
-          ...(cursor ? { cursor } : {}),
-          count: 50,
-        }),
-      });
-      if (!syncRes.ok) break;
-      const syncJson = (await syncRes.json()) as {
-        added?: PlaidRawTx[];
-        next_cursor?: string;
-        has_more?: boolean;
-      };
-      if (Array.isArray(syncJson.added)) {
-        itemTxs.push(...syncJson.added);
+      // 2. True incremental /transactions/sync with cursor persistence (handles added, modified, removed, and pagination reset!)
+      const txMap = new Map<string, BankTransaction>();
+      for (const cached of item.cachedTransactions || []) {
+        txMap.set(cached.id, cached);
       }
-      cursor = syncJson.next_cursor;
-      hasMore = Boolean(syncJson.has_more && cursor);
-    }
 
-    // 3. Fallback to /transactions/get (last 30 days) if /transactions/sync hasn't populated yet on brand-new items
-    if (itemTxs.length === 0) {
-      const end = new Date();
-      const start = new Date(end.getTime() - 30 * 24 * 60 * 60 * 1000);
-      const fmt = (d: Date) => d.toISOString().slice(0, 10);
-      const getRes = await fetch(`${plaidBaseUrl()}/transactions/get`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          client_id,
-          secret,
-          access_token: item.accessToken,
-          start_date: fmt(start),
-          end_date: fmt(end),
-          options: { count: 40, offset: 0 },
-        }),
-      }).catch(() => null);
-      if (getRes?.ok) {
-        const getJson = (await getRes.json()) as { transactions?: PlaidRawTx[] };
-        if (Array.isArray(getJson.transactions)) {
-          itemTxs.push(...getJson.transactions);
+      const runIncrementalSync = async (startCursor: string | undefined): Promise<{
+        nextCursor?: string;
+        mutationReset: boolean;
+        relinkError?: { code: string; message: string };
+      }> => {
+        let cur = startCursor;
+        let hasMore = true;
+        let pages = 0;
+        const stagedAdded: PlaidRawTx[] = [];
+        const stagedModified: PlaidRawTx[] = [];
+        const stagedRemoved: string[] = [];
+
+        while (hasMore && pages < 5) {
+          pages += 1;
+          const syncRes = await fetch(`${plaidBaseUrl()}/transactions/sync`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              client_id,
+              secret,
+              access_token: item.accessToken,
+              ...(cur ? { cursor: cur } : {}),
+              count: 50,
+            }),
+          });
+          if (!syncRes.ok) {
+            const err = await parsePlaidError(syncRes);
+            if (err.code === 'TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION') {
+              return { nextCursor: startCursor, mutationReset: true };
+            }
+            if (err.code === 'ITEM_LOGIN_REQUIRED' || err.code === 'INVALID_ACCESS_TOKEN') {
+              return { nextCursor: startCursor, mutationReset: false, relinkError: err };
+            }
+            break;
+          }
+          const syncJson = (await syncRes.json()) as {
+            added?: PlaidRawTx[];
+            modified?: PlaidRawTx[];
+            removed?: Array<{ transaction_id?: string }>;
+            next_cursor?: string;
+            has_more?: boolean;
+          };
+          if (Array.isArray(syncJson.added)) stagedAdded.push(...syncJson.added);
+          if (Array.isArray(syncJson.modified)) stagedModified.push(...syncJson.modified);
+          if (Array.isArray(syncJson.removed)) {
+            for (const r of syncJson.removed) {
+              if (r?.transaction_id) stagedRemoved.push(r.transaction_id);
+            }
+          }
+          cur = syncJson.next_cursor || cur;
+          hasMore = Boolean(syncJson.has_more && syncJson.next_cursor);
+        }
+
+        for (const remId of stagedRemoved) txMap.delete(remId);
+        for (const tx of [...stagedAdded, ...stagedModified]) {
+          txMap.set(tx.transaction_id, formatPlaidTx(tx, accountLabelMap, bankLabel));
+        }
+        return { nextCursor: cur, mutationReset: false };
+      };
+
+      let syncOutcome = await runIncrementalSync(item.cursor);
+      if (syncOutcome.mutationReset) {
+        txMap.clear();
+        syncOutcome = await runIncrementalSync(undefined);
+      }
+      if (syncOutcome.relinkError) {
+        return {
+          ok: false as const,
+          errorCode: syncOutcome.relinkError.code,
+          errorMessage: syncOutcome.relinkError.message,
+          institutionName: bankLabel,
+          accounts: itemAccounts,
+          transactions: Array.from(txMap.values()),
+        };
+      }
+
+      // 3. Fallback to /transactions/get (last 30 days) if brand-new item still has 0 synced transactions
+      if (txMap.size === 0) {
+        const end = new Date();
+        const start = new Date(end.getTime() - 30 * 24 * 60 * 60 * 1000);
+        const fmt = (d: Date) => d.toISOString().slice(0, 10);
+        const getRes = await fetch(`${plaidBaseUrl()}/transactions/get`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            client_id,
+            secret,
+            access_token: item.accessToken,
+            start_date: fmt(start),
+            end_date: fmt(end),
+            options: { count: 40, offset: 0 },
+          }),
+        }).catch(() => null);
+        if (getRes?.ok) {
+          const getJson = (await getRes.json()) as { transactions?: PlaidRawTx[] };
+          for (const tx of getJson.transactions || []) {
+            txMap.set(tx.transaction_id, formatPlaidTx(tx, accountLabelMap, bankLabel));
+          }
         }
       }
-    }
 
-    for (const tx of itemTxs) {
-      allTxMap.set(tx.transaction_id, formatPlaidTx(tx, accountLabelMap, bankLabel));
-    }
-  }
+      const itemTxs = Array.from(txMap.values())
+        .sort((a, b) => b.date.localeCompare(a.date))
+        .slice(0, 35);
+
+      if (syncOutcome.nextCursor !== item.cursor || itemTxs.length !== (item.cachedTransactions || []).length) {
+        item.cursor = syncOutcome.nextCursor;
+        item.cachedTransactions = itemTxs;
+        itemsChanged = true;
+      }
+
+      return {
+        ok: true as const,
+        institutionName: bankLabel,
+        accounts: itemAccounts,
+        transactions: itemTxs,
+      };
+    })
+  );
 
   if (itemsChanged) {
     savePlaidItems(items, dataDir);
   }
 
+  const relinkFailures = perItemResults.filter(
+    (r) => !r.ok && (r.errorCode === 'ITEM_LOGIN_REQUIRED' || r.errorCode === 'INVALID_ACCESS_TOKEN')
+  );
+  if (relinkFailures.length > 0) {
+    const names = relinkFailures.map((r) => r.institutionName).join(', ');
+    throw new Error(
+      `ITEM_LOGIN_REQUIRED: Your ${names} bank link needs to be reconnected via Plaid.`
+    );
+  }
+
+  const successes = perItemResults.filter((r) => r.ok);
+  if (successes.length === 0) {
+    const firstErr = perItemResults.find((r) => !r.ok);
+    throw new Error(
+      `Could not refresh Plaid right now (${firstErr && !firstErr.ok ? firstErr.errorMessage : 'service unavailable'}).`
+    );
+  }
+
+  const allAccounts: BankAccount[] = [];
+  const allTxMap = new Map<string, BankTransaction>();
+  const institutionNames: string[] = [];
+
+  for (const r of perItemResults) {
+    institutionNames.push(r.institutionName);
+    allAccounts.push(...r.accounts);
+    for (const tx of r.transactions) {
+      allTxMap.set(tx.id, tx);
+    }
+  }
+
   const transactions = Array.from(allTxMap.values())
     .sort((a, b) => b.date.localeCompare(a.date))
-    .slice(0, 60);
+    .slice(0, 80);
 
   return {
     accounts: allAccounts,
@@ -843,7 +957,8 @@ export async function exchangePlaidPublicToken(
     body: JSON.stringify({ client_id, secret, public_token }),
   });
   if (!exRes.ok) {
-    throw new Error(`Plaid exchange failed (${exRes.status}): ${(await exRes.text().catch(() => '')).slice(0, 180)}`);
+    const err = await parsePlaidError(exRes);
+    throw new Error(`Plaid exchange failed (${err.code}): ${err.message.slice(0, 180)}`);
   }
   const { access_token, item_id } = (await exRes.json()) as { access_token: string; item_id: string };
 
@@ -851,10 +966,20 @@ export async function exchangePlaidPublicToken(
   const institutionId = (institutionMeta?.institution_id || '').trim() || undefined;
 
   const existing = loadPlaidItems(dataDir);
-  // Replace duplicate link for the same item_id or same institution so re-linking stays tidy
-  const filtered = existing.filter(
-    (it) => it.itemId !== item_id && (!institutionId || it.institutionId !== institutionId)
-  );
+  // Only replace if the exact same Plaid item_id is re-linked (allows multiple household/business logins at the same bank!)
+  const evicted = existing.filter((it) => it.itemId === item_id && it.accessToken !== access_token);
+  if (evicted.length > 0) {
+    await Promise.allSettled(
+      evicted.map((it) =>
+        fetch(`${plaidBaseUrl()}/item/remove`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ client_id, secret, access_token: it.accessToken }),
+        })
+      )
+    );
+  }
+  const filtered = existing.filter((it) => it.itemId !== item_id);
   filtered.push({
     itemId: item_id,
     accessToken: access_token,

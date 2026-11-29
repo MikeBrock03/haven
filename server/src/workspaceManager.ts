@@ -16,6 +16,7 @@ import { LocalProfileStore } from './profileStore.js';
 import { PushNotificationService } from './pushService.js';
 import { saveEnvVarsLocally } from './realIntegrations.js';
 import type { EngineConfig } from './types.js';
+import { clearGoogleOAuthTokens, removeAllPlaidItems } from './realIntegrations.js';
 import { EncryptedVault } from './vault.js';
 import { EphemeralVMManager } from './vmManager.js';
 
@@ -640,11 +641,21 @@ export class WorkspaceManager {
       this.persistRegistry();
       const dir = this.getDataDirForWorkspace(workspaceId);
       cancelPendingWritesUnder(dir);
+      // Best-effort revoke external OAuth & Plaid access tokens before wiping workspace files
       try {
-        fs.rmSync(dir, { recursive: true, force: true });
+        clearGoogleOAuthTokens(dir);
       } catch {
         // ignore
       }
+      void removeAllPlaidItems(dir)
+        .catch(() => {})
+        .finally(() => {
+          try {
+            fs.rmSync(dir, { recursive: true, force: true });
+          } catch {
+            // ignore
+          }
+        });
     }
     return existed;
   }
