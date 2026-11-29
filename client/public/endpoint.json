@@ -1,5 +1,5 @@
 {
-  "apiBase": "https://haven-mac.tailbbd2d9.ts.net",
-  "mode": "tailscale_funnel",
-  "updatedAt": "2026-11-29T01:44:45.598Z"
+  "apiBase": "https://haven-vm6dhoxxxq-uc.a.run.app",
+  "mode": "cloud_run",
+  "updatedAt": "2026-11-29T02:39:00.000Z"
 }

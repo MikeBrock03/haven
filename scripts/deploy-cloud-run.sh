@@ -56,51 +56,120 @@ for f in .haven-profile.enc .haven-memory.enc .haven-vault.enc .haven-sessions.e
   fi
 done
 
-echo "==> 4. Building & deploying Haven container to Cloud Run (${REGION})..."
-# Write temporary env-vars YAML (mode 0600, deleted immediately on exit!) so secrets never appear in shell args/history
-TMP_ENV="$(mktemp)"
-chmod 600 "$TMP_ENV"
-trap 'rm -f "$TMP_ENV"' EXIT
+echo "==> 4. Ensuring Artifact Registry repository & building container image..."
+REPO_NAME="${ARTIFACT_REPO:-haven-repo}"
+IMAGE_TAG="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO_NAME}/${SERVICE_NAME}:v$(date +%Y%m%d-%H%M%S)"
 
-cat > "$TMP_ENV" <<EOF
-NODE_ENV: "production"
-HAVEN_DATA_DIR: "/data"
-OSM_PROVIDER: "private_vpc"
-OLLAMA_BASE_URL: "https://api.groq.com/openai/v1"
-OLLAMA_MODEL: "llama-3.3-70b-versatile"
-OSM_API_KEY: "${GROQ_KEY}"
-GOOGLE_CLIENT_ID: "${GOOGLE_CLIENT_ID}"
-GOOGLE_CLIENT_SECRET: "${GOOGLE_CLIENT_SECRET}"
-HAVEN_ACCESS_PIN: "${HAVEN_ACCESS_PIN}"
-HAVEN_SESSION_SECRET: "${HAVEN_SESSION_SECRET}"
-HAVEN_INVITE_CODE: "${HAVEN_INVITE_CODE}"
+if ! gcloud artifacts repositories describe "$REPO_NAME" --project="$PROJECT_ID" --location="$REGION" >/dev/null 2>&1; then
+  gcloud artifacts repositories create "$REPO_NAME" \
+    --project="$PROJECT_ID" \
+    --repository-format=docker \
+    --location="$REGION" \
+    --quiet
+fi
+
+gcloud builds submit "$REPO_ROOT" \
+  --project="$PROJECT_ID" \
+  --region="$REGION" \
+  --tag="$IMAGE_TAG" \
+  --quiet
+
+echo "==> 5. Deploying Haven to Cloud Run (${REGION}) with persistent GCS /data mount..."
+# Write temporary Cloud Run Knative manifest (mode 0600, deleted immediately on exit!) so secrets never appear in shell args/history
+TMP_YAML="$(mktemp)"
+chmod 600 "$TMP_YAML"
+trap 'rm -f "$TMP_YAML"' EXIT
+
+EXISTING_URL="$(gcloud run services describe "$SERVICE_NAME" --project="$PROJECT_ID" --region="$REGION" --format='value(status.url)' 2>/dev/null || true)"
+
+cat > "$TMP_YAML" <<EOF
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: ${SERVICE_NAME}
+  annotations:
+    run.googleapis.com/launch-stage: BETA
+    run.googleapis.com/ingress: all
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "1"
+        run.googleapis.com/execution-environment: gen2
+        run.googleapis.com/sessionAffinity: "true"
+        run.googleapis.com/startup-cpu-boost: "true"
+    spec:
+      containerConcurrency: 80
+      timeoutSeconds: 3600
+      containers:
+        - image: ${IMAGE_TAG}
+          ports:
+            - containerPort: 8080
+          resources:
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          env:
+            - name: NODE_ENV
+              value: "production"
+            - name: HAVEN_DATA_DIR
+              value: "/data"
+            - name: OSM_PROVIDER
+              value: "private_vpc"
+            - name: OLLAMA_BASE_URL
+              value: "https://api.groq.com/openai/v1"
+            - name: OLLAMA_MODEL
+              value: "qwen/qwen3.8-27b"
+            - name: OSM_API_KEY
+              value: "${GROQ_KEY}"
+            - name: GOOGLE_CLIENT_ID
+              value: "${GOOGLE_CLIENT_ID}"
+            - name: GOOGLE_CLIENT_SECRET
+              value: "${GOOGLE_CLIENT_SECRET}"
+            - name: HAVEN_ACCESS_PIN
+              value: "${HAVEN_ACCESS_PIN}"
+            - name: HAVEN_SESSION_SECRET
+              value: "${HAVEN_SESSION_SECRET}"
+            - name: HAVEN_INVITE_CODE
+              value: "${HAVEN_INVITE_CODE}"
+            - name: HAVEN_PERMANENT_URL
+              value: "${EXISTING_URL}"
+            - name: PUBLIC_BASE_URL
+              value: "${EXISTING_URL}"
+          volumeMounts:
+            - name: haven-data
+              mountPath: /data
+      volumes:
+        - name: haven-data
+          csi:
+            driver: gcsfuse.run.googleapis.com
+            readOnly: false
+            volumeAttributes:
+              bucketName: ${BUCKET_NAME}
 EOF
 
-gcloud run deploy "$SERVICE_NAME" \
-  --source "$REPO_ROOT" \
-  --project "$PROJECT_ID" \
-  --region "$REGION" \
-  --allow-unauthenticated \
-  --execution-environment gen2 \
-  --memory 2Gi \
-  --cpu 2 \
-  --concurrency 80 \
-  --timeout 3600 \
-  --session-affinity \
-  --min-instances 0 \
-  --max-instances 1 \
-  --add-volume "name=haven-data,type=cloud-storage,bucket=${BUCKET_NAME}" \
-  --add-volume-mount "volume=haven-data,mount-path=/data" \
-  --env-vars-file "$TMP_ENV" \
+gcloud run services replace "$TMP_YAML" \
+  --project="$PROJECT_ID" \
+  --region="$REGION" \
   --quiet
 
+gcloud run services add-iam-policy-binding "$SERVICE_NAME" \
+  --project="$PROJECT_ID" \
+  --region="$REGION" \
+  --member="allUsers" \
+  --role="roles/run.invoker" \
+  --quiet >/dev/null
+
 SERVICE_URL="$(gcloud run services describe "$SERVICE_NAME" --project "$PROJECT_ID" --region "$REGION" --format='value(status.url)')"
-echo "==> 5. Updating HAVEN_PERMANENT_URL on Cloud Run -> ${SERVICE_URL}"
-gcloud run services update "$SERVICE_NAME" \
-  --project "$PROJECT_ID" \
-  --region "$REGION" \
-  --update-env-vars "HAVEN_PERMANENT_URL=${SERVICE_URL},PUBLIC_BASE_URL=${SERVICE_URL}" \
-  --quiet
+if [[ "$EXISTING_URL" != "$SERVICE_URL" && -n "$SERVICE_URL" ]]; then
+  echo "==> 6. Updating HAVEN_PERMANENT_URL on Cloud Run -> ${SERVICE_URL}"
+  gcloud run services update "$SERVICE_NAME" \
+    --project "$PROJECT_ID" \
+    --region "$REGION" \
+    --update-env-vars "HAVEN_PERMANENT_URL=${SERVICE_URL},PUBLIC_BASE_URL=${SERVICE_URL}" \
+    --quiet
+fi
 
 echo ""
 echo "✅ Haven 24/7 Cloud Run is LIVE: ${SERVICE_URL}"

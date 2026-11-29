@@ -1,5 +1,5 @@
-# Haven 24/7 Cloud Run Production Image (Node 22 + Playwright Chromium + React PWA)
-FROM mcr.microsoft.com/playwright:v1.48.2-noble
+# Haven 24/7 Cloud Run Production Image (Playwright v1.65.1 Chromium + React PWA)
+FROM mcr.microsoft.com/playwright:v1.65.1-noble
 
 WORKDIR /app
 
@@ -22,7 +22,7 @@ ENV PORT=8080
 ENV HAVEN_DATA_DIR=/data
 ENV OSM_PROVIDER=private_vpc
 ENV OLLAMA_BASE_URL=https://api.groq.com/openai/v1
-ENV OLLAMA_MODEL=llama-3.3-70b-versatile
+ENV OLLAMA_MODEL=qwen/qwen3.8-27b
 
 WORKDIR /app/server
 EXPOSE 8080

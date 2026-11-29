@@ -230,8 +230,8 @@ function ollamaOnlyOpts(config: EngineConfig): Record<string, unknown> {
 
 function getFallbackCloudModel(config: EngineConfig, currentModel: string): string | null {
   if (config.provider === 'local_ollama') return null;
-  if (/api\.groq\.com/i.test(config.baseUrl) && currentModel !== 'llama-3.1-8b-instant') {
-    return 'llama-3.1-8b-instant';
+  if (/api\.groq\.com/i.test(config.baseUrl)) {
+    return currentModel === 'qwen/qwen3.8-27b' ? 'openai/gpt-oss-120b' : 'qwen/qwen3.8-27b';
   }
   return null;
 }
@@ -248,8 +248,8 @@ async function postChatCompletion(
     body: JSON.stringify({ ...ollamaOnlyOpts(config), ...body }),
     signal: AbortSignal.timeout(timeoutMs),
   });
-  // If Groq's 70B free tier hits transient 429 burst limits, seamlessly fall back to open-source Llama 3.1 8B Instant!
-  if (res.status === 429) {
+  // If Groq hits transient 429 rate-limit or 503 capacity bursts, seamlessly fall back to open-source GPT-OSS 120B (or Qwen 3.8 27B)
+  if (res.status === 429 || res.status === 503) {
     const fbModel = getFallbackCloudModel(config, String(body.model || config.model));
     if (fbModel) {
       return fetch(endpoint, {
@@ -267,7 +267,7 @@ async function resolveActiveModel(config: EngineConfig): Promise<string> {
   // For cloud open-source endpoints (Groq, Together, OpenRouter, etc.), use configured model directly
   // (avoids extra latency and prevents accidentally selecting non-chat models like Whisper!)
   if (config.provider !== 'local_ollama') {
-    return config.model || 'llama-3.3-70b-versatile';
+    return config.model || 'qwen/qwen3.8-27b';
   }
   const available = await listAvailableModels(config);
   if (!available.length) return config.model;
@@ -663,10 +663,9 @@ Return ONLY one JSON object.`;
         ]
       : promptText;
 
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: getHeaders(config),
-    body: JSON.stringify({
+  const res = await postChatCompletion(
+    config,
+    {
       model,
       temperature: 0.1,
       max_tokens: 320,
@@ -675,9 +674,9 @@ Return ONLY one JSON object.`;
         { role: 'system', content: BROWSER_AGENT_SYSTEM_PROMPT },
         { role: 'user', content: userContent },
       ],
-    }),
-    signal: AbortSignal.timeout(50000),
-  });
+    },
+    50000
+  );
 
   if (!res.ok) {
     const errText = await res.text();
@@ -959,10 +958,9 @@ ${unvisitedBlock}`;
       return { answered: true, answer, nextAction: null };
     }
 
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: getHeaders(config),
-      body: JSON.stringify({
+    const res = await postChatCompletion(
+      config,
+      {
         model,
         temperature: 0.1,
         max_tokens: 160,
@@ -971,9 +969,9 @@ ${unvisitedBlock}`;
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userPrompt },
         ],
-      }),
-      signal: AbortSignal.timeout(40000),
-    });
+      },
+      40000
+    );
 
     if (!res.ok) throw new Error(`Assess error (${res.status})`);
     const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
@@ -1017,11 +1015,9 @@ export async function extractMemoryFromMessage(
   if (userMessage.trim().length < 18) return { shouldSave: false };
   try {
     const model = await resolveActiveModel(config);
-    const endpoint = chatCompletionsUrl(config.baseUrl);
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: getHeaders(config),
-      body: JSON.stringify({
+    const res = await postChatCompletion(
+      config,
+      {
         model,
         temperature: 0.1,
         response_format: { type: 'json_object' },
@@ -1034,9 +1030,9 @@ Respond ONLY with JSON:
           },
           { role: 'user', content: userMessage },
         ],
-      }),
-      signal: AbortSignal.timeout(12000),
-    });
+      },
+      12000
+    );
     if (!res.ok) return { shouldSave: false };
     const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
     const content = json.choices?.[0]?.message?.content;
@@ -1058,7 +1054,6 @@ export async function generateProactiveMessage(
   }
 ): Promise<string> {
   const model = await resolveActiveModel(config);
-  const endpoint = chatCompletionsUrl(config.baseUrl);
   const assistantName = params.assistantName?.trim() || 'Haven';
   const userName = params.userName?.trim() || '';
 
@@ -1070,10 +1065,9 @@ export async function generateProactiveMessage(
     ? `The user's name is ${userName}. YOUR name is ${assistantName}. Address the user as "${userName}" — NEVER call the user "${assistantName}"!`
     : `YOUR name is ${assistantName}. Do NOT address the user as "${assistantName}".`;
 
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: getHeaders(config),
-    body: JSON.stringify({
+  const res = await postChatCompletion(
+    config,
+    {
       model,
       temperature: 0.35,
       messages: [
@@ -1089,9 +1083,9 @@ Keep it 2 short sentences max. Sound like a helpful family friend — never form
           content: `WHAT YOU JUST NOTICED:\n${params.triggerSummary}\n\nWHAT YOU KNOW ABOUT THEM:\n${params.memoryContext}\n\nWrite one short, friendly proactive text.`,
         },
       ],
-    }),
-    signal: AbortSignal.timeout(25000),
-  });
+    },
+    25000
+  );
 
   if (!res.ok) throw new Error(`Model error (${res.status})`);
   const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
@@ -1123,13 +1117,16 @@ export async function testEngineConnection(
     const active = await resolveActiveModel(config);
     return {
       ok: true,
-      message: `Connected locally (${active}).`,
+      message: config.provider === 'local_ollama' ? `Connected locally (${active}).` : `Connected (${active}).`,
       models,
     };
   } catch {
     return {
       ok: false,
-      message: `Couldn’t reach ${config.baseUrl}. Make sure Ollama is running.`,
+      message:
+        config.provider === 'local_ollama'
+          ? `Couldn’t reach ${config.baseUrl}. Make sure Ollama is running.`
+          : `Couldn’t reach ${config.baseUrl}.`,
     };
   }
 }

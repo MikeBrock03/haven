@@ -86,7 +86,9 @@ function isAllowedCorsOrigin(origin?: string): boolean {
     if (configured && u.origin.toLowerCase() === configured) return true;
     if (h === 'mikebrock03.github.io') return u.protocol === 'https:';
     if (h === 'localhost' || h === '127.0.0.1' || h.startsWith('192.168.') || h.startsWith('10.')) return true;
+    // Only allow generic tunnel/cloud suffixes during initial bootstrap before HAVEN_PERMANENT_URL is configured
     if (
+      !configured &&
       u.protocol === 'https:' &&
       (h.endsWith('.trycloudflare.com') || h.endsWith('.ts.net') || h.endsWith('.run.app'))
     ) {
@@ -123,8 +125,7 @@ app.set('trust proxy', true);
 app.use(
   cors({
     origin: (origin, cb) => {
-      if (isAllowedCorsOrigin(origin)) cb(null, true);
-      else cb(new Error('Origin not allowed by Haven privacy policy'));
+      cb(null, isAllowedCorsOrigin(origin));
     },
   })
 );
@@ -551,8 +552,8 @@ app.get('/api/bootstrap', async (req, res) => {
     connectors: ws.connectors.getSnapshot(),
     integrations: {
       ...readiness,
-      // Never expose host private home LAN IPs (192.168.x.x) to remote friend testers!
-      lanUrls: isOwner ? readiness.lanUrls : [],
+      // Never expose host private home LAN IPs or Cloud Run link-local 169.254.x.x addresses!
+      lanUrls: isOwner && !IS_CLOUD_RUN ? readiness.lanUrls : [],
       hasGoogleOAuthTokens: hasGoogleOAuthTokens(ws.dataDir),
     },
     ...(isOwner
@@ -1366,17 +1367,25 @@ app.post('/api/backup/restore', (req, res) => {
 // VM Controls (Desktop + Mobile iOS Touch Viewport, strictly per-workspace!)
 app.post('/api/vm/viewport', async (req, res) => {
   const ws = getReqWorkspace(res);
-  const { mode } = req.body as { mode?: 'mobile' | 'desktop' };
-  if (mode === 'mobile' || mode === 'desktop') {
-    await ws.vm.setViewportMode(mode);
+  try {
+    const { mode } = req.body as { mode?: 'mobile' | 'desktop' };
+    if (mode === 'mobile' || mode === 'desktop') {
+      await ws.vm.setViewportMode(mode);
+    }
+    res.json({ ok: true, vm: ws.vm.getState() });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
   }
-  res.json({ ok: true, vm: ws.vm.getState() });
 });
 
 app.post('/api/vm/shred', async (_req, res) => {
   const ws = getReqWorkspace(res);
-  await ws.vm.shred('Erased by user');
-  res.json({ ok: true, vm: ws.vm.getState() });
+  try {
+    await ws.vm.shred('Erased by user');
+    res.json({ ok: true, vm: ws.vm.getState() });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
 });
 
 app.post('/api/vm/resume-after-signin', async (_req, res) => {
@@ -1395,16 +1404,20 @@ app.post('/api/vm/resume-after-signin', async (_req, res) => {
 
 app.post('/api/vm/takeover', async (req, res) => {
   const ws = getReqWorkspace(res);
-  const { active } = req.body as { active?: boolean };
-  if (active) {
-    await ws.vm.ensureBooted();
-    ws.vm.setStatus('takeover');
-    const frame = await ws.vm.captureFrame('Direct user control');
-    res.json({ ok: true, frame, vm: ws.vm.getState() });
-  } else {
-    ws.vm.setStatus('active');
-    const frame = await ws.vm.captureFrame('Returned control to Haven');
-    res.json({ ok: true, frame, vm: ws.vm.getState() });
+  try {
+    const { active } = req.body as { active?: boolean };
+    if (active) {
+      await ws.vm.ensureBooted();
+      ws.vm.setStatus('takeover');
+      const frame = await ws.vm.captureFrame('Direct user control');
+      res.json({ ok: true, frame, vm: ws.vm.getState() });
+    } else {
+      ws.vm.setStatus('active');
+      const frame = await ws.vm.captureFrame('Returned control to Haven');
+      res.json({ ok: true, frame, vm: ws.vm.getState() });
+    }
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
   }
 });
 
@@ -1568,12 +1581,14 @@ wss.on('connection', (ws, req) => {
 
 server.listen(PORT, '0.0.0.0', () => {
   const info = getIntegrationReadiness(PORT);
-  console.log(`\nHaven multi-user server listening on http://127.0.0.1:${PORT}`);
-  console.log(`Owner Passcode: ${workspaces.getOwnerPin()} | Friend Invite Code: ${workspaces.getInviteCode()}`);
-  if (info.lanUrls.length) {
-    console.log(`Open on your iPhone (same Wi-Fi): ${info.lanUrls[0]}`);
+  console.log(`\nHaven multi-user server listening on port ${PORT} (${IS_CLOUD_RUN ? 'Cloud Run 24/7' : 'local'})`);
+  if (!IS_CLOUD_RUN) {
+    console.log(`Owner Passcode: ${workspaces.getOwnerPin()} | Friend Invite Code: ${workspaces.getInviteCode()}`);
+    if (info.lanUrls.length) {
+      console.log(`Open on your iPhone (same Wi-Fi): ${info.lanUrls[0]}`);
+    }
   }
-  console.log(`Local open-source model: ${engineConfig.model} @ ${engineConfig.baseUrl}\n`);
+  console.log(`Open-source model: ${engineConfig.model} @ ${engineConfig.baseUrl}\n`);
 });
 
 process.on('SIGINT', async () => {

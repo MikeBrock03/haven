@@ -1059,7 +1059,9 @@ export class AgentOrchestrator {
     }
   }
 
-  private persistMessages() {
+  private persistMessagesTimer: NodeJS.Timeout | null = null;
+
+  private writeMessagesNow() {
     try {
       const slice = this.messages.slice(-120);
       const iv = crypto.randomBytes(12);
@@ -1077,6 +1079,27 @@ export class AgentOrchestrator {
       );
     } catch {
       // non-fatal
+    }
+  }
+
+  private persistMessages() {
+    // On Cloud Run GCS FUSE, coalesce rapid bursts (<= 1 write / 1.2s per object) to respect GCS mutation limits
+    if (process.env.K_SERVICE) {
+      if (this.persistMessagesTimer) return;
+      this.persistMessagesTimer = setTimeout(() => {
+        this.persistMessagesTimer = null;
+        this.writeMessagesNow();
+      }, 1250);
+      return;
+    }
+    this.writeMessagesNow();
+  }
+
+  flushPendingWrites() {
+    if (this.persistMessagesTimer) {
+      clearTimeout(this.persistMessagesTimer);
+      this.persistMessagesTimer = null;
+      this.writeMessagesNow();
     }
   }
 
@@ -1131,8 +1154,16 @@ export class AgentOrchestrator {
     }
   }
 
-  shutdown() {
+  shutdown(options?: { discardPendingWrites?: boolean }) {
     if (this.proactiveTimer) clearInterval(this.proactiveTimer);
+    if (options?.discardPendingWrites) {
+      if (this.persistMessagesTimer) {
+        clearTimeout(this.persistMessagesTimer);
+        this.persistMessagesTimer = null;
+      }
+    } else {
+      this.flushPendingWrites();
+    }
   }
 
   subscribe(fn: (event: { type: string; payload: unknown }) => void): () => void {

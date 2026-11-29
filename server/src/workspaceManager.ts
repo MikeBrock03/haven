@@ -611,7 +611,7 @@ export class WorkspaceManager {
     if (workspaceId === 'owner') return false;
     const rt = this.runtimes.get(workspaceId);
     if (rt) {
-      rt.agent.shutdown();
+      rt.agent.shutdown({ discardPendingWrites: true });
       void rt.vm.shutdown().catch(() => {});
       for (const ws of rt.sockets) {
         try {
