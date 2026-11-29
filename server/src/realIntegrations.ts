@@ -514,6 +514,7 @@ interface StoredPlaidItem {
   institutionId?: string;
   cursor?: string;
   cachedTransactions?: BankTransaction[];
+  needsRelink?: boolean;
   connectedAt: string;
 }
 
@@ -688,6 +689,7 @@ export async function syncAllPlaidItems(dataDir: string = process.cwd()): Promis
   accounts: BankAccount[];
   transactions: BankTransaction[];
   institutionNames: string[];
+  needsRelinkInstitutions: string[];
 }> {
   const client_id = process.env.PLAID_CLIENT_ID;
   const secret = process.env.PLAID_SECRET;
@@ -696,7 +698,7 @@ export async function syncAllPlaidItems(dataDir: string = process.cwd()): Promis
   }
   const items = loadPlaidItems(dataDir);
   if (!items.length) {
-    return { accounts: [], transactions: [], institutionNames: [] };
+    return { accounts: [], transactions: [], institutionNames: [], needsRelinkInstitutions: [] };
   }
 
   let itemsChanged = false;
@@ -713,6 +715,12 @@ export async function syncAllPlaidItems(dataDir: string = process.cwd()): Promis
       });
       if (!acctRes.ok) {
         const err = await parsePlaidError(acctRes);
+        if (err.code === 'ITEM_LOGIN_REQUIRED' || err.code === 'INVALID_ACCESS_TOKEN') {
+          if (!item.needsRelink) {
+            item.needsRelink = true;
+            itemsChanged = true;
+          }
+        }
         return {
           ok: false as const,
           errorCode: err.code,
@@ -765,7 +773,7 @@ export async function syncAllPlaidItems(dataDir: string = process.cwd()): Promis
         });
       }
 
-      // 2. True incremental /transactions/sync with cursor persistence (handles added, modified, removed, and pagination reset!)
+      // 2. True incremental /transactions/sync with atomic cursor commit (only commits cursor when !hasMore && !syncFailed!)
       const txMap = new Map<string, BankTransaction>();
       for (const cached of item.cachedTransactions || []) {
         txMap.set(cached.id, cached);
@@ -773,17 +781,19 @@ export async function syncAllPlaidItems(dataDir: string = process.cwd()): Promis
 
       const runIncrementalSync = async (startCursor: string | undefined): Promise<{
         nextCursor?: string;
+        completed: boolean;
         mutationReset: boolean;
         relinkError?: { code: string; message: string };
       }> => {
         let cur = startCursor;
         let hasMore = true;
         let pages = 0;
+        let syncFailed = false;
         const stagedAdded: PlaidRawTx[] = [];
         const stagedModified: PlaidRawTx[] = [];
         const stagedRemoved: string[] = [];
 
-        while (hasMore && pages < 5) {
+        while (hasMore && pages < 10) {
           pages += 1;
           const syncRes = await fetch(`${plaidBaseUrl()}/transactions/sync`, {
             method: 'POST',
@@ -793,17 +803,18 @@ export async function syncAllPlaidItems(dataDir: string = process.cwd()): Promis
               secret,
               access_token: item.accessToken,
               ...(cur ? { cursor: cur } : {}),
-              count: 50,
+              count: 500,
             }),
           });
           if (!syncRes.ok) {
             const err = await parsePlaidError(syncRes);
             if (err.code === 'TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION') {
-              return { nextCursor: startCursor, mutationReset: true };
+              return { nextCursor: startCursor, completed: false, mutationReset: true };
             }
             if (err.code === 'ITEM_LOGIN_REQUIRED' || err.code === 'INVALID_ACCESS_TOKEN') {
-              return { nextCursor: startCursor, mutationReset: false, relinkError: err };
+              return { nextCursor: startCursor, completed: false, mutationReset: false, relinkError: err };
             }
+            syncFailed = true;
             break;
           }
           const syncJson = (await syncRes.json()) as {
@@ -824,11 +835,14 @@ export async function syncAllPlaidItems(dataDir: string = process.cwd()): Promis
           hasMore = Boolean(syncJson.has_more && syncJson.next_cursor);
         }
 
+        const completed = !hasMore && !syncFailed;
+        // Apply staged mutations into txMap so we still display fresh rows,
+        // but ONLY advance the persisted cursor when pagination finished cleanly (!hasMore && !syncFailed)!
         for (const remId of stagedRemoved) txMap.delete(remId);
         for (const tx of [...stagedAdded, ...stagedModified]) {
           txMap.set(tx.transaction_id, formatPlaidTx(tx, accountLabelMap, bankLabel));
         }
-        return { nextCursor: cur, mutationReset: false };
+        return { nextCursor: completed ? cur : startCursor, completed, mutationReset: false };
       };
 
       let syncOutcome = await runIncrementalSync(item.cursor);
@@ -837,6 +851,10 @@ export async function syncAllPlaidItems(dataDir: string = process.cwd()): Promis
         syncOutcome = await runIncrementalSync(undefined);
       }
       if (syncOutcome.relinkError) {
+        if (!item.needsRelink) {
+          item.needsRelink = true;
+          itemsChanged = true;
+        }
         return {
           ok: false as const,
           errorCode: syncOutcome.relinkError.code,
@@ -845,6 +863,11 @@ export async function syncAllPlaidItems(dataDir: string = process.cwd()): Promis
           accounts: itemAccounts,
           transactions: Array.from(txMap.values()),
         };
+      }
+
+      if (item.needsRelink) {
+        item.needsRelink = false;
+        itemsChanged = true;
       }
 
       // 3. Fallback to /transactions/get (last 30 days) if brand-new item still has 0 synced transactions
@@ -876,8 +899,9 @@ export async function syncAllPlaidItems(dataDir: string = process.cwd()): Promis
         .sort((a, b) => b.date.localeCompare(a.date))
         .slice(0, 35);
 
-      if (syncOutcome.nextCursor !== item.cursor || itemTxs.length !== (item.cachedTransactions || []).length) {
-        item.cursor = syncOutcome.nextCursor;
+      const nextCursorToSave = syncOutcome.completed ? syncOutcome.nextCursor : item.cursor;
+      if (nextCursorToSave !== item.cursor || itemTxs.length !== (item.cachedTransactions || []).length) {
+        item.cursor = nextCursorToSave;
         item.cachedTransactions = itemTxs;
         itemsChanged = true;
       }
@@ -898,15 +922,16 @@ export async function syncAllPlaidItems(dataDir: string = process.cwd()): Promis
   const relinkFailures = perItemResults.filter(
     (r) => !r.ok && (r.errorCode === 'ITEM_LOGIN_REQUIRED' || r.errorCode === 'INVALID_ACCESS_TOKEN')
   );
-  if (relinkFailures.length > 0) {
-    const names = relinkFailures.map((r) => r.institutionName).join(', ');
-    throw new Error(
-      `ITEM_LOGIN_REQUIRED: Your ${names} bank link needs to be reconnected via Plaid.`
-    );
-  }
-
+  const needsRelinkInstitutions = Array.from(new Set(relinkFailures.map((r) => r.institutionName).filter(Boolean)));
   const successes = perItemResults.filter((r) => r.ok);
+
+  // Only fail the whole sync when ZERO linked banks succeeded (so 1 expired bank NEVER blocks healthy banks or /api/plaid/exchange!)
   if (successes.length === 0) {
+    if (needsRelinkInstitutions.length > 0) {
+      throw new Error(
+        `ITEM_LOGIN_REQUIRED: Your ${needsRelinkInstitutions.join(', ')} bank link needs to be reconnected via Plaid.`
+      );
+    }
     const firstErr = perItemResults.find((r) => !r.ok);
     throw new Error(
       `Could not refresh Plaid right now (${firstErr && !firstErr.ok ? firstErr.errorMessage : 'service unavailable'}).`
@@ -933,6 +958,7 @@ export async function syncAllPlaidItems(dataDir: string = process.cwd()): Promis
     accounts: allAccounts,
     transactions,
     institutionNames: Array.from(new Set(institutionNames.filter(Boolean))),
+    needsRelinkInstitutions,
   };
 }
 
@@ -945,6 +971,7 @@ export async function exchangePlaidPublicToken(
   transactions: BankTransaction[];
   institutionName: string;
   institutionNames: string[];
+  needsRelinkInstitutions: string[];
 }> {
   const client_id = process.env.PLAID_CLIENT_ID;
   const secret = process.env.PLAID_SECRET;
@@ -964,10 +991,22 @@ export async function exchangePlaidPublicToken(
 
   const institutionName = (institutionMeta?.name || '').trim() || 'Connected Bank';
   const institutionId = (institutionMeta?.institution_id || '').trim() || undefined;
+  const normInst = institutionName.toLowerCase().replace(/[^a-z0-9]/g, '');
 
   const existing = loadPlaidItems(dataDir);
-  // Only replace if the exact same Plaid item_id is re-linked (allows multiple household/business logins at the same bank!)
-  const evicted = existing.filter((it) => it.itemId === item_id && it.accessToken !== access_token);
+  // Replace & revoke:
+  // 1) Exact same item_id (re-linked), OR
+  // 2) An expired (needsRelink) item for the same institution so reconnecting an expired bank cleanly heals it
+  //    while still preserving multiple healthy household/business logins at the same bank!
+  const shouldReplace = (it: StoredPlaidItem): boolean => {
+    if (it.itemId === item_id) return true;
+    if (!it.needsRelink) return false;
+    if (institutionId && it.institutionId && it.institutionId === institutionId) return true;
+    const itNorm = (it.institutionName || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    return Boolean(normInst && normInst !== 'connectedbank' && itNorm === normInst);
+  };
+
+  const evicted = existing.filter((it) => shouldReplace(it) && it.accessToken !== access_token);
   if (evicted.length > 0) {
     await Promise.allSettled(
       evicted.map((it) =>
@@ -979,12 +1018,13 @@ export async function exchangePlaidPublicToken(
       )
     );
   }
-  const filtered = existing.filter((it) => it.itemId !== item_id);
+  const filtered = existing.filter((it) => !shouldReplace(it));
   filtered.push({
     itemId: item_id,
     accessToken: access_token,
     institutionName,
     institutionId,
+    needsRelink: false,
     connectedAt: new Date().toISOString(),
   });
   savePlaidItems(filtered, dataDir);

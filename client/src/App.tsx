@@ -564,6 +564,7 @@ export default function App() {
     }
 
     let disposed = false;
+    let openedPlaid = false;
     let attempts = 0;
     const tryResumePlaid = () => {
       if (disposed) return;
@@ -585,6 +586,7 @@ export default function App() {
       ).Plaid;
 
       if (plaid?.create) {
+        openedPlaid = true;
         const handler = plaid.create({
           token: savedToken,
           receivedRedirectUri,
@@ -672,6 +674,9 @@ export default function App() {
     tryResumePlaid();
     return () => {
       disposed = true;
+      if (!openedPlaid) {
+        plaidOauthHandledRef.current = false;
+      }
     };
   }, [bootstrapped, pinRequired]);
 

@@ -1519,23 +1519,39 @@ export class AgentOrchestrator {
         const plaidConnected = this.connectors.isConnected('plaid') || hasPlaidItems(this.dataDir);
         const plaidAccounts = plaidConnected ? this.connectors.getBankAccounts() : [];
         const normSite = loginSite.siteName.toLowerCase().replace(/[^a-z0-9]/g, '');
+        const bankAliases: Record<string, string[]> = {
+          americanexpress: ['americanexpress', 'amex'],
+          bankofamerica: ['bankofamerica', 'bofa'],
+          citi: ['citi', 'citibank', 'citicards'],
+          charlesschwab: ['charlesschwab', 'schwab'],
+          chase: ['chase', 'jpmorgan'],
+          capitalone: ['capitalone'],
+        };
+        const siteTokens = bankAliases[normSite] || [normSite];
         const plaidCoversBank =
           plaidConnected &&
           plaidAccounts.some((a) => {
             const hay = `${a.institution || ''} ${a.name || ''} ${a.officialName || ''}`
               .toLowerCase()
               .replace(/[^a-z0-9]/g, '');
-            return Boolean(normSite && hay.includes(normSite));
+            return siteTokens.some((tok) => Boolean(tok && hay.includes(tok)));
           });
         const isFinancialSite =
           /\b(vanguard|capitalone|fidelity|schwab|chase|bankofamerica|americanexpress|citi|wellsfargo|robinhood)\./i.test(
             loginSite.domain
           );
+        const hasVaultForThisDomain = this.vault
+          .listMasked()
+          .some((v) =>
+            v.pinnedDomains.some(
+              (d) => d.toLowerCase() === loginSite.domain || d.toLowerCase().endsWith(`.${loginSite.domain}`)
+            )
+          );
         const shouldPreferPlaid =
           plaidConnected &&
           !loginSite.isActionIntent &&
           !hasExplicitWebsiteLogin &&
-          (plaidCoversBank || (isFinancialSite && !this.findSavedBankTarget(text)));
+          (plaidCoversBank || (isFinancialSite && !hasVaultForThisDomain));
 
         if (!shouldPreferPlaid) {
           applyReaction('👍');
@@ -1549,7 +1565,7 @@ export class AgentOrchestrator {
       // route directly to their saved bank instead of looping back into "Connect Banks & Cards"!
       const genericPersonalBankQuery =
         !this.isPublicWebInfoQuery(text) &&
-        !this.connectors.isConnected('plaid') &&
+        !(this.connectors.isConnected('plaid') || hasPlaidItems(this.dataDir)) &&
         /\b(my|mine|did i|was i|check my|show my|what'?s in my|whats in my|how much is in my)\b/i.test(text) &&
         /\b(bank|bank account|checking|savings|card|credit card|debit card|transactions?|statement|statements|double[- ]?charge|charged twice|charged me|spending|balance|balances|subscriptions?|bills?)\b/i.test(
           text
@@ -1617,6 +1633,38 @@ export class AgentOrchestrator {
             this.connectors.replaceRealPlaidData(synced.accounts, synced.transactions, synced.institutionNames);
           }
           this.lastPlaidSyncMs = Date.now();
+          // If one specific institution needs re-auth and the user asked about that institution, prompt to refresh it
+          const askedExpiredInst = synced.needsRelinkInstitutions.find((inst) => {
+            const tok = inst.toLowerCase().replace(/[^a-z0-9]/g, '');
+            const normText = text.toLowerCase().replace(/[^a-z0-9]/g, '');
+            return Boolean(tok && normText.includes(tok));
+          });
+          if (askedExpiredInst) {
+            const meta = CONNECTOR_META.plaid;
+            const promptId = uuid();
+            const msg = this.pushMessage({
+              sender: 'haven',
+              kind: 'connect_prompt',
+              text: `Your ${askedExpiredInst} connection needs a quick refresh — tap below to sign back in through Plaid so I can check your latest ${askedExpiredInst} balances and transactions.`,
+              connectPrompt: {
+                id: promptId,
+                connectorId: 'plaid',
+                name: meta.name,
+                providerLabel: meta.providerLabel,
+                reason: meta.shortDesc,
+                permissionSummary: meta.permissionSummary,
+                accessLevel: meta.accessLevel,
+                status: 'pending',
+              },
+            });
+            this.pendingConnects.set(promptId, {
+              promptId,
+              messageId: msg.id,
+              connectorId: 'plaid',
+              originalUserMessage: text,
+            });
+            return;
+          }
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err);
           if (/ITEM_LOGIN_REQUIRED|INVALID_ACCESS_TOKEN/i.test(errMsg)) {

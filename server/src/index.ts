@@ -1045,6 +1045,7 @@ app.post('/api/plaid/exchange', async (req, res) => {
       accountsCount: synced.accounts.length,
       transactionsCount: synced.transactions.length,
       institutionName: synced.institutionName,
+      needsRelinkInstitutions: synced.needsRelinkInstitutions,
       connectors: ws.connectors.getSnapshot(),
     });
   } catch (err) {
@@ -1060,11 +1061,14 @@ app.post('/api/plaid/sync', async (_req, res) => {
   }
   try {
     const synced = await syncAllPlaidItems(ws.dataDir);
-    ws.connectors.replaceRealPlaidData(synced.accounts, synced.transactions, synced.institutionNames);
+    if (synced.accounts.length > 0 || synced.transactions.length > 0) {
+      ws.connectors.replaceRealPlaidData(synced.accounts, synced.transactions, synced.institutionNames);
+    }
     res.json({
       ok: true,
       accountsCount: synced.accounts.length,
       transactionsCount: synced.transactions.length,
+      needsRelinkInstitutions: synced.needsRelinkInstitutions,
       connectors: ws.connectors.getSnapshot(),
     });
   } catch (err) {
