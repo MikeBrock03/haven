@@ -48,6 +48,7 @@ interface OnboardingFlowProps {
     name: string;
     handle: string;
     passcode: string;
+    textSize?: 'normal' | 'large';
   }) => Promise<{ ok: boolean; error?: string }>;
   onSignInWorkspace?: (params: {
     handle?: string;
@@ -236,6 +237,37 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
     }
   }, [authNotice, needsAuth]);
 
+  // Close Sign-In modal atomically only AFTER bootstrap hydrates auth state (zero Step 1 flash!)
+  useEffect(() => {
+    if (!needsAuth) {
+      setSignInOpen(false);
+      setLoginBusy(false);
+    }
+  }, [needsAuth]);
+
+  // Keep incomplete-onboarding profile fields synced on returning sign-in without clobbering unsaved edits
+  const userEditedProfileRef = useRef(false);
+  useEffect(() => {
+    if (!needsAuth && !userEditedProfileRef.current) {
+      if (profile.userName) setUserName(profile.userName);
+      if (profile.assistantName) setAssistantName(profile.assistantName);
+      if (profile.avatarStyle) setAvatarStyle(profile.avatarStyle);
+    }
+  }, [needsAuth, profile.userName, profile.assistantName, profile.avatarStyle]);
+
+  // Close open dialogs cleanly on Escape key
+  useEffect(() => {
+    if (!signInOpen && !restoreModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (signInOpen && !loginBusy) setSignInOpen(false);
+        if (restoreModalOpen && !restoreBusy) setRestoreModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [signInOpen, restoreModalOpen, loginBusy, restoreBusy]);
+
   // Official connections & centered backup modal
   const [connectModal, setConnectModal] = useState<RealConnectMode | null>(null);
   const [restoreModalOpen, setRestoreModalOpen] = useState(false);
@@ -258,10 +290,10 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
     setTextSize(profile.textSize || 'normal');
   }, [profile.textSize]);
 
-  // Gentle auto-play on Step 1 (pauses cleanly the moment the user taps!)
+  // Gentle auto-play on Step 1 (pauses cleanly while modal is open or user interacts!)
   useEffect(() => {
     clearStageTimers();
-    if (step !== 1 || userTookOver) return;
+    if (step !== 1 || userTookOver || signInOpen) return;
     const reduced =
       typeof window !== 'undefined' &&
       window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
@@ -279,7 +311,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
     stageTimersRef.current = [t1, t2, t3];
 
     return clearStageTimers;
-  }, [step, storyIdx, userTookOver]);
+  }, [step, storyIdx, userTookOver, signInOpen]);
 
   const isLarge = textSize === 'large';
   const cleanAssistant = assistantName.trim() || 'Haven';
@@ -359,13 +391,11 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
         name: cleanUser,
         handle: derivedHandle || 'havenuser',
         passcode: regPasscode.trim(),
+        textSize,
       });
       if (!result.ok) {
         setRegError(result.error || 'Could not create your private Haven. Try a different username.');
         return;
-      }
-      if (textSize === 'large') {
-        void onSaveProfile({ textSize: 'large' });
       }
       setRegPasscode('');
       setStep(3);
@@ -379,6 +409,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
     if (!onSignInWorkspace || !loginPasscode.trim() || loginBusy) return;
     setLoginBusy(true);
     setLoginError(null);
+    let succeeded = false;
     try {
       const result = await onSignInWorkspace({
         handle: loginHandle.trim() || undefined,
@@ -388,10 +419,11 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
         setLoginError(result.error || 'That passcode didn’t match. Try again.');
         return;
       }
+      succeeded = true;
       setLoginPasscode('');
-      setSignInOpen(false);
+      // Keep modal open in "Opening your Haven…" state until bootstrap flips needsAuth -> false (zero flash!)
     } finally {
-      setLoginBusy(false);
+      if (!succeeded) setLoginBusy(false);
     }
   };
 
@@ -579,9 +611,9 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
             >
               {/* Left Column — Clean 2-Line Balanced Headline & Instant Clarity */}
               <div className="space-y-2.5 sm:space-y-4 lg:space-y-6 text-center lg:text-left">
-                <div className="inline-flex items-center justify-center lg:justify-start gap-2 text-[14px] font-semibold text-[#146C4B]">
-                  <Lock className="w-4 h-4 shrink-0" />
-                  <span>Private encrypted workspace · Your data stays yours</span>
+                <div className="inline-flex items-center justify-center lg:justify-start gap-1.5 text-[13px] sm:text-[14px] font-semibold text-[#146C4B] whitespace-nowrap">
+                  <Lock className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+                  <span>Private workspace · Your data stays yours</span>
                 </div>
 
                 {/* Clean 2-Line Color-Aligned Headline (Zero Mid-Line Color Split, Zero Orphan!) */}
@@ -892,6 +924,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                       onChange={(e) => {
                         const v = e.target.value;
                         const prevAuto = userName.trim().toLowerCase().replace(/[^a-z0-9._-]/g, '');
+                        userEditedProfileRef.current = true;
                         setUserName(v);
                         if (needsAuth && (!regHandle || regHandle === prevAuto)) {
                           setRegHandle(v.trim().toLowerCase().replace(/[^a-z0-9._-]/g, ''));
@@ -1025,7 +1058,10 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                       <button
                         key={opt.id}
                         type="button"
-                        onClick={() => setAvatarStyle(opt.id)}
+                        onClick={() => {
+                          userEditedProfileRef.current = true;
+                          setAvatarStyle(opt.id);
+                        }}
                         className={`relative rounded-[18px] p-2.5 min-h-[86px] flex flex-col items-center justify-center text-center transition-all duration-200 border-2 active:scale-[0.96] ${
                           selected
                             ? 'bg-[#ECF6F0] border-[#146C4B] shadow-2xs'
@@ -1062,7 +1098,10 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                     id="onboard-assistant-name"
                     type="text"
                     value={assistantName}
-                    onChange={(e) => setAssistantName(e.target.value)}
+                    onChange={(e) => {
+                      userEditedProfileRef.current = true;
+                      setAssistantName(e.target.value);
+                    }}
                     placeholder="Haven"
                     maxLength={32}
                     className={`w-full px-4 py-3 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] font-semibold text-[#1C1917] placeholder:text-[#A8A29E] outline-none transition ${
@@ -1304,17 +1343,27 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
             <span>Get started</span>
             <ArrowRight className="w-5 h-5" />
           </button>
-          <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-0.5 text-[12.5px] font-medium text-[#57534E]">
-            <span className="inline-flex items-center gap-1">
+          <div className="flex flex-wrap items-center justify-center gap-x-1 text-[13px] font-medium text-[#57534E]">
+            <span className="min-h-[44px] inline-flex items-center gap-1 pr-1.5">
               <Check className="w-3.5 h-3.5 text-[#146C4B] stroke-[2.5]" />
               <span>Takes 1 minute</span>
             </span>
             <span aria-hidden="true">·</span>
-            <a href="./privacy.html" target="_blank" rel="noreferrer" className="py-1 hover:text-[#146C4B] underline-offset-2 hover:underline">
+            <a
+              href="./privacy.html"
+              target="_blank"
+              rel="noreferrer"
+              className="min-h-[44px] inline-flex items-center px-2.5 hover:text-[#146C4B] underline-offset-2 hover:underline"
+            >
               Privacy
             </a>
             <span aria-hidden="true">·</span>
-            <a href="./terms.html" target="_blank" rel="noreferrer" className="py-1 hover:text-[#146C4B] underline-offset-2 hover:underline">
+            <a
+              href="./terms.html"
+              target="_blank"
+              rel="noreferrer"
+              className="min-h-[44px] inline-flex items-center px-2.5 hover:text-[#146C4B] underline-offset-2 hover:underline"
+            >
               Terms
             </a>
           </div>
@@ -1326,7 +1375,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
         <div
           className="fixed inset-0 z-[75] flex items-end sm:items-center justify-center bg-[#141416]/45 backdrop-blur-[5px] p-0 sm:p-4"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setSignInOpen(false);
+            if (e.target === e.currentTarget && !loginBusy) setSignInOpen(false);
           }}
           role="dialog"
           aria-modal="true"
@@ -1347,6 +1396,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
               </div>
               <button
                 type="button"
+                disabled={loginBusy}
                 onClick={() => setSignInOpen(false)}
                 className="h-11 w-11 rounded-full bg-black/[0.06] hover:bg-black/[0.11] text-[#1C1917] flex items-center justify-center shrink-0"
                 aria-label="Close sign in"
@@ -1376,6 +1426,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
               />
               <input
                 type="password"
+                autoFocus
                 autoComplete="current-password"
                 required
                 value={loginPasscode}
@@ -1391,7 +1442,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                 disabled={loginBusy || !loginPasscode.trim()}
                 className="w-full min-h-[52px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[16px] font-semibold shadow-sm transition"
               >
-                {loginBusy ? 'Signing in…' : 'Unlock Haven'}
+                {loginBusy ? 'Opening your Haven…' : 'Unlock Haven'}
               </button>
             </form>
 

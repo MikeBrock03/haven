@@ -46,6 +46,7 @@ import {
   getAccessPin,
   getApiBase,
   getEnvApiBase,
+  getSessionToken,
   setAccessPin,
   setApiBase,
   setSessionToken,
@@ -191,7 +192,13 @@ export default function App() {
   const [connectModalMode, setConnectModalMode] = useState<RealConnectMode | null>(null);
   const [pendingConnectPrompt, setPendingConnectPrompt] = useState<ConnectPromptCard | null>(null);
   const [serverOffline, setServerOffline] = useState(false);
-  const [pinRequired, setPinRequired] = useState(false);
+  const [pinRequired, setPinRequired] = useState(
+    () =>
+      typeof window !== 'undefined' &&
+      !/^(localhost|127\.0\.0\.1)$/i.test(window.location.hostname) &&
+      !getSessionToken() &&
+      !getAccessPin()
+  );
   const [signInPromptOpen, setSignInPromptOpen] = useState(false);
   const [regInvite, setRegInvite] = useState(() => consumePendingInviteCode());
   const [pinError, setPinError] = useState<string | null>(null);
@@ -368,10 +375,15 @@ export default function App() {
         .then(async (r) => {
           if (r.status === 401) {
             if (!disposed) {
+              const hadStoredCred = Boolean(getSessionToken() || getAccessPin());
               // Immediately purge rejected token/PIN so tab switches never re-send stale credentials and self-lockout!
               clearSessionAuth();
               authorizedForWs = false;
               setServerOffline(false);
+              if (hadStoredCred) {
+                setPinError('Your session expired — please sign in again.');
+                setSignInPromptOpen(true);
+              }
               setPinRequired(true);
               setBootstrapped(true);
             }
@@ -461,6 +473,9 @@ export default function App() {
             return;
           }
           console.error('Bootstrap failed:', err);
+          if (!getSessionToken() && !getAccessPin()) {
+            setPinRequired(true);
+          }
           setServerOffline(true);
           setBootstrapped(true);
         });
@@ -768,7 +783,7 @@ export default function App() {
     setBrowserModalOpen(false);
     showBanner(
       assistantNameRef.current,
-      `${target.siteName} connected privately on this device — zero password stored.`
+      `${target.siteName} connected privately in your workspace — zero password stored.`
     );
     // If interactive bank connect was opened from an in-chat connect card, automatically resolve it & resume!
     const pendingId =
@@ -1012,6 +1027,7 @@ export default function App() {
     name: string;
     handle: string;
     passcode: string;
+    textSize?: 'normal' | 'large';
   }): Promise<{ ok: boolean; error?: string }> => {
     setPinError(null);
     try {
@@ -1035,6 +1051,14 @@ export default function App() {
       }
       clearPendingInviteCode();
       if (data.account) setAccount(data.account);
+      // Persist guest-selected AA Large text size BEFORE bootstrapTick fetches /api/bootstrap (zero race!)
+      if (params.textSize === 'large') {
+        await apiFetch('/api/profile', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ textSize: 'large' }),
+        }).catch(() => {});
+      }
       setSignInPromptOpen(false);
       setPinRequired(false);
       setBootstrapTick((t) => t + 1);
@@ -1074,7 +1098,7 @@ export default function App() {
     new URLSearchParams(window.location.search).get('onboarding') === '1';
 
   // If Haven is briefly waking up or unreachable, show a clean, friendly one-tap reconnect screen
-  if (serverOffline && !previewOnboarding && messages.length === 0) {
+  if (serverOffline && (!previewOnboarding || pinRequired) && messages.length === 0) {
     return (
       <div className="h-[100dvh] w-full bg-[#FAF8F4] flex items-center justify-center p-5">
         <div className="w-full max-w-[420px] rounded-[28px] bg-white border border-black/[0.08] shadow-[0_24px_60px_-20px_rgba(24,24,27,0.14)] p-6 space-y-5 text-center">
