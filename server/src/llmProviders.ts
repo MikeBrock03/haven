@@ -799,7 +799,7 @@ export async function synthesizeWebAnswer(
     headers: getHeaders(config),
     body: JSON.stringify({
       model,
-      keep_alive: '30m',
+      keep_alive: -1,
       temperature: 0.15,
       max_tokens: 340,
       messages: [

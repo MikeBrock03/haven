@@ -211,6 +211,7 @@ let currentPublicUrl = '';
 let publicFailStreak = 0;
 let serverFailStreak = 0;
 let ollamaFailStreak = 0;
+let ollamaWarmed = false;
 let restartingTunnel = false;
 
 function determineMode() {
@@ -355,7 +356,19 @@ async function watchdogTick() {
   const ollamaOk = await checkHttpOk(OLLAMA_HEALTH_URL, 4000);
   if (ollamaOk) {
     ollamaFailStreak = 0;
+    if (!ollamaWarmed) {
+      ollamaWarmed = true;
+      void fetch('http://127.0.0.1:11434/api/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: process.env.OLLAMA_MODEL || 'qwen2.5:7b', prompt: '', keep_alive: -1 }),
+        signal: AbortSignal.timeout(30000),
+      }).catch(() => {
+        ollamaWarmed = false;
+      });
+    }
   } else {
+    ollamaWarmed = false;
     ollamaFailStreak++;
     log(`Local Ollama health check failed (${ollamaFailStreak}/3)`);
     if (ollamaFailStreak >= 3) {

@@ -941,7 +941,10 @@ export class AgentOrchestrator {
     rememberSession: boolean;
   } | null = null;
   private isBusy = false;
-  private messageQueue: Array<{ text: string; options?: { skipPushUser?: boolean; internalPrompt?: string } }> = [];
+  private messageQueue: Array<{
+    text: string;
+    options?: { skipPushUser?: boolean; internalPrompt?: string; queuedUserMsgId?: string };
+  }> = [];
   private lastActivityAt = Date.now();
   private proactiveTimer: NodeJS.Timeout | null = null;
   private readonly dataDir: string;
@@ -1298,13 +1301,13 @@ export class AgentOrchestrator {
 
   async handleUserMessage(
     rawText: string,
-    options?: { skipPushUser?: boolean; internalPrompt?: string }
+    options?: { skipPushUser?: boolean; internalPrompt?: string; queuedUserMsgId?: string }
   ): Promise<void> {
     const text = String(rawText || '').trim();
     if (!text) return;
 
     const historyBefore = this.getConversationHistory();
-    let userMsgId: string | null = null;
+    let userMsgId: string | null = options?.queuedUserMsgId || null;
     if (!options?.skipPushUser) {
       const pushed = this.pushMessage({ sender: 'user', kind: 'text', text });
       userMsgId = pushed.id;
@@ -1312,7 +1315,10 @@ export class AgentOrchestrator {
 
     if (this.isBusy) {
       if (this.messageQueue.length < 3) {
-        this.messageQueue.push({ text, options: { ...options, skipPushUser: true } });
+        this.messageQueue.push({
+          text,
+          options: { ...options, skipPushUser: true, queuedUserMsgId: userMsgId || undefined },
+        });
       } else {
         this.pushMessage({
           sender: 'haven',
@@ -1470,7 +1476,7 @@ export class AgentOrchestrator {
 
       // 1. Check if user is asking to log into / act inside a secured account (e.g. Vanguard, Capital One, any login site)
       // Handled with an in-chat encrypted credential / Yes-No confirmation card so user doesn't have to open the browser!
-      const loginSite = !options?.skipPushUser ? detectSiteLoginRequest(text) : null;
+      const loginSite = !options?.internalPrompt ? detectSiteLoginRequest(text) : null;
       if (loginSite) {
         applyReaction('👍');
         this.presentSiteCredentialPrompt(loginSite, text);
@@ -1730,7 +1736,7 @@ export class AgentOrchestrator {
         /\b(i |i'm|i've|my |we |our |remember|remind|birthday|anniversary|prefer|favorite|allergic|live in|moving to|trip to|flying to)\b/i.test(
           text
         );
-      if (!options?.skipPushUser && hasPersonalMemorySignal) {
+      if (!options?.internalPrompt && hasPersonalMemorySignal) {
         void extractMemoryFromMessage(config, text).then((extracted) => {
           if (extracted.shouldSave && extracted.title && extracted.category) {
             this.memory.add({
