@@ -816,7 +816,9 @@ function sanitizeReturnTo(raw: unknown): string {
           h.endsWith('.run.app'))) ||
       (u.protocol === 'http:' && /^(localhost|127\.0\.0\.1|192\.168\.|10\.)/.test(h));
     if (allowedHost) {
-      return `${u.origin}${u.pathname}`;
+      const stepParam = u.searchParams.get('step');
+      const safeSuffix = stepParam === '4' ? '?step=4' : '';
+      return `${u.origin}${u.pathname}${safeSuffix}`;
     }
   } catch {
     // ignore invalid URL
@@ -892,6 +894,7 @@ app.get('/api/oauth/google/callback', async (req, res) => {
       <h2 style="color:#146C4B;">Connected to Google!</h2>
       <p>${email ? `Signed in as ${email.replace(/</g, '&lt;')}` : 'Google Calendar & Gmail are ready.'}</p>
       <p id="close-note" style="color:#57534E;font-size:14px;margin-top:16px;">Returning to Haven…</p>
+      <p id="return-btn" style="display:none;margin-top:20px;"><a href=${JSON.stringify(redirectSuccess)} style="display:inline-block;padding:12px 24px;border-radius:999px;background:#146C4B;color:#fff;text-decoration:none;font-weight:600;">Return to Haven</a></p>
       <script>
         if (window.opener) {
           window.opener.postMessage({ type: 'haven-google-connected', ok: true, email: ${JSON.stringify(email || '')}, events: ${events.length}, emails: ${emails.length} }, '*');
@@ -901,7 +904,9 @@ app.get('/api/oauth/google/callback', async (req, res) => {
           setTimeout(() => {
             var n = document.getElementById('close-note');
             if (n) n.textContent = 'All set! You can close this window and go back to your Haven tab.';
-          }, 400);
+            var b = document.getElementById('return-btn');
+            if (b) b.style.display = 'block';
+          }, 450);
         } else {
           window.location.href = ${JSON.stringify(redirectSuccess)};
         }
@@ -1177,6 +1182,8 @@ app.post('/api/connect/bank/interactive-open', async (req, res) => {
     }
     res.json({ ok: true, frame, vm: ws.vm.getState(), resumeMode });
   } catch (err) {
+    // Always shred on failure so a failed bank open NEVER leaves a zombie "Checking online..." browser in the header!
+    await ws.vm.shred('Cancelled after error').catch(() => {});
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
   }
 });

@@ -923,7 +923,10 @@ export default function App() {
     }
   };
 
-  const vmIsLive = vm.status !== 'sleeping' && vm.status !== 'shredding' && !vm.silent;
+  const vmIsLive =
+    vm.status === 'takeover' ||
+    vm.status === 'waiting_approval' ||
+    (!vm.silent && vm.status === 'active' && Boolean(activityStatus.active && vm.lastFrame));
   const showStarters = messages.filter((m) => m.sender === 'user').length === 0;
   const isLarge = profile.textSize === 'large';
   const assistantName = profile.assistantName || 'Haven';
@@ -965,7 +968,7 @@ export default function App() {
     if (vm.status === 'waiting_approval') return '✋ Waiting for your okay';
     if (vm.status === 'takeover') return 'You’re in control';
     if (vm.status === 'shredding') return vm.silent ? '✍️ Wrapping up…' : 'Closing private browser…';
-    if (vm.status === 'active') return '🔍 Checking online…';
+    if (vm.status === 'active' && activityStatus.active) return '🔍 Checking online…';
     if (waitingReply) return '💭 Thinking…';
     return 'Online';
   };

@@ -398,7 +398,7 @@ export class EncryptedVault {
     return { ok: true, value, masked };
   }
 
-  redactTextForModel(text: string): { redacted: string; count: number } {
+  redactTextForModel(text: string, opts?: { preserveEmails?: boolean }): { redacted: string; count: number } {
     let out = text;
     let count = 0;
 
@@ -412,7 +412,11 @@ export class EncryptedVault {
     }
 
     const patterns: Array<[RegExp, string]> = [
-      [/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b/g, '[REDACTED_EMAIL]'],
+      ...(opts?.preserveEmails
+        ? ([] as Array<[RegExp, string]>)
+        : ([
+            [/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b/g, '[REDACTED_EMAIL]'],
+          ] as Array<[RegExp, string]>)),
       [/\b(?:\d[ -]*?){13,16}\b/g, '[REDACTED_CARD]'],
       [/\b\d{3}[-.\s]?\d{2}[-.\s]?\d{4}\b/g, '[REDACTED_SSN]'],
     ];

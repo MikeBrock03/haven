@@ -9,47 +9,49 @@ import type { EncryptedVault } from './vault.js';
 const DESKTOP_VIEWPORT = { width: 1200, height: 760 };
 const MOBILE_VIEWPORT = { width: 412, height: 780 };
 
-// Fast cached SSRF guard using Node's native net.BlockList:
-// Prevents Playwright from reaching localhost, private LANs, GCP 169.254.169.254 metadata,
-// OR hex IPv4-mapped IPv6 bypasses like [::ffff:a9fe:a9fe] / [::ffff:7f00:1] / NAT64!
+// Fast cached SSRF guard using TWO separate native net.BlockLists (IPv4 vs IPv6!):
+// CRITICAL: Node's net.BlockList maps IPv4 checks onto IPv6 rules internally, so ::ffff:0:0/96
+// MUST live in a dedicated IPv6-only BlockList (otherwise it would block ALL public IPv4 sites!).
 const hostSafetyCache = new Map<string, { blocked: boolean; expiresAt: number }>();
 
-const BLOCKED_IP_LIST = new net.BlockList();
+const BLOCKED_IPV4_LIST = new net.BlockList();
 // IPv4 loopback, private, link-local (GCP metadata), CGNAT, documentation, multicast & reserved
-BLOCKED_IP_LIST.addSubnet('0.0.0.0', 8, 'ipv4');
-BLOCKED_IP_LIST.addSubnet('10.0.0.0', 8, 'ipv4');
-BLOCKED_IP_LIST.addSubnet('100.64.0.0', 10, 'ipv4');
-BLOCKED_IP_LIST.addSubnet('127.0.0.0', 8, 'ipv4');
-BLOCKED_IP_LIST.addSubnet('169.254.0.0', 16, 'ipv4');
-BLOCKED_IP_LIST.addSubnet('172.16.0.0', 12, 'ipv4');
-BLOCKED_IP_LIST.addSubnet('192.0.0.0', 24, 'ipv4');
-BLOCKED_IP_LIST.addSubnet('192.0.2.0', 24, 'ipv4');
-BLOCKED_IP_LIST.addSubnet('192.168.0.0', 16, 'ipv4');
-BLOCKED_IP_LIST.addSubnet('198.18.0.0', 15, 'ipv4');
-BLOCKED_IP_LIST.addSubnet('198.51.100.0', 24, 'ipv4');
-BLOCKED_IP_LIST.addSubnet('203.0.113.0', 24, 'ipv4');
-BLOCKED_IP_LIST.addSubnet('224.0.0.0', 4, 'ipv4');
-BLOCKED_IP_LIST.addSubnet('240.0.0.0', 4, 'ipv4');
-BLOCKED_IP_LIST.addAddress('255.255.255.255', 'ipv4');
+BLOCKED_IPV4_LIST.addSubnet('0.0.0.0', 8, 'ipv4');
+BLOCKED_IPV4_LIST.addSubnet('10.0.0.0', 8, 'ipv4');
+BLOCKED_IPV4_LIST.addSubnet('100.64.0.0', 10, 'ipv4');
+BLOCKED_IPV4_LIST.addSubnet('127.0.0.0', 8, 'ipv4');
+BLOCKED_IPV4_LIST.addSubnet('169.254.0.0', 16, 'ipv4');
+BLOCKED_IPV4_LIST.addSubnet('172.16.0.0', 12, 'ipv4');
+BLOCKED_IPV4_LIST.addSubnet('192.0.0.0', 24, 'ipv4');
+BLOCKED_IPV4_LIST.addSubnet('192.0.2.0', 24, 'ipv4');
+BLOCKED_IPV4_LIST.addSubnet('192.168.0.0', 16, 'ipv4');
+BLOCKED_IPV4_LIST.addSubnet('198.18.0.0', 15, 'ipv4');
+BLOCKED_IPV4_LIST.addSubnet('198.51.100.0', 24, 'ipv4');
+BLOCKED_IPV4_LIST.addSubnet('203.0.113.0', 24, 'ipv4');
+BLOCKED_IPV4_LIST.addSubnet('224.0.0.0', 4, 'ipv4');
+BLOCKED_IPV4_LIST.addSubnet('240.0.0.0', 4, 'ipv4');
+BLOCKED_IPV4_LIST.addAddress('255.255.255.255', 'ipv4');
+
+const BLOCKED_IPV6_LIST = new net.BlockList();
 // IPv6 unspecified, loopback, IPv4-compatible, ALL IPv4-mapped (::ffff:0:0/96), NAT64, ULA, link-local, multicast
-BLOCKED_IP_LIST.addAddress('::', 'ipv6');
-BLOCKED_IP_LIST.addAddress('::1', 'ipv6');
-BLOCKED_IP_LIST.addSubnet('::', 96, 'ipv6');
-BLOCKED_IP_LIST.addSubnet('::ffff:0:0', 96, 'ipv6');
-BLOCKED_IP_LIST.addSubnet('64:ff9b::', 96, 'ipv6');
-BLOCKED_IP_LIST.addSubnet('64:ff9b:1::', 48, 'ipv6');
-BLOCKED_IP_LIST.addSubnet('100::', 64, 'ipv6');
-BLOCKED_IP_LIST.addSubnet('fc00::', 7, 'ipv6');
-BLOCKED_IP_LIST.addSubnet('fe80::', 10, 'ipv6');
-BLOCKED_IP_LIST.addSubnet('ff00::', 8, 'ipv6');
+BLOCKED_IPV6_LIST.addAddress('::', 'ipv6');
+BLOCKED_IPV6_LIST.addAddress('::1', 'ipv6');
+BLOCKED_IPV6_LIST.addSubnet('::', 96, 'ipv6');
+BLOCKED_IPV6_LIST.addSubnet('::ffff:0:0', 96, 'ipv6');
+BLOCKED_IPV6_LIST.addSubnet('64:ff9b::', 96, 'ipv6');
+BLOCKED_IPV6_LIST.addSubnet('64:ff9b:1::', 48, 'ipv6');
+BLOCKED_IPV6_LIST.addSubnet('100::', 64, 'ipv6');
+BLOCKED_IPV6_LIST.addSubnet('fc00::', 7, 'ipv6');
+BLOCKED_IPV6_LIST.addSubnet('fe80::', 10, 'ipv6');
+BLOCKED_IPV6_LIST.addSubnet('ff00::', 8, 'ipv6');
 
 function isPrivateOrReservedIp(ipRaw: string): boolean {
   // Strip brackets and IPv6 zone indices (e.g. fe80::1%eth0)
   const ip = ipRaw.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
   if (!ip) return true;
   const ver = net.isIP(ip);
-  if (ver === 4) return BLOCKED_IP_LIST.check(ip, 'ipv4');
-  if (ver === 6) return BLOCKED_IP_LIST.check(ip, 'ipv6');
+  if (ver === 4) return BLOCKED_IPV4_LIST.check(ip, 'ipv4');
+  if (ver === 6) return BLOCKED_IPV6_LIST.check(ip, 'ipv6');
   return true;
 }
 

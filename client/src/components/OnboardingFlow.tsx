@@ -188,20 +188,50 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   onStartInteractiveBank,
   onBackupRestored,
 }) => {
-  const resumingStep4 = (() => {
+  const hasStep4ResumeMarker = () => {
+    if (typeof window === 'undefined') return false;
     try {
-      const saved = window.sessionStorage.getItem('haven_onboarding_step');
-      if (saved === '4') {
-        window.sessionStorage.removeItem('haven_onboarding_step');
-        return true;
+      const qs = new URLSearchParams(window.location.search);
+      if (qs.get('step') === '4') return true;
+      if (window.sessionStorage.getItem('haven_onboarding_step') === '4') return true;
+      const raw = window.localStorage.getItem('haven_onboarding_step');
+      if (raw) {
+        const parsed = JSON.parse(raw) as { step?: number; ts?: number };
+        if (parsed.step === 4 && parsed.ts && Date.now() - parsed.ts < 15 * 60 * 1000) {
+          return true;
+        }
       }
     } catch {
       // ignore
     }
     return false;
-  })();
+  };
 
+  const resumingStep4 = hasStep4ResumeMarker();
   const [step, setStep] = useState<number>(resumingStep4 && !needsAuth ? 4 : 1);
+
+  // Resume Step 4 reliably even after cross-origin Google OAuth redirect once auth hydrates!
+  useEffect(() => {
+    if (!needsAuth && hasStep4ResumeMarker()) {
+      setStep(4);
+      try {
+        window.sessionStorage.removeItem('haven_onboarding_step');
+        window.localStorage.removeItem('haven_onboarding_step');
+        const qs = new URLSearchParams(window.location.search);
+        if (qs.has('step')) {
+          qs.delete('step');
+          const nextQ = qs.toString();
+          window.history.replaceState(
+            {},
+            '',
+            `${window.location.pathname}${nextQ ? `?${nextQ}` : ''}${window.location.hash}`
+          );
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }, [needsAuth]);
   const [storyIdx, setStoryIdx] = useState<number>(0);
   const [demoStage, setDemoStage] = useState<'prompt' | 'working' | 'done' | 'dismissed'>('prompt');
   const [userTookOver, setUserTookOver] = useState<boolean>(false);
@@ -379,6 +409,11 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
       setRegError('Please enter your first name.');
       return;
     }
+    const cleanEmail = regHandle.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+      setRegError('Please enter a valid email address (e.g. you@gmail.com).');
+      return;
+    }
     if (regPasscode.trim().length < 6) {
       setRegError('Choose a private passcode that is at least 6 characters long.');
       return;
@@ -386,15 +421,14 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
     setRegBusy(true);
     setRegError(null);
     try {
-      const derivedHandle = (regHandle.trim() || cleanUser).toLowerCase().replace(/[^a-z0-9._-]/g, '');
       const result = await onRegisterWorkspace({
         name: cleanUser,
-        handle: derivedHandle || 'havenuser',
+        handle: cleanEmail,
         passcode: regPasscode.trim(),
         textSize,
       });
       if (!result.ok) {
-        setRegError(result.error || 'Could not create your private Haven. Try a different username.');
+        setRegError(result.error || 'Could not create your private Haven. Try a different email.');
         return;
       }
       setRegPasscode('');
@@ -898,7 +932,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                   </h1>
                   <p className={`text-[#57534E] leading-relaxed ${isLarge ? 'text-[17px]' : 'text-[15.5px]'}`}>
                     {needsAuth
-                      ? 'Add a quick username and private passcode so your chats, emails, and saved accounts stay completely private to you.'
+                      ? 'Add your email and a private passcode so your chats, emails, and saved accounts stay completely private to you.'
                       : 'Your first name — or skip if you’d rather not share.'}
                   </p>
                 </div>
@@ -922,13 +956,8 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                       autoComplete="given-name"
                       value={userName}
                       onChange={(e) => {
-                        const v = e.target.value;
-                        const prevAuto = userName.trim().toLowerCase().replace(/[^a-z0-9._-]/g, '');
                         userEditedProfileRef.current = true;
-                        setUserName(v);
-                        if (needsAuth && (!regHandle || regHandle === prevAuto)) {
-                          setRegHandle(v.trim().toLowerCase().replace(/[^a-z0-9._-]/g, ''));
-                        }
+                        setUserName(e.target.value);
                         if (regError) setRegError(null);
                       }}
                       placeholder="Your first name"
@@ -943,19 +972,19 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                     <>
                       <div>
                         <label htmlFor="onboard-handle" className="sr-only">
-                          Pick a short username
+                          Your email address
                         </label>
                         <input
                           id="onboard-handle"
-                          type="text"
+                          type="email"
                           required
-                          autoComplete="username"
+                          autoComplete="email"
                           value={regHandle}
                           onChange={(e) => {
                             setRegHandle(e.target.value);
                             if (regError) setRegError(null);
                           }}
-                          placeholder="Pick a short username (e.g. sarah)"
+                          placeholder="Your email address (e.g. you@gmail.com)"
                           className="w-full px-4 py-3.5 rounded-[18px] bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] placeholder:text-[#A8A29E] outline-none transition"
                         />
                       </div>
@@ -984,7 +1013,11 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                   <div className="space-y-2 pt-1.5">
                     <button
                       type="submit"
-                      disabled={regBusy || (needsAuth && (!cleanUser || regPasscode.trim().length < 6))}
+                      disabled={
+                        regBusy ||
+                        (needsAuth &&
+                          (!cleanUser || !regHandle.includes('@') || regPasscode.trim().length < 6))
+                      }
                       className={`cta-sheen relative overflow-hidden w-full min-h-[54px] rounded-full text-white font-semibold shadow-[0_14px_30px_-10px_rgba(28,25,23,0.34)] disabled:bg-black/[0.12] disabled:text-zinc-500 disabled:shadow-none transition active:scale-[0.985] flex items-center justify-center gap-2 ${
                         cleanUser ? 'bg-[#146C4B] hover:bg-[#0F553B]' : 'bg-[#1C1917] hover:bg-[#146C4B]'
                       } ${isLarge ? 'text-[18.5px]' : 'text-[17px]'}`}
@@ -1163,7 +1196,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                         <div className="text-[13.5px] text-[#57534E] leading-snug">
                           {googleConnected
                             ? gmailConnector?.sourceLabel || calConnector?.sourceLabel || 'Calendar & Gmail linked'
-                            : 'Calendar & Gmail · Sign in with Google'}
+                            : 'Calendar & Gmail · Add events & send email'}
                         </div>
                       </div>
                     </div>
@@ -1261,7 +1294,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                         <div className="text-[13.5px] text-[#57534E] leading-snug">
                           {appleCalConnected
                             ? `${calConnector?.sourceLabel || 'Apple Calendar'} · ${calConnector?.itemCount || 0} events`
-                            : 'iPhone & Mac schedules · View only'}
+                            : 'iCloud .ics link (view-only · use Google to edit)'}
                         </div>
                       </div>
                     </div>
@@ -1415,13 +1448,13 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
             <form onSubmit={(e) => void handleSignInSubmit(e)} className="space-y-3">
               <input
                 type="text"
-                autoComplete="username"
+                autoComplete="email"
                 value={loginHandle}
                 onChange={(e) => {
                   setLoginHandle(e.target.value);
                   if (loginError) setLoginError(null);
                 }}
-                placeholder="Username (optional)"
+                placeholder="Email address"
                 className="w-full px-4 py-3.5 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none transition"
               />
               <input
@@ -1448,11 +1481,12 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
 
             <button
               type="button"
+              disabled={loginBusy}
               onClick={() => {
                 setSignInOpen(false);
                 setStep(2);
               }}
-              className="w-full min-h-[44px] rounded-full text-[14px] font-semibold text-[#57534E] hover:text-[#146C4B] transition"
+              className="w-full min-h-[44px] rounded-full text-[14px] font-semibold text-[#57534E] hover:text-[#146C4B] disabled:opacity-40 transition"
             >
               New to Haven? Create a private account &rarr;
             </button>
@@ -1468,17 +1502,22 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
         integrations={integrations}
         vault={vault}
         connectors={connectors}
+        returnStep={4}
         onClose={() => setConnectModal(null)}
         onConnectorsUpdated={onConnectorsUpdated}
         onVaultUpdated={onVaultUpdated}
         onIntegrationsUpdated={onIntegrationsUpdated}
         onStartInteractiveBank={async (bank) => {
-          setConnectModal(null);
           await onStartInteractiveBank?.(bank);
+          setConnectModal(null);
         }}
         onBeforeExternalRedirect={async () => {
           try {
             window.sessionStorage.setItem('haven_onboarding_step', '4');
+            window.localStorage.setItem(
+              'haven_onboarding_step',
+              JSON.stringify({ step: 4, ts: Date.now() })
+            );
           } catch {
             // ignore
           }

@@ -1105,7 +1105,8 @@ export class AgentOrchestrator {
       this.connectors.markNudged(trigger.key);
       const cfg = this.getConfig();
       const shouldRedact = Boolean(cfg.redactPiiBeforeModel && cfg.provider !== 'local_ollama');
-      const redact = (val: string) => (shouldRedact ? this.vault.redactTextForModel(val).redacted : val);
+      const redact = (val: string) =>
+        shouldRedact ? this.vault.redactTextForModel(val, { preserveEmails: true }).redacted : val;
       const lastUserMsg = [...this.messages].reverse().find((m) => m.sender === 'user')?.text;
       const text = await generateProactiveMessage(cfg, {
         triggerSummary: redact(trigger.summary),
@@ -1579,10 +1580,11 @@ export class AgentOrchestrator {
       const rawUserMessage = options?.internalPrompt || text;
       const rawHistory = options?.skipPushUser ? historyBefore.slice(0, -1) : historyBefore;
 
-      // Scrub sensitive identifiers (SSNs, cards, vault secrets) before sending prompts to external cloud inference
+      // Scrub vault passwords, credit cards, and SSNs before external cloud inference
+      // (preserve email addresses so sending/reading emails never loses recipient addresses!)
       const shouldRedactPrompt = Boolean(config.redactPiiBeforeModel && config.provider !== 'local_ollama');
       const redactIfExternal = (val: string) =>
-        shouldRedactPrompt ? this.vault.redactTextForModel(val).redacted : val;
+        shouldRedactPrompt ? this.vault.redactTextForModel(val, { preserveEmails: true }).redacted : val;
 
       const memoryContext = redactIfExternal(rawMemoryContext);
       const connectorsContext = redactIfExternal(rawConnectorsContext);
@@ -1782,7 +1784,7 @@ export class AgentOrchestrator {
       if (!options?.internalPrompt && hasPersonalMemorySignal) {
         const memInput =
           config.redactPiiBeforeModel && config.provider !== 'local_ollama'
-            ? this.vault.redactTextForModel(text).redacted
+            ? this.vault.redactTextForModel(text, { preserveEmails: true }).redacted
             : text;
         void extractMemoryFromMessage(config, memInput).then((extracted) => {
           if (extracted.shouldSave && extracted.title && extracted.category) {
@@ -2828,13 +2830,27 @@ export class AgentOrchestrator {
       let resolvedTo = (action.to || '').trim();
       let threadId: string | undefined;
       let resolvedSubject = (action.subject || '').trim();
-      const resolvedBody = (action.body || safeReply || '').trim();
+      let resolvedBody = (action.body || '').trim();
 
-      const emailAddrMatch = resolvedTo.match(/[^\s<>]+@[^\s<>]+\.[^\s<>]+/);
-      if (emailAddrMatch) {
-        resolvedTo = emailAddrMatch[0];
+      const emailRe = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
+      const extractAddr = (s: string) => s.match(emailRe)?.[0] || '';
+
+      // 1. Try explicit email from model action, then current user message, then last 4 user messages in conversation!
+      const recentUserTexts = this.messages
+        .filter((m) => m.sender === 'user')
+        .slice(-5)
+        .reverse()
+        .map((m) => m.text);
+      const foundDirectAddr =
+        extractAddr(resolvedTo) ||
+        extractAddr(rawUserText) ||
+        recentUserTexts.map(extractAddr).find(Boolean) ||
+        '';
+
+      if (foundDirectAddr) {
+        resolvedTo = foundDirectAddr;
       } else {
-        // Resolve by matching a recent email sender (e.g., "reply to Dr. Patel")
+        // 2. Otherwise resolve by matching a recent email sender (e.g., "reply to Dr. Patel")
         const query = action.replyToQuery || resolvedTo || rawUserText;
         const ranked = emails
           .map((em) => ({
@@ -2851,6 +2867,20 @@ export class AgentOrchestrator {
             resolvedSubject = /^re:/i.test(match.subject) ? match.subject : `Re: ${match.subject}`;
           }
         }
+      }
+
+      // Recover quoted body from the user's current or preceding email request if model omitted it
+      if (!resolvedBody || resolvedBody === resolvedTo) {
+        for (const ut of [rawUserText, ...recentUserTexts]) {
+          const quoted = ut.match(/(?:says?|saying|body|message|write|text)\s*[:\-]?\s*["“']([^"”']{2,400})["”']/i);
+          if (quoted?.[1]?.trim()) {
+            resolvedBody = quoted[1].trim();
+            break;
+          }
+        }
+      }
+      if (!resolvedBody && safeReply && !/what email address/i.test(safeReply)) {
+        resolvedBody = safeReply;
       }
 
       if (!resolvedTo || !/@/.test(resolvedTo)) {

@@ -84,7 +84,7 @@ export function normalizeHandle(raw: string): string {
     .toLowerCase()
     .replace(/\s+/g, '')
     .replace(/[^a-z0-9._@+-]/g, '')
-    .slice(0, 64);
+    .slice(0, 80);
 }
 
 export class WorkspaceManager {
@@ -355,10 +355,12 @@ export class WorkspaceManager {
     if (!cleanPin) return null;
     const cleanHandle = normalizeHandle(params.handle || '');
 
-    // If handle is provided, match strictly against that account
+    // If handle/email is provided, match strictly against that account
     if (cleanHandle) {
       for (const rec of this.accounts.values()) {
-        if (rec.handle === cleanHandle) {
+        const isOwnerEmailAlias =
+          rec.id === 'owner' && cleanHandle === 'brockman.michael2003@gmail.com';
+        if (rec.handle === cleanHandle || isOwnerEmailAlias) {
           const matched =
             rec.id === 'owner'
               ? this.ownerPinMatches(cleanPin)
@@ -412,9 +414,9 @@ export class WorkspaceManager {
     if (!displayName) {
       return { ok: false, error: 'Please enter your name.', status: 400 };
     }
-    const handle = normalizeHandle(params.handle || displayName);
-    if (handle.length < 2) {
-      return { ok: false, error: 'Please enter a short username or email (at least 2 characters).', status: 400 };
+    const handle = normalizeHandle(params.handle || '');
+    if (handle.length < 3) {
+      return { ok: false, error: 'Please enter a valid email address.', status: 400 };
     }
     const cleanPass = params.passcode.trim();
     if (cleanPass.length < 6 || cleanPass.length > 32) {
@@ -427,7 +429,7 @@ export class WorkspaceManager {
       if (existing.handle === handle) {
         return {
           ok: false,
-          error: `An account for “${handle}” already exists — switch to Sign In to open your private Haven.`,
+          error: `An account for “${handle}” already exists — tap Sign in to open your private Haven.`,
           status: 409,
         };
       }

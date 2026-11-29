@@ -57,6 +57,7 @@ interface RealConnectModalProps {
   integrations: IntegrationReadiness;
   vault: VaultEntryMeta[];
   connectors: ConnectorDefinition[];
+  returnStep?: number;
   onClose: () => void;
   onConnectorsUpdated: (snap: ConnectorsSnapshot) => void;
   onVaultUpdated: (entries: VaultEntryMeta[]) => void;
@@ -184,6 +185,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
   integrations,
   vault,
   connectors,
+  returnStep,
   onClose,
   onConnectorsUpdated,
   onVaultUpdated,
@@ -280,7 +282,9 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
     } catch {
       // non-fatal
     }
-    const returnTo = `${window.location.origin}${window.location.pathname}`;
+    const returnTo = `${window.location.origin}${window.location.pathname}${
+      returnStep === 4 ? '?step=4' : ''
+    }`;
     const isMobileSafari = /iPhone|iPad|iPod/i.test(navigator.userAgent);
     const fullTabUrl = withPinParam(
       apiUrl(`/api/oauth/google/start?returnTo=${encodeURIComponent(returnTo)}`)
@@ -606,7 +610,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
             icon: <Calendar className="w-5 h-5" />,
             iconBg: 'bg-[#FFF1EE] text-[#C9483B]',
             title: 'Connect Apple Calendar',
-            sub: 'iPhone & Mac iCloud schedules · View only',
+            sub: 'iCloud .ics link (view-only · use Google Calendar to add or edit events)',
           };
 
   return (
