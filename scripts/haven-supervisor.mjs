@@ -36,6 +36,11 @@ const TAILSCALE_BIN = fs.existsSync('/opt/homebrew/bin/tailscale')
   : fs.existsSync('/Applications/Tailscale.app/Contents/MacOS/Tailscale')
     ? '/Applications/Tailscale.app/Contents/MacOS/Tailscale'
     : 'tailscale';
+const TAILSCALE_SOCKET = path.join(os.homedir(), '.tailscale', 'tailscaled.sock');
+
+function tailscaleArgs(extra) {
+  return fs.existsSync(TAILSCALE_SOCKET) ? [`--socket=${TAILSCALE_SOCKET}`, ...extra] : extra;
+}
 
 const PORT = Number(process.env.PORT || 4310);
 const LOCAL_HEALTH_URL = `http://127.0.0.1:${PORT}/api/health`;
@@ -251,7 +256,7 @@ async function startTunnel() {
     if (mode === 'tailscale_funnel') {
       currentPublicUrl = permanentUrl;
       log(`Ensuring permanent Tailscale Funnel for ${permanentUrl} -> 127.0.0.1:${PORT}`);
-      await execFileAsync(TAILSCALE_BIN, ['funnel', '--bg', String(PORT)], { timeout: 15000 }).catch((err) => {
+      await execFileAsync(TAILSCALE_BIN, tailscaleArgs(['funnel', '--bg', String(PORT)]), { timeout: 15000 }).catch((err) => {
         log(`tailscale funnel error: ${err.message}`);
       });
       await publishEndpointIfChanged(permanentUrl, mode);
@@ -395,6 +400,13 @@ async function boot() {
     if (await checkHttpOk(LOCAL_HEALTH_URL, 2000)) break;
     await new Promise((r) => setTimeout(r, 1000));
   }
+  // Pre-warm local Ollama model in GPU memory so first chat message responds in ~2s instead of 20s cold-load!
+  void fetch('http://127.0.0.1:11434/api/generate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: process.env.OLLAMA_MODEL || 'qwen2.5:7b', prompt: '', keep_alive: -1 }),
+    signal: AbortSignal.timeout(30000),
+  }).catch(() => {});
   await startTunnel();
   setInterval(() => {
     void watchdogTick();

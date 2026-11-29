@@ -59,18 +59,23 @@ EOF
 if [[ "${1:-}" == "--tailscale" ]]; then
   if ! command -v tailscale >/dev/null 2>&1 && [[ ! -x "/Applications/Tailscale.app/Contents/MacOS/Tailscale" ]]; then
     echo "==> Installing Tailscale via Homebrew..."
-    brew install --cask tailscale || brew install tailscale
+    brew install tailscale
   fi
   TS_BIN="$(command -v tailscale || echo "/Applications/Tailscale.app/Contents/MacOS/Tailscale")"
+  TS_SOCK="${HOME}/.tailscale/tailscaled.sock"
+  TS_ARGS=()
+  if [[ -S "$TS_SOCK" ]]; then
+    TS_ARGS=("--socket=${TS_SOCK}")
+  fi
   echo "==> Checking Tailscale status (sign in if prompted)..."
-  "$TS_BIN" up
-  TS_HOST="$("$TS_BIN" status --json | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log((d.Self?.DNSName||"").replace(/\.$/,""));')"
+  "$TS_BIN" "${TS_ARGS[@]}" up --hostname=haven-mac
+  TS_HOST="$("$TS_BIN" "${TS_ARGS[@]}" status --json | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log((d.Self?.DNSName||"").replace(/\.$/,""));')"
   if [[ -z "$TS_HOST" ]]; then
     echo "ERROR: Could not detect Tailscale DNS hostname. Make sure MagicDNS & Funnel are enabled in Tailscale Admin."
     exit 1
   fi
   echo "==> Enabling permanent Tailscale Funnel for https://${TS_HOST} -> 127.0.0.1:4310..."
-  "$TS_BIN" funnel --bg 4310
+  "$TS_BIN" "${TS_ARGS[@]}" funnel --bg 4310
   publish_permanent_url "https://${TS_HOST}" "tailscale_funnel"
   exit 0
 fi

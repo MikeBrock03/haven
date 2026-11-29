@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import type {
   AvatarStyle,
+  ChatMessage,
   ConnectorDefinition,
   ConnectorsSnapshot,
   IntegrationReadiness,
@@ -50,6 +51,7 @@ interface OnboardingFlowProps {
     memory: MemoryItem[];
     vault: VaultEntryMeta[];
     connectors: ConnectorsSnapshot;
+    messages?: ChatMessage[];
   }) => void;
 }
 
@@ -336,6 +338,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
         memory: data.memory || [],
         vault: data.vault || [],
         connectors: data.connectors || { connectors: [], nudgedKeys: [] },
+        messages: Array.isArray(data.messages) ? data.messages : undefined,
       });
       setRestoreModalOpen(false);
       await onSaveProfile({ onboardingCompleted: true });

@@ -21,6 +21,7 @@ import {
   LogOut,
 } from 'lucide-react';
 import type {
+  ChatMessage,
   ConnectorId,
   ConnectorsSnapshot,
   EngineConfigClient,
@@ -69,6 +70,7 @@ interface PrivacyDrawerProps {
     memory: MemoryItem[];
     vault: VaultEntryMeta[];
     connectors: ConnectorsSnapshot;
+    messages?: ChatMessage[];
   }) => void;
   onSaveConfig: (patch: Partial<EngineConfigClient>) => Promise<void>;
   onTestConfig: (patch: Partial<EngineConfigClient>) => Promise<{
@@ -264,6 +266,7 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
         memory: data.memory || [],
         vault: data.vault || [],
         connectors: data.connectors || { connectors: [], nudgedKeys: [] },
+        messages: Array.isArray(data.messages) ? data.messages : undefined,
       });
       setBackupPhrase('');
       setRestoreJson('');

@@ -941,6 +941,7 @@ export class AgentOrchestrator {
     rememberSession: boolean;
   } | null = null;
   private isBusy = false;
+  private messageQueue: Array<{ text: string; options?: { skipPushUser?: boolean; internalPrompt?: string } }> = [];
   private lastActivityAt = Date.now();
   private proactiveTimer: NodeJS.Timeout | null = null;
   private readonly dataDir: string;
@@ -1310,11 +1311,15 @@ export class AgentOrchestrator {
     }
 
     if (this.isBusy) {
-      this.pushMessage({
-        sender: 'haven',
-        kind: 'text',
-        text: "One second — finishing up that last thing for you.",
-      });
+      if (this.messageQueue.length < 3) {
+        this.messageQueue.push({ text, options: { ...options, skipPushUser: true } });
+      } else {
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: 'One second — still catching up on your last few messages.',
+        });
+      }
       return;
     }
 
@@ -1367,7 +1372,7 @@ export class AgentOrchestrator {
       }
 
       // 0.5 REAL MULTI-SIGNAL LINK SAFETY & PHISHING ANALYZER (zero false positives, SSRF-safe, zero web-scrape hallucination!)
-      if (!options?.skipPushUser) {
+      if (!options?.internalPrompt) {
         const linkAnalysis = analyzeLinkSafety(text);
         if (
           (linkAnalysis.verdict === 'high_risk_scam' ||
@@ -1423,6 +1428,41 @@ export class AgentOrchestrator {
             sender: 'haven',
             kind: 'text',
             text: replyText,
+          });
+          return;
+        }
+      }
+
+      // 0.6 INSTANT DIRECT NEWS HEADLINES FAST-PATH (~400ms straight from official RSS, crisp scannable bullets!)
+      if (!options?.internalPrompt) {
+        const directNews = await fetchCleanNewsFeedFastPath(text);
+        if (directNews && directNews.length > 0) {
+          applyReaction('👍');
+          const feed = directNews[0];
+          const sourceName = feed.title.replace(/\s+Top Headlines$/i, '').trim() || 'News';
+          const dateLabel = new Date().toLocaleDateString('en-US', {
+            weekday: 'long',
+            month: 'short',
+            day: 'numeric',
+          });
+          const bullets = feed.text
+            .split('\n')
+            .map((l) => l.replace(/^\d+\.\s*/, '').trim())
+            .filter(Boolean)
+            .slice(0, 6)
+            .map((line) => {
+              const sep = line.indexOf(' — ');
+              if (sep > 0) {
+                const title = line.slice(0, sep).trim();
+                const desc = line.slice(sep + 3).trim();
+                return `- **${title}:** ${desc}`;
+              }
+              return `- **${line}**`;
+            });
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `Here are ${sourceName}’s top headlines right now, ${dateLabel}:\n\n${bullets.join('\n')}`,
           });
           return;
         }
@@ -1624,7 +1664,12 @@ export class AgentOrchestrator {
       if (!shouldBrowse || askingClarifyingQuestion) {
         let finalChatReply = safeReply || "Got it — let me know how I can help!";
         if (resolvedReminderNote) {
-          finalChatReply = `Saved — I’ll remind you to **${resolvedReminderNote.title.charAt(0).toLowerCase() + resolvedReminderNote.title.slice(1)}** on **${resolvedReminderNote.dueLabel}**.`;
+          const looksNonEnglish =
+            /[¿¡áéíóúñüçàèìòùâêîôû]|[^\x00-\x7F]{2,}/i.test(text) ||
+            /\b(recuérdame|recuerdame|mañana|rappelle|demain|erinnere|morgen)\b/i.test(text);
+          if (!looksNonEnglish || !safeReply) {
+            finalChatReply = `Saved — I’ll remind you to **${resolvedReminderNote.title.charAt(0).toLowerCase() + resolvedReminderNote.title.slice(1)}** on **${resolvedReminderNote.dueLabel}**.`;
+          }
         }
         // Deterministic safety guardrail for obvious phishing/smishing links if a small model gave a vague answer
         if (isScamCheck && !/\b(scam|fake|phishing|do not click|don't click|don't tap|not real|fraud)\b/i.test(finalChatReply)) {
@@ -1696,6 +1741,12 @@ export class AgentOrchestrator {
             });
           }
         });
+      }
+      const nextQueued = this.messageQueue.shift();
+      if (nextQueued) {
+        setTimeout(() => {
+          void this.handleUserMessage(nextQueued.text, nextQueued.options);
+        }, 50);
       }
     }
   }

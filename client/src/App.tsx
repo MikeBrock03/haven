@@ -300,7 +300,14 @@ export default function App() {
         if (disposed) return;
         setWaitingReply(false);
         if (ev.code === 4401) {
+          clearSessionAuth();
           authorizedForWs = false;
+          setPinRequired(true);
+          return;
+        }
+        if (ev.code === 4429) {
+          authorizedForWs = false;
+          setPinError('Too many attempts — please wait a moment and try again.');
           setPinRequired(true);
           return;
         }
@@ -569,6 +576,7 @@ export default function App() {
         body: JSON.stringify({ text: body, viewport }),
       });
       if (res.status === 401) {
+        clearSessionAuth();
         setWaitingReply(false);
         setPinRequired(true);
         return;
@@ -643,11 +651,13 @@ export default function App() {
     memory: MemoryItem[];
     vault: VaultEntryMeta[];
     connectors: ConnectorsSnapshot;
+    messages?: ChatMessage[];
   }) => {
     if (data.profile) setProfile(data.profile);
     if (data.memory) setMemory(data.memory);
     if (data.vault) setVault(data.vault);
     if (data.connectors) setConnectors(data.connectors);
+    if (Array.isArray(data.messages)) setMessages(data.messages);
   };
 
   const handleResolveApproval = async (approvalId: string, decision: 'approve' | 'reject') => {

@@ -61,7 +61,7 @@ function isDirectLocalRequest(req: http.IncomingMessage): boolean {
 }
 
 function getConfiguredPublicOrigin(): string | null {
-  const raw = (process.env.PUBLIC_BASE_URL || '').trim();
+  const raw = (process.env.HAVEN_PERMANENT_URL || process.env.PUBLIC_BASE_URL || '').trim();
   if (!raw) return null;
   try {
     return new URL(raw).origin.toLowerCase();

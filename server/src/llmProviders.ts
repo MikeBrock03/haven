@@ -312,7 +312,7 @@ ${params.userMessage}${langDirective ? `\n\n${langDirective}` : ''}`;
         headers: getHeaders(config),
         body: JSON.stringify({
           model,
-          keep_alive: '30m',
+          keep_alive: -1,
           temperature: attempt === 0 ? 0.25 : 0.0,
           max_tokens: 420,
           response_format: { type: 'json_object' },
@@ -349,7 +349,7 @@ ${params.userMessage}${langDirective ? `\n\n${langDirective}` : ''}`;
         headers: getHeaders(config),
         body: JSON.stringify({
           model,
-          keep_alive: '30m',
+          keep_alive: -1,
           temperature: 0.2,
           max_tokens: 260,
           messages: [
@@ -369,6 +369,9 @@ ${params.userMessage}${langDirective ? `\n\n${langDirective}` : ''}`;
       }
     } catch {
       // ignore
+    }
+    if (!fallbackReply && lastErr) {
+      throw lastErr;
     }
     return {
       mode: 'chat',
@@ -480,7 +483,7 @@ ${params.userMessage}${langDirective ? `\n\n${langDirective}` : ''}`;
         headers: getHeaders(config),
         body: JSON.stringify({
           model,
-          keep_alive: '30m',
+          keep_alive: -1,
           temperature: 0.2,
           max_tokens: 260,
           messages: [
