@@ -650,6 +650,8 @@ export class WorkspaceManager {
         // non-fatal
       }
     }
+    // Ensure all nudged keys & proactive messages flush to GCS before Cloud Run throttles CPU after HTTP 200
+    flushAllPendingFileWrites();
     return checked;
   }
 

@@ -196,6 +196,7 @@ function getLockoutRemainingSec(ip: string): number {
 
 function recordAuthFailure(ip: string): boolean {
   const now = Date.now();
+  pruneRateLimitMaps(now);
   const rec = authFailures.get(ip);
   const nextCount = (rec?.count || 0) + 1;
   const locked = nextCount >= 5;

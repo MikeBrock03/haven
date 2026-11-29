@@ -1088,11 +1088,14 @@ export class AgentOrchestrator {
     }, 6000);
   }
 
-  private async maybeSendAutonomousProactiveMessage() {
+  private async maybeSendAutonomousProactiveMessage(opts?: {
+    ignoreIdleCooldown?: boolean;
+    awaitPush?: boolean;
+  }) {
     if (this.isBusy) return;
     const p = this.profile.get();
     if (!p.onboardingCompleted) return;
-    if (Date.now() - this.lastActivityAt < 9000) return;
+    if (!opts?.ignoreIdleCooldown && Date.now() - this.lastActivityAt < 9000) return;
 
     const trigger = this.connectors.findNextProactiveTrigger();
     if (!trigger) return;
@@ -1124,11 +1127,19 @@ export class AgentOrchestrator {
         body: text,
         kind: 'proactive',
       });
-      void this.push.sendAll({
+      const pushPromise = this.push.sendAll({
         title: 'Haven',
         body: text,
         tag: `haven-proactive-${trigger.key}`,
       });
+      if (opts?.awaitPush) {
+        await Promise.race([
+          pushPromise.catch(() => 0),
+          new Promise<void>((r) => setTimeout(r, 6000)),
+        ]);
+      } else {
+        void pushPromise;
+      }
     } catch (err) {
       console.error('[Proactive] skipped:', err);
     } finally {
@@ -1137,7 +1148,8 @@ export class AgentOrchestrator {
   }
 
   async checkProactiveNow(): Promise<void> {
-    await this.maybeSendAutonomousProactiveMessage();
+    await this.maybeSendAutonomousProactiveMessage({ ignoreIdleCooldown: true, awaitPush: true });
+    this.flushPendingWrites();
   }
 
   shutdown(options?: { discardPendingWrites?: boolean }) {
