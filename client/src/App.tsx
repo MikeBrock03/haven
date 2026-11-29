@@ -1443,34 +1443,18 @@ export default function App() {
         {activeView === 'chat' ? (
           <>
             {serverOffline && (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  setApiBase(serverUrlInput);
-                  window.location.reload();
-                }}
-                className="shrink-0 mx-3.5 sm:mx-5 mt-2.5 rounded-[20px] bg-[#FAF8F4] border border-amber-300/70 p-3.5 space-y-2 shadow-xs"
-              >
-                <div className="text-[14px] font-semibold text-[#18181B]">
-                  Reconnecting to your Haven server…
+              <div className="shrink-0 mx-3.5 sm:mx-5 mt-2.5 rounded-[20px] bg-[#FAF8F4] border border-amber-300/70 p-3.5 flex items-center justify-between gap-3 shadow-xs">
+                <div className="text-[14px] font-medium text-[#18181B]">
+                  Reconnecting to Haven…
                 </div>
-                <div className="flex gap-2">
-                  <input
-                    type="url"
-                    required
-                    value={serverUrlInput}
-                    onChange={(e) => setServerUrlInput(e.target.value)}
-                    placeholder="https://your-haven-server.trycloudflare.com"
-                    className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-white border border-black/[0.14] text-[16px] text-[#18181B] outline-none"
-                  />
-                  <button
-                    type="submit"
-                    className="min-h-[44px] px-4 rounded-xl bg-[#146C4B] hover:bg-[#0F553B] text-white text-[14px] font-semibold shrink-0"
-                  >
-                    Connect
-                  </button>
-                </div>
-              </form>
+                <button
+                  type="button"
+                  onClick={() => window.location.reload()}
+                  className="min-h-[44px] px-4 rounded-xl bg-[#146C4B] hover:bg-[#0F553B] text-white text-[14px] font-semibold shrink-0"
+                >
+                  Retry
+                </button>
+              </div>
             )}
 
             <main ref={chatScrollRef} className="flex-1 overflow-y-auto px-4 sm:px-6 pt-4 pb-5">
@@ -1484,7 +1468,7 @@ export default function App() {
                   }`}
                 >
                   <Lock className="w-3.5 h-3.5 text-[#146C4B] shrink-0" />
-                  <span>Private on your device</span>
+                  <span>{config.provider === 'local_ollama' ? 'Private on your device' : 'Private isolated workspace'}</span>
                 </button>
               </div>
 

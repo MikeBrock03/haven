@@ -16,7 +16,9 @@ COPY server/ ./server/
 RUN cd server && npm run build && npm prune --omit=dev
 
 # Cloud Run listens on $PORT (default 8080) and mounts persistent encrypted GCS volume at /data
-RUN mkdir -p /data
+# Run as non-root pwuser (UID 1000 — matches Cloud Run GCS FUSE mount UID cleanly)
+RUN mkdir -p /data && chown -R pwuser:pwuser /app /data
+USER pwuser
 ENV NODE_ENV=production
 ENV PORT=8080
 ENV HAVEN_DATA_DIR=/data

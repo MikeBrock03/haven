@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { WebSocket } from 'ws';
 import { AgentOrchestrator } from './agentOrchestrator.js';
 import { LocalConnectorsStore } from './connectors.js';
+import { decryptAesGcmJson, encryptAesGcmJson } from './cryptoHelper.js';
 import { EncryptedMemoryStore } from './memoryStore.js';
 import { LocalProfileStore } from './profileStore.js';
 import { PushNotificationService } from './pushService.js';
@@ -46,33 +47,12 @@ export interface WorkspaceRuntime {
 const REGISTRY_SALT = 'haven-workspaces-registry-salt-v1';
 const MAX_CONCURRENT_BROWSERS = 3;
 
-function getPassphrase(): string {
-  return process.env.HAVEN_VAULT_PASSPHRASE || 'haven-user-device-key-local';
-}
-
 function encryptJson(data: unknown): string {
-  const key = crypto.scryptSync(getPassphrase(), REGISTRY_SALT, 32);
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-  const ciphertext = Buffer.concat([cipher.update(Buffer.from(JSON.stringify(data), 'utf8')), cipher.final()]);
-  return JSON.stringify({
-    alg: 'AES-256-GCM',
-    iv: iv.toString('base64'),
-    tag: cipher.getAuthTag().toString('base64'),
-    ciphertext: ciphertext.toString('base64'),
-  });
+  return encryptAesGcmJson(data, REGISTRY_SALT);
 }
 
 function decryptJson<T>(raw: string): T {
-  const payload = JSON.parse(raw) as { iv: string; tag: string; ciphertext: string };
-  const key = crypto.scryptSync(getPassphrase(), REGISTRY_SALT, 32);
-  const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(payload.iv, 'base64'));
-  decipher.setAuthTag(Buffer.from(payload.tag, 'base64'));
-  const plain = Buffer.concat([
-    decipher.update(Buffer.from(payload.ciphertext, 'base64')),
-    decipher.final(),
-  ]);
-  return JSON.parse(plain.toString('utf8')) as T;
+  return decryptAesGcmJson<T>(raw, REGISTRY_SALT);
 }
 
 function hashPasscode(passcode: string, saltHex?: string): { salt: string; hash: string } {
@@ -133,7 +113,8 @@ export class WorkspaceManager {
     }
 
     let secret = (process.env.HAVEN_SESSION_SECRET || persistedSecrets.sessionSecret || '').trim();
-    let invite = (process.env.HAVEN_INVITE_CODE || persistedSecrets.inviteCode || '').trim();
+    // Prefer persisted runtime inviteCode when present so admin invite-code changes survive Cloud Run restarts!
+    let invite = (persistedSecrets.inviteCode || process.env.HAVEN_INVITE_CODE || '').trim();
     if (!process.env.HAVEN_ACCESS_PIN && persistedSecrets.ownerPin) {
       this.ownerPin = persistedSecrets.ownerPin;
     }
@@ -244,7 +225,23 @@ export class WorkspaceManager {
   setInviteCode(newCode: string): string {
     const clean = newCode.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 24);
     this.inviteCode = clean;
-    saveEnvVarsLocally({ HAVEN_INVITE_CODE: clean });
+    try {
+      const secretsFile = path.join(this.rootDir, '.haven-runtime-secrets.enc');
+      fs.writeFileSync(
+        secretsFile,
+        encryptJson({ sessionSecret: this.sessionSecret, inviteCode: clean, ownerPin: this.ownerPin }),
+        { mode: 0o600 }
+      );
+    } catch (err) {
+      console.error('[Workspaces] Could not persist invite code to runtime secrets:', err);
+    }
+    if (!process.env.K_SERVICE && !process.env.HAVEN_DATA_DIR) {
+      try {
+        saveEnvVarsLocally({ HAVEN_INVITE_CODE: clean });
+      } catch {
+        // non-fatal
+      }
+    }
     return clean;
   }
 

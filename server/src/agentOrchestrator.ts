@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { v4 as uuid } from 'uuid';
@@ -7,6 +6,7 @@ import {
   type ConnectorId,
   type LocalConnectorsStore,
 } from './connectors.js';
+import { decryptAesGcmJson, encryptAesGcmJson } from './cryptoHelper.js';
 import {
   assessAndSynthesizeLookup,
   extractMemoryFromMessage,
@@ -1015,26 +1015,13 @@ export class AgentOrchestrator {
     this.startProactiveWatcher();
   }
 
-  private getMessagesKey(): Buffer {
-    const pass = process.env.HAVEN_VAULT_PASSPHRASE || 'haven-user-device-key-local';
-    return crypto.scryptSync(pass, 'haven-chat-history-salt-v1', 32);
-  }
-
   private loadPersistedMessages() {
     try {
       if (!fs.existsSync(this.messagesFile)) return;
-      const raw = JSON.parse(fs.readFileSync(this.messagesFile, 'utf8')) as {
-        iv: string;
-        tag: string;
-        ciphertext: string;
-      };
-      const decipher = crypto.createDecipheriv('aes-256-gcm', this.getMessagesKey(), Buffer.from(raw.iv, 'base64'));
-      decipher.setAuthTag(Buffer.from(raw.tag, 'base64'));
-      const plain = Buffer.concat([
-        decipher.update(Buffer.from(raw.ciphertext, 'base64')),
-        decipher.final(),
-      ]).toString('utf8');
-      const parsed = JSON.parse(plain) as ChatMessage[];
+      const parsed = decryptAesGcmJson<ChatMessage[]>(
+        fs.readFileSync(this.messagesFile, 'utf8'),
+        'haven-chat-history-salt-v1'
+      );
       if (Array.isArray(parsed) && parsed.length > 0) {
         // Resolve any in-flight pending cards from before restart so stale buttons never dead-end
         this.messages = parsed.slice(-120).map((m) => {
@@ -1064,17 +1051,9 @@ export class AgentOrchestrator {
   private writeMessagesNow() {
     try {
       const slice = this.messages.slice(-120);
-      const iv = crypto.randomBytes(12);
-      const cipher = crypto.createCipheriv('aes-256-gcm', this.getMessagesKey(), iv);
-      const ciphertext = Buffer.concat([cipher.update(Buffer.from(JSON.stringify(slice), 'utf8')), cipher.final()]);
       fs.writeFileSync(
         this.messagesFile,
-        JSON.stringify({
-          alg: 'AES-256-GCM',
-          iv: iv.toString('base64'),
-          tag: cipher.getAuthTag().toString('base64'),
-          ciphertext: ciphertext.toString('base64'),
-        }),
+        encryptAesGcmJson(slice, 'haven-chat-history-salt-v1'),
         { mode: 0o600 }
       );
     } catch {
@@ -1576,12 +1555,26 @@ export class AgentOrchestrator {
 
       const currentUrl = this.vm.isRunning() ? this.vm.getState().currentUrl : null;
       const profileContext = this.profile.toPromptContext();
-      const memoryContext = `${profileContext}\n${this.memory.toPromptContext()}`;
-      const connectorsContext = this.connectors.toPromptContext(this.getSavedBankNames());
+      const rawMemoryContext = `${profileContext}\n${this.memory.toPromptContext()}`;
+      const rawConnectorsContext = this.connectors.toPromptContext(this.getSavedBankNames());
+      const rawUserMessage = options?.internalPrompt || text;
+      const rawHistory = options?.skipPushUser ? historyBefore.slice(0, -1) : historyBefore;
+
+      // Scrub sensitive identifiers (SSNs, cards, vault secrets) before sending prompts to external cloud inference
+      const shouldRedactPrompt = Boolean(config.redactPiiBeforeModel && config.provider !== 'local_ollama');
+      const redactIfExternal = (val: string) =>
+        shouldRedactPrompt ? this.vault.redactTextForModel(val).redacted : val;
+
+      const memoryContext = redactIfExternal(rawMemoryContext);
+      const connectorsContext = redactIfExternal(rawConnectorsContext);
+      const safePromptUserMessage = redactIfExternal(rawUserMessage);
+      const safeHistory = shouldRedactPrompt
+        ? rawHistory.map((m) => ({ ...m, content: redactIfExternal(m.content) }))
+        : rawHistory;
 
       const decision = await routeUserTurn(config, {
-        history: options?.skipPushUser ? historyBefore.slice(0, -1) : historyBefore,
-        userMessage: options?.internalPrompt || text,
+        history: safeHistory,
+        userMessage: safePromptUserMessage,
         currentBrowserUrl: currentUrl,
         memoryContext,
         connectorsContext,
@@ -1757,7 +1750,7 @@ export class AgentOrchestrator {
         sender: 'haven',
         kind: 'text',
         text: isConnectionErr
-          ? "Looks like Haven’s local engine is busy or paused right now. Give it a second and try again."
+          ? "Haven’s assistant is momentarily busy — give it a second and try again."
           : `Hit a quick snag: ${msg}`,
       });
     } finally {
@@ -1768,7 +1761,11 @@ export class AgentOrchestrator {
           text
         );
       if (!options?.internalPrompt && hasPersonalMemorySignal) {
-        void extractMemoryFromMessage(config, text).then((extracted) => {
+        const memInput =
+          config.redactPiiBeforeModel && config.provider !== 'local_ollama'
+            ? this.vault.redactTextForModel(text).redacted
+            : text;
+        void extractMemoryFromMessage(config, memInput).then((extracted) => {
           if (extracted.shouldSave && extracted.title && extracted.category) {
             this.memory.add({
               category: extracted.category,

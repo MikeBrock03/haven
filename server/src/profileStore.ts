@@ -1,10 +1,9 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { decryptAesGcmJson, encryptAesGcmJson } from './cryptoHelper.js';
 import type { AvatarStyle, UserProfile } from './types.js';
 
 const SALT = 'haven-profile-salt-v1';
-const PASSPHRASE = process.env.HAVEN_VAULT_PASSPHRASE || 'haven-user-device-key-local';
 
 const VALID_STYLES = new Set<AvatarStyle>(['doorway', 'pebble', 'sunbeam', 'sprout', 'owl', 'cloud']);
 
@@ -16,29 +15,12 @@ const DEFAULT_PROFILE: UserProfile = {
   onboardingCompleted: false,
 };
 
-function deriveKey(): Buffer {
-  return crypto.scryptSync(PASSPHRASE, SALT, 32);
-}
-
 function encryptJson(data: unknown): string {
-  const key = deriveKey();
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-  const encrypted = Buffer.concat([cipher.update(Buffer.from(JSON.stringify(data), 'utf8')), cipher.final()]);
-  return JSON.stringify({
-    iv: iv.toString('base64'),
-    tag: cipher.getAuthTag().toString('base64'),
-    ciphertext: encrypted.toString('base64'),
-  });
+  return encryptAesGcmJson(data, SALT);
 }
 
 function decryptJson<T>(raw: string): T {
-  const p = JSON.parse(raw) as { iv: string; tag: string; ciphertext: string };
-  const decipher = crypto.createDecipheriv('aes-256-gcm', deriveKey(), Buffer.from(p.iv, 'base64'));
-  decipher.setAuthTag(Buffer.from(p.tag, 'base64'));
-  return JSON.parse(
-    Buffer.concat([decipher.update(Buffer.from(p.ciphertext, 'base64')), decipher.final()]).toString('utf8')
-  ) as T;
+  return decryptAesGcmJson<T>(raw, SALT);
 }
 
 export class LocalProfileStore {

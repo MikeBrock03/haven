@@ -130,9 +130,12 @@ function stripUrlQuery(rawUrl: string | null | undefined): string {
   }
 }
 
+function stripThinkBlocks(raw: string): string {
+  return raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+}
+
 function parseLooseJson<T>(raw: string): T {
-  const cleaned = raw
-    .trim()
+  const cleaned = stripThinkBlocks(raw)
     .replace(/^```json\s*/i, '')
     .replace(/^```\s*/i, '')
     .replace(/\s*```$/i, '')
@@ -236,16 +239,31 @@ function getFallbackCloudModel(config: EngineConfig, currentModel: string): stri
   return null;
 }
 
+function cloudModelOpts(config: EngineConfig, body: Record<string, unknown>): Record<string, unknown> {
+  if (config.provider === 'local_ollama') return {};
+  if (/api\.groq\.com/i.test(config.baseUrl)) {
+    // Groq reasoning models (qwen/qwen3.8-27b, openai/gpt-oss-120b) count reasoning tokens toward max_tokens.
+    // Give generous headroom (>= 1400) + low reasoning_effort so JSON/chat replies stay sub-second and never starve!
+    const currentMax = Number(body.max_tokens || 0);
+    return {
+      reasoning_effort: 'low',
+      max_tokens: Math.max(1400, currentMax),
+    };
+  }
+  return {};
+}
+
 async function postChatCompletion(
   config: EngineConfig,
   body: Record<string, unknown>,
   timeoutMs: number
 ): Promise<Response> {
   const endpoint = chatCompletionsUrl(config.baseUrl);
+  const payload = { ...ollamaOnlyOpts(config), ...body, ...cloudModelOpts(config, body) };
   const res = await fetch(endpoint, {
     method: 'POST',
     headers: getHeaders(config),
-    body: JSON.stringify({ ...ollamaOnlyOpts(config), ...body }),
+    body: JSON.stringify(payload),
     signal: AbortSignal.timeout(timeoutMs),
   });
   // If Groq hits transient 429 rate-limit or 503 capacity bursts, seamlessly fall back to open-source GPT-OSS 120B (or Qwen 3.8 27B)
@@ -255,7 +273,7 @@ async function postChatCompletion(
       return fetch(endpoint, {
         method: 'POST',
         headers: getHeaders(config),
-        body: JSON.stringify({ ...ollamaOnlyOpts(config), ...body, model: fbModel }),
+        body: JSON.stringify({ ...payload, model: fbModel }),
         signal: AbortSignal.timeout(timeoutMs),
       });
     }
@@ -856,7 +874,7 @@ export async function synthesizeWebAnswer(
   }
   const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
   let rawOut =
-    json.choices?.[0]?.message?.content?.trim() ||
+    stripThinkBlocks(json.choices?.[0]?.message?.content || '') ||
     "I checked online, though nothing live is posted yet — want me to check a specific team or site?";
 
   // Clean formatting polish: preserve clean markdown bullets, strip internal vault tokens & footer/disclaimer boilerplate
@@ -1090,7 +1108,7 @@ Keep it 2 short sentences max. Sound like a helpful family friend — never form
   if (!res.ok) throw new Error(`Model error (${res.status})`);
   const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
   let reply =
-    json.choices?.[0]?.message?.content?.trim() ||
+    stripThinkBlocks(json.choices?.[0]?.message?.content || '') ||
     `Hey${userName ? ` ${userName}` : ''} — quick heads up: ${params.triggerSummary} Want a hand with that?`;
 
   // Deterministic safeguard: never accidentally greet the user by the assistant's own name!

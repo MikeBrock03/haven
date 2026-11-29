@@ -1,4 +1,6 @@
+import dns from 'node:dns/promises';
 import fs from 'node:fs';
+import net from 'node:net';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
 import { v4 as uuid } from 'uuid';
 import type { BrowserFrame, DOMElementSnapshot, VMState, VMStatus } from './types.js';
@@ -6,6 +8,85 @@ import type { EncryptedVault } from './vault.js';
 
 const DESKTOP_VIEWPORT = { width: 1200, height: 760 };
 const MOBILE_VIEWPORT = { width: 412, height: 780 };
+
+// Fast cached SSRF guard: prevents Playwright from reaching localhost, private LANs, or GCP 169.254.169.254 metadata!
+const hostSafetyCache = new Map<string, { blocked: boolean; expiresAt: number }>();
+
+function isPrivateOrReservedIp(ipRaw: string): boolean {
+  const ip = ipRaw.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!ip) return true;
+  // Unwrap IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1 or ::ffff:169.254.169.254)
+  const v4Mapped = ip.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
+  const checkIp = v4Mapped ? v4Mapped[1] : ip;
+  const ver = net.isIP(checkIp);
+  if (ver === 4) {
+    const parts = checkIp.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true; // Link-local & GCP metadata 169.254.169.254
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+    if (a >= 224) return true; // Multicast / reserved
+    return false;
+  }
+  if (ver === 6) {
+    if (checkIp === '::' || checkIp === '::1') return true;
+    if (/^(fc|fd)/i.test(checkIp)) return true; // Unique local fc00::/7
+    if (/^fe[89ab]/i.test(checkIp)) return true; // Link-local fe80::/10
+    if (/^ff/i.test(checkIp)) return true; // Multicast
+    return false;
+  }
+  return true;
+}
+
+async function isBlockedBrowserHost(hostnameRaw: string): Promise<boolean> {
+  const host = hostnameRaw.trim().toLowerCase().replace(/\.$/, '').replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host === 'metadata' ||
+    host === 'metadata.google.internal' ||
+    host === 'host.docker.internal'
+  ) {
+    return true;
+  }
+  if (net.isIP(host)) {
+    return isPrivateOrReservedIp(host);
+  }
+  const now = Date.now();
+  const cached = hostSafetyCache.get(host);
+  if (cached && cached.expiresAt > now) return cached.blocked;
+  try {
+    const records = await dns.lookup(host, { all: true, verbatim: true });
+    const blocked = records.length === 0 || records.some((r) => isPrivateOrReservedIp(r.address));
+    hostSafetyCache.set(host, { blocked, expiresAt: now + 60_000 });
+    return blocked;
+  } catch {
+    // Do not poison cache on transient DNS miss; fail closed for unresolvable internal hosts
+    return true;
+  }
+}
+
+async function assertPublicHttpUrl(rawUrl: string): Promise<URL> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('Invalid website address.');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Unsupported protocol "${parsed.protocol}" — only public http/https sites are allowed.`);
+  }
+  if (await isBlockedBrowserHost(parsed.hostname)) {
+    throw new Error(`Blocked private or internal network address (${parsed.hostname}).`);
+  }
+  return parsed;
+}
 
 function findChromeExecutable(): string | undefined {
   const candidates = [
@@ -189,7 +270,7 @@ export class EphemeralVMManager {
       viewport: this.getActiveViewport(),
       isMobile: this.viewportMode === 'mobile',
       hasTouch: this.viewportMode === 'mobile',
-      ignoreHTTPSErrors: true,
+      ignoreHTTPSErrors: false,
       locale: 'en-US',
       timezoneId: 'America/Los_Angeles',
       userAgent:
@@ -209,16 +290,44 @@ export class EphemeralVMManager {
       })
       .catch(() => {});
 
-    // Block unsafe local schemes cleanly WITHOUT intercepting every HTTPS subresource over IPC
-    // (preserves native browser timing & Auth0/bank script compatibility)
-    await this.context.route(/^(file|chrome):/i, async (route) => {
-      const reqUrl = route.request().url();
-      this.vault.recordAudit({
-        category: 'egress_block',
-        summary: `Blocked restricted URI: ${reqUrl.slice(0, 48)}`,
-        detail: 'Local file and internal browser URIs are never accessible',
-      });
-      await route.abort('blockedbyclient');
+    // Full SSRF & scheme filter across navigations, redirects, iframes, and subresources
+    await this.context.route('**/*', async (route) => {
+      const req = route.request();
+      const reqUrl = req.url();
+      const resourceType = req.resourceType();
+      try {
+        const parsed = new URL(reqUrl);
+        if (parsed.protocol === 'data:' || parsed.protocol === 'blob:') {
+          // Allow inline data/blob URLs only for non-document subresources (images/fonts/styles)
+          if (resourceType !== 'document') {
+            await route.continue();
+            return;
+          }
+          await route.abort('blockedbyclient');
+          return;
+        }
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          this.vault.recordAudit({
+            category: 'egress_block',
+            summary: `Blocked restricted URI: ${reqUrl.slice(0, 48)}`,
+            detail: 'Only public http/https websites are accessible inside the private browser',
+          });
+          await route.abort('blockedbyclient');
+          return;
+        }
+        if (await isBlockedBrowserHost(parsed.hostname)) {
+          this.vault.recordAudit({
+            category: 'egress_block',
+            summary: `Blocked internal/private host: ${parsed.hostname}`,
+            detail: 'Private LAN, loopback, and cloud metadata endpoints are strictly blocked',
+          });
+          await route.abort('blockedbyclient');
+          return;
+        }
+        await route.continue();
+      } catch {
+        await route.abort('blockedbyclient');
+      }
     });
 
     const attachPageAudit = (p: Page) => {
@@ -336,11 +445,13 @@ export class EphemeralVMManager {
   }
 
   async navigate(url: string, stepLabel?: string, timeoutMs = 18000): Promise<BrowserFrame> {
+    const raw = url.trim();
+    const target = /^[a-z][a-z0-9+.-]*:/i.test(raw) ? raw : `https://${raw}`;
+    const parsedTarget = await assertPublicHttpUrl(target);
     const page = await this.ensureBooted();
     this.touchActivity();
-    const target = /^https?:\/\//i.test(url.trim()) ? url.trim() : `https://${url.trim()}`;
     try {
-      await page.goto(target, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
+      await page.goto(parsedTarget.toString(), { waitUntil: 'domcontentloaded', timeout: timeoutMs });
     } catch (err) {
       if (page.url() === 'about:blank') throw err;
     }
@@ -348,7 +459,7 @@ export class EphemeralVMManager {
     if (!this.state.silent) {
       await this.dismissCookieBanners(page);
     }
-    return this.captureFrame(stepLabel || `Opened ${new URL(target).hostname}`);
+    return this.captureFrame(stepLabel || `Opened ${parsedTarget.hostname}`);
   }
 
   private async dismissCookieBanners(page: Page) {

@@ -20,7 +20,7 @@ export class PushNotificationService {
     this.subsFile = path.resolve(dataDir, '.haven-push-subs.json');
     this.keys = this.loadOrCreateKeys();
     webpush.setVapidDetails(
-      process.env.VAPID_SUBJECT || 'mailto:privacy@haven.local',
+      process.env.VAPID_SUBJECT || 'mailto:brockman.michael2003@gmail.com',
       this.keys.publicKey,
       this.keys.privateKey
     );

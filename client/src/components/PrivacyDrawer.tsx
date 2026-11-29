@@ -286,9 +286,7 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
     typeof window !== 'undefined' && window.location.hostname.endsWith('github.io')
       ? `${window.location.origin}${window.location.pathname}`
       : integrations.publicUrl || integrations.lanUrls[0] || window.location.origin;
-  const phoneUrl = isOwner && accessPin
-    ? `${basePhoneUrl}${basePhoneUrl.includes('?') ? '&' : '?'}pin=${encodeURIComponent(accessPin)}`
-    : basePhoneUrl;
+  const phoneUrl = basePhoneUrl;
   const friendInviteUrl = basePhoneUrl;
 
   const copyPhoneUrl = async () => {
@@ -477,7 +475,7 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                   What happens in {assistantName} stays with you.
                 </h3>
                 <p className="relative text-[15px] text-white/85 leading-relaxed mt-3">
-                  No ads. No tracking. No big-tech company reading over your shoulder — not even us.
+                  No ads. No tracking. Your passwords, chats, and connected accounts stay encrypted and isolated from everyone else.
                 </p>
               </div>
 

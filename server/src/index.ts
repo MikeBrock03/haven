@@ -121,7 +121,7 @@ const workspaces = new WorkspaceManager({
 workspaces.getOrCreateRuntime('owner');
 
 const app = express();
-app.set('trust proxy', true);
+app.set('trust proxy', IS_CLOUD_RUN ? 1 : true);
 app.use(
   cors({
     origin: (origin, cb) => {
@@ -151,6 +151,19 @@ function recordRegistration(ip: string): void {
 }
 
 function getClientIp(req: http.IncomingMessage): string {
+  if (IS_CLOUD_RUN) {
+    // On Cloud Run, Google Front End (GFE) appends the verified client IP to the RIGHT of X-Forwarded-For
+    // and does NOT strip attacker-supplied CF-Connecting-IP or leading XFF values!
+    const xff = req.headers['x-forwarded-for'];
+    if (typeof xff === 'string' && xff.trim()) {
+      const parts = xff
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (parts.length > 0) return parts[parts.length - 1];
+    }
+    return req.socket?.remoteAddress || 'unknown';
+  }
   const cfIp = req.headers['cf-connecting-ip'];
   if (typeof cfIp === 'string' && cfIp.trim()) return cfIp.trim();
   const xff = req.headers['x-forwarded-for'];

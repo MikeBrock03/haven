@@ -1,7 +1,7 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { v4 as uuid } from 'uuid';
+import { decryptAesGcmJson, encryptAesGcmJson } from './cryptoHelper.js';
 
 export type MemoryCategory = 'goal' | 'plan' | 'idea' | 'lesson' | 'preference';
 
@@ -16,36 +16,13 @@ export interface MemoryItem {
 }
 
 const SALT = 'haven-local-memory-salt-v1';
-const PASSPHRASE = process.env.HAVEN_VAULT_PASSPHRASE || 'haven-user-device-key-local';
-
-function deriveKey(): Buffer {
-  return crypto.scryptSync(PASSPHRASE, SALT, 32);
-}
 
 function encryptJson(data: unknown): string {
-  const key = deriveKey();
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-  const encrypted = Buffer.concat([cipher.update(Buffer.from(JSON.stringify(data), 'utf8')), cipher.final()]);
-  const tag = cipher.getAuthTag();
-  return JSON.stringify({
-    alg: 'AES-256-GCM',
-    iv: iv.toString('base64'),
-    tag: tag.toString('base64'),
-    ciphertext: encrypted.toString('base64'),
-  });
+  return encryptAesGcmJson(data, SALT);
 }
 
 function decryptJson<T>(raw: string): T {
-  const payload = JSON.parse(raw) as { iv: string; tag: string; ciphertext: string };
-  const key = deriveKey();
-  const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(payload.iv, 'base64'));
-  decipher.setAuthTag(Buffer.from(payload.tag, 'base64'));
-  const decrypted = Buffer.concat([
-    decipher.update(Buffer.from(payload.ciphertext, 'base64')),
-    decipher.final(),
-  ]);
-  return JSON.parse(decrypted.toString('utf8')) as T;
+  return decryptAesGcmJson<T>(raw, SALT);
 }
 
 const STARTER_MEMORIES: MemoryItem[] = [

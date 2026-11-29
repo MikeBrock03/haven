@@ -28,9 +28,14 @@ GOOGLE_CLIENT_SECRET="${GOOGLE_CLIENT_SECRET:-$(get_env GOOGLE_CLIENT_SECRET)}"
 HAVEN_ACCESS_PIN="${HAVEN_ACCESS_PIN:-$(get_env HAVEN_ACCESS_PIN)}"
 HAVEN_SESSION_SECRET="${HAVEN_SESSION_SECRET:-$(get_env HAVEN_SESSION_SECRET)}"
 HAVEN_INVITE_CODE="${HAVEN_INVITE_CODE:-$(get_env HAVEN_INVITE_CODE)}"
+HAVEN_VAULT_PASSPHRASE="${HAVEN_VAULT_PASSPHRASE:-$(get_env HAVEN_VAULT_PASSPHRASE)}"
 
 if [[ -z "$GROQ_KEY" ]]; then
   echo "ERROR: Set GROQ_API_KEY (or save GROQ_API_KEY=... in server/.env) first."
+  exit 1
+fi
+if [[ ${#HAVEN_VAULT_PASSPHRASE} -lt 16 ]]; then
+  echo "ERROR: Set HAVEN_VAULT_PASSPHRASE (>= 16 chars) in server/.env first."
   exit 1
 fi
 
@@ -109,7 +114,7 @@ spec:
           resources:
             limits:
               cpu: "2"
-              memory: 2Gi
+              memory: 4Gi
           env:
             - name: NODE_ENV
               value: "production"
@@ -133,6 +138,8 @@ spec:
               value: "${HAVEN_SESSION_SECRET}"
             - name: HAVEN_INVITE_CODE
               value: "${HAVEN_INVITE_CODE}"
+            - name: HAVEN_VAULT_PASSPHRASE
+              value: "${HAVEN_VAULT_PASSPHRASE}"
             - name: HAVEN_PERMANENT_URL
               value: "${EXISTING_URL}"
             - name: PUBLIC_BASE_URL

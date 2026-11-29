@@ -1,9 +1,9 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
 import type { BankTransaction, CalendarEvent, EmailSnippet } from './connectors.js';
+import { decryptAesGcmJson, encryptAesGcmJson } from './cryptoHelper.js';
 
 interface GoogleOAuthTokenRecord {
   accessToken: string;
@@ -19,42 +19,15 @@ function googleTokenFile(dataDir: string = process.cwd()): string {
   return path.resolve(dataDir, '.haven-google-oauth.enc');
 }
 
-function deriveTokenKey(): Buffer {
-  const pass = process.env.HAVEN_VAULT_PASSPHRASE || 'haven-user-device-key-local';
-  return crypto.scryptSync(pass, GOOGLE_TOKEN_SALT, 32);
-}
-
 function saveGoogleTokens(record: GoogleOAuthTokenRecord, dataDir: string = process.cwd()): void {
-  const key = deriveTokenKey();
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-  const ciphertext = Buffer.concat([cipher.update(Buffer.from(JSON.stringify(record), 'utf8')), cipher.final()]);
-  const payload = {
-    alg: 'AES-256-GCM',
-    iv: iv.toString('base64'),
-    tag: cipher.getAuthTag().toString('base64'),
-    ciphertext: ciphertext.toString('base64'),
-  };
-  fs.writeFileSync(googleTokenFile(dataDir), JSON.stringify(payload), { mode: 0o600 });
+  fs.writeFileSync(googleTokenFile(dataDir), encryptAesGcmJson(record, GOOGLE_TOKEN_SALT), { mode: 0o600 });
 }
 
 function loadGoogleTokens(dataDir: string = process.cwd()): GoogleOAuthTokenRecord | null {
   try {
     const file = googleTokenFile(dataDir);
     if (!fs.existsSync(file)) return null;
-    const payload = JSON.parse(fs.readFileSync(file, 'utf8')) as {
-      iv: string;
-      tag: string;
-      ciphertext: string;
-    };
-    const key = deriveTokenKey();
-    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(payload.iv, 'base64'));
-    decipher.setAuthTag(Buffer.from(payload.tag, 'base64'));
-    const plain = Buffer.concat([
-      decipher.update(Buffer.from(payload.ciphertext, 'base64')),
-      decipher.final(),
-    ]);
-    return JSON.parse(plain.toString('utf8')) as GoogleOAuthTokenRecord;
+    return decryptAesGcmJson<GoogleOAuthTokenRecord>(fs.readFileSync(file, 'utf8'), GOOGLE_TOKEN_SALT);
   } catch {
     return null;
   }
