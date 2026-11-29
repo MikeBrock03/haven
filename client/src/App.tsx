@@ -1215,12 +1215,22 @@ export default function App() {
               </button>
             </form>
           )}
-          <div className="pt-1 text-[12px] text-[#78716C] flex items-center justify-center gap-3">
-            <a href="./privacy.html" target="_blank" rel="noreferrer" className="hover:text-[#146C4B] underline-offset-2 hover:underline">
+          <div className="pt-1 text-[13px] text-[#78716C] flex items-center justify-center gap-2">
+            <a
+              href="./privacy.html"
+              target="_blank"
+              rel="noreferrer"
+              className="min-h-[44px] inline-flex items-center px-3 hover:text-[#146C4B] underline-offset-2 hover:underline"
+            >
               Privacy Policy
             </a>
-            <span>·</span>
-            <a href="./terms.html" target="_blank" rel="noreferrer" className="hover:text-[#146C4B] underline-offset-2 hover:underline">
+            <span aria-hidden="true">·</span>
+            <a
+              href="./terms.html"
+              target="_blank"
+              rel="noreferrer"
+              className="min-h-[44px] inline-flex items-center px-3 hover:text-[#146C4B] underline-offset-2 hover:underline"
+            >
               Terms
             </a>
           </div>
@@ -1229,71 +1239,46 @@ export default function App() {
     );
   }
 
-  // If the remote Haven server tunnel is offline, show a clear reconnect screen instead of dumping
-  // the user back into onboarding where every button silently fails!
+  // If Haven is briefly waking up or unreachable, show a clean, friendly one-tap reconnect screen
   if (serverOffline && !previewOnboarding && messages.length === 0) {
     return (
       <div className="h-[100dvh] w-full bg-[#FAF8F4] flex items-center justify-center p-5">
-        <div className="w-full max-w-[440px] rounded-[28px] bg-white border border-black/[0.08] shadow-[0_24px_60px_-20px_rgba(24,24,27,0.14)] p-6 space-y-4 text-center">
+        <div className="w-full max-w-[420px] rounded-[28px] bg-white border border-black/[0.08] shadow-[0_24px_60px_-20px_rgba(24,24,27,0.14)] p-6 space-y-5 text-center">
           <div className="flex justify-center">
             <HavenAvatar size="lg" styleVariant={profile.avatarStyle} mood="idle" />
           </div>
           <div className="space-y-1.5">
             <h1 className="font-display font-bold text-[22px] text-[#1C1917]">
-              Can’t reach your Haven server
+              Waking up Haven…
             </h1>
-            <p className="text-[14.5px] text-[#57534E] leading-relaxed">
-              Your Mac’s Haven backend or tunnel may have gone to sleep. Make sure Haven is running, or paste the current server link below.
+            <p className="text-[15px] text-[#57534E] leading-relaxed">
+              Haven is starting up or temporarily unreachable. Tap below to reconnect in a second.
             </p>
           </div>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              setApiBase(serverUrlInput);
-              window.location.reload();
+          <button
+            type="button"
+            onClick={async () => {
+              const fresh = await discoverLiveEndpoint();
+              if (fresh) setServerUrlInput(fresh);
+              setServerOffline(false);
+              setBootstrapTick((t) => t + 1);
             }}
-            className="space-y-2.5 text-left"
+            className="w-full min-h-[50px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] text-white text-[16px] font-semibold shadow-sm transition"
           >
-            <input
-              type="url"
-              value={serverUrlInput}
-              onChange={(e) => setServerUrlInput(e.target.value)}
-              placeholder="https://your-tunnel.trycloudflare.com"
-              className="w-full px-3.5 py-3 rounded-xl bg-[#F6F4EE] focus:bg-white border border-black/[0.14] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none"
-            />
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={async () => {
-                  const fresh = await discoverLiveEndpoint();
-                  if (fresh) setServerUrlInput(fresh);
-                  setServerOffline(false);
-                  setBootstrapTick((t) => t + 1);
-                }}
-                className="min-h-[48px] rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] text-[#1C1917] text-[15px] font-semibold transition"
-              >
-                Retry
-              </button>
-              <button
-                type="submit"
-                className="min-h-[48px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] text-white text-[15px] font-semibold transition"
-              >
-                Connect
-              </button>
-            </div>
-            {getApiBase() && (
-              <button
-                type="button"
-                onClick={() => {
-                  setApiBase('');
-                  window.location.reload();
-                }}
-                className="w-full min-h-[44px] text-[13.5px] font-semibold text-[#146C4B] hover:underline"
-              >
-                Reset to built-in server URL
-              </button>
-            )}
-          </form>
+            Reconnect to Haven
+          </button>
+          {getApiBase() && (
+            <button
+              type="button"
+              onClick={() => {
+                setApiBase('');
+                window.location.reload();
+              }}
+              className="w-full min-h-[44px] text-[14px] font-semibold text-[#146C4B] hover:underline"
+            >
+              Reset connection settings
+            </button>
+          )}
         </div>
       </div>
     );

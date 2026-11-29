@@ -521,7 +521,7 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                   <div className="rounded-xl bg-[#18181B] text-white px-3 py-2 flex items-center gap-2 shadow-sm">
                     <Lock className="w-3.5 h-3.5 text-[#8CD2AF]" />
                     <div>
-                      <div className="text-[9.5px] text-white/60 leading-none">Your device</div>
+                      <div className="text-[9.5px] text-white/60 leading-none">Encrypted vault</div>
                       <div className="text-[11px] font-mono tracking-wider mt-0.5">•••• 4242</div>
                     </div>
                   </div>
@@ -1338,7 +1338,7 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                           </div>
                           <div className="text-[13px] text-zinc-600 leading-snug mt-0.5">
                             {bankLive
-                              ? `${savedBankCount} saved on this device · Always asks first`
+                              ? `${savedBankCount} saved privately · Always asks first`
                               : c.connected
                                 ? `${c.sourceLabel || c.providerLabel}${c.itemCount > 0 ? ` · ${c.itemCount} synced` : ''}`
                                 : c.shortDesc}
@@ -1396,7 +1396,7 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
           {tab === 'saved' && (
             <div className="space-y-3.5">
               <p className="text-[14px] text-zinc-700 leading-relaxed">
-                Your website logins and details stay safely locked on this device and are only ever entered on their real website.
+                Your website logins and details stay encrypted inside your private workspace and are only ever entered on their real website.
               </p>
 
               <div className="space-y-3">

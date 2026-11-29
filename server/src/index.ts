@@ -136,8 +136,25 @@ const authFailures = new Map<string, { count: number; lockedUntil: number }>();
 // Per-IP hourly registration throttle (protects open self-signup from bot spam while effortless for real visitors!)
 const registerTimestamps = new Map<string, number[]>();
 
+function pruneRateLimitMaps(now: number): void {
+  if (authFailures.size > 500) {
+    for (const [k, v] of authFailures.entries()) {
+      if (v.lockedUntil <= now && v.count === 0) authFailures.delete(k);
+    }
+    if (authFailures.size > 1000) authFailures.clear();
+  }
+  if (registerTimestamps.size > 500) {
+    for (const [k, list] of registerTimestamps.entries()) {
+      const fresh = list.filter((ts) => now - ts < 60 * 60 * 1000);
+      if (fresh.length === 0) registerTimestamps.delete(k);
+      else registerTimestamps.set(k, fresh);
+    }
+  }
+}
+
 function isRegisterThrottled(ip: string): boolean {
   const now = Date.now();
+  pruneRateLimitMaps(now);
   const recent = (registerTimestamps.get(ip) || []).filter((ts) => now - ts < 60 * 60 * 1000);
   registerTimestamps.set(ip, recent);
   return recent.length >= 6;
@@ -242,6 +259,27 @@ app.get('/api/health', (_req, res) => {
     multiUser: true,
     ts: new Date().toISOString(),
   });
+});
+
+// Authenticated background wakeup tick (e.g. Cloud Scheduler every 5 min so reminders/calendar Web Push fire even at minScale=0!)
+app.post('/api/internal/tick', async (req, res) => {
+  const expected = (process.env.HAVEN_TICK_SECRET || process.env.HAVEN_SESSION_SECRET || '').trim();
+  const provided = String(req.headers['x-haven-tick-secret'] || '').trim();
+  if (!expected || !provided || expected.length !== provided.length) {
+    res.status(401).json({ ok: false, error: 'Unauthorized' });
+    return;
+  }
+  try {
+    if (!crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(expected))) {
+      res.status(401).json({ ok: false, error: 'Unauthorized' });
+      return;
+    }
+  } catch {
+    res.status(401).json({ ok: false, error: 'Unauthorized' });
+    return;
+  }
+  const checked = await workspaces.runProactiveTickAll();
+  res.json({ ok: true, checked, ts: new Date().toISOString() });
 });
 
 // Public auth status check (never leaks user data or acts as an un-throttled PIN oracle!)

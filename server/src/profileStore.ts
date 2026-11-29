@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { decryptAesGcmJson, encryptAesGcmJson } from './cryptoHelper.js';
+import { decryptAesGcmJson, encryptAesGcmJson, writeFileSafe } from './cryptoHelper.js';
 import type { AvatarStyle, UserProfile } from './types.js';
 
 const SALT = 'haven-profile-salt-v1';
@@ -59,7 +59,7 @@ export class LocalProfileStore {
 
   private persist() {
     try {
-      fs.writeFileSync(this.profileFile, encryptJson(this.profile), { mode: 0o600 });
+      writeFileSafe(this.profileFile, encryptJson(this.profile));
     } catch (err) {
       console.error('[Profile] Failed to write profile:', err);
     }

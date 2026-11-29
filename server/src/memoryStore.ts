@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { v4 as uuid } from 'uuid';
-import { decryptAesGcmJson, encryptAesGcmJson } from './cryptoHelper.js';
+import { decryptAesGcmJson, encryptAesGcmJson, writeFileSafe } from './cryptoHelper.js';
 
 export type MemoryCategory = 'goal' | 'plan' | 'idea' | 'lesson' | 'preference';
 
@@ -83,7 +83,7 @@ export class EncryptedMemoryStore {
 
   private persist() {
     try {
-      fs.writeFileSync(this.memoryFile, encryptJson(this.items), { mode: 0o600 });
+      writeFileSafe(this.memoryFile, encryptJson(this.items));
     } catch (err) {
       console.error('[Memory] Failed to persist encrypted memory:', err);
     }

@@ -9,40 +9,52 @@ import type { EncryptedVault } from './vault.js';
 const DESKTOP_VIEWPORT = { width: 1200, height: 760 };
 const MOBILE_VIEWPORT = { width: 412, height: 780 };
 
-// Fast cached SSRF guard: prevents Playwright from reaching localhost, private LANs, or GCP 169.254.169.254 metadata!
+// Fast cached SSRF guard using Node's native net.BlockList:
+// Prevents Playwright from reaching localhost, private LANs, GCP 169.254.169.254 metadata,
+// OR hex IPv4-mapped IPv6 bypasses like [::ffff:a9fe:a9fe] / [::ffff:7f00:1] / NAT64!
 const hostSafetyCache = new Map<string, { blocked: boolean; expiresAt: number }>();
 
+const BLOCKED_IP_LIST = new net.BlockList();
+// IPv4 loopback, private, link-local (GCP metadata), CGNAT, documentation, multicast & reserved
+BLOCKED_IP_LIST.addSubnet('0.0.0.0', 8, 'ipv4');
+BLOCKED_IP_LIST.addSubnet('10.0.0.0', 8, 'ipv4');
+BLOCKED_IP_LIST.addSubnet('100.64.0.0', 10, 'ipv4');
+BLOCKED_IP_LIST.addSubnet('127.0.0.0', 8, 'ipv4');
+BLOCKED_IP_LIST.addSubnet('169.254.0.0', 16, 'ipv4');
+BLOCKED_IP_LIST.addSubnet('172.16.0.0', 12, 'ipv4');
+BLOCKED_IP_LIST.addSubnet('192.0.0.0', 24, 'ipv4');
+BLOCKED_IP_LIST.addSubnet('192.0.2.0', 24, 'ipv4');
+BLOCKED_IP_LIST.addSubnet('192.168.0.0', 16, 'ipv4');
+BLOCKED_IP_LIST.addSubnet('198.18.0.0', 15, 'ipv4');
+BLOCKED_IP_LIST.addSubnet('198.51.100.0', 24, 'ipv4');
+BLOCKED_IP_LIST.addSubnet('203.0.113.0', 24, 'ipv4');
+BLOCKED_IP_LIST.addSubnet('224.0.0.0', 4, 'ipv4');
+BLOCKED_IP_LIST.addSubnet('240.0.0.0', 4, 'ipv4');
+BLOCKED_IP_LIST.addAddress('255.255.255.255', 'ipv4');
+// IPv6 unspecified, loopback, IPv4-compatible, ALL IPv4-mapped (::ffff:0:0/96), NAT64, ULA, link-local, multicast
+BLOCKED_IP_LIST.addAddress('::', 'ipv6');
+BLOCKED_IP_LIST.addAddress('::1', 'ipv6');
+BLOCKED_IP_LIST.addSubnet('::', 96, 'ipv6');
+BLOCKED_IP_LIST.addSubnet('::ffff:0:0', 96, 'ipv6');
+BLOCKED_IP_LIST.addSubnet('64:ff9b::', 96, 'ipv6');
+BLOCKED_IP_LIST.addSubnet('64:ff9b:1::', 48, 'ipv6');
+BLOCKED_IP_LIST.addSubnet('100::', 64, 'ipv6');
+BLOCKED_IP_LIST.addSubnet('fc00::', 7, 'ipv6');
+BLOCKED_IP_LIST.addSubnet('fe80::', 10, 'ipv6');
+BLOCKED_IP_LIST.addSubnet('ff00::', 8, 'ipv6');
+
 function isPrivateOrReservedIp(ipRaw: string): boolean {
-  const ip = ipRaw.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  // Strip brackets and IPv6 zone indices (e.g. fe80::1%eth0)
+  const ip = ipRaw.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
   if (!ip) return true;
-  // Unwrap IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1 or ::ffff:169.254.169.254)
-  const v4Mapped = ip.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
-  const checkIp = v4Mapped ? v4Mapped[1] : ip;
-  const ver = net.isIP(checkIp);
-  if (ver === 4) {
-    const parts = checkIp.split('.').map(Number);
-    if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return true;
-    const [a, b] = parts;
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true; // Link-local & GCP metadata 169.254.169.254
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-    if (a >= 224) return true; // Multicast / reserved
-    return false;
-  }
-  if (ver === 6) {
-    if (checkIp === '::' || checkIp === '::1') return true;
-    if (/^(fc|fd)/i.test(checkIp)) return true; // Unique local fc00::/7
-    if (/^fe[89ab]/i.test(checkIp)) return true; // Link-local fe80::/10
-    if (/^ff/i.test(checkIp)) return true; // Multicast
-    return false;
-  }
+  const ver = net.isIP(ip);
+  if (ver === 4) return BLOCKED_IP_LIST.check(ip, 'ipv4');
+  if (ver === 6) return BLOCKED_IP_LIST.check(ip, 'ipv6');
   return true;
 }
 
 async function isBlockedBrowserHost(hostnameRaw: string): Promise<boolean> {
-  const host = hostnameRaw.trim().toLowerCase().replace(/\.$/, '').replace(/^\[|\]$/g, '');
+  const host = hostnameRaw.trim().toLowerCase().replace(/\.$/, '').replace(/^\[|\]$/g, '').split('%')[0];
   if (!host) return true;
   if (
     host === 'localhost' ||
@@ -64,7 +76,7 @@ async function isBlockedBrowserHost(hostnameRaw: string): Promise<boolean> {
   try {
     const records = await dns.lookup(host, { all: true, verbatim: true });
     const blocked = records.length === 0 || records.some((r) => isPrivateOrReservedIp(r.address));
-    hostSafetyCache.set(host, { blocked, expiresAt: now + 60_000 });
+    hostSafetyCache.set(host, { blocked, expiresAt: now + 5_000 });
     return blocked;
   } catch {
     // Do not poison cache on transient DNS miss; fail closed for unresolvable internal hosts

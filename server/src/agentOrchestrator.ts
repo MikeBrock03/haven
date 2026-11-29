@@ -1100,13 +1100,16 @@ export class AgentOrchestrator {
     this.isBusy = true;
     try {
       this.connectors.markNudged(trigger.key);
+      const cfg = this.getConfig();
+      const shouldRedact = Boolean(cfg.redactPiiBeforeModel && cfg.provider !== 'local_ollama');
+      const redact = (val: string) => (shouldRedact ? this.vault.redactTextForModel(val).redacted : val);
       const lastUserMsg = [...this.messages].reverse().find((m) => m.sender === 'user')?.text;
-      const text = await generateProactiveMessage(this.getConfig(), {
-        triggerSummary: trigger.summary,
-        memoryContext: `${this.profile.toPromptContext()}\n${this.memory.toPromptContext()}`,
+      const text = await generateProactiveMessage(cfg, {
+        triggerSummary: redact(trigger.summary),
+        memoryContext: redact(`${this.profile.toPromptContext()}\n${this.memory.toPromptContext()}`),
         userName: p.userName,
         assistantName: p.assistantName,
-        recentUserLanguageSample: lastUserMsg,
+        recentUserLanguageSample: lastUserMsg ? redact(lastUserMsg) : undefined,
       });
 
       this.pushMessage({
@@ -1131,6 +1134,10 @@ export class AgentOrchestrator {
     } finally {
       this.isBusy = false;
     }
+  }
+
+  async checkProactiveNow(): Promise<void> {
+    await this.maybeSendAutonomousProactiveMessage();
   }
 
   shutdown(options?: { discardPendingWrites?: boolean }) {
@@ -1733,7 +1740,7 @@ export class AgentOrchestrator {
           : 'On it — opening that up for you now.';
 
       await this.runRealBrowserTask({
-        goal: effectiveGoal,
+        goal: redactIfExternal(effectiveGoal),
         taskKind: decision.taskKind || 'lookup',
         intro: introLine,
         startUrl: decision.startUrl || '',

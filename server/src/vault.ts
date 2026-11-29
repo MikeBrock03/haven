@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { v4 as uuid } from 'uuid';
-import { decryptAesGcmJson, encryptAesGcmJson } from './cryptoHelper.js';
+import { decryptAesGcmJson, encryptAesGcmJson, writeFileSafe } from './cryptoHelper.js';
 import type {
   PrivacyAuditEntry,
   StoredSiteCookie,
@@ -120,7 +120,7 @@ export class EncryptedVault {
 
   private persist() {
     try {
-      fs.writeFileSync(this.vaultFile, encryptJson(this.entries), { mode: 0o600 });
+      writeFileSafe(this.vaultFile, encryptJson(this.entries));
     } catch (err) {
       console.error('[Vault] Failed to write encrypted vault file:', err);
     }
@@ -129,7 +129,7 @@ export class EncryptedVault {
 
   private persistSessions() {
     try {
-      fs.writeFileSync(this.sessionsFile, encryptJson(this.siteSessions), { mode: 0o600 });
+      writeFileSafe(this.sessionsFile, encryptJson(this.siteSessions));
     } catch (err) {
       console.error('[Vault] Failed to write encrypted sessions file:', err);
     }

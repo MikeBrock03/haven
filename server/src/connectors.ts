@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { v4 as uuid } from 'uuid';
-import { decryptAesGcmJson, encryptAesGcmJson } from './cryptoHelper.js';
+import { decryptAesGcmJson, encryptAesGcmJson, writeFileSafe } from './cryptoHelper.js';
 
 export type ConnectorId =
   | 'calendar'
@@ -327,7 +327,7 @@ export class LocalConnectorsStore {
 
   private persist() {
     try {
-      fs.writeFileSync(this.connectorsFile, encryptJson(this.data), { mode: 0o600 });
+      writeFileSafe(this.connectorsFile, encryptJson(this.data));
     } catch (err) {
       console.error('[Connectors] Failed to save:', err);
     }

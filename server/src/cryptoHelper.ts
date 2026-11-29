@@ -1,7 +1,73 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 
 const LEGACY_LOCAL_PASSPHRASE = 'haven-user-device-key-local';
 const keyCache = new Map<string, Buffer>();
+const lastWriteAt = new Map<string, number>();
+const pendingWrites = new Map<string, { content: string; timer: NodeJS.Timeout }>();
+const GCS_COALESCE_MS = 1250;
+
+/**
+ * Writes an encrypted store file cleanly while respecting GCS FUSE's 1-write/sec per-object rate limit
+ * on Cloud Run (leading-edge immediate write when idle, trailing-edge coalesce during rapid bursts).
+ */
+export function writeFileSafe(filePath: string, content: string): void {
+  const abs = path.resolve(filePath);
+  if (!process.env.K_SERVICE) {
+    fs.writeFileSync(abs, content, { mode: 0o600 });
+    return;
+  }
+  const now = Date.now();
+  const existing = pendingWrites.get(abs);
+  if (existing) {
+    existing.content = content;
+    return;
+  }
+  const prevAt = lastWriteAt.get(abs) || 0;
+  const waitMs = prevAt + GCS_COALESCE_MS - now;
+  if (waitMs <= 0) {
+    lastWriteAt.set(abs, now);
+    fs.writeFileSync(abs, content, { mode: 0o600 });
+    return;
+  }
+  const entry = {
+    content,
+    timer: setTimeout(() => {
+      pendingWrites.delete(abs);
+      lastWriteAt.set(abs, Date.now());
+      try {
+        fs.writeFileSync(abs, entry.content, { mode: 0o600 });
+      } catch (err) {
+        console.error('[Storage] Deferred write failed for', path.basename(abs), err);
+      }
+    }, waitMs),
+  };
+  pendingWrites.set(abs, entry);
+}
+
+export function cancelPendingWritesUnder(dirPath: string): void {
+  const prefix = path.resolve(dirPath) + path.sep;
+  for (const [filePath, entry] of pendingWrites.entries()) {
+    if (filePath.startsWith(prefix)) {
+      clearTimeout(entry.timer);
+      pendingWrites.delete(filePath);
+      lastWriteAt.delete(filePath);
+    }
+  }
+}
+
+export function flushAllPendingFileWrites(): void {
+  for (const [filePath, entry] of pendingWrites.entries()) {
+    clearTimeout(entry.timer);
+    pendingWrites.delete(filePath);
+    try {
+      fs.writeFileSync(filePath, entry.content, { mode: 0o600 });
+    } catch (err) {
+      console.error('[Storage] Shutdown flush failed for', path.basename(filePath), err);
+    }
+  }
+}
 
 export function getActiveVaultPassphrase(): string {
   const configured = (process.env.HAVEN_VAULT_PASSPHRASE || '').trim();

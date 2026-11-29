@@ -4,7 +4,13 @@ import path from 'node:path';
 import type { WebSocket } from 'ws';
 import { AgentOrchestrator } from './agentOrchestrator.js';
 import { LocalConnectorsStore } from './connectors.js';
-import { decryptAesGcmJson, encryptAesGcmJson } from './cryptoHelper.js';
+import {
+  cancelPendingWritesUnder,
+  decryptAesGcmJson,
+  encryptAesGcmJson,
+  flushAllPendingFileWrites,
+  writeFileSafe,
+} from './cryptoHelper.js';
 import { EncryptedMemoryStore } from './memoryStore.js';
 import { LocalProfileStore } from './profileStore.js';
 import { PushNotificationService } from './pushService.js';
@@ -174,7 +180,7 @@ export class WorkspaceManager {
 
   private persistRegistry() {
     try {
-      fs.writeFileSync(this.registryFile, encryptJson(Array.from(this.accounts.values())), { mode: 0o600 });
+      writeFileSafe(this.registryFile, encryptJson(Array.from(this.accounts.values())));
     } catch (err) {
       console.error('[Workspaces] Failed to persist workspace registry:', err);
     }
@@ -623,6 +629,7 @@ export class WorkspaceManager {
     if (existed) {
       this.persistRegistry();
       const dir = this.getDataDirForWorkspace(workspaceId);
+      cancelPendingWritesUnder(dir);
       try {
         fs.rmSync(dir, { recursive: true, force: true });
       } catch {
@@ -630,6 +637,20 @@ export class WorkspaceManager {
       }
     }
     return existed;
+  }
+
+  async runProactiveTickAll(): Promise<number> {
+    let checked = 0;
+    for (const id of this.accounts.keys()) {
+      try {
+        const rt = this.getOrCreateRuntime(id);
+        await rt.agent.checkProactiveNow();
+        checked++;
+      } catch {
+        // non-fatal
+      }
+    }
+    return checked;
   }
 
   updateIdleTimeouts(idleSec: number) {
@@ -649,5 +670,6 @@ export class WorkspaceManager {
       rt.agent.shutdown();
       await rt.vm.shutdown().catch(() => {});
     }
+    flushAllPendingFileWrites();
   }
 }

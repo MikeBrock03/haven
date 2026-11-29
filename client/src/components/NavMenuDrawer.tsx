@@ -92,7 +92,7 @@ export const NavMenuDrawer: React.FC<NavMenuDrawerProps> = ({
     {
       id: 'saved',
       label: 'Saved Logins & Info',
-      subtitle: 'Passwords locked on this device',
+      subtitle: 'Encrypted logins in your workspace',
       icon: <KeyRound className="w-5 h-5" />,
       badge: savedVaultCount > 0 ? savedVaultCount : undefined,
     },

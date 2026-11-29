@@ -131,7 +131,10 @@ function stripUrlQuery(rawUrl: string | null | undefined): string {
 }
 
 function stripThinkBlocks(raw: string): string {
-  return raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  return raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think>[\s\S]*$/gi, '')
+    .trim();
 }
 
 function parseLooseJson<T>(raw: string): T {
@@ -423,7 +426,7 @@ ${params.userMessage}${langDirective ? `\n\n${langDirective}` : ''}`;
       );
       if (fbRes.ok) {
         const fbJson = (await fbRes.json()) as { choices?: Array<{ message?: { content?: string } }> };
-        fallbackReply = fbJson.choices?.[0]?.message?.content?.trim() || '';
+        fallbackReply = stripThinkBlocks(fbJson.choices?.[0]?.message?.content || '');
       }
     } catch {
       // ignore
