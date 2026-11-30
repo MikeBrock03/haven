@@ -1046,13 +1046,20 @@ app.get('/api/oauth/google/callback', async (req, res) => {
   try {
     const ws = workspaces.getOrCreateRuntime(verifiedState.wid);
     const baseUrl = resolvePublicBaseUrl(req);
-    const { email, events, emails, sentEmails } = await exchangeGoogleAuthCode(
+    const { email, events, emails, sentEmails, calendarOk, inboxOk, sentOk } = await exchangeGoogleAuthCode(
       code,
       baseUrl,
       ws.dataDir,
       ws.profile.getTimeZone()
     );
-    ws.connectors.replaceRealGoogleData(events, emails, email, { forceCalendar: true, sentEmails });
+    ws.connectors.replaceRealGoogleData(events, emails, email, {
+      forceCalendar: true,
+      forceEnable: true,
+      sentEmails,
+      calendarOk,
+      inboxOk,
+      sentOk,
+    });
     ws.vault.recordAudit({
       category: 'egress_allow',
       summary: `Connected Google Calendar & Gmail${email ? ` (${email})` : ''}`,
@@ -1100,11 +1107,16 @@ app.get('/api/oauth/google/callback', async (req, res) => {
 app.post('/api/oauth/google/sync', async (_req, res) => {
   const ws = getReqWorkspace(res);
   try {
-    const { email, events, emails, sentEmails } = await syncGoogleCalendarAndGmail(
+    const { email, events, emails, sentEmails, calendarOk, inboxOk, sentOk } = await syncGoogleCalendarAndGmail(
       ws.dataDir,
       ws.profile.getTimeZone()
     );
-    ws.connectors.replaceRealGoogleData(events, emails, email, { sentEmails });
+    ws.connectors.replaceRealGoogleData(events, emails, email, {
+      sentEmails,
+      calendarOk,
+      inboxOk,
+      sentOk,
+    });
     res.json({
       ok: true,
       email,
@@ -1548,6 +1560,9 @@ app.post('/api/connectors/:id', (req, res) => {
   }
   if (!enabled) {
     const snap = ws.connectors.disconnect(id);
+    if ((id === 'calendar' || id === 'gmail') && !ws.connectors.isConnected('calendar') && !ws.connectors.isConnected('gmail')) {
+      clearGoogleOAuthTokens(ws.dataDir);
+    }
     if (id === 'plaid') {
       void removeAllPlaidItems(ws.dataDir).catch(() => {});
     }

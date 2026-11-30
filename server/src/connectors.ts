@@ -46,6 +46,7 @@ export interface EmailSnippet {
   direction?: 'inbox' | 'sent';
   subject: string;
   receivedAt: string;
+  receivedAtIso?: string;
   snippet: string;
   actionable?: boolean;
 }
@@ -294,16 +295,19 @@ export function parseAddressHeaderList(rawHeader: string): Array<{ name: string;
 
   for (const part of parts) {
     const angle = part.match(/<([^>\s]+@[^>\s]+)>/);
-    const bare = !angle ? part.match(/([^\s<>",]+@[^\s<>",]+)/) : null;
-    const email = (angle?.[1] || bare?.[1] || '').trim().toLowerCase();
-    if (!email || !/^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(email)) continue;
+    const bare = !angle ? part.match(/([^\s<>",;()\[\]]+@[^\s<>",;()\[\]]+)/) : null;
+    const rawEmail = (angle?.[1] || bare?.[1] || '')
+      .trim()
+      .replace(/^[(\[{'"<;:,]+|[)\]}'">;:,.\s]+$/g, '')
+      .toLowerCase();
+    if (!rawEmail || !/^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$/i.test(rawEmail)) continue;
     const display = part
       .replace(/<[^>]+>/g, '')
       .replace(/"/g, '')
       .replace(/\s+/g, ' ')
       .trim();
     const cleanName = display && !display.includes('@') ? display : '';
-    results.push({ name: cleanName, email });
+    results.push({ name: cleanName, email: rawEmail });
   }
   return results;
 }
@@ -643,12 +647,12 @@ export class LocalConnectorsStore {
     for (const m of sentEmails) {
       const parsedRecipients = parseAddressHeaderList(m.to || '');
       for (const r of parsedRecipients) {
-        touch(r.email, r.name, 'sent', m.receivedAt);
+        touch(r.email, r.name, 'sent', m.receivedAtIso || m.receivedAt);
       }
     }
     for (const m of inboxEmails) {
       if (m.fromEmail) {
-        touch(m.fromEmail, m.from, 'inbox', m.receivedAt);
+        touch(m.fromEmail, m.from, 'inbox', m.receivedAtIso || m.receivedAt);
       }
     }
     for (const ev of events) {
@@ -697,7 +701,14 @@ export class LocalConnectorsStore {
     events: CalendarEvent[],
     emails: EmailSnippet[],
     accountEmail?: string,
-    options?: { forceCalendar?: boolean; sentEmails?: EmailSnippet[] }
+    options?: {
+      forceCalendar?: boolean;
+      forceEnable?: boolean;
+      sentEmails?: EmailSnippet[];
+      calendarOk?: boolean;
+      inboxOk?: boolean;
+      sentOk?: boolean;
+    }
   ) {
     const labelSuffix = accountEmail ? ` (${accountEmail})` : '';
     const hasAppleIcs = Boolean(
@@ -705,9 +716,15 @@ export class LocalConnectorsStore {
         this.data.sourceLabels?.calendar &&
         !this.data.sourceLabels.calendar.includes('Google')
     );
-    // Preserve user's Apple iCloud Calendar during routine Gmail/Google background syncs unless explicitly connecting Google Calendar!
-    if (!hasAppleIcs || options?.forceCalendar) {
-      this.data.events = events;
+    const shouldUpdateCalendar =
+      (!hasAppleIcs || Boolean(options?.forceCalendar)) &&
+      (Boolean(options?.forceEnable) || Boolean(options?.forceCalendar) || Boolean(this.data.enabled.calendar));
+
+    // Preserve user's Apple iCloud Calendar, respect disconnected connectors, and never wipe healthy cache on partial API failure!
+    if (shouldUpdateCalendar) {
+      if (options?.calendarOk !== false) {
+        this.data.events = events;
+      }
       this.data.enabled.calendar = true;
       this.data.connectedAt.calendar = this.data.connectedAt.calendar || new Date().toISOString();
       this.data.sourceLabels = {
@@ -717,20 +734,26 @@ export class LocalConnectorsStore {
       if (options?.forceCalendar) delete this.data.calendarIcsUrl;
     }
 
-    this.data.emails = emails;
-    if (Array.isArray(options?.sentEmails)) {
-      this.data.sentEmails = options.sentEmails;
+    const shouldUpdateGmail = Boolean(options?.forceEnable) || Boolean(this.data.enabled.gmail);
+    if (shouldUpdateGmail) {
+      if (options?.inboxOk !== false) {
+        this.data.emails = emails;
+      }
+      if (options?.sentOk !== false && Array.isArray(options?.sentEmails)) {
+        this.data.sentEmails = options.sentEmails;
+      }
+      this.data.enabled.gmail = true;
+      this.data.connectedAt.gmail = this.data.connectedAt.gmail || new Date().toISOString();
+      this.data.sourceLabels = {
+        ...(this.data.sourceLabels || {}),
+        gmail: `Gmail${labelSuffix}`,
+      };
     }
-    this.data.enabled.gmail = true;
-    this.data.connectedAt.gmail = this.data.connectedAt.gmail || new Date().toISOString();
-    this.data.sourceLabels = {
-      ...(this.data.sourceLabels || {}),
-      gmail: `Gmail${labelSuffix}`,
-    };
+
     this.mergeLearnedContactsFromSync(
-      this.data.events,
-      this.data.emails,
-      this.data.sentEmails || [],
+      this.data.enabled.calendar ? this.data.events : [],
+      this.data.enabled.gmail ? this.data.emails : [],
+      this.data.enabled.gmail ? this.data.sentEmails || [] : [],
       accountEmail
     );
     this.persist();

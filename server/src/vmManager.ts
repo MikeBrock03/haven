@@ -528,7 +528,7 @@ export class EphemeralVMManager {
         try {
           const frame = await this.navigate(url, `Searching “${qAttempt}”`, 9000);
           lastFrame = frame;
-          const ctx = await this.extractPageContext();
+          const ctx = await this.extractPageContext({ skipHydrationWait: true });
           const text = (ctx.visibleText || '').trim();
           const isBroken =
             ctx.url.startsWith('chrome-error://') ||
@@ -1555,7 +1555,7 @@ export class EphemeralVMManager {
     return { authState, frame };
   }
 
-  async extractPageContext(): Promise<{
+  async extractPageContext(options?: { skipHydrationWait?: boolean }): Promise<{
     url: string;
     title: string;
     visibleText: string;
@@ -1580,7 +1580,18 @@ export class EphemeralVMManager {
         const title = await page.title().catch(() => '');
 
         const data = await page.evaluate(() => {
-      document.querySelectorAll('[data-haven-idx]').forEach((el) => el.removeAttribute('data-haven-idx'));
+      // Clear stale [data-haven-idx] across BOTH light DOM and all open ShadowRoot trees (prevents stale shadow clicks!)
+      const cleanVisited = new Set<Document | ShadowRoot>();
+      const cleanRoots: Array<Document | ShadowRoot> = [document];
+      while (cleanRoots.length > 0) {
+        const r = cleanRoots.shift()!;
+        if (cleanVisited.has(r)) continue;
+        cleanVisited.add(r);
+        r.querySelectorAll('[data-haven-idx]').forEach((el) => el.removeAttribute('data-haven-idx'));
+        r.querySelectorAll<HTMLElement>('*').forEach((el) => {
+          if (el.shadowRoot && !cleanVisited.has(el.shadowRoot)) cleanRoots.push(el.shadowRoot);
+        });
+      }
 
       const host = window.location.hostname.toLowerCase();
       const isGoogleSearch = host.includes('google.com') && window.location.pathname.startsWith('/search');
@@ -1597,9 +1608,9 @@ export class EphemeralVMManager {
         const scopeRoot = isGoogleSearch
           ? document.querySelector('#search, #rso, main') || document
           : isMojeekSearch
-            ? document.querySelector('.results-standard, main') || document
+            ? document.querySelector('.results-standard, main')
             : document;
-        const allLinks = Array.from(scopeRoot.querySelectorAll<HTMLAnchorElement>('a[href]'));
+        const allLinks = scopeRoot ? Array.from(scopeRoot.querySelectorAll<HTMLAnchorElement>('a[href]')) : [];
         let rIdx = 1;
         for (const link of allLinks) {
           let href = link.href;
@@ -1747,54 +1758,57 @@ export class EphemeralVMManager {
       }
 
       if (!visibleText) {
-        // Live DOM visible-text walker: respects real CSS visibility and preserves row structure
-        // (keeps scoreboard rows, hours tables, prices, and forecasts on crisp single lines!)
-        const sourceRoot =
-          document.querySelector<HTMLElement>('main, article, [role="main"], #main-content, #main, #content') ||
-          document.body;
+        // Live DOM visible-text walker: respects real CSS visibility, pierces open Shadow DOM,
+        // and falls back from <main> to document.body if <main> was empty!
+        const primaryRoot = document.querySelector<HTMLElement>(
+          'main, article, [role="main"], #main-content, #main, #content'
+        );
+        const walkRoots: HTMLElement[] = [];
+        if (primaryRoot) walkRoots.push(primaryRoot);
+        if (document.body && primaryRoot !== document.body) walkRoots.push(document.body);
 
-        if (sourceRoot) {
-          const SKIP_TAGS = new Set([
-            'SCRIPT',
-            'STYLE',
-            'NOSCRIPT',
-            'SVG',
-            'IFRAME',
-            'TEMPLATE',
-            'CANVAS',
-            'AUDIO',
-            'VIDEO',
-            'NAV',
-            'FOOTER',
-            'SELECT',
-            'OPTION',
-          ]);
-          const BLOCK_TAGS = new Set([
-            'DIV',
-            'P',
-            'SECTION',
-            'ARTICLE',
-            'LI',
-            'TR',
-            'H1',
-            'H2',
-            'H3',
-            'H4',
-            'H5',
-            'H6',
-            'TABLE',
-            'UL',
-            'OL',
-            'DL',
-            'DT',
-            'DD',
-            'BLOCKQUOTE',
-            'HR',
-            'BR',
-          ]);
-          const NOISE_ATTR = /onetrust|cookie|consent|skip-link|carousel-nav|dropdown-menu/i;
-          const SKIP_ROLES = new Set(['navigation', 'listbox', 'tablist', 'menu', 'menubar']);
+        const SKIP_TAGS = new Set([
+          'SCRIPT',
+          'STYLE',
+          'NOSCRIPT',
+          'SVG',
+          'IFRAME',
+          'TEMPLATE',
+          'CANVAS',
+          'AUDIO',
+          'VIDEO',
+          'NAV',
+          'FOOTER',
+          'SELECT',
+          'OPTION',
+        ]);
+        const BLOCK_TAGS = new Set([
+          'DIV',
+          'P',
+          'SECTION',
+          'ARTICLE',
+          'LI',
+          'TR',
+          'H1',
+          'H2',
+          'H3',
+          'H4',
+          'H5',
+          'H6',
+          'TABLE',
+          'UL',
+          'OL',
+          'DL',
+          'DT',
+          'DD',
+          'BLOCKQUOTE',
+          'HR',
+          'BR',
+        ]);
+        const NOISE_ATTR = /onetrust|cookie|consent|skip-link|carousel-nav|dropdown-menu/i;
+        const SKIP_ROLES = new Set(['navigation', 'listbox', 'tablist', 'menu', 'menubar']);
 
+        for (const sourceRoot of walkRoots) {
           const chunks: string[] = [];
           let totalChars = 0;
 
@@ -1897,9 +1911,10 @@ export class EphemeralVMManager {
             if (deduped[deduped.length - 1] !== line) deduped.push(line);
           }
           visibleText = deduped.join('\n').slice(0, 5200);
+          if (visibleText.length >= 40) break;
         }
 
-        // Fallback if main container was unexpectedly empty
+        // Last-resort fallback if walker produced nothing
         if (!visibleText && document.body) {
           visibleText = (document.body.innerText || '')
             .split('\n')
@@ -1941,9 +1956,12 @@ export class EphemeralVMManager {
       const INTERACTIVE_SEL = 'a[href], button, input, select, textarea, [role="button"], [role="link"]';
       const candidates: HTMLElement[] = [];
       const seenEls = new Set<HTMLElement>();
+      const visitedRoots = new Set<Document | ShadowRoot>();
       const rootsToScan: Array<Document | ShadowRoot> = [document];
       while (rootsToScan.length > 0 && candidates.length < 180) {
         const root = rootsToScan.shift()!;
+        if (visitedRoots.has(root)) continue;
+        visitedRoots.add(root);
         root.querySelectorAll<HTMLElement>(INTERACTIVE_SEL).forEach((el) => {
           if (!seenEls.has(el)) {
             seenEls.add(el);
@@ -1951,7 +1969,7 @@ export class EphemeralVMManager {
           }
         });
         root.querySelectorAll<HTMLElement>('*').forEach((el) => {
-          if (el.shadowRoot) rootsToScan.push(el.shadowRoot);
+          if (el.shadowRoot && !visitedRoots.has(el.shadowRoot)) rootsToScan.push(el.shadowRoot);
         });
       }
 
@@ -2022,6 +2040,7 @@ export class EphemeralVMManager {
         // Modern React / Auth0 / Web-Component SPAs (like Vanguard login) often hydrate 1-2s after domcontentloaded:
         // if an HTTP page appears empty on the first pass, wait briefly once for hydration before giving up!
         if (
+          !options?.skipHydrationWait &&
           attempt === 0 &&
           /^https?:\/\//i.test(url) &&
           data.visibleText.trim().length < 60

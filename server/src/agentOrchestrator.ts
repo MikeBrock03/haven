@@ -2352,11 +2352,18 @@ export class AgentOrchestrator {
         /\b(calendar|schedule|appointment|appointments|meeting|meetings|event|events|flight|flights|trip|weekend|cancel|reschedule|move|invite|email|emails|gmail|inbox|mail|reply|trash|sent|contact)\b/i.test(
           text
         );
-      if (mentionsGoogleData && hasGoogleOAuthTokens(this.dataDir)) {
+      if (
+        mentionsGoogleData &&
+        hasGoogleOAuthTokens(this.dataDir) &&
+        (this.connectors.isConnected('calendar') || this.connectors.isConnected('gmail'))
+      ) {
         try {
           const synced = await syncGoogleCalendarAndGmail(this.dataDir, this.profile.getTimeZone());
           this.connectors.replaceRealGoogleData(synced.events, synced.emails, synced.email, {
             sentEmails: synced.sentEmails,
+            calendarOk: synced.calendarOk,
+            inboxOk: synced.inboxOk,
+            sentOk: synced.sentOk,
           });
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err);
@@ -3693,38 +3700,64 @@ export class AgentOrchestrator {
         const synced = await syncGoogleCalendarAndGmail(this.dataDir, userTimeZone);
         this.connectors.replaceRealGoogleData(synced.events, synced.emails, synced.email, {
           sentEmails: synced.sentEmails,
+          calendarOk: synced.calendarOk,
+          inboxOk: synced.inboxOk,
+          sentOk: synced.sentOk,
         });
       } catch {
         // non-fatal
       }
     };
 
-    const resolveAttendeeEmails = async (rawList?: string[]): Promise<string[]> => {
-      if (!rawList?.length) return [];
+    const resolveAttendeeEmails = async (
+      rawList?: string[]
+    ): Promise<{
+      resolved: string[];
+      ambiguous: Array<{ query: string; candidates: Array<{ name: string; email: string }> }>;
+      unresolved: string[];
+    }> => {
+      if (!rawList?.length) return { resolved: [], ambiguous: [], unresolved: [] };
       const learned = this.connectors.getLearnedContacts();
       const inbox = this.connectors.getEmails();
       const sent = this.connectors.getSentEmails();
       const mems = this.memory.list();
       const resolved: string[] = [];
+      const ambiguous: Array<{ query: string; candidates: Array<{ name: string; email: string }> }> = [];
+      const unresolved: string[] = [];
+
       for (const entry of rawList) {
-        const norm = normalizeAndValidateEmail(entry);
+        const cleaned = (entry || '').trim();
+        if (!cleaned) continue;
+        const norm = normalizeAndValidateEmail(cleaned);
         if (norm.valid && norm.email) {
           resolved.push(norm.email.toLowerCase());
           continue;
         }
-        const localMatch = resolveRecipientFromContacts(entry, learned, inbox, sent, mems);
+        const localMatch = resolveRecipientFromContacts(cleaned, learned, inbox, sent, mems);
         if (localMatch.status === 'matched') {
           resolved.push(localMatch.contact.email);
           continue;
         }
-        if (localMatch.status === 'none') {
-          const remote = await searchGmailForContact(entry, this.dataDir);
-          if (remote.length === 1 || (remote.length > 1 && remote[0].count >= remote[1].count * 2)) {
-            resolved.push(remote[0].email);
-          }
+        if (localMatch.status === 'ambiguous') {
+          ambiguous.push({
+            query: cleaned,
+            candidates: localMatch.candidates.slice(0, 4).map((c) => ({ name: c.name, email: c.email })),
+          });
+          continue;
+        }
+        const remote = await searchGmailForContact(cleaned, this.dataDir);
+        if (remote.length === 1 || (remote.length > 1 && remote[0].count >= remote[1].count * 2)) {
+          resolved.push(remote[0].email);
+        } else if (remote.length > 1) {
+          ambiguous.push({
+            query: cleaned,
+            candidates: remote.slice(0, 4).map((c) => ({ name: c.name, email: c.email })),
+          });
+        } else {
+          unresolved.push(cleaned);
         }
       }
-      return Array.from(new Set(resolved));
+      return { resolved: Array.from(new Set(resolved)), ambiguous, unresolved };
     };
 
     const parseEventIndex = (ref: string, maxLen: number): number | null => {
@@ -3776,7 +3809,26 @@ export class AgentOrchestrator {
         minute: '2-digit',
         timeZoneName: 'short',
       });
-      const attendees = await resolveAttendeeEmails(action.attendees);
+      const attendeeRes = await resolveAttendeeEmails(action.attendees);
+      if (attendeeRes.ambiguous.length > 0) {
+        const first = attendeeRes.ambiguous[0];
+        const choices = first.candidates.map((c) => `- **${c.name}** (${c.email})`).join('\n');
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `I found a few contacts matching **${first.query}** — which one should I invite to **${title}**?\n\n${choices}`,
+        });
+        return;
+      }
+      if (attendeeRes.unresolved.length > 0) {
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `I couldn’t find an email address for **${attendeeRes.unresolved.join(', ')}** in your contacts or Gmail yet — what email address should I invite to **${title}**?`,
+        });
+        return;
+      }
+      const attendees = attendeeRes.resolved;
 
       // Low-risk reversible action on the user's own calendar: execute immediately without a confirmation card!
       try {
@@ -3859,9 +3911,11 @@ export class AgentOrchestrator {
         title?: string;
         startIso?: string;
         endIso?: string;
+        allDayStartDate?: string;
+        allDayEndDate?: string;
         location?: string;
         notes?: string;
-        attendees?: string[];
+        addAttendees?: string[];
       } = {};
       if (action.newTitle) patch.title = cleanReminderTitle(action.newTitle);
       if (action.newLocation) patch.location = action.newLocation;
@@ -3870,7 +3924,7 @@ export class AgentOrchestrator {
       let newWhenLabel = '';
       if (action.newDateTimeText) {
         const resolved = resolveReminderDue(action.newDateTimeText, rawUserText, new Date(), userTimeZone);
-        if (resolved.inferredFallback || !resolved.hasTimeSpec) {
+        if (resolved.inferredFallback) {
           this.pushMessage({
             sender: 'haven',
             kind: 'text',
@@ -3878,32 +3932,96 @@ export class AgentOrchestrator {
           });
           return;
         }
-        const origStartMs = new Date(target.startIso || target.start).getTime();
-        const origEndMs = target.end ? new Date(target.end).getTime() : Number.NaN;
-        const origDurationMin =
-          !Number.isNaN(origStartMs) && !Number.isNaN(origEndMs) && origEndMs > origStartMs
-            ? Math.min(480, Math.max(15, Math.round((origEndMs - origStartMs) / 60_000)))
-            : 60;
-        const durationMin = action.newDurationMinutes
-          ? Math.min(480, Math.max(15, action.newDurationMinutes))
-          : origDurationMin;
-        const nextStartMs = new Date(resolved.dueAt).getTime();
-        const nextEndDate = new Date(nextStartMs + durationMin * 60_000);
-        patch.startIso = resolved.dueAt;
-        patch.endIso = nextEndDate.toISOString();
-        const endTimeLabel = nextEndDate.toLocaleTimeString('en-US', {
-          timeZone: userTimeZone,
-          hour: 'numeric',
-          minute: '2-digit',
-          timeZoneName: 'short',
-        });
-        newWhenLabel = `${resolved.dueLabel} – ${endTimeLabel}`;
+
+        const rawTargetStart = target.startIso || target.start || '';
+        const isAllDayTarget = /^\d{4}-\d{2}-\d{2}$/.test(rawTargetStart);
+
+        if (isAllDayTarget && !resolved.hasTimeSpec) {
+          // Preserve all-day event semantics & exact multi-day span!
+          const origStartMs = Date.parse(`${rawTargetStart}T00:00:00Z`);
+          const origEndMs = /^\d{4}-\d{2}-\d{2}$/.test(target.end || '')
+            ? Date.parse(`${target.end}T00:00:00Z`)
+            : Number.NaN;
+          const origDays =
+            !Number.isNaN(origStartMs) && !Number.isNaN(origEndMs) && origEndMs > origStartMs
+              ? Math.max(1, Math.round((origEndMs - origStartMs) / 86_400_000))
+              : 1;
+          const nextZ = getZonedParts(new Date(resolved.dueAt), userTimeZone);
+          const nextEndZ = addCalendarDays({ year: nextZ.year, month: nextZ.month, day: nextZ.day }, origDays);
+          const pad2 = (n: number) => String(n).padStart(2, '0');
+          patch.allDayStartDate = `${nextZ.year}-${pad2(nextZ.month)}-${pad2(nextZ.day)}`;
+          patch.allDayEndDate = `${nextEndZ.year}-${pad2(nextEndZ.month)}-${pad2(nextEndZ.day)}`;
+          newWhenLabel = new Date(resolved.dueAt).toLocaleDateString('en-US', {
+            timeZone: userTimeZone,
+            weekday: 'short',
+            month: 'short',
+            day: 'numeric',
+          });
+        } else {
+          // Timed reschedule (or date-only shift of a timed event preserving its existing clock time!)
+          const origStartDate = new Date(rawTargetStart);
+          const origStartMs = origStartDate.getTime();
+          const origEndMs = target.end ? new Date(target.end).getTime() : Number.NaN;
+          let nextStartDate = new Date(resolved.dueAt);
+
+          if (!resolved.hasTimeSpec && !isAllDayTarget && !Number.isNaN(origStartMs)) {
+            const nextZ = getZonedParts(nextStartDate, userTimeZone);
+            const origZ = getZonedParts(origStartDate, userTimeZone);
+            nextStartDate = zonedWallClockToDate(
+              {
+                year: nextZ.year,
+                month: nextZ.month,
+                day: nextZ.day,
+                hour: origZ.hour,
+                minute: origZ.minute,
+              },
+              userTimeZone
+            );
+          }
+
+          const origDurationMin =
+            !isAllDayTarget && !Number.isNaN(origStartMs) && !Number.isNaN(origEndMs) && origEndMs > origStartMs
+              ? Math.min(14 * 24 * 60, Math.max(15, Math.round((origEndMs - origStartMs) / 60_000)))
+              : 60;
+          const durationMin = action.newDurationMinutes
+            ? Math.min(14 * 24 * 60, Math.max(15, action.newDurationMinutes))
+            : origDurationMin;
+          const nextEndDate = new Date(nextStartDate.getTime() + durationMin * 60_000);
+          patch.startIso = nextStartDate.toISOString();
+          patch.endIso = nextEndDate.toISOString();
+          const startLabel = formatDayAndTimeInZone(nextStartDate, userTimeZone, true);
+          const endTimeLabel = nextEndDate.toLocaleTimeString('en-US', {
+            timeZone: userTimeZone,
+            hour: 'numeric',
+            minute: '2-digit',
+            timeZoneName: 'short',
+          });
+          newWhenLabel = `${startLabel} – ${endTimeLabel}`;
+        }
       }
 
-      const addedAtts = await resolveAttendeeEmails(action.addAttendees);
+      const addedAttRes = await resolveAttendeeEmails(action.addAttendees);
+      if (addedAttRes.ambiguous.length > 0) {
+        const first = addedAttRes.ambiguous[0];
+        const choices = first.candidates.map((c) => `- **${c.name}** (${c.email})`).join('\n');
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `I found a few contacts matching **${first.query}** — which one should I invite to **${target.title}**?\n\n${choices}`,
+        });
+        return;
+      }
+      if (addedAttRes.unresolved.length > 0) {
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `I couldn’t find an email address for **${addedAttRes.unresolved.join(', ')}** in your contacts or Gmail yet — what email address should I invite to **${target.title}**?`,
+        });
+        return;
+      }
+      const addedAtts = addedAttRes.resolved;
       if (addedAtts.length) {
-        const existingAtts = (target.attendees || []).map((a) => a.email.toLowerCase());
-        patch.attendees = Array.from(new Set([...existingAtts, ...addedAtts]));
+        patch.addAttendees = addedAtts;
       }
 
       if (Object.keys(patch).length === 0) {
@@ -3945,6 +4063,7 @@ export class AgentOrchestrator {
       const seenIds = new Set<string>();
 
       // 1. Prefer explicit [E#] refs chosen holistically by the 120B router (handles multi-leg trips, blocks, return flights!)
+      let cameFromEventRefs = false;
       if (Array.isArray(action.eventRefs) && action.eventRefs.length > 0) {
         for (const ref of action.eventRefs) {
           const idx = parseEventIndex(ref, Math.min(events.length, 35));
@@ -3956,6 +4075,7 @@ export class AgentOrchestrator {
             }
           }
         }
+        cameFromEventRefs = targets.length > 0;
       }
 
       // 2. Fallback to weighted keyword match when router didn't supply valid [E#] refs
@@ -4055,9 +4175,41 @@ export class AgentOrchestrator {
         });
       };
 
-      // 1-4 clearly matched events: execute immediately (covers full multi-leg trips without nagging!)
-      // 5+ events (large bulk wipe): ask a quick 1-tap Yes/No safety confirmation listing every event!
-      if (targets.length >= 5) {
+      // Sanity-validate single LLM-supplied [E#] ref before instant permanent DELETE so a hallucinated ref can't wipe an unrelated event!
+      if (targets.length === 1 && cameFromEventRefs) {
+        const ev = targets[0];
+        const whenStr = formatCalendarEventWindow(ev.startIso || ev.start, ev.end, userTimeZone);
+        const matchScore = Math.max(
+          scoreItemMatch(action.matchTitle || '', [ev.title], [ev.location, ev.notes]),
+          scoreItemMatch(rawUserText, [ev.title], [ev.location, ev.notes, whenStr])
+        );
+        const timeOrDayTokens =
+          rawUserText
+            .toLowerCase()
+            .match(
+              /\b(today|tomorrow|mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|\d{1,2}(?::\d{2})?\s*(?:am|pm))\b/g
+            ) || [];
+        const normalizedWhen = whenStr.toLowerCase().replace(/\s+/g, '');
+        const hasTemporalMatch = timeOrDayTokens.some((tok) => {
+          const clean = tok.replace(/\s+/g, '');
+          if (clean === 'today' || clean === 'tomorrow') return normalizedWhen.includes(clean);
+          if (/^\d/.test(clean)) return normalizedWhen.includes(clean.replace(/:00(?=[ap]m$)/, ''));
+          return normalizedWhen.includes(clean.slice(0, 3));
+        });
+        if (matchScore < 35 && !hasTemporalMatch) {
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `Just to be sure I remove the right event — did you want me to remove **${ev.title}** (${whenStr})?`,
+          });
+          return;
+        }
+      }
+
+      // Single clearly matched event: execute immediately (low-friction!).
+      // 2+ events (multi-leg trip or bulk removal): show a 1-tap Yes/No confirmation card listing every event
+      // before permanently calling Google Calendar DELETE!
+      if (targets.length >= 2) {
         const approvalId = uuid();
         const approvalMsg = this.pushMessage({
           sender: 'haven',
@@ -4066,7 +4218,7 @@ export class AgentOrchestrator {
           approval: {
             id: approvalId,
             title: `Remove ${targets.length} Calendar Events`,
-            description: 'Double-check the list below — tap Yes to remove all of these from your Google Calendar.',
+            description: 'Double-check all related events below — tap Yes to remove them from your Google Calendar.',
             merchantOrSite: 'Google Calendar',
             details: targets.slice(0, 8).map((ev) => ({
               label: ev.title.slice(0, 36),
@@ -4115,7 +4267,7 @@ export class AgentOrchestrator {
         .find((m) => m.sender === 'haven' && m.kind === 'text');
       const isFollowUpToEmailPrompt = Boolean(
         priorHavenMsg &&
-          /what email address should i send it to|what would you like me to say in the email to|which .* should i email|missing its ending/i.test(
+          /what email address should i send it to|what would you like me to say in the email to|which .* should i email|missing its (?:domain )?ending|looks incomplete|did you mean one of these/i.test(
             priorHavenMsg.text
           )
       );
@@ -4129,9 +4281,18 @@ export class AgentOrchestrator {
       const userNorm = normalizeAndValidateEmail(rawUserText);
       const actionNorm = normalizeAndValidateEmail(rawActionTo);
 
-      // Prefer user's raw text if it had a partial email that we want to check against Learned Contacts FIRST!
+      // Prefer user's raw text when they typed a partial/typoed address (e.g. "michael@gmail" or "john@mycompany")
+      // so we never silently trust an LLM guess for an unknown partial address; otherwise prefer the router's targeted actionNorm.
       const rawPartialFromUser = rawUserText.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+/)?.[0] || '';
-      const chosenNorm = userNorm.valid ? userNorm : actionNorm.valid ? actionNorm : null;
+      const chosenNorm = userNorm.partialAddress
+        ? null
+        : userNorm.correctedFrom && userNorm.valid
+          ? userNorm
+          : actionNorm.valid
+            ? actionNorm
+            : userNorm.valid
+              ? userNorm
+              : null;
 
       if (chosenNorm?.valid && chosenNorm.email) {
         if (chosenNorm.correctedFrom) {
@@ -4150,6 +4311,17 @@ export class AgentOrchestrator {
             resolvedTo = partialCheck.contact.email;
             resolvedRecipientName = partialCheck.contact.name;
             correctedFrom = chosenNorm.correctedFrom;
+          } else if (partialCheck.status === 'ambiguous') {
+            const list = partialCheck.candidates
+              .slice(0, 4)
+              .map((c) => `- **${c.name}** (${c.email})`)
+              .join('\n');
+            this.pushMessage({
+              sender: 'haven',
+              kind: 'text',
+              text: `“**${chosenNorm.correctedFrom}**” could match a few contacts — did you mean one of these (or **${chosenNorm.email}**)?\n\n${list}`,
+            });
+            return;
           } else {
             resolvedTo = chosenNorm.email;
             correctedFrom = chosenNorm.correctedFrom;
@@ -4173,6 +4345,17 @@ export class AgentOrchestrator {
           resolvedTo = partialCheck.contact.email;
           resolvedRecipientName = partialCheck.contact.name;
           correctedFrom = partial;
+        } else if (partialCheck.status === 'ambiguous') {
+          const list = partialCheck.candidates
+            .slice(0, 4)
+            .map((c) => `- **${c.name}** (${c.email})`)
+            .join('\n');
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `“**${partial}**” looks incomplete — did you mean one of these contacts?\n\n${list}`,
+          });
+          return;
         } else {
           this.pushMessage({
             sender: 'haven',
@@ -4289,9 +4472,6 @@ export class AgentOrchestrator {
           }
         }
       }
-      if (!resolvedBody && safeReply && !/what email address|which .* should i email/i.test(safeReply)) {
-        resolvedBody = safeReply;
-      }
 
       if (!resolvedSubject) resolvedSubject = 'Quick note';
       if (!resolvedBody) {
@@ -4349,6 +4529,7 @@ export class AgentOrchestrator {
             name: resolvedRecipientName || undefined,
             source: 'sent',
           });
+          void syncAfterMutation();
           this.pushMessage({
             sender: 'haven',
             kind: 'text',
@@ -4372,6 +4553,7 @@ export class AgentOrchestrator {
       const seenIds = new Set<string>();
 
       // 1. Prefer explicit [M#] refs chosen by the 120B router (supports single or multi-email cleanup!)
+      let cameFromMessageRefs = false;
       if (Array.isArray(action.messageRefs) && action.messageRefs.length > 0) {
         for (const ref of action.messageRefs) {
           const idx = parseMessageIndex(ref, Math.min(emails.length, 15));
@@ -4383,6 +4565,7 @@ export class AgentOrchestrator {
             }
           }
         }
+        cameFromMessageRefs = targets.length > 0;
       }
 
       // 2. Fallback to weighted keyword matcher
@@ -4480,7 +4663,27 @@ export class AgentOrchestrator {
         });
       };
 
-      if (targets.length >= 6) {
+      // Sanity-validate single LLM-supplied [M#] ref before instant Trash so a hallucinated ref can't trash an unrelated email!
+      if (targets.length === 1 && cameFromMessageRefs) {
+        const em = targets[0];
+        const matchScore = Math.max(
+          scoreItemMatch(action.matchQuery || '', [em.from, em.fromEmail, em.subject], [em.snippet]),
+          scoreItemMatch(rawUserText, [em.from, em.fromEmail, em.subject], [em.snippet])
+        );
+        const refersToPositional = /\b(latest|last|newest|top|first|most recent|that one|that email)\b/i.test(rawUserText);
+        if (matchScore < 35 && !refersToPositional) {
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `Just to be sure I trash the right email — did you mean **“${em.subject}”** from **${em.from}**?`,
+          });
+          return;
+        }
+      }
+
+      // Single clearly matched email: move to Gmail Trash immediately (recoverable 30 days).
+      // 2+ emails: show a clean 1-tap Yes/No confirmation card listing every message!
+      if (targets.length >= 2) {
         const approvalId = uuid();
         const approvalMsg = this.pushMessage({
           sender: 'haven',
@@ -5296,6 +5499,7 @@ export class AgentOrchestrator {
                 })
               : candidateMsg;
 
+          await this.vm.shred('Task finished — private browser closed').catch(() => {});
           this.pushMessage({
             sender: 'haven',
             kind: 'text',
@@ -5476,11 +5680,11 @@ export class AgentOrchestrator {
                   await runLoop(stepNum + 1);
                 },
                 onReject: async () => {
-                  this.vm.setStatus('active');
+                  await this.vm.shred('Cancelled by user').catch(() => {});
                   this.pushMessage({
                     sender: 'haven',
                     kind: 'text',
-                    text: 'Cancelled — nothing was submitted or executed.',
+                    text: 'Cancelled — nothing was submitted and I closed that private browser.',
                   });
                 },
               };
@@ -5551,13 +5755,16 @@ export class AgentOrchestrator {
       }
 
       // Always synthesize an easy-to-read answer from all collected pages instead of dumping a lazy fallback!
-      const finalCtx = await this.vm.extractPageContext();
-      const { redacted: finalText } = config.redactPiiBeforeModel
-        ? this.vault.redactTextForModel(finalCtx.visibleText)
-        : { redacted: finalCtx.visibleText };
-      if (finalText.trim()) {
-        gatheredPages.push({ url: finalCtx.url, title: finalCtx.title, text: finalText });
+      const finalCtx = await this.vm.extractPageContext().catch(() => null);
+      if (finalCtx) {
+        const { redacted: finalText } = config.redactPiiBeforeModel
+          ? this.vault.redactTextForModel(finalCtx.visibleText)
+          : { redacted: finalCtx.visibleText };
+        if (finalText.trim()) {
+          gatheredPages.push({ url: finalCtx.url, title: finalCtx.title, text: finalText });
+        }
       }
+      await this.vm.shred('Task finished — private browser closed').catch(() => {});
 
       const synthesized = await synthesizeWebAnswer(config, {
         goal,

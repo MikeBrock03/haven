@@ -572,18 +572,16 @@ ${params.userMessage}${langDirective ? `\n\n${langDirective}` : ''}`;
           matchTitle: matchTitle || eventRefs.join(', '),
         };
       }
-    } else if (gType === 'send_email' && (typeof g.to === 'string' || typeof g.replyToQuery === 'string')) {
+    } else if (gType === 'send_email') {
       const to = typeof g.to === 'string' ? g.to.trim() : '';
       const replyToQuery = typeof g.replyToQuery === 'string' ? g.replyToQuery.trim() : '';
-      if (to || replyToQuery) {
-        googleAction = {
-          type: 'send_email',
-          to,
-          subject: typeof g.subject === 'string' ? g.subject.trim() : '',
-          body: typeof g.body === 'string' ? g.body.trim() : '',
-          ...(replyToQuery ? { replyToQuery } : {}),
-        };
-      }
+      googleAction = {
+        type: 'send_email',
+        to,
+        subject: typeof g.subject === 'string' ? g.subject.trim() : '',
+        body: typeof g.body === 'string' ? g.body.trim() : '',
+        ...(replyToQuery ? { replyToQuery } : {}),
+      };
     } else if (gType === 'delete_email') {
       const messageRefs = parseStrList(g.messageRefs);
       const matchQuery = typeof g.matchQuery === 'string' ? g.matchQuery.trim() : '';

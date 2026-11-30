@@ -203,10 +203,20 @@ export function buildGoogleOAuthUrl(baseUrl: string, state?: string): string | n
   return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
 }
 
+export interface GoogleSyncResult {
+  email?: string;
+  events: CalendarEvent[];
+  emails: EmailSnippet[];
+  sentEmails: EmailSnippet[];
+  calendarOk: boolean;
+  inboxOk: boolean;
+  sentOk: boolean;
+}
+
 async function fetchGoogleCalendarAndGmailWithToken(
   accessToken: string,
   userTimeZone?: string
-): Promise<{ email?: string; events: CalendarEvent[]; emails: EmailSnippet[]; sentEmails: EmailSnippet[] }> {
+): Promise<GoogleSyncResult> {
   const authHeader = { Authorization: `Bearer ${accessToken}` };
   const tz = sanitizeTimeZone(userTimeZone);
 
@@ -232,6 +242,13 @@ async function fetchGoogleCalendarAndGmailWithToken(
     }).catch(() => null),
   ]);
 
+  // Surface revoked/expired/insufficient-scope OAuth tokens immediately instead of wiping cached data!
+  for (const r of [infoRes, calRes, inboxListRes, sentListRes]) {
+    if (r && (r.status === 401 || r.status === 403)) {
+      throw new Error(`Google sign-in expired or permissions revoked (${r.status})`);
+    }
+  }
+
   let email: string | undefined;
   if (infoRes?.ok) {
     try {
@@ -242,6 +259,7 @@ async function fetchGoogleCalendarAndGmailWithToken(
     }
   }
 
+  let calendarOk = false;
   const events: CalendarEvent[] = [];
   if (calRes?.ok) {
     try {
@@ -276,8 +294,9 @@ async function fetchGoogleCalendarAndGmailWithToken(
           ...(attendees.length ? { attendees } : {}),
         });
       }
+      calendarOk = true;
     } catch {
-      // non-fatal
+      calendarOk = false;
     }
   } else if (calRes) {
     console.warn(`[Google OAuth] Calendar API returned ${calRes.status}`);
@@ -287,8 +306,8 @@ async function fetchGoogleCalendarAndGmailWithToken(
     listRes: Response | null,
     limit: number,
     direction: 'inbox' | 'sent'
-  ): Promise<EmailSnippet[]> => {
-    if (!listRes?.ok) return [];
+  ): Promise<{ ok: boolean; items: EmailSnippet[] }> => {
+    if (!listRes?.ok) return { ok: false, items: [] };
     const out: EmailSnippet[] = [];
     try {
       const listJson = (await listRes.json()) as { messages?: Array<{ id: string; threadId?: string }> };
@@ -321,6 +340,18 @@ async function fetchGoogleCalendarAndGmailWithToken(
         const fromEmail = emailMatch?.[1]?.trim() || undefined;
         const fromDisplay = rawFrom.replace(/<[^>]+>/g, '').replace(/"/g, '').trim() || fromEmail || 'Unknown sender';
         const rawTo = [hdr('To'), hdr('Cc')].filter(Boolean).join(', ');
+        const rawDate = hdr('Date');
+        const parsedMs = rawDate ? Date.parse(rawDate) : Number.NaN;
+        const receivedAtIso = !Number.isNaN(parsedMs) ? new Date(parsedMs).toISOString() : undefined;
+        const receivedAt = !Number.isNaN(parsedMs)
+          ? new Date(parsedMs).toLocaleString('en-US', {
+              timeZone: tz,
+              month: 'short',
+              day: 'numeric',
+              hour: 'numeric',
+              minute: '2-digit',
+            })
+          : rawDate.slice(0, 24);
         out.push({
           id: d.id,
           threadId: d.threadId,
@@ -329,23 +360,36 @@ async function fetchGoogleCalendarAndGmailWithToken(
           ...(rawTo ? { to: rawTo.slice(0, 320) } : {}),
           direction,
           subject: hdr('Subject') || '(No subject)',
-          receivedAt: hdr('Date').slice(0, 22),
+          receivedAt,
+          ...(receivedAtIso ? { receivedAtIso } : {}),
           snippet: d.snippet || '',
           actionable: direction === 'inbox',
         });
       }
+      return { ok: true, items: out };
     } catch {
-      // non-fatal
+      return { ok: false, items: [] };
     }
-    return out;
   };
 
-  const [emails, sentEmails] = await Promise.all([
+  const [inboxBatch, sentBatch] = await Promise.all([
     fetchGmailMetadataBatch(inboxListRes, 15, 'inbox'),
     fetchGmailMetadataBatch(sentListRes, 20, 'sent'),
   ]);
 
-  return { email, events, emails, sentEmails };
+  if (!calendarOk && !inboxBatch.ok && !sentBatch.ok) {
+    throw new Error('Could not reach Google Calendar or Gmail right now');
+  }
+
+  return {
+    email,
+    events,
+    emails: inboxBatch.items,
+    sentEmails: sentBatch.items,
+    calendarOk,
+    inboxOk: inboxBatch.ok,
+    sentOk: sentBatch.ok,
+  };
 }
 
 export async function exchangeGoogleAuthCode(
@@ -353,7 +397,7 @@ export async function exchangeGoogleAuthCode(
   baseUrl: string,
   dataDir: string = process.cwd(),
   userTimeZone?: string
-): Promise<{ email?: string; events: CalendarEvent[]; emails: EmailSnippet[]; sentEmails: EmailSnippet[] }> {
+): Promise<GoogleSyncResult> {
   const clientId = process.env.GOOGLE_CLIENT_ID || '';
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET || '';
   const redirectUri = `${baseUrl.replace(/\/+$/, '')}/api/oauth/google/callback`;
@@ -402,12 +446,7 @@ export async function exchangeGoogleAuthCode(
 export async function syncGoogleCalendarAndGmail(
   dataDir: string = process.cwd(),
   userTimeZone?: string
-): Promise<{
-  email?: string;
-  events: CalendarEvent[];
-  emails: EmailSnippet[];
-  sentEmails: EmailSnippet[];
-}> {
+): Promise<GoogleSyncResult> {
   const token = await getValidGoogleAccessToken(dataDir);
   return fetchGoogleCalendarAndGmailWithToken(token, userTimeZone);
 }
@@ -472,41 +511,79 @@ export async function updateGoogleCalendarEvent(
     title?: string;
     startIso?: string;
     endIso?: string;
+    allDayStartDate?: string;
+    allDayEndDate?: string;
     location?: string;
     notes?: string;
-    attendees?: string[];
+    addAttendees?: string[];
   },
   dataDir: string = process.cwd(),
   userTimeZone?: string
 ): Promise<CalendarEvent> {
   const token = await getValidGoogleAccessToken(dataDir);
   const timeZone = sanitizeTimeZone(userTimeZone);
+  const eventUrl = `https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(eventId)}`;
+
+  // Fetch live event first when updating times or adding attendees so we preserve existing rooms, self, >10 guests,
+  // RSVP statuses, and cleanly transition all-day <-> timed events!
+  type RawGoogleCalEvent = {
+    start?: { dateTime?: string; date?: string };
+    end?: { dateTime?: string; date?: string };
+    attendees?: Array<Record<string, unknown> & { email?: string }>;
+  };
+  let existingEvent: RawGoogleCalEvent | null = null;
+  if ((patch.addAttendees && patch.addAttendees.length > 0) || patch.startIso || patch.allDayStartDate) {
+    const getRes = await fetch(eventUrl, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(10000),
+    }).catch(() => null);
+    if (getRes?.ok) {
+      existingEvent = (await getRes.json()) as RawGoogleCalEvent;
+    } else if (patch.addAttendees?.length) {
+      throw new Error(`Could not load existing calendar invitees before updating (${getRes?.status || 'network error'})`);
+    }
+  }
+
   const body: Record<string, unknown> = {};
   if (patch.title) body.summary = patch.title;
   if (patch.location !== undefined) body.location = patch.location;
   if (patch.notes !== undefined) body.description = patch.notes;
-  if (patch.startIso && patch.endIso) {
-    body.start = { dateTime: patch.startIso, timeZone };
-    body.end = { dateTime: patch.endIso, timeZone };
+  if (patch.allDayStartDate && patch.allDayEndDate) {
+    body.start = { date: patch.allDayStartDate, dateTime: null };
+    body.end = { date: patch.allDayEndDate, dateTime: null };
+  } else if (patch.startIso && patch.endIso) {
+    const wasAllDay = Boolean(existingEvent?.start?.date && !existingEvent?.start?.dateTime);
+    body.start = wasAllDay
+      ? { dateTime: patch.startIso, timeZone, date: null }
+      : { dateTime: patch.startIso, timeZone };
+    body.end = wasAllDay
+      ? { dateTime: patch.endIso, timeZone, date: null }
+      : { dateTime: patch.endIso, timeZone };
   }
-  if (patch.attendees?.length) {
-    const valid = patch.attendees
+  if (patch.addAttendees?.length) {
+    const existingList = Array.isArray(existingEvent?.attendees) ? [...existingEvent.attendees] : [];
+    const existingSet = new Set(
+      existingList
+        .map((a) => (typeof a.email === 'string' ? a.email.trim().toLowerCase() : ''))
+        .filter(Boolean)
+    );
+    const validNew = patch.addAttendees
       .map((e) => e.trim().toLowerCase())
-      .filter((e) => /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(e));
-    if (valid.length) body.attendees = valid.map((email) => ({ email }));
+      .filter((e) => /^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$/i.test(e))
+      .filter((e) => !existingSet.has(e));
+    if (validNew.length) {
+      body.attendees = [...existingList, ...validNew.map((email) => ({ email }))];
+    }
   }
 
-  const res = await fetch(
-    `https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(eventId)}`,
-    {
-      method: 'PATCH',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
-    }
-  );
+  const res = await fetch(eventUrl, {
+    method: 'PATCH',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(body),
+  });
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
     throw new Error(`Could not update calendar event (${res.status}): ${errText.slice(0, 160)}`);
@@ -522,8 +599,8 @@ export async function updateGoogleCalendarEvent(
   return {
     id: ev.id,
     title: ev.summary || patch.title || 'Event',
-    start: ev.start?.dateTime || ev.start?.date || patch.startIso || '',
-    end: ev.end?.dateTime || ev.end?.date || patch.endIso || '',
+    start: ev.start?.dateTime || ev.start?.date || patch.startIso || patch.allDayStartDate || '',
+    end: ev.end?.dateTime || ev.end?.date || patch.endIso || patch.allDayEndDate || '',
     location: ev.location ?? patch.location,
     notes: ev.description?.slice(0, 220),
   };
@@ -571,6 +648,7 @@ export async function searchGmailForContact(
       .toLowerCase()
       .split(/[^a-z0-9]+/)
       .filter((t) => t.length >= 2);
+    if (!qTokens.length) return [];
     const hits = new Map<string, { name: string; email: string; count: number }>();
 
     for (const d of details) {
@@ -578,8 +656,17 @@ export async function searchGmailForContact(
       const hdrs = (d.payload?.headers || []).map((h) => h.value).join(', ');
       for (const parsed of parseAddressHeaderList(hdrs)) {
         if (parsed.email === selfEmail || isAutomatedContactEmail(parsed.email)) continue;
-        const blob = `${parsed.name} ${parsed.email}`.toLowerCase();
-        if (!qTokens.some((tok) => blob.includes(tok))) continue;
+        const emailLocal = parsed.email.split('@')[0] || '';
+        const contactWords = `${parsed.name} ${emailLocal}`
+          .toLowerCase()
+          .split(/[^a-z0-9]+/)
+          .filter(Boolean);
+        // Require EVERY query token to match as a full word (for 2-char names like "Al") or word prefix
+        // so "Al" never matches "Walter" and "Sarah Miller" never matches "Bob Miller"!
+        const allMatch = qTokens.every((tok) =>
+          contactWords.some((w) => (tok.length <= 2 ? w === tok : w.startsWith(tok)))
+        );
+        if (!allMatch) continue;
         const prev = hits.get(parsed.email);
         if (prev) {
           prev.count += 1;

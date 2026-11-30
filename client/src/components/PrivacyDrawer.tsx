@@ -662,7 +662,7 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                     Your keys stay in your pocket.
                   </h4>
                   <p className="text-[13.5px] text-zinc-500 leading-relaxed mt-1">
-                    Your passwords, memories, and cards stay locked with you. Haven fills forms directly without handing your personal details around.
+                    Your saved passwords and cards stay locked in your encrypted vault. Haven fills forms directly without exposing your login details to the AI.
                   </p>
                 </div>
               </div>
@@ -1059,7 +1059,7 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                     <p className="text-[13.5px] text-zinc-600 leading-relaxed mt-1">
                       {config.provider === 'local_ollama'
                         ? `Because ${assistantName} is running locally on your own device, nothing leaves your computer. Save a locked Recovery Backup anytime to move to a new device.`
-                        : `Your private ${assistantName} workspace runs on open-source models with zero AI training on your data — and your vault stays AES-256 encrypted. Download a locked Recovery Backup anytime to move to a new phone or run locally.`}
+                        : `Your private ${assistantName} workspace runs on open-source models with zero AI training on your data — and your vault stays locked and encrypted. Download a locked Recovery Backup anytime to move to a new phone or run locally.`}
                     </p>
                   </div>
                 </div>
