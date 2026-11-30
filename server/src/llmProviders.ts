@@ -1096,7 +1096,7 @@ LIVE RESEARCH RULES:
 
   const searchModels = ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'];
   const unsureRe =
-    /(?:couldn['’]t find|did not find|didn['’]t find|no (?:live |game )?results|unable to (?:find|confirm|verify)|cannot (?:confirm|verify)|don['’]t have (?:the )?(?:exact )?(?:final )?score|exact (?:final )?score isn['’]t|not (?:yet )?posted|try asking (?:me )?again|generic error page)/i;
+    /(?:couldn['’]t find|did not find|didn['’]t find|no (?:live |game )?results|unable to (?:find|confirm|verify)|cannot (?:confirm|verify)|don['’]t have (?:the )?(?:exact )?(?:final )?score|exact (?:final )?score isn['’]t|try asking (?:me )?again|generic error page)/i;
 
   for (const candidateModel of searchModels) {
     try {
@@ -1115,7 +1115,7 @@ LIVE RESEARCH RULES:
             { role: 'user', content: params.goal },
           ],
         }),
-        signal: AbortSignal.timeout(22000),
+        signal: AbortSignal.timeout(14000),
       });
 
       if (res.status === 429 || res.status === 503 || !res.ok) {
@@ -1131,18 +1131,21 @@ LIVE RESEARCH RULES:
         }>;
       };
       const msg = json.choices?.[0]?.message;
-      const executedTools = Array.isArray(msg?.executed_tools) ? msg.executed_tools : [];
+      const executedTools = Array.isArray(msg?.executed_tools)
+        ? msg.executed_tools.filter((t) => !t?.type || t.type === 'browser_search')
+        : [];
       // Require an actual live browser_search tool call — never trust an unsearched guess!
       if (executedTools.length === 0) {
         continue;
       }
 
       let clean = stripThinkBlocks(msg?.content || '')
-        // Strip Groq/OpenAI native citation markers like 【1†L15-L16】 or 【3†L3-L4】
+        // Strip Groq/OpenAI native citation markers like 【1†L15-L16】 and bracketed footnotes like [1]
         .replace(/【[^】]*】/g, '')
+        .replace(/\s*\[\d{1,2}\](?=\s|$|[.,!?;:])/g, '')
         .replace(/\[SEALED::[^\]]+\]/gi, 'your account')
         .replace(/^[•*]\s+/gm, '- ')
-        .replace(/\s+([.,!?;:])/g, '$1')
+        .replace(/[ \t]+([.,!?;:])/g, '$1')
         .replace(/[ \t]{2,}/g, ' ')
         .replace(/\n{3,}/g, '\n\n')
         .trim();
@@ -1152,14 +1155,23 @@ LIVE RESEARCH RULES:
       if (unsureRe.test(clean)) {
         return null;
       }
-      // If the user explicitly asked for a score, refuse a scoreless recap (unless explaining the game hasn't started / no games)
-      const asksForScore = /\b(score|scores)\b/i.test(params.goal);
-      const hasScoreDigits = /\b\d{1,3}\s*[-–—:,]\s*\d{1,3}\b|\b\d{1,3}\s+to\s+\d{1,3}\b/i.test(clean);
+      // If the user explicitly asked for a sports score/game outcome, refuse a scoreless recap
+      const isNonSportsScore = /\b(credit score|sat score|act score|ficos?|test score|exam score|imdb|rotten tomatoes|metacritic|movie score|music score|film score)\b/i.test(
+        params.goal
+      );
+      const asksForSportsScore =
+        !isNonSportsScore &&
+        /\b(score|scores|final score|who won the .*game|did the .* win)\b/i.test(params.goal);
+      // Match real game score patterns (avoiding times like 4:30, comma numbers like 1,200, or bare W-L records in parens!)
+      const strippedParens = clean.replace(/\(\d{1,2}\s*[-–—]\s*\d{1,2}(?:[-–—]\d{1,2})?\)/g, '');
+      const hasRealScoreDigits =
+        /\b\d{1,3}\s*[-–—]\s*\d{1,3}\b/.test(strippedParens) ||
+        /\b\d{1,3}\s+to\s+\d{1,3}\b/i.test(strippedParens);
       const explainsNoScoreYet =
-        /\b(scheduled|kickoff|tip-?off|starts? at|plays? (?:at|on)|hasn['’]t started|no games|offseason|bye week)\b/i.test(
+        /\b(scheduled|kickoff|tip-?off|starts? at|plays? (?:at|on)|hasn['’]t started|no games|offseason|bye week|not yet posted|postponed|cancelled|canceled)\b/i.test(
           clean
         );
-      if (asksForScore && !hasScoreDigits && !explainsNoScoreYet) {
+      if (asksForSportsScore && !hasRealScoreDigits && !explainsNoScoreYet) {
         continue;
       }
 

@@ -691,11 +691,16 @@ export default function App() {
                   window.localStorage.removeItem('haven_pending_connect_prompt');
                   if (savedPromptId) {
                     setWaitingReply(true);
-                    void apiFetch(`/api/connect-prompt/${savedPromptId}`, {
+                    apiFetch(`/api/connect-prompt/${savedPromptId}`, {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({ decision: 'allow' }),
-                    });
+                    })
+                      .then((r) => (r.ok ? r.json().catch(() => ({})) : { stale: true }))
+                      .then((d) => {
+                        if (d?.stale) setWaitingReply(false);
+                      })
+                      .catch(() => setWaitingReply(false));
                   }
                 } catch {
                   // ignore storage errors
@@ -959,11 +964,19 @@ export default function App() {
       // ignore
     }
     if (decision === 'allow') setWaitingReply(true);
-    await apiFetch(`/api/connect-prompt/${promptId}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ decision }),
-    });
+    try {
+      const res = await apiFetch(`/api/connect-prompt/${promptId}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.stale) {
+        setWaitingReply(false);
+      }
+    } catch {
+      setWaitingReply(false);
+    }
   };
 
   const handleOpenRealConnectFromCard = (card: ConnectPromptCard) => {

@@ -181,10 +181,10 @@ export const CONNECTOR_META: Record<
   plaid: {
     id: 'plaid',
     name: 'Banks & Cards',
-    providerLabel: 'Private on-device website sign-in',
+    providerLabel: 'Connect securely with Plaid',
     shortDesc: 'Check balances, bills, subscriptions, and recent charges',
-    permissionSummary: 'Connect your bank privately on this device. Haven always asks Yes or No before checking or taking any action.',
-    accessLevel: 'Private & encrypted · Never moves money without your Yes',
+    permissionSummary: 'Connect view-only through Plaid — checks balances, bills, and charges without ever sharing your bank password or moving money.',
+    accessLevel: 'Strictly view-only · Never moves money',
   },
   reminders: {
     id: 'reminders',

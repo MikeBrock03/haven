@@ -1999,15 +1999,7 @@ export class EphemeralVMManager {
         throw err;
       }
     }
-
-    const fallbackPage = await this.ensureBooted();
-    return {
-      url: fallbackPage.url(),
-      title: await fallbackPage.title().catch(() => ''),
-      visibleText: '',
-      searchResults: [],
-      elements: [],
-    };
+    throw new Error('Could not read page after repeated reloads');
   }
 
   async shred(reason = 'Cleared private browser session'): Promise<void> {

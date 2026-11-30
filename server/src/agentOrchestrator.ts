@@ -116,7 +116,10 @@ const HIGH_STAKES_CLICK_RE =
 
 export function detectSiteLoginRequest(text: string): SiteLoginTarget | null {
   const hasExplicitLogin = /\b(log\s*in(to)?|sign\s*in(to)?|login\s+to|signin\s+to|log\s*on(\s+to)?)\b/i.test(text);
-  const isActionIntent = /\b(buy|sell|trade|invest|transfer|pay|submit|order|rebalance|withdraw|deposit|book|reserve|update|change|cancel|logout|log\s*out|sign\s*out)\b/i.test(text);
+  const isActionIntent =
+    /\b(buy|sell|trade|invest|transfer\s+(?:money|funds|\$)|send\s+money|wire\s+(?:money|funds)|pay\s+(?:off\s+)?(?:my|the|a)\s+(?:[a-z0-9'&]+\s+){0,4}(?:bill|card|balance|credit|loan|rent|mortgage)|make\s+a\s+payment|submit\s+(?:a\s+)?(?:payment|order|trade|transfer)|place\s+(?:an?\s+)?(?:order|trade)|rebalance|withdraw|deposit|book\s+a|reserve\s+a|cancel\s+(?:my|the)\s+(?:[a-z0-9'&]+\s+){0,3}(?:card|order|subscription|reservation|flight)|log\s*out|sign\s*out)\b/i.test(
+      text
+    );
   const hasPersonalAccountWord =
     /\b(account|accounts|balance|balances|portfolio|roth|ira|401k|401\(k\)|statement|statements|holdings|card|cards|positions|bill|bills|checking|savings|brokerage|investments?|transactions?|charges?|credit limit|due date|summary)\b/i.test(
       text
@@ -918,9 +921,35 @@ export async function fetchCleanNewsFeedFastPath(
 }
 
 function isTimeSensitiveLiveQuery(goal: string): boolean {
-  return /\b(score|scores|who won|did .* win|box score|game|today|tonight|yesterday|this week|right now|live|currently|latest|weather|forecast|temperature|price|prices|cost|rate|rates|hours|close|closes|open|opens|stock|traffic|flight|news|headlines)\b/i.test(
+  return /\b(score|scores|who won|did .* win|box score|game|today|tonight|yesterday|tomorrow|weekend|this week|right now|now|live|current|currently|latest|weather|forecast|temperature|price|prices|pricing|cost|rate|rates|hours|close|closes|open|opens|stock|traffic|flight|news|headlines|standings|schedule|status|results)\b/i.test(
     goal
   );
+}
+
+function friendlyErrorText(err: unknown, fallback = 'Something went wrong — please try again in a moment.'): string {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  if (/ECONNREFUSED|fetch failed|Couldn’t reach|timeout|aborted/i.test(msg)) {
+    return 'Haven’s assistant is momentarily busy — give it a second and try again.';
+  }
+  if (
+    /page\.evaluate|execution context|target closed|frame was detached|protocol error|playwright|net::err_|most likely because of a navigation|could not read page/i.test(
+      msg
+    )
+  ) {
+    return 'That website reloaded unexpectedly while I was checking it — try asking again and I’ll take a fresh look.';
+  }
+  if (/model did not return valid json|synthesis error|assess error|route error|empty .* reply/i.test(msg)) {
+    return 'Haven hit a temporary hiccup thinking through that — send your message once more and I’ll get it right.';
+  }
+  return fallback;
+}
+
+function safeHostFromUrl(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname.replace(/^www\./, '') || 'website';
+  } catch {
+    return 'website';
+  }
 }
 
 interface EspnScoreboardGame {
@@ -934,8 +963,9 @@ interface EspnScoreboardGame {
 /**
  * Official zero-CAPTCHA public ESPN JSON scoreboard reader (~200ms, zero headless Chrome).
  * Covers NFL, NBA, MLB, NHL, College Football, and College Basketball with exact live/final scores!
- * Returns null if the query isn't about US sports or if the requested specific team isn't on the active slate
- * (allowing Haven to fall through cleanly to Groq live web search).
+ * Strictly requires explicit sports intent and current-slate timing so everyday non-sports queries
+ * ("heat index", "magic kingdom", "sharks in Maui") and past-day queries ("Lakers yesterday")
+ * never get hijacked and flow cleanly to Groq live web search.
  */
 export async function fetchEspnSportsFastPath(
   goal: string,
@@ -943,14 +973,41 @@ export async function fetchEspnSportsFastPath(
 ): Promise<Array<{ url: string; title: string; text: string }> | null> {
   const g = goal.toLowerCase();
   if (
-    /\b(video game|board game|steam|playstation|xbox|nintendo|switch|chess|poker|wordle|credit score|sat score|act score)\b/i.test(
+    /\b(video game|board game|steam|playstation|xbox|nintendo|switch|chess|poker|wordle|credit score|sat score|act score|test score|exam score|imdb|rotten tomatoes|metacritic|movie score|music score|film score|heat index|heat wave|magic kingdom|king'?s road|lightning storm|wild berries|shooting stars)\b/i.test(
       g
     ) ||
-    /\b(last week|two weeks ago|last month|last season|last year|202[0-5]|super bowl \d+|all[- ]?time|rivalry|history)\b/i.test(
+    /\b(yesterday|days? ago|last night|last week|two weeks ago|last month|last season|last year|202[0-5]|super bowl \d+|all[- ]?time|rivalry|history)\b/i.test(
       g
     )
   ) {
     return null;
+  }
+
+  const tz = sanitizeTimeZone(userTimeZone);
+  const nowParts = getZonedParts(new Date(), tz);
+  const weekdayNames = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+  const monthShorts = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+
+  // Skip today's scoreboard if user asked about a different specific calendar date (e.g. "Nov 25")
+  const explicitDateMatch = g.match(
+    /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(\d{1,2})(?:st|nd|rd|th)?\b/i
+  );
+  if (explicitDateMatch) {
+    const reqMon = monthShorts.indexOf(explicitDateMatch[1].toLowerCase().slice(0, 3)) + 1;
+    const reqDay = Number(explicitDateMatch[2]);
+    if (reqMon !== nowParts.month || reqDay !== nowParts.day) {
+      return null;
+    }
+  }
+  // Skip today's scoreboard if user explicitly asked about another weekday ("on Thursday", "Monday's game")
+  const explicitDayMatch = g.match(
+    /\b(?:on\s+|last\s+)?(sunday|monday|tuesday|wednesday|thursday|friday|saturday)(?:'?s\s+game|\s+game|\b)/i
+  );
+  if (explicitDayMatch) {
+    const reqWeekday = weekdayNames.indexOf(explicitDayMatch[1].toLowerCase());
+    if (reqWeekday >= 0 && reqWeekday !== nowParts.weekday) {
+      return null;
+    }
   }
 
   const leagueDefs: Array<{
@@ -982,7 +1039,7 @@ export async function fetchEspnSportsFastPath(
       endpoint: 'https://site.api.espn.com/apis/site/v2/sports/baseball/mlb/scoreboard',
       siteUrl: 'https://www.espn.com/mlb/scoreboard',
       hintRe:
-        /\b(mlb|baseball|dodgers|yankees|padres|mets|red sox|cubs|astros|braves|phillies|mariners|rangers|orioles|guardians|twins|tigers|royals|brewers|reds|pirates|rockies|diamondbacks|marlins|nationals|athletics|angels|white sox|blue jays|rays|world series)\b/i,
+        /\b(mlb|baseball|dodgers|yankees|padres|mets|red sox|cubs|astros|braves|phillies|mariners|rangers|orioles|guardians|twins|tigers|royals|brewers|reds|pirates|rockies|diamondbacks|marlins|nationals|athletics|angels|white sox|blue jays|rays|giants|cardinals|world series)\b/i,
     },
     {
       id: 'nhl',
@@ -1008,14 +1065,38 @@ export async function fetchEspnSportsFastPath(
     },
   ];
 
+  // ALWAYS require explicit sports intent so everyday nouns ("heat index", "kings road", "sharks in Maui") NEVER hijack!
   const hasSportsIntent =
-    /\b(score|scores|who won|did .* win|box score|game|play today|play tonight|playing today|playing tonight|schedule|standings|beat)\b/i.test(
+    /\b(score|scores|who won|did .* win|box score|game|games|play today|play tonight|playing today|playing tonight|schedule|standings|beat|vs\.?|versus|nfl|nba|mlb|nhl|ncaa|college football|college basketball|super bowl|world series|playoffs|espn|quarter|halftime|inning|touchdown|kickoff|tip-?off)\b/i.test(
       g
     );
-  const matchedLeagues = leagueDefs.filter((l) => l.hintRe.test(g));
+  if (!hasSportsIntent) {
+    return null;
+  }
+
+  let matchedLeagues = leagueDefs.filter((l) => l.hintRe.test(g));
+
+  // Disambiguate shared team names when user explicitly named a city or sport ("SF Giants" -> MLB, "NY Giants" -> NFL)
+  if (/\b(sf|san francisco)\s+giants\b/i.test(g) || /\bst\.?\s*louis\s+cardinals\b/i.test(g)) {
+    matchedLeagues = matchedLeagues.filter((l) => l.id === 'mlb');
+  } else if (/\b(ny|new york)\s+giants\b/i.test(g) || /\barizona\s+cardinals\b/i.test(g)) {
+    matchedLeagues = matchedLeagues.filter((l) => l.id === 'nfl');
+  } else if (/\btexas\s+rangers\b/i.test(g)) {
+    matchedLeagues = matchedLeagues.filter((l) => l.id === 'mlb');
+  } else if (/\b(ny|new york)\s+rangers\b/i.test(g)) {
+    matchedLeagues = matchedLeagues.filter((l) => l.id === 'nhl');
+  } else if (/\bflorida\s+panthers\b/i.test(g)) {
+    matchedLeagues = matchedLeagues.filter((l) => l.id === 'nhl');
+  } else if (/\bcarolina\s+panthers\b/i.test(g)) {
+    matchedLeagues = matchedLeagues.filter((l) => l.id === 'nfl');
+  } else if (/\b(la|los angeles)\s+kings\b/i.test(g)) {
+    matchedLeagues = matchedLeagues.filter((l) => l.id === 'nhl');
+  } else if (/\bsacramento\s+kings\b/i.test(g)) {
+    matchedLeagues = matchedLeagues.filter((l) => l.id === 'nba');
+  }
 
   // Support generic "football scores" / "basketball scores" too
-  if (matchedLeagues.length === 0 && hasSportsIntent) {
+  if (matchedLeagues.length === 0) {
     if (/\bfootball\b/i.test(g) && !/\bsoccer|premier|uefa|fifa\b/i.test(g)) {
       matchedLeagues.push(leagueDefs[0], leagueDefs[4]);
     } else if (/\bbasketball\b/i.test(g)) {
@@ -1023,26 +1104,23 @@ export async function fetchEspnSportsFastPath(
     }
   }
 
-  if (matchedLeagues.length === 0 || (!hasSportsIntent && matchedLeagues.length > 1)) {
+  if (matchedLeagues.length === 0) {
     return null;
   }
 
-  // Detect if user asked about specific team token(s) so we verify the team is actually on this scoreboard!
-  const tz = sanitizeTimeZone(userTimeZone);
+  const NON_TEAM_TOKENS = new Set([
+    'the', 'what', 'was', 'were', 'did', 'who', 'won', 'win', 'score', 'scores', 'final',
+    'game', 'games', 'today', 'tonight', 'this', 'week', 'nfl', 'nba', 'mlb', 'nhl', 'ncaa',
+    'football', 'basketball', 'baseball', 'hockey', 'college', 'espn', 'check', 'wrapped',
+    'over', 'and', 'for', 'with', 'from', 'something', 'about', 'live', 'right', 'now', 'play',
+    'playing', 'beat', 'against', 'versus', 'san', 'new', 'los', 'bay', 'city', 'red', 'blue',
+    'white', 'golden', 'maple', 'time', 'when', 'where', 'sunday', 'monday', 'tuesday',
+    'wednesday', 'thursday', 'friday', 'saturday', 'schedule', 'standings', 'box',
+  ]);
   const queryTeamTokens = g
     .replace(/[^a-z0-9\s]/g, ' ')
     .split(/\s+/)
-    .filter(
-      (t) =>
-        t.length >= 3 &&
-        ![
-          'the', 'what', 'was', 'were', 'did', 'who', 'won', 'win', 'score', 'scores', 'final',
-          'game', 'today', 'tonight', 'yesterday', 'last', 'night', 'this', 'week', 'nfl', 'nba',
-          'mlb', 'nhl', 'ncaa', 'football', 'basketball', 'baseball', 'hockey', 'college', 'espn',
-          'check', 'wrapped', 'over', 'and', 'for', 'with', 'from', 'something', 'about', 'live',
-          'right', 'now', 'play', 'playing', 'beat', 'against', 'versus',
-        ].includes(t)
-    );
+    .filter((t) => t.length >= 3 && !NON_TEAM_TOKENS.has(t));
 
   const pages: Array<{ url: string; title: string; text: string }> = [];
 
@@ -1073,10 +1151,19 @@ export async function fetchEspnSportsFastPath(
         };
 
         const games: EspnScoreboardGame[] = [];
+        const asksSchedule = /\b(schedule|next game|when do|when does)\b/i.test(g);
+        const nowMs = Date.now();
         for (const ev of json.events || []) {
           const comp = ev.competitions?.[0];
           const competitors = comp?.competitors || [];
           if (competitors.length < 2) continue;
+          // Ignore far-future offseason/preseason games (>7 days out) for live score queries
+          if (ev.date && !asksSchedule) {
+            const evMs = new Date(ev.date).getTime();
+            if (!Number.isNaN(evMs) && Math.abs(evMs - nowMs) > 7 * 24 * 60 * 60 * 1000) {
+              continue;
+            }
+          }
 
           const away = competitors.find((c) => c.homeAway === 'away') || competitors[0];
           const home = competitors.find((c) => c.homeAway === 'home') || competitors[1];
@@ -1116,30 +1203,51 @@ export async function fetchEspnSportsFastPath(
 
         if (games.length === 0) return;
 
-        // If user named specific team(s), require matching games — and if they named 2 teams (e.g. "49ers vs Rams"),
-        // require the actual head-to-head matchup instead of returning a different opponent from this week!
-        const teamAliasesFromLeague = (league.hintRe.source
+        // Word-boundary team matching ONLY (never ".includes('nets')" matching "Charlotte Hornets"!)
+        const teamAliasesFromLeague = league.hintRe.source
           .replace(/^\\b\(|\)\\b$/g, '')
           .split('|')
-          .filter((tok) => !/^(nfl|nba|mlb|nhl|super bowl|baseball|hockey|college|ncaa|cfb|cfp|sec|big|acc|march)/.test(tok))
-          .filter((tok) => new RegExp(`\\b${tok}\\b`, 'i').test(g))
-          .map((tok) => (tok === 'niners' ? '49ers' : tok === 'bucs' ? 'buccaneers' : tok === '76ers' ? 'sixers' : tok === 'mavs' ? 'mavericks' : tok === 'cavs' ? 'cavaliers' : tok === 'wolves' ? 'timberwolves' : tok)));
+          .filter(
+            (tok) =>
+              !/^(nfl|nba|mlb|nhl|super bowl|world series|baseball|hockey|college|ncaa|cfb|cfp|sec|big|acc|march)/.test(
+                tok
+              )
+          )
+          .filter((tok) => new RegExp(`\\b${escapeMatchRegex(tok)}\\b`, 'i').test(g))
+          .map((tok) =>
+            tok === 'niners'
+              ? '49ers'
+              : tok === 'bucs'
+                ? 'buccaneers'
+                : tok === '76ers'
+                  ? 'sixers'
+                  : tok === 'mavs'
+                    ? 'mavericks'
+                    : tok === 'cavs'
+                      ? 'cavaliers'
+                      : tok === 'wolves'
+                        ? 'timberwolves'
+                        : tok
+          );
         const uniqueRequestedTeams = Array.from(new Set(teamAliasesFromLeague));
 
         const matchedGames =
           uniqueRequestedTeams.length >= 2
-            ? games.filter((gm) =>
-                uniqueRequestedTeams.every((tok) => gm.searchBlob.includes(tok))
-              )
-            : queryTeamTokens.length
-              ? games.filter((gm) => queryTeamTokens.some((tok) => gm.searchBlob.includes(tok)))
-              : games;
+            ? games.filter((gm) => uniqueRequestedTeams.every((tok) => hasWordBoundaryMatch(gm.searchBlob, tok)))
+            : uniqueRequestedTeams.length === 1
+              ? games.filter((gm) => hasWordBoundaryMatch(gm.searchBlob, uniqueRequestedTeams[0]))
+              : queryTeamTokens.length
+                ? games.filter((gm) => queryTeamTokens.some((tok) => hasWordBoundaryMatch(gm.searchBlob, tok)))
+                : games;
 
         if ((uniqueRequestedTeams.length > 0 || queryTeamTokens.length > 0) && matchedGames.length === 0) {
           return;
         }
 
-        const selected = matchedGames.length > 0 && matchedGames.length <= 4 ? matchedGames : games.slice(0, 16);
+        const selected =
+          uniqueRequestedTeams.length > 0 || queryTeamTokens.length > 0
+            ? matchedGames.slice(0, 8)
+            : games.slice(0, 16);
         pages.push({
           url: league.siteUrl,
           title: `ESPN ${league.label} Live Scoreboard`,
@@ -1901,7 +2009,7 @@ export class AgentOrchestrator {
             return siteTokens.some((tok) => Boolean(tok && hay.includes(tok)));
           });
         const isFinancialSite =
-          /\b(vanguard|capitalone|fidelity|schwab|chase|bankofamerica|americanexpress|citi|wellsfargo|robinhood)\./i.test(
+          /\b(vanguard|capitalone|fidelity|schwab|chase|bankofamerica|americanexpress|citi|wellsfargo|robinhood|coinbase)\./i.test(
             loginSite.domain
           );
         const hasVaultForThisDomain = this.vault
@@ -1912,28 +2020,46 @@ export class AgentOrchestrator {
             )
           );
         const plaidConfigured = Boolean(process.env.PLAID_CLIENT_ID?.trim() && process.env.PLAID_SECRET?.trim());
-        const shouldPreferPlaid =
-          plaidConnected &&
-          !loginSite.isActionIntent &&
-          !hasExplicitWebsiteLogin &&
-          (plaidCoversBank || (isFinancialSite && !hasVaultForThisDomain));
-
-        // If Plaid is configured and user asked a read-only bank/card question without linking Plaid yet,
-        // offer 1-tap view-only Plaid Link instead of asking for their bank website username & password!
-        if (
-          !plaidConnected &&
-          plaidConfigured &&
+        const wantsPlaidReadOnly =
           isFinancialSite &&
           !loginSite.isActionIntent &&
           !hasExplicitWebsiteLogin &&
-          !hasVaultForThisDomain
-        ) {
+          !hasVaultForThisDomain;
+
+        let effectivePlaidCovers = plaidCoversBank;
+        if (plaidConnected && wantsPlaidReadOnly && !effectivePlaidCovers && hasPlaidItems(this.dataDir)) {
+          // Refresh once in case this bank was freshly linked via Plaid before deciding it's unlinked
+          try {
+            const refreshed = await syncAllPlaidItems(this.dataDir);
+            if (refreshed.accounts.length > 0 || refreshed.transactions.length > 0) {
+              this.connectors.replaceRealPlaidData(
+                refreshed.accounts,
+                refreshed.transactions,
+                refreshed.institutionNames
+              );
+            }
+            effectivePlaidCovers = this.connectors.getBankAccounts().some((a) => {
+              const hay = `${a.institution || ''} ${a.name || ''} ${a.officialName || ''}`
+                .toLowerCase()
+                .replace(/[^a-z0-9]/g, '');
+              return siteTokens.some((tok) => Boolean(tok && hay.includes(tok)));
+            });
+          } catch {
+            // non-fatal; fall back to cached accounts
+          }
+        }
+
+        // If Plaid is configured and user asked a read-only bank/card question for a bank not yet in Plaid,
+        // offer 1-tap view-only Plaid Link instead of asking for their bank website username & password!
+        if (plaidConfigured && wantsPlaidReadOnly && !effectivePlaidCovers) {
           const meta = CONNECTOR_META.plaid;
           const promptId = uuid();
           const msg = this.pushMessage({
             sender: 'haven',
             kind: 'connect_prompt',
-            text: `I can check your ${loginSite.siteName} balances and recent transactions securely through Plaid — tap below to link it in seconds (strictly view-only, and you never share your bank password with Haven).`,
+            text: plaidConnected
+              ? `I don’t see ${loginSite.siteName} linked in Plaid yet — tap below to add ${loginSite.siteName} securely through Plaid in seconds (strictly view-only, and you never share your bank password with Haven).`
+              : `I can check your ${loginSite.siteName} balances and recent transactions securely through Plaid — tap below to link it in seconds (strictly view-only, and you never share your bank password with Haven).`,
             connectPrompt: {
               id: promptId,
               connectorId: 'plaid',
@@ -1954,6 +2080,7 @@ export class AgentOrchestrator {
           return;
         }
 
+        const shouldPreferPlaid = plaidConnected && wantsPlaidReadOnly && effectivePlaidCovers;
         if (!shouldPreferPlaid) {
           applyReaction('👍');
           this.presentSiteCredentialPrompt(loginSite, text);
@@ -2412,20 +2539,10 @@ export class AgentOrchestrator {
         offerLocationPrompt: shouldOfferLocationPrompt,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const isConnectionErr = /ECONNREFUSED|fetch failed|Couldn’t reach|timeout/i.test(msg);
-      const isBrowserNavErr =
-        /page\.evaluate|execution context|target closed|frame was detached|protocol error|playwright|net::err_|most likely because of a navigation/i.test(
-          msg
-        );
       this.pushMessage({
         sender: 'haven',
         kind: 'text',
-        text: isConnectionErr
-          ? "Haven’s assistant is momentarily busy — give it a second and try again."
-          : isBrowserNavErr
-            ? "That website reloaded unexpectedly while I was checking it — send your question again and I’ll take a fresh look."
-            : `Hit a quick snag: ${msg}`,
+        text: friendlyErrorText(err),
       });
     } finally {
       this.isBusy = false;
@@ -2627,7 +2744,7 @@ export class AgentOrchestrator {
       this.pushMessage({
         sender: 'haven',
         kind: 'text',
-        text: `Hit a quick snag signing into ${pending.site.siteName}: ${err instanceof Error ? err.message : String(err)}`,
+        text: friendlyErrorText(err, `Hit a quick snag signing into ${pending.site.siteName} — please try again.`),
       });
     } finally {
       this.isBusy = false;
@@ -2644,6 +2761,7 @@ export class AgentOrchestrator {
     forceFreshCookies?: boolean;
   }) {
     const { site, vaultRef, originalGoal, rememberSession, forceFreshCookies } = params;
+    this.vm.setSilent(false);
     const config = this.getConfig();
     this.lastLoginAttempt = { site, vaultRef, originalGoal, rememberSession };
 
@@ -3047,12 +3165,13 @@ export class AgentOrchestrator {
       });
       return { ok: true };
     } catch (err) {
+      const safeErr = friendlyErrorText(err, `Hit a quick snag reading ${pending.site.siteName} — please try again.`);
       this.pushMessage({
         sender: 'haven',
         kind: 'text',
-        text: `Hit a quick snag reading ${pending.site.siteName}: ${err instanceof Error ? err.message : String(err)}`,
+        text: safeErr,
       });
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      return { ok: false, error: safeErr };
     } finally {
       this.isBusy = false;
       this.setActivity(null);
@@ -3126,7 +3245,7 @@ export class AgentOrchestrator {
       this.pushMessage({
         sender: 'haven',
         kind: 'text',
-        text: `Couldn’t submit that security code: ${err instanceof Error ? err.message : String(err)}`,
+        text: friendlyErrorText(err, `Couldn’t submit that ${pending.site.siteName} security code — please try again.`),
       });
     } finally {
       this.isBusy = false;
@@ -3232,6 +3351,10 @@ export class AgentOrchestrator {
     // Cleanly close the private browser out of view once the read-only check is done
     // (encrypted trusted session cookies were already saved to .haven-sessions.enc!)
     await this.vm.shred(`Finished checking ${site.siteName} — encrypted session saved`);
+  }
+
+  hasPendingConnectPrompt(promptId: string): boolean {
+    return this.pendingConnects.has(promptId);
   }
 
   async resolveConnectPrompt(promptId: string, decision: 'allow' | 'dismiss'): Promise<boolean> {
@@ -3708,7 +3831,7 @@ export class AgentOrchestrator {
       this.pushMessage({
         sender: 'haven',
         kind: 'text',
-        text: `Something went wrong after confirming: ${err instanceof Error ? err.message : String(err)}`,
+        text: friendlyErrorText(err, 'Something went wrong after confirming — please try again.'),
       });
     } finally {
       this.isBusy = false;
@@ -3792,13 +3915,27 @@ export class AgentOrchestrator {
 
     let braveApiSearch: { results: SearchResultItem[]; summaryText: string } | null = null;
     let triedGroqSearch = false;
+    const rawExplicitUserUrl =
+      goal.match(/https?:\/\/[^\s]+/i)?.[0] ||
+      goal.match(/\b([a-z0-9-]+\.(?:com|org|gov|io|net|edu|ai)(?:\/[^\s]*)?)\b/i)?.[0] ||
+      '';
+    const explicitUserUrl = rawExplicitUserUrl.replace(/[.,;:!?)'"]+$/, '');
+    const userRequestedExactSite = Boolean(explicitUserUrl) || /hacker\s*news|y\s*combinator/i.test(goal);
 
+    // Strictly scrub PII (including emails & user location string) before sending to external live search!
+    const externalSearchGoal =
+      config.redactPiiBeforeModel && config.provider !== 'local_ollama'
+        ? this.vault.redactTextForModel(goal, { preserveEmails: false }).redacted
+        : goal;
+    const rawLocSummary = this.profile.getLocationSummary();
+    const safeLocationSummary =
+      rawLocSummary && config.redactPiiBeforeModel && config.provider !== 'local_ollama'
+        ? this.vault.redactTextForModel(rawLocSummary, { preserveEmails: false }).redacted
+        : rawLocSummary;
+
+    try {
     if (!skipInitialNavigation) {
       // Resolve trusted direct URLs cleanly — NEVER visit hallucinated domains!
-      const explicitUserUrl =
-        goal.match(/https?:\/\/[^\s]+/i)?.[0] ||
-        goal.match(/\b([a-z0-9-]+\.(?:com|org|gov|io|net|edu|ai)(?:\/[^\s]*)?)\b/i)?.[0];
-      const userRequestedExactSite = Boolean(explicitUserUrl) || /hacker\s*news|y\s*combinator/i.test(goal);
       let resolvedStartUrl = isAllowedDirectUrl(startUrl, goal) ? startUrl : '';
       if (!resolvedStartUrl) {
         if (explicitUserUrl) {
@@ -3824,7 +3961,7 @@ export class AgentOrchestrator {
             visitedUrls: cleanFeed.map((p) => p.url),
             isFinalAttempt: true,
             userTimeZone: this.profile.getTimeZone(),
-            locationLabel: this.profile.getLocationSummary(),
+            locationLabel: safeLocationSummary,
           });
           if (feedAns.answered && feedAns.answer) {
             this.pushMessage({
@@ -3833,7 +3970,6 @@ export class AgentOrchestrator {
               text: feedAns.answer,
               ...(offerLocationPrompt ? { locationPrompt: true } : {}),
             });
-            this.vm.setSilent(false);
             return;
           }
         }
@@ -3848,7 +3984,7 @@ export class AgentOrchestrator {
             goal,
             pages: espnPages,
             userTimeZone: this.profile.getTimeZone(),
-            locationLabel: this.profile.getLocationSummary(),
+            locationLabel: safeLocationSummary,
           });
           if (sportsAns && sportsAns.trim().length >= 12) {
             this.pushMessage({
@@ -3857,7 +3993,6 @@ export class AgentOrchestrator {
               text: sportsAns,
               ...(offerLocationPrompt ? { locationPrompt: true } : {}),
             });
-            this.vm.setSilent(false);
             return;
           }
         }
@@ -3869,9 +4004,9 @@ export class AgentOrchestrator {
         triedGroqSearch = true;
         this.setActivity(topStatus);
         const groqSearch = await runGroqBrowserSearch(config, {
-          goal,
+          goal: externalSearchGoal,
           userTimeZone: this.profile.getTimeZone(),
-          locationLabel: this.profile.getLocationSummary(),
+          locationLabel: safeLocationSummary,
         });
         if (groqSearch?.answer) {
           this.pushMessage({
@@ -3880,7 +4015,6 @@ export class AgentOrchestrator {
             text: groqSearch.answer,
             ...(offerLocationPrompt ? { locationPrompt: true } : {}),
           });
-          this.vm.setSilent(false);
           return;
         }
       }
@@ -3942,7 +4076,7 @@ export class AgentOrchestrator {
       if (!braveApiSearch) {
         try {
           if (resolvedStartUrl) {
-            const host = new URL(resolvedStartUrl).hostname.replace(/^www\./, '');
+            const host = safeHostFromUrl(resolvedStartUrl);
             steps[0] = { id: 'boot', label: `Opening ${host}`, status: 'running' };
             syncCard();
             initialFrame = await this.vm.navigate(resolvedStartUrl, `Opened ${host}`);
@@ -4099,7 +4233,7 @@ export class AgentOrchestrator {
         const usedLabels = new Set<string>();
         for (let i = 0; i < Math.min(toVisit.length, 2); i++) {
           const target = toVisit[i];
-          const host = new URL(target.url).hostname.replace(/^www\./, '');
+          const host = safeHostFromUrl(target.url);
           const shortTag = /\b(college|ncaa)\b/i.test(`${target.url} ${target.title}`)
             ? ' · College'
             : /\bnfl\b/i.test(`${target.url} ${target.title}`)
@@ -4139,7 +4273,7 @@ export class AgentOrchestrator {
         // If #1 was blocked/paywalled, fall back through the next up to 2 ranked results automatically
         for (let fbIdx = toVisit.length; !loadedGoodPage && fbIdx < Math.min(ranked.length, toVisit.length + 2); fbIdx++) {
           const fallback = ranked[fbIdx];
-          const host = new URL(fallback.url).hostname.replace(/^www\./, '');
+          const host = safeHostFromUrl(fallback.url);
           const stepId = `lookup-fallback-${fbIdx}`;
           steps.push({ id: stepId, label: `Checking ${host}`, status: 'running' });
           syncCard();
@@ -4211,9 +4345,29 @@ export class AgentOrchestrator {
       for (let round = 0; round < 3; round++) {
         let validPages = gatheredPages.filter((p) => !looksBlockedOrEmpty(p.text));
 
+        // If Playwright sites were blocked/empty and we haven't tried Groq native browser_search yet,
+        // rescue with live Groq search BEFORE falling back to static Wikipedia!
+        if (validPages.length === 0 && !triedGroqSearch) {
+          triedGroqSearch = true;
+          const rescued = await runGroqBrowserSearch(config, {
+            goal: externalSearchGoal,
+            userTimeZone: this.profile.getTimeZone(),
+            locationLabel: safeLocationSummary,
+          });
+          if (rescued?.answer) {
+            finalAnswer = rescued.answer;
+            break;
+          }
+        }
+
         // Only query encyclopedic Wikipedia/DDG fallback for non-time-sensitive reference queries
-        // (never poison today's live sports/weather/prices with historical Wikipedia articles!)
-        if ((validPages.length === 0 || round === 2) && !checkedOpenApis && !timeSensitiveQuery) {
+        // when the user didn't ask for a specific live site!
+        if (
+          (validPages.length === 0 || round === 2) &&
+          !checkedOpenApis &&
+          !timeSensitiveQuery &&
+          !userRequestedExactSite
+        ) {
           checkedOpenApis = true;
           const apiPages = await fetchPublicKnowledgeFallback(cleanQuery);
           for (const ap of apiPages) {
@@ -4224,20 +4378,6 @@ export class AgentOrchestrator {
           validPages = gatheredPages.filter((p) => !looksBlockedOrEmpty(p.text));
         }
 
-        // If Playwright sites were blocked/empty and we haven't tried Groq native browser_search yet, rescue cleanly!
-        if (validPages.length === 0 && !triedGroqSearch) {
-          triedGroqSearch = true;
-          const rescued = await runGroqBrowserSearch(config, {
-            goal,
-            userTimeZone: this.profile.getTimeZone(),
-            locationLabel: this.profile.getLocationSummary(),
-          });
-          if (rescued?.answer) {
-            finalAnswer = rescued.answer;
-            break;
-          }
-        }
-
         if (validPages.length === 0 && round === 2) {
           syncCard(undefined, true);
           this.pushMessage({
@@ -4245,7 +4385,6 @@ export class AgentOrchestrator {
             kind: 'text',
             text: "The websites I tried didn’t load cleanly right now, so I didn’t guess. Try asking again in a moment or let me know if there’s a specific site you want me to check.",
           });
-          await this.vm.shred('Lookup paused — private browser closed');
           return;
         }
 
@@ -4264,7 +4403,7 @@ export class AgentOrchestrator {
           visitedUrls,
           isFinalAttempt,
           userTimeZone: this.profile.getTimeZone(),
-          locationLabel: this.profile.getLocationSummary(),
+          locationLabel: safeLocationSummary,
         });
 
         if (assessment.answered && assessment.answer) {
@@ -4277,7 +4416,7 @@ export class AgentOrchestrator {
         if (act?.type === 'open_result') {
           const picked = availableResults.find((r) => r.index === act.index);
           if (picked && !visitedUrls.includes(picked.url)) {
-            const host = new URL(picked.url).hostname.replace(/^www\./, '');
+            const host = safeHostFromUrl(picked.url);
             await openAndCollectUrl(picked.url, host);
             continue;
           }
@@ -4317,7 +4456,7 @@ export class AgentOrchestrator {
               (r) => !visitedUrls.includes(r.url)
             );
             if (rankedNext[0]) {
-              const host = new URL(rankedNext[0].url).hostname.replace(/^www\./, '');
+              const host = safeHostFromUrl(rankedNext[0].url);
               await openAndCollectUrl(rankedNext[0].url, host);
             }
             continue;
@@ -4329,7 +4468,7 @@ export class AgentOrchestrator {
           (r) => !visitedUrls.includes(r.url)
         );
         if (nextUnvisited) {
-          const host = new URL(nextUnvisited.url).hostname.replace(/^www\./, '');
+          const host = safeHostFromUrl(nextUnvisited.url);
           await openAndCollectUrl(nextUnvisited.url, host);
           continue;
         }
@@ -4341,7 +4480,7 @@ export class AgentOrchestrator {
             goal,
             pages: validPages,
             userTimeZone: this.profile.getTimeZone(),
-            locationLabel: this.profile.getLocationSummary(),
+            locationLabel: safeLocationSummary,
           });
           break;
         }
@@ -4358,10 +4497,15 @@ export class AgentOrchestrator {
           "I checked online, though I couldn’t confirm an exact answer for that right now — want me to look at a specific site?",
         ...(offerLocationPrompt ? { locationPrompt: true } : {}),
       });
-
-      // Automatically close & erase the private browser once the lookup finishes so the chat stays serene!
-      await this.vm.shred('Lookup finished — private browser closed');
       return;
+    }
+    } finally {
+      if (taskKind === 'lookup') {
+        this.vm.setSilent(false);
+        if (this.vm.isRunning()) {
+          await this.vm.shred('Lookup finished — private browser closed').catch(() => {});
+        }
+      }
     }
 
     const runLoop = async (startStep: number) => {

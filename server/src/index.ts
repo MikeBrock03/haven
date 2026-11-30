@@ -775,8 +775,11 @@ app.post('/api/connect-prompt/:id', async (req, res) => {
     res.status(400).json({ error: 'decision must be allow or dismiss' });
     return;
   }
-  res.json({ ok: true });
-  void ws.agent.resolveConnectPrompt(req.params.id, decision);
+  const hasPending = ws.agent.hasPendingConnectPrompt(req.params.id);
+  res.json({ ok: true, stale: !hasPending });
+  if (hasPending) {
+    void ws.agent.resolveConnectPrompt(req.params.id, decision);
+  }
 });
 
 app.post('/api/approval/:id', async (req, res) => {

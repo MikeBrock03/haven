@@ -414,7 +414,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                 institution: metadata?.institution || undefined,
               }),
             });
-            const exData = await ex.json();
+            const exData = await ex.json().catch(() => ({}));
             if (!ex.ok) {
               setError(exData.error || 'Could not finish linking your bank.');
             } else {
@@ -429,6 +429,8 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
               );
               onConnectedSuccess?.('plaid');
             }
+          } catch {
+            setError('Could not reach Haven to finish linking your bank — please try again.');
           } finally {
             setBusy(false);
           }
@@ -543,7 +545,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
     setError(null);
     try {
       const res = await apiFetch('/api/connect/calendar/refresh', { method: 'POST' });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setError(data.error || 'Could not refresh calendar.');
         return;
@@ -551,6 +553,8 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
       if (data.connectors) onConnectorsUpdated(data.connectors);
       setCalPreview(data.previewEvents || []);
       setSuccessMsg(`Refreshed! Loaded ${data.count} upcoming events.`);
+    } catch {
+      setError('Could not reach Haven to refresh your calendar — please try again.');
     } finally {
       setBusy(false);
     }
@@ -624,7 +628,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
           password: bankPassword,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setError(data.error || 'Could not save site login.');
         return;
@@ -638,6 +642,8 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
         `${finalName} is locked safely on this device. ${assistantName} always asks Yes or No before signing in.`
       );
       onConnectedSuccess?.('plaid');
+    } catch {
+      setError('Could not reach Haven to save that login — please try again.');
     } finally {
       setBusy(false);
     }
@@ -651,12 +657,18 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
       let latest: ConnectorsSnapshot | null = null;
       for (const id of ids) {
         const res = await apiFetch(`/api/connectors/${id}/disconnect`, { method: 'POST' });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setError(data.error || 'Could not disconnect that account right now.');
+          return;
+        }
         if (data.connectors) latest = data.connectors;
       }
       if (latest) onConnectorsUpdated(latest);
       setCalPreview(null);
       setSuccessMsg('Disconnected and cleared from this device.');
+    } catch {
+      setError('Could not reach Haven to disconnect right now — please try again.');
     } finally {
       setBusy(false);
     }
