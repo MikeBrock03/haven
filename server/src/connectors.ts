@@ -271,6 +271,7 @@ function createDefaultData(): PersistedConnectorsData {
     learnedContacts: [],
     accounts: [],
     transactions: [],
+    holdings: [],
     reminders: [],
     contacts: [],
     driveFiles: [],
@@ -381,6 +382,16 @@ export class LocalConnectorsStore {
         const emails = (loaded.emails || []).filter((e) => !FAKE_DEMO_IDS.has(e.id));
         const accounts = Array.isArray(loaded.accounts) ? loaded.accounts : [];
         const transactions = (loaded.transactions || []).filter((t) => !FAKE_DEMO_IDS.has(t.id));
+        const holdings = Array.isArray(loaded.holdings)
+          ? loaded.holdings.filter(
+              (h) =>
+                Boolean(h) &&
+                typeof h.value === 'number' &&
+                Number.isFinite(h.value) &&
+                typeof h.quantity === 'number' &&
+                Number.isFinite(h.quantity)
+            )
+          : [];
         const reminders = (loaded.reminders || []).filter((r) => !FAKE_DEMO_IDS.has(r.id));
         const contacts = (loaded.contacts || []).filter((c) => !FAKE_DEMO_IDS.has(c.id));
         const driveFiles = (loaded.driveFiles || []).filter((d) => !FAKE_DEMO_IDS.has(d.id));
@@ -390,7 +401,10 @@ export class LocalConnectorsStore {
         const enabled: Record<ConnectorId, boolean> = {
           calendar: Boolean(loaded.enabled?.calendar && (events.length > 0 || sourceLabels.calendar || loaded.calendarIcsUrl)),
           gmail: Boolean(loaded.enabled?.gmail && (emails.length > 0 || sourceLabels.gmail)),
-          plaid: Boolean(loaded.enabled?.plaid && (accounts.length > 0 || transactions.length > 0 || sourceLabels.plaid)),
+          plaid: Boolean(
+            loaded.enabled?.plaid &&
+              (accounts.length > 0 || transactions.length > 0 || holdings.length > 0 || sourceLabels.plaid)
+          ),
           reminders: Boolean(loaded.enabled?.reminders || reminders.length > 0),
           contacts: false,
           drive: false,
@@ -439,6 +453,7 @@ export class LocalConnectorsStore {
           learnedContacts: Array.isArray(loaded.learnedContacts) ? loaded.learnedContacts : [],
           accounts,
           transactions,
+          holdings,
           reminders,
           contacts,
           driveFiles,
@@ -972,16 +987,19 @@ export class LocalConnectorsStore {
         const kind = a.subtype || a.type;
         return `- ${instPrefix}${a.name}${maskSuffix} [${kind}]: balance ${cur}${avail}${lim}`;
       });
-      const holdingLines = (this.data.holdings || []).slice(0, 35).map((h) => {
-        const sym = h.ticker ? `${h.ticker} (${h.name})` : h.name;
-        const val = `$${h.value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-        const qty = Number.isInteger(h.quantity) ? String(h.quantity) : h.quantity.toFixed(4).replace(/\.?0+$/, '');
-        const basis =
-          typeof h.costBasis === 'number'
-            ? `, cost basis $${h.costBasis.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-            : '';
-        return `- ${h.account}: ${sym} — ${qty} shares, value ${val}${basis}`;
-      });
+      const holdingLines = (this.data.holdings || [])
+        .filter((h) => typeof h?.value === 'number' && Number.isFinite(h.value) && typeof h?.quantity === 'number' && Number.isFinite(h.quantity))
+        .slice(0, 35)
+        .map((h) => {
+          const sym = h.ticker ? `${h.ticker} (${h.name})` : h.name;
+          const val = `$${h.value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+          const qty = Number.isInteger(h.quantity) ? String(h.quantity) : h.quantity.toFixed(4).replace(/\.?0+$/, '');
+          const basis =
+            typeof h.costBasis === 'number' && Number.isFinite(h.costBasis)
+              ? `, cost basis $${h.costBasis.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+              : '';
+          return `- ${h.account}: ${sym} — ${qty} shares, value ${val}${basis}`;
+        });
       const txLines = this.data.transactions.map(
         (t) =>
           `- ${t.date}: ${t.merchant} ${t.amount} (${t.category}, ${t.account})${t.flag ? ` [FLAG: ${t.flag}]` : ''}`

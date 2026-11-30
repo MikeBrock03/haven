@@ -1499,9 +1499,19 @@ app.post('/api/connect/bank/interactive-save', async (req, res) => {
   }
   try {
     const authState = await ws.vm.inspectAuthState();
-    if (authState.state === 'login_form' || authState.state === 'login_error') {
+    if (authState.state === 'waf_blocked') {
+      await ws.vm.shred(`${cleanSite} blocked cloud browser access`).catch(() => {});
       res.status(400).json({
-        error: `Looks like you’re still on ${cleanSite}’s sign-in screen. Finish signing in first, then tap Save.`,
+        error: `${cleanSite} blocked our cloud server browser (Access Denied from their firewall). Use Connect with Plaid instead for view-only access.`,
+      });
+      return;
+    }
+    if (authState.state === 'login_form' || authState.state === 'login_error' || authState.state === 'captcha') {
+      res.status(400).json({
+        error:
+          authState.state === 'captcha'
+            ? `${cleanSite} is still showing a security check — finish that first, then tap Save.`
+            : `Looks like you’re still on ${cleanSite}’s sign-in screen. Finish signing in first, then tap Save.`,
       });
       return;
     }

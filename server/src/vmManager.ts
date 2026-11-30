@@ -871,7 +871,21 @@ export class EphemeralVMManager {
               });
 
               if (hasVisibleInput) return true;
-              const bodyLen = (document.body?.innerText || '').trim().length;
+              const rawBody = (document.body?.innerText || '').trim();
+              const bodyLen = rawBody.length;
+              const bodyLower = rawBody.toLowerCase();
+              const hostLower = location.hostname.toLowerCase();
+              if (
+                window === window.top &&
+                bodyLen < 1800 &&
+                (hostLower.includes('edgesuite.net') ||
+                  bodyLower.includes('errors.edgesuite.net') ||
+                  /(access denied.*you don'?t have permission|you don'?t have permission to access|access denied.*reference #|temporarily unavailable.*reference|403 forbidden)/i.test(
+                    bodyLower
+                  ))
+              ) {
+                return true;
+              }
               if (window === window.top && !isLoginUrl && bodyLen > 180 && !/redirecting|loading|please wait/i.test(url)) {
                 return true;
               }
@@ -955,14 +969,20 @@ export class EphemeralVMManager {
               (/^(login|logon|signin|auth|verified)\./i.test(host) ||
                 /(^|\/)(login|logon|signin|sign-in|auth|oauth|authorize)\b/i.test(path));
 
-            // 1. Detect edge firewall / datacenter IP hard-blocks FIRST (Akamai errors.edgesuite.net, Cloudflare 403)
-            // — no human clicking in Watch Live can bypass an edge 403 block, so surface Plaid / local guidance cleanly!
+            const hasPassword = inputs.some((el) => el.type === 'password');
+
+            // 1. Detect top-frame edge firewall / datacenter IP hard-blocks FIRST (Akamai errors.edgesuite.net, Cloudflare 403)
+            // Strictly scoped to top-level frame without a login password input and short error body so a 403 child analytics iframe
+            // or normal signed-in dashboard can NEVER falsely abort a valid login!
             const isWafBlocked =
-              host.includes('edgesuite.net') ||
-              lower.includes('errors.edgesuite.net') ||
-              /(access denied.*you don'?t have permission|you don'?t have permission to access|access denied.*reference #|temporarily unavailable.*reference|403 forbidden|error 1020|your ip has been blocked|request blocked by security)/i.test(
-                lower.slice(0, 1400)
-              );
+              window === window.top &&
+              !hasPassword &&
+              text.length < 1800 &&
+              (host.includes('edgesuite.net') ||
+                lower.includes('errors.edgesuite.net') ||
+                /(access denied.*you don'?t have permission|you don'?t have permission to access|access denied.*reference #|temporarily unavailable.*reference|403 forbidden|error 1020|your ip has been blocked|request blocked by security)/i.test(
+                  lower.slice(0, 1400)
+                ));
             if (isWafBlocked) {
               return {
                 state: 'waf_blocked' as const,
@@ -990,7 +1010,6 @@ export class EphemeralVMManager {
               };
             }
 
-            const hasPassword = inputs.some((el) => el.type === 'password');
             const hasOtpInput = inputs.some((el) => {
               const meta = `${el.autocomplete || ''} ${el.name || ''} ${el.id || ''} ${el.placeholder || ''} ${el.getAttribute('aria-label') || ''}`.toLowerCase();
               return (

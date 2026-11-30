@@ -886,7 +886,7 @@ export async function createPlaidLinkToken(params?: {
     const errBody = await res.text().catch(() => '');
     if (usedRedirect && /redirect_uri/i.test(errBody)) {
       usedRedirect = false;
-    } else if (includeInvestments && /optional_products|INVALID_PRODUCT|investments/i.test(errBody)) {
+    } else if (includeInvestments && /optional_products|INVALID_PRODUCT|PRODUCTS_NOT_SUPPORTED|investments/i.test(errBody)) {
       includeInvestments = false;
     } else {
       throw new Error(`Plaid link token failed (${res.status}): ${errBody.slice(0, 220)}`);
@@ -936,8 +936,10 @@ interface PlaidRawTx {
 }
 
 function formatPlaidTx(t: PlaidRawTx, accountLabelMap: Map<string, string>, fallbackBank: string): BankTransaction {
-  const abs = Math.abs(Number(t.amount || 0)).toFixed(2);
-  const amount = t.amount < 0 ? `+$${abs}` : `$${abs}`;
+  const numAmt = Number(t.amount ?? 0);
+  const safeAmt = Number.isFinite(numAmt) ? numAmt : 0;
+  const abs = Math.abs(safeAmt).toFixed(2);
+  const amount = safeAmt < 0 ? `+$${abs}` : `$${abs}`;
   const rawCat = t.personal_finance_category?.primary || t.category?.[0] || 'Spending';
   const prettyCat = rawCat
     .toLowerCase()
@@ -1232,16 +1234,22 @@ export async function syncAllPlaidItems(dataDir: string = process.cwd()): Promis
               const sec = secMap.get(h.security_id);
               const val = Number(h.institution_value ?? 0);
               const qty = Number(h.quantity ?? 0);
-              if (!Number.isFinite(val) && !Number.isFinite(qty)) continue;
+              if (!Number.isFinite(val) || !Number.isFinite(qty)) continue;
+              const safePrice =
+                typeof h.institution_price === 'number' && Number.isFinite(h.institution_price)
+                  ? h.institution_price
+                  : null;
+              const safeBasis =
+                typeof h.cost_basis === 'number' && Number.isFinite(h.cost_basis) ? h.cost_basis : null;
               parsedHoldings.push({
                 id: `${h.account_id}-${h.security_id}`,
                 ticker: sec?.ticker,
                 name: sec?.name || 'Security',
                 type: sec?.type,
                 quantity: qty,
-                price: typeof h.institution_price === 'number' ? h.institution_price : null,
+                price: safePrice,
                 value: val,
-                costBasis: typeof h.cost_basis === 'number' ? h.cost_basis : null,
+                costBasis: safeBasis,
                 account: accountLabelMap.get(h.account_id) || bankLabel,
                 institution: bankLabel,
                 currency: h.iso_currency_code || 'USD',
@@ -1278,8 +1286,10 @@ export async function syncAllPlaidItems(dataDir: string = process.cwd()): Promis
             }
             for (const itx of invTxJson.investment_transactions || []) {
               const sec = itx.security_id ? secMap.get(itx.security_id) : undefined;
-              const abs = Math.abs(Number(itx.amount || 0)).toFixed(2);
-              const amount = itx.amount < 0 ? `+$${abs}` : `$${abs}`;
+              const rawAmt = Number(itx.amount ?? 0);
+              const safeAmt = Number.isFinite(rawAmt) ? rawAmt : 0;
+              const abs = Math.abs(safeAmt).toFixed(2);
+              const amount = safeAmt < 0 ? `+$${abs}` : `$${abs}`;
               const kindLabel = (itx.subtype || itx.type || 'Activity')
                 .replace(/_/g, ' ')
                 .replace(/\b\w/g, (c) => c.toUpperCase());
@@ -1304,12 +1314,9 @@ export async function syncAllPlaidItems(dataDir: string = process.cwd()): Promis
         .slice(0, 40);
 
       const nextCursorToSave = syncOutcome.completed ? syncOutcome.nextCursor : item.cursor;
+      const txsChanged = JSON.stringify(itemTxs) !== JSON.stringify(item.cachedTransactions || []);
       const holdingsChanged = JSON.stringify(itemHoldings) !== JSON.stringify(item.cachedHoldings || []);
-      if (
-        nextCursorToSave !== item.cursor ||
-        itemTxs.length !== (item.cachedTransactions || []).length ||
-        holdingsChanged
-      ) {
+      if (nextCursorToSave !== item.cursor || txsChanged || holdingsChanged) {
         item.cursor = nextCursorToSave;
         item.cachedTransactions = itemTxs;
         item.cachedHoldings = itemHoldings;

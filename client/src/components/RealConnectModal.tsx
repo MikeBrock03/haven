@@ -463,9 +463,9 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
         return;
       }
       if (data.connectors) onConnectorsUpdated(data.connectors);
-      const parts: string[] = [`${data.accountsCount ?? 0} accounts`];
+      const parts: string[] = [`${data.accountsCount ?? 0} ${(data.accountsCount ?? 0) === 1 ? 'account' : 'accounts'}`];
       if ((data.holdingsCount ?? 0) > 0) parts.push(`${data.holdingsCount} holdings`);
-      parts.push(`${data.transactionsCount ?? 0} recent transactions`);
+      if ((data.transactionsCount ?? 0) > 0) parts.push(`${data.transactionsCount} recent transactions`);
       setSuccessMsg(`Synced ${parts.join(', ')}.`);
     } catch {
       setError('Could not sync Plaid right now.');
@@ -865,7 +865,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                     </div>
                     <div className="text-[13px] text-[#174A38] mt-0.5 leading-snug">
                       {plaidConnector.itemCount > 0
-                        ? `${plaidConnector.sourceLabel ? `${plaidConnector.sourceLabel} · ` : ''}${plaidConnector.itemCount} recent transactions synced view-only`
+                        ? `${plaidConnector.sourceLabel ? `${plaidConnector.sourceLabel} · ` : ''}${plaidConnector.itemCount} ${plaidConnector.itemCount === 1 ? 'item' : 'items'} synced view-only`
                         : `${plaidConnector.sourceLabel || 'Bank accounts linked'} · Synced view-only`}
                     </div>
                   </div>
