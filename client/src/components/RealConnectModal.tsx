@@ -929,7 +929,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                         onClick={() => setShowWebsiteBankFallback(true)}
                         className="min-h-[44px] px-3 text-[13.5px] font-medium text-zinc-600 hover:text-[#17171A] underline underline-offset-2"
                       >
-                        Or sign in directly on your bank’s website instead
+                        Bank not supported on Plaid? Sign in on its website instead
                       </button>
                     </div>
                   )}

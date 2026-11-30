@@ -13,6 +13,7 @@ import {
   generateProactiveMessage,
   planBrowserStep,
   routeUserTurn,
+  runGroqBrowserSearch,
   synthesizeWebAnswer,
   type GoogleActionIntent,
 } from './llmProviders.js';
@@ -345,7 +346,7 @@ function rankSearchResults(
 function looksBlockedOrEmpty(text: string): boolean {
   const t = text.trim();
   if (t.length < 140) return true;
-  return /(access denied|403 forbidden|just a moment|one last step|verifying you'?re not a bot|please verify you are a human|verify you are human|complete the challenge|protected by altcha|switch to traditional captcha|unusual traffic|enable javascript|bots use duckduckgo|bots are using duckduckgo|select all squares|verify you are not a bot)/i.test(
+  return /(access denied|403 forbidden|just a moment|one last step|verifying you'?re not a bot|please verify you are a human|verify you are human|complete the challenge|protected by altcha|switch to traditional captcha|unusual traffic|enable javascript|bots use duckduckgo|bots are using duckduckgo|select all squares|verify you are not a bot|something went wrong|an error occurred|temporarily unavailable|service unavailable|too many requests|rate limit exceeded|bad gateway|gateway timeout|no results found)/i.test(
     t.slice(0, 750)
   );
 }
@@ -914,6 +915,243 @@ export async function fetchCleanNewsFeedFastPath(
   } catch {
     return null;
   }
+}
+
+function isTimeSensitiveLiveQuery(goal: string): boolean {
+  return /\b(score|scores|who won|did .* win|box score|game|today|tonight|yesterday|this week|right now|live|currently|latest|weather|forecast|temperature|price|prices|cost|rate|rates|hours|close|closes|open|opens|stock|traffic|flight|news|headlines)\b/i.test(
+    goal
+  );
+}
+
+interface EspnScoreboardGame {
+  name: string;
+  date: string;
+  statusDetail: string;
+  summaryLine: string;
+  searchBlob: string;
+}
+
+/**
+ * Official zero-CAPTCHA public ESPN JSON scoreboard reader (~200ms, zero headless Chrome).
+ * Covers NFL, NBA, MLB, NHL, College Football, and College Basketball with exact live/final scores!
+ * Returns null if the query isn't about US sports or if the requested specific team isn't on the active slate
+ * (allowing Haven to fall through cleanly to Groq live web search).
+ */
+export async function fetchEspnSportsFastPath(
+  goal: string,
+  userTimeZone?: string
+): Promise<Array<{ url: string; title: string; text: string }> | null> {
+  const g = goal.toLowerCase();
+  if (
+    /\b(video game|board game|steam|playstation|xbox|nintendo|switch|chess|poker|wordle|credit score|sat score|act score)\b/i.test(
+      g
+    ) ||
+    /\b(last week|two weeks ago|last month|last season|last year|202[0-5]|super bowl \d+|all[- ]?time|rivalry|history)\b/i.test(
+      g
+    )
+  ) {
+    return null;
+  }
+
+  const leagueDefs: Array<{
+    id: string;
+    label: string;
+    endpoint: string;
+    siteUrl: string;
+    hintRe: RegExp;
+  }> = [
+    {
+      id: 'nfl',
+      label: 'NFL',
+      endpoint: 'https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard',
+      siteUrl: 'https://www.espn.com/nfl/scoreboard',
+      hintRe:
+        /\b(nfl|49ers|niners|seahawks|chiefs|eagles|cowboys|packers|ravens|bills|lions|raiders|rams|chargers|bears|bengals|steelers|broncos|vikings|texans|dolphins|jets|patriots|saints|falcons|bucs|buccaneers|panthers|cardinals|commanders|colts|jaguars|titans|browns|giants|super bowl)\b/i,
+    },
+    {
+      id: 'nba',
+      label: 'NBA',
+      endpoint: 'https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard',
+      siteUrl: 'https://www.espn.com/nba/scoreboard',
+      hintRe:
+        /\b(nba|warriors|lakers|celtics|knicks|suns|nuggets|bucks|heat|sixers|76ers|mavs|mavericks|spurs|clippers|kings|thunder|rockets|nets|bulls|cavaliers|cavs|timberwolves|wolves|pelicans|grizzlies|pacers|hawks|hornets|magic|pistons|raptors|wizards|blazers|jazz)\b/i,
+    },
+    {
+      id: 'mlb',
+      label: 'MLB',
+      endpoint: 'https://site.api.espn.com/apis/site/v2/sports/baseball/mlb/scoreboard',
+      siteUrl: 'https://www.espn.com/mlb/scoreboard',
+      hintRe:
+        /\b(mlb|baseball|dodgers|yankees|padres|mets|red sox|cubs|astros|braves|phillies|mariners|rangers|orioles|guardians|twins|tigers|royals|brewers|reds|pirates|rockies|diamondbacks|marlins|nationals|athletics|angels|white sox|blue jays|rays|world series)\b/i,
+    },
+    {
+      id: 'nhl',
+      label: 'NHL',
+      endpoint: 'https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/scoreboard',
+      siteUrl: 'https://www.espn.com/nhl/scoreboard',
+      hintRe:
+        /\b(nhl|hockey|sharks|bruins|rangers|oilers|panthers|avalanche|maple leafs|canadiens|penguins|capitals|blackhawks|red wings|flyers|stars|golden knights|kraken|canucks|flames|ducks|devils|islanders|hurricanes|lightning|wild|blues|predators|sabres|senators|blue jackets)\b/i,
+    },
+    {
+      id: 'cfb',
+      label: 'College Football',
+      endpoint: 'https://site.api.espn.com/apis/site/v2/sports/football/college-football/scoreboard',
+      siteUrl: 'https://www.espn.com/college-football/scoreboard',
+      hintRe: /\b(college football|ncaa football|cfb|cfp|sec|big ten|acc|big 12)\b/i,
+    },
+    {
+      id: 'cbb',
+      label: 'College Basketball',
+      endpoint: 'https://site.api.espn.com/apis/site/v2/sports/basketball/mens-college-basketball/scoreboard',
+      siteUrl: 'https://www.espn.com/mens-college-basketball/scoreboard',
+      hintRe: /\b(college basketball|ncaa basketball|march madness)\b/i,
+    },
+  ];
+
+  const hasSportsIntent =
+    /\b(score|scores|who won|did .* win|box score|game|play today|play tonight|playing today|playing tonight|schedule|standings|beat)\b/i.test(
+      g
+    );
+  const matchedLeagues = leagueDefs.filter((l) => l.hintRe.test(g));
+
+  // Support generic "football scores" / "basketball scores" too
+  if (matchedLeagues.length === 0 && hasSportsIntent) {
+    if (/\bfootball\b/i.test(g) && !/\bsoccer|premier|uefa|fifa\b/i.test(g)) {
+      matchedLeagues.push(leagueDefs[0], leagueDefs[4]);
+    } else if (/\bbasketball\b/i.test(g)) {
+      matchedLeagues.push(leagueDefs[1]);
+    }
+  }
+
+  if (matchedLeagues.length === 0 || (!hasSportsIntent && matchedLeagues.length > 1)) {
+    return null;
+  }
+
+  // Detect if user asked about specific team token(s) so we verify the team is actually on this scoreboard!
+  const tz = sanitizeTimeZone(userTimeZone);
+  const queryTeamTokens = g
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter(
+      (t) =>
+        t.length >= 3 &&
+        ![
+          'the', 'what', 'was', 'were', 'did', 'who', 'won', 'win', 'score', 'scores', 'final',
+          'game', 'today', 'tonight', 'yesterday', 'last', 'night', 'this', 'week', 'nfl', 'nba',
+          'mlb', 'nhl', 'ncaa', 'football', 'basketball', 'baseball', 'hockey', 'college', 'espn',
+          'check', 'wrapped', 'over', 'and', 'for', 'with', 'from', 'something', 'about', 'live',
+          'right', 'now', 'play', 'playing', 'beat', 'against', 'versus',
+        ].includes(t)
+    );
+
+  const pages: Array<{ url: string; title: string; text: string }> = [];
+
+  await Promise.all(
+    matchedLeagues.slice(0, 2).map(async (league) => {
+      try {
+        const res = await fetch(league.endpoint, {
+          headers: { 'User-Agent': 'HavenPersonalAssistant/1.0', Accept: 'application/json' },
+          signal: AbortSignal.timeout(4500),
+        });
+        if (!res.ok) return;
+        const json = (await res.json()) as {
+          events?: Array<{
+            name?: string;
+            date?: string;
+            status?: { type?: { shortDetail?: string; completed?: boolean; state?: string } };
+            competitions?: Array<{
+              competitors?: Array<{
+                homeAway?: string;
+                winner?: boolean;
+                score?: string;
+                records?: Array<{ summary?: string }>;
+                team?: { displayName?: string; shortDisplayName?: string; abbreviation?: string; name?: string };
+              }>;
+              headlines?: Array<{ shortLinkText?: string; description?: string }>;
+            }>;
+          }>;
+        };
+
+        const games: EspnScoreboardGame[] = [];
+        for (const ev of json.events || []) {
+          const comp = ev.competitions?.[0];
+          const competitors = comp?.competitors || [];
+          if (competitors.length < 2) continue;
+
+          const away = competitors.find((c) => c.homeAway === 'away') || competitors[0];
+          const home = competitors.find((c) => c.homeAway === 'home') || competitors[1];
+          const awayName = away.team?.displayName || away.team?.shortDisplayName || 'Away';
+          const homeName = home.team?.displayName || home.team?.shortDisplayName || 'Home';
+          const awayRec = away.records?.[0]?.summary ? ` (${away.records[0].summary})` : '';
+          const homeRec = home.records?.[0]?.summary ? ` (${home.records[0].summary})` : '';
+          const statusState = ev.status?.type?.state || '';
+          const rawStatus = ev.status?.type?.shortDetail || '';
+          const localDate = ev.date
+            ? new Date(ev.date).toLocaleString('en-US', {
+                timeZone: tz,
+                weekday: 'short',
+                month: 'short',
+                day: 'numeric',
+                hour: 'numeric',
+                minute: '2-digit',
+                timeZoneName: 'short',
+              })
+            : '';
+
+          const scoreLine =
+            statusState === 'pre'
+              ? `${awayName}${awayRec} at ${homeName}${homeRec} — Scheduled (${localDate || rawStatus})`
+              : `${awayName} ${away.score ?? '0'}${awayRec} vs ${homeName} ${home.score ?? '0'}${homeRec} — ${rawStatus}${localDate ? ` (${localDate})` : ''}`;
+          const headline = comp?.headlines?.[0]?.shortLinkText || comp?.headlines?.[0]?.description || '';
+          const summaryLine = headline ? `${scoreLine} | Note: ${headline.slice(0, 160)}` : scoreLine;
+          const searchBlob = `${ev.name || ''} ${awayName} ${away.team?.abbreviation || ''} ${homeName} ${home.team?.abbreviation || ''} ${awayName.includes('49ers') || homeName.includes('49ers') ? 'niners' : ''}`.toLowerCase();
+          games.push({
+            name: ev.name || `${awayName} vs ${homeName}`,
+            date: localDate,
+            statusDetail: rawStatus,
+            summaryLine,
+            searchBlob,
+          });
+        }
+
+        if (games.length === 0) return;
+
+        // If user named specific team(s), require matching games — and if they named 2 teams (e.g. "49ers vs Rams"),
+        // require the actual head-to-head matchup instead of returning a different opponent from this week!
+        const teamAliasesFromLeague = (league.hintRe.source
+          .replace(/^\\b\(|\)\\b$/g, '')
+          .split('|')
+          .filter((tok) => !/^(nfl|nba|mlb|nhl|super bowl|baseball|hockey|college|ncaa|cfb|cfp|sec|big|acc|march)/.test(tok))
+          .filter((tok) => new RegExp(`\\b${tok}\\b`, 'i').test(g))
+          .map((tok) => (tok === 'niners' ? '49ers' : tok === 'bucs' ? 'buccaneers' : tok === '76ers' ? 'sixers' : tok === 'mavs' ? 'mavericks' : tok === 'cavs' ? 'cavaliers' : tok === 'wolves' ? 'timberwolves' : tok)));
+        const uniqueRequestedTeams = Array.from(new Set(teamAliasesFromLeague));
+
+        const matchedGames =
+          uniqueRequestedTeams.length >= 2
+            ? games.filter((gm) =>
+                uniqueRequestedTeams.every((tok) => gm.searchBlob.includes(tok))
+              )
+            : queryTeamTokens.length
+              ? games.filter((gm) => queryTeamTokens.some((tok) => gm.searchBlob.includes(tok)))
+              : games;
+
+        if ((uniqueRequestedTeams.length > 0 || queryTeamTokens.length > 0) && matchedGames.length === 0) {
+          return;
+        }
+
+        const selected = matchedGames.length > 0 && matchedGames.length <= 4 ? matchedGames : games.slice(0, 16);
+        pages.push({
+          url: league.siteUrl,
+          title: `ESPN ${league.label} Live Scoreboard`,
+          text: selected.map((gm) => `- ${gm.summaryLine}`).join('\n'),
+        });
+      } catch {
+        // non-fatal — fall through cleanly to Groq browser_search
+      }
+    })
+  );
+
+  return pages.length > 0 ? pages : null;
 }
 
 export async function fetchPublicKnowledgeFallback(
@@ -1673,11 +1911,48 @@ export class AgentOrchestrator {
               (d) => d.toLowerCase() === loginSite.domain || d.toLowerCase().endsWith(`.${loginSite.domain}`)
             )
           );
+        const plaidConfigured = Boolean(process.env.PLAID_CLIENT_ID?.trim() && process.env.PLAID_SECRET?.trim());
         const shouldPreferPlaid =
           plaidConnected &&
           !loginSite.isActionIntent &&
           !hasExplicitWebsiteLogin &&
           (plaidCoversBank || (isFinancialSite && !hasVaultForThisDomain));
+
+        // If Plaid is configured and user asked a read-only bank/card question without linking Plaid yet,
+        // offer 1-tap view-only Plaid Link instead of asking for their bank website username & password!
+        if (
+          !plaidConnected &&
+          plaidConfigured &&
+          isFinancialSite &&
+          !loginSite.isActionIntent &&
+          !hasExplicitWebsiteLogin &&
+          !hasVaultForThisDomain
+        ) {
+          const meta = CONNECTOR_META.plaid;
+          const promptId = uuid();
+          const msg = this.pushMessage({
+            sender: 'haven',
+            kind: 'connect_prompt',
+            text: `I can check your ${loginSite.siteName} balances and recent transactions securely through Plaid — tap below to link it in seconds (strictly view-only, and you never share your bank password with Haven).`,
+            connectPrompt: {
+              id: promptId,
+              connectorId: 'plaid',
+              name: meta.name,
+              providerLabel: meta.providerLabel,
+              reason: meta.shortDesc,
+              permissionSummary: meta.permissionSummary,
+              accessLevel: meta.accessLevel,
+              status: 'pending',
+            },
+          });
+          this.pendingConnects.set(promptId, {
+            promptId,
+            messageId: msg.id,
+            connectorId: 'plaid',
+            originalUserMessage: text,
+          });
+          return;
+        }
 
         if (!shouldPreferPlaid) {
           applyReaction('👍');
@@ -2139,12 +2414,18 @@ export class AgentOrchestrator {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const isConnectionErr = /ECONNREFUSED|fetch failed|Couldn’t reach|timeout/i.test(msg);
+      const isBrowserNavErr =
+        /page\.evaluate|execution context|target closed|frame was detached|protocol error|playwright|net::err_|most likely because of a navigation/i.test(
+          msg
+        );
       this.pushMessage({
         sender: 'haven',
         kind: 'text',
         text: isConnectionErr
           ? "Haven’s assistant is momentarily busy — give it a second and try again."
-          : `Hit a quick snag: ${msg}`,
+          : isBrowserNavErr
+            ? "That website reloaded unexpectedly while I was checking it — send your question again and I’ll take a fresh look."
+            : `Hit a quick snag: ${msg}`,
       });
     } finally {
       this.isBusy = false;
@@ -3510,16 +3791,18 @@ export class AgentOrchestrator {
     const cleanQuery = sanitizeSearchQuery(searchQuery, goal);
 
     let braveApiSearch: { results: SearchResultItem[]; summaryText: string } | null = null;
+    let triedGroqSearch = false;
 
     if (!skipInitialNavigation) {
       // Resolve trusted direct URLs cleanly — NEVER visit hallucinated domains!
+      const explicitUserUrl =
+        goal.match(/https?:\/\/[^\s]+/i)?.[0] ||
+        goal.match(/\b([a-z0-9-]+\.(?:com|org|gov|io|net|edu|ai)(?:\/[^\s]*)?)\b/i)?.[0];
+      const userRequestedExactSite = Boolean(explicitUserUrl) || /hacker\s*news|y\s*combinator/i.test(goal);
       let resolvedStartUrl = isAllowedDirectUrl(startUrl, goal) ? startUrl : '';
       if (!resolvedStartUrl) {
-        const explicitUrl =
-          goal.match(/https?:\/\/[^\s]+/i)?.[0] ||
-          goal.match(/\b([a-z0-9-]+\.(?:com|org|gov|io|net|edu|ai)(?:\/[^\s]*)?)\b/i)?.[0];
-        if (explicitUrl) {
-          resolvedStartUrl = /^https?:\/\//i.test(explicitUrl) ? explicitUrl : `https://${explicitUrl}`;
+        if (explicitUserUrl) {
+          resolvedStartUrl = /^https?:\/\//i.test(explicitUserUrl) ? explicitUserUrl : `https://${explicitUserUrl}`;
         } else if (/hacker\s*news/i.test(goal)) {
           resolvedStartUrl = 'https://news.ycombinator.com';
         } else if (/y\s*combinator/i.test(goal)) {
@@ -3529,7 +3812,80 @@ export class AgentOrchestrator {
         }
       }
 
-      // If official Brave Search API key is configured, run instant zero-CAPTCHA Brave Search first!
+      // 1. Fast-path structured RSS news reader (~0.3s, zero headless Chrome boot, zero DOM scrape noise!)
+      if (taskKind === 'lookup') {
+        const cleanFeed = await fetchCleanNewsFeedFastPath(goal);
+        if (cleanFeed && cleanFeed.length > 0) {
+          this.setActivity('✍️ Writing your reply…');
+          const feedAns = await assessAndSynthesizeLookup(config, {
+            goal,
+            pages: cleanFeed,
+            availableResults: [],
+            visitedUrls: cleanFeed.map((p) => p.url),
+            isFinalAttempt: true,
+            userTimeZone: this.profile.getTimeZone(),
+            locationLabel: this.profile.getLocationSummary(),
+          });
+          if (feedAns.answered && feedAns.answer) {
+            this.pushMessage({
+              sender: 'haven',
+              kind: 'text',
+              text: feedAns.answer,
+              ...(offerLocationPrompt ? { locationPrompt: true } : {}),
+            });
+            this.vm.setSilent(false);
+            return;
+          }
+        }
+      }
+
+      // 2. Fast-path official ESPN public live sports JSON scoreboard (~0.2s, exact scores, zero CAPTCHAs!)
+      if (taskKind === 'lookup') {
+        const espnPages = await fetchEspnSportsFastPath(goal, this.profile.getTimeZone());
+        if (espnPages && espnPages.length > 0) {
+          this.setActivity('✍️ Writing your reply…');
+          const sportsAns = await synthesizeWebAnswer(config, {
+            goal,
+            pages: espnPages,
+            userTimeZone: this.profile.getTimeZone(),
+            locationLabel: this.profile.getLocationSummary(),
+          });
+          if (sportsAns && sportsAns.trim().length >= 12) {
+            this.pushMessage({
+              sender: 'haven',
+              kind: 'text',
+              text: sportsAns,
+              ...(offerLocationPrompt ? { locationPrompt: true } : {}),
+            });
+            this.vm.setSilent(false);
+            return;
+          }
+        }
+      }
+
+      // 3. Native Groq live web search (120B `openai/gpt-oss-120b` -> fallback `openai/gpt-oss-20b` with `browser_search`):
+      // Zero Cloud Run datacenter CAPTCHAs, zero Playwright navigation crashes, persists across multiple pages natively!
+      if (taskKind === 'lookup' && !userRequestedExactSite) {
+        triedGroqSearch = true;
+        this.setActivity(topStatus);
+        const groqSearch = await runGroqBrowserSearch(config, {
+          goal,
+          userTimeZone: this.profile.getTimeZone(),
+          locationLabel: this.profile.getLocationSummary(),
+        });
+        if (groqSearch?.answer) {
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: groqSearch.answer,
+            ...(offerLocationPrompt ? { locationPrompt: true } : {}),
+          });
+          this.vm.setSilent(false);
+          return;
+        }
+      }
+
+      // 4. If official Brave Search API key is configured, run instant zero-CAPTCHA Brave Search before Chromium!
       if (!resolvedStartUrl && taskKind === 'lookup' && (process.env.BRAVE_SEARCH_API_KEY || '').trim()) {
         steps[0] = { id: 'boot', label: `Searching Brave for “${cleanQuery}”`, status: 'running' };
         syncCard();
@@ -3549,28 +3905,6 @@ export class AgentOrchestrator {
             text: braveApiSearch.summaryText,
           });
           syncCard();
-        }
-      }
-
-      // Fast-path structured RSS news reader (~0.3s, zero headless Chrome boot, zero DOM scrape noise!)
-      if (taskKind === 'lookup') {
-        const cleanFeed = await fetchCleanNewsFeedFastPath(goal);
-        if (cleanFeed && cleanFeed.length > 0) {
-          this.setActivity('✍️ Writing your reply…');
-          const feedAns = await assessAndSynthesizeLookup(config, {
-            goal,
-            pages: cleanFeed,
-            availableResults: [],
-            visitedUrls: cleanFeed.map((p) => p.url),
-            isFinalAttempt: true,
-            userTimeZone: this.profile.getTimeZone(),
-            locationLabel: this.profile.getLocationSummary(),
-          });
-          if (feedAns.answered && feedAns.answer) {
-            this.pushMessage({ sender: 'haven', kind: 'text', text: feedAns.answer });
-            this.vm.setSilent(false);
-            return;
-          }
         }
       }
 
@@ -3647,7 +3981,13 @@ export class AgentOrchestrator {
             searchResults: braveApiSearch.results,
             elements: [],
           }
-        : await this.vm.extractPageContext();
+        : await this.vm.extractPageContext().catch(() => ({
+            url: '',
+            title: '',
+            visibleText: '',
+            searchResults: [] as SearchResultItem[],
+            elements: [],
+          }));
       let { redacted: initialSafe } = config.redactPiiBeforeModel
         ? this.vault.redactTextForModel(initialCtx.visibleText)
         : { redacted: initialCtx.visibleText };
@@ -3867,11 +4207,13 @@ export class AgentOrchestrator {
       };
 
       let finalAnswer = '';
-      for (let round = 0; round < 2; round++) {
+      const timeSensitiveQuery = isTimeSensitiveLiveQuery(goal);
+      for (let round = 0; round < 3; round++) {
         let validPages = gatheredPages.filter((p) => !looksBlockedOrEmpty(p.text));
 
-        // If no clean pages exist yet (or on the final round with thin evidence), also query official open APIs
-        if ((validPages.length === 0 || round === 1) && !checkedOpenApis) {
+        // Only query encyclopedic Wikipedia/DDG fallback for non-time-sensitive reference queries
+        // (never poison today's live sports/weather/prices with historical Wikipedia articles!)
+        if ((validPages.length === 0 || round === 2) && !checkedOpenApis && !timeSensitiveQuery) {
           checkedOpenApis = true;
           const apiPages = await fetchPublicKnowledgeFallback(cleanQuery);
           for (const ap of apiPages) {
@@ -3882,27 +4224,33 @@ export class AgentOrchestrator {
           validPages = gatheredPages.filter((p) => !looksBlockedOrEmpty(p.text));
         }
 
-        if (validPages.length === 0 && round === 1) {
+        // If Playwright sites were blocked/empty and we haven't tried Groq native browser_search yet, rescue cleanly!
+        if (validPages.length === 0 && !triedGroqSearch) {
+          triedGroqSearch = true;
+          const rescued = await runGroqBrowserSearch(config, {
+            goal,
+            userTimeZone: this.profile.getTimeZone(),
+            locationLabel: this.profile.getLocationSummary(),
+          });
+          if (rescued?.answer) {
+            finalAnswer = rescued.answer;
+            break;
+          }
+        }
+
+        if (validPages.length === 0 && round === 2) {
           syncCard(undefined, true);
           this.pushMessage({
             sender: 'haven',
             kind: 'text',
-            text: "The websites I tried asked for a quick human check before showing that page, so I didn’t guess. You can try asking again or point me to a specific site you'd like me to check.",
+            text: "The websites I tried didn’t load cleanly right now, so I didn’t guess. Try asking again in a moment or let me know if there’s a specific site you want me to check.",
           });
           await this.vm.shred('Lookup paused — private browser closed');
           return;
         }
 
-        const wantsStrictNumericScope =
-          /\b(how many|number of|total number|store count|how much|price|prices|cost|costs|rate|rates|fee|fees)\b/i.test(
-            goal
-          );
-        const hasRichDirectPage = validPages.some(
-          (p) => !isSearchEngineUrl(p.url) && p.text.trim().length >= 800
-        );
-        // When we already extracted a rich authoritative direct page for a non-count/price query
-        // (news, weather, scores, articles), skip the redundant skeptic round-trip and synthesize directly!
-        const isFinalAttempt = round === 1 || (hasRichDirectPage && !wantsStrictNumericScope);
+        // Persist across up to 3 verification rounds: never short-circuit Round 0 just because a page has >=800 chars!
+        const isFinalAttempt = round === 2;
         if (isFinalAttempt) {
           this.setActivity('✍️ Writing your reply…');
         } else {

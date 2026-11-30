@@ -853,11 +853,11 @@ export async function synthesizeWebAnswer(
   }
   if (directPages.length >= 2) {
     for (const p of directPages.slice(-2)) {
-      sections.push(`=== ${p.title || p.url} ===\n${cleanWebTextForSynthesis(p.text, 1000)}`);
+      sections.push(`=== ${p.title || p.url} ===\n${cleanWebTextForSynthesis(p.text, 1500)}`);
     }
   } else if (directPages.length === 1) {
     const p = directPages[0];
-    sections.push(`=== ${p.title || p.url} ===\n${cleanWebTextForSynthesis(p.text, 1850)}`);
+    sections.push(`=== ${p.title || p.url} ===\n${cleanWebTextForSynthesis(p.text, 2600)}`);
   }
 
   const notesBlock = sections.join('\n\n');
@@ -965,13 +965,15 @@ export async function assessAndSynthesizeLookup(
 
   const currentYear = getZonedParts(new Date(), sanitizeTimeZone(params.userTimeZone)).year;
   // Fast, focused JSON verifier ONLY — actual user-facing prose is written cleanly in pure markdown by synthesizeWebAnswer()!
-  const systemPrompt = `You are Haven verifying whether the gathered web evidence contains real information to answer the user's question.
+  const systemPrompt = `You are Haven strictly verifying whether the gathered web evidence ACTUALLY contains the exact answer to the user's question.
 
 RULES:
-1. DEFAULT TO answered: true whenever the evidence clearly contains relevant real headlines, scores, weather, prices, descriptions, or facts that answer the user's question!
+1. Set answered: true ONLY if the evidence explicitly contains the exact requested fact (e.g., exact final/live score with numbers for a game, exact dollar price/rate, exact store hours, exact current weather, or clear current headlines/facts matching the user's timeframe).
 2. If asked "how old" and the notes state a founding/birth year, return answered: true.
-3. ONLY set answered: false (when FINAL ATTEMPT is NO) if the page is clearly missing the answer, is on the wrong entity/topic, or only lists 1–3 local addresses when the user asked for a statewide/national total count.
-4. When answered is false, pick ONE nextAction: {"type":"open_result","index":N} or {"type":"search","query":"3-6 sharp US keywords"}.
+3. You MUST set answered: false (when FINAL ATTEMPT is NO) if:
+   - The user asked for a game score / result and the evidence only has a recap WITHOUT the exact score numbers, or historical background (like a Wikipedia rivalry page) instead of today's/recent game.
+   - The evidence is an error page, search outage, login wall, wrong entity/date, or only 1–3 local addresses when the user asked for a statewide/national total count.
+4. When answered is false, pick ONE sharp nextAction: {"type":"open_result","index":N} (prefer ESPN/NFL/official/scoreboard/pricing pages over Wikipedia for live events) or {"type":"search","query":"3-6 sharp US keywords including date/year if live"}.
 
 Respond ONLY with JSON:
 {"answered":true|false,"missing":"...","nextAction":{"type":"open_result","index":2}|{"type":"search","query":"..."}|null}`;
@@ -1046,6 +1048,132 @@ ${unvisitedBlock}`;
     const fallback = await synthesizeWebAnswer(config, synthCtx);
     return { answered: true, answer: fallback, nextAction: null };
   }
+}
+
+export interface GroqBrowserSearchResult {
+  answer: string;
+  modelUsed: string;
+  toolCalls: number;
+}
+
+/**
+ * Native Groq server-side live web search (`browser_search` tool on 120B `openai/gpt-oss-120b`,
+ * automatically falling back to `openai/gpt-oss-20b` on TPM bursts).
+ * Runs off Groq's search infrastructure (zero Cloud Run datacenter CAPTCHAs, zero Playwright
+ * context-destroyed crashes) and iteratively opens pages until it verifies the exact answer.
+ * Returns null if not configured for Groq, if no live search tool was executed, or if the model
+ * couldn't confirm the exact fact (allowing Haven to seamlessly persist via Playwright!).
+ */
+export async function runGroqBrowserSearch(
+  config: EngineConfig,
+  params: {
+    goal: string;
+    userTimeZone?: string;
+    locationLabel?: string | null;
+  }
+): Promise<GroqBrowserSearchResult | null> {
+  if (
+    config.provider === 'local_ollama' ||
+    !/api\.groq\.com/i.test(config.baseUrl) ||
+    !config.apiKey.trim()
+  ) {
+    return null;
+  }
+
+  const langHint = detectExplicitLanguageHint(params.goal);
+  const currentYear = getZonedParts(new Date(), sanitizeTimeZone(params.userTimeZone)).year;
+  const endpoint = chatCompletionsUrl(config.baseUrl);
+  const systemPrompt = `You are Haven — a sharp, warm personal assistant replying in a single DM chat.
+${langHint}
+${getCurrentContextLine(params.userTimeZone, params.locationLabel)} (CURRENT YEAR: ${currentYear})
+
+LIVE RESEARCH RULES:
+1. ALWAYS call browser_search to verify live, current, or real-world facts (scores, weather, prices, store hours, news, events, schedules). NEVER guess from memory.
+2. BE PERSISTENT: If the first search result is missing the exact detail asked for (such as the exact final score, exact dollar rate, exact closing time, or today's date), run another search or open an authoritative page (e.g. ESPN, official site, AccuWeather) until you have the exact verified fact.
+3. Never cite historical background (like a rivalry overview) as if it were today's result.
+4. Format your reply cleanly as a warm, concise DM answer with crisp markdown (**bold** key numbers/scores/times, "- " bullets if listing 2+ items).
+5. NEVER include raw citation markers like 【1†L1-L2】 or [1], NEVER mention tools/search engines, and NEVER tell the user to go look it up themselves.`;
+
+  const searchModels = ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'];
+  const unsureRe =
+    /(?:couldn['’]t find|did not find|didn['’]t find|no (?:live |game )?results|unable to (?:find|confirm|verify)|cannot (?:confirm|verify)|don['’]t have (?:the )?(?:exact )?(?:final )?score|exact (?:final )?score isn['’]t|not (?:yet )?posted|try asking (?:me )?again|generic error page)/i;
+
+  for (const candidateModel of searchModels) {
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: getHeaders(config),
+        body: JSON.stringify({
+          model: candidateModel,
+          temperature: 0.15,
+          reasoning_effort: 'low',
+          max_tokens: 1800,
+          tools: [{ type: 'browser_search' }],
+          tool_choice: 'auto',
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: params.goal },
+          ],
+        }),
+        signal: AbortSignal.timeout(22000),
+      });
+
+      if (res.status === 429 || res.status === 503 || !res.ok) {
+        continue;
+      }
+
+      const json = (await res.json()) as {
+        choices?: Array<{
+          message?: {
+            content?: string;
+            executed_tools?: Array<{ type?: string }>;
+          };
+        }>;
+      };
+      const msg = json.choices?.[0]?.message;
+      const executedTools = Array.isArray(msg?.executed_tools) ? msg.executed_tools : [];
+      // Require an actual live browser_search tool call — never trust an unsearched guess!
+      if (executedTools.length === 0) {
+        continue;
+      }
+
+      let clean = stripThinkBlocks(msg?.content || '')
+        // Strip Groq/OpenAI native citation markers like 【1†L15-L16】 or 【3†L3-L4】
+        .replace(/【[^】]*】/g, '')
+        .replace(/\[SEALED::[^\]]+\]/gi, 'your account')
+        .replace(/^[•*]\s+/gm, '- ')
+        .replace(/\s+([.,!?;:])/g, '$1')
+        .replace(/[ \t]{2,}/g, ' ')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+
+      if (!clean || clean.length < 12) continue;
+      // If the search model still couldn't confirm the exact answer, let Haven persist via Playwright fallback!
+      if (unsureRe.test(clean)) {
+        return null;
+      }
+      // If the user explicitly asked for a score, refuse a scoreless recap (unless explaining the game hasn't started / no games)
+      const asksForScore = /\b(score|scores)\b/i.test(params.goal);
+      const hasScoreDigits = /\b\d{1,3}\s*[-–—:,]\s*\d{1,3}\b|\b\d{1,3}\s+to\s+\d{1,3}\b/i.test(clean);
+      const explainsNoScoreYet =
+        /\b(scheduled|kickoff|tip-?off|starts? at|plays? (?:at|on)|hasn['’]t started|no games|offseason|bye week)\b/i.test(
+          clean
+        );
+      if (asksForScore && !hasScoreDigits && !explainsNoScoreYet) {
+        continue;
+      }
+
+      return {
+        answer: clean,
+        modelUsed: candidateModel,
+        toolCalls: executedTools.length,
+      };
+    } catch {
+      // Try next search-capable model cleanly
+    }
+  }
+
+  return null;
 }
 
 export async function extractMemoryFromMessage(

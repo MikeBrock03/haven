@@ -509,7 +509,7 @@ export class EphemeralVMManager {
     ];
 
     const blockedRe =
-      /(http error 5|isn't working|access denied|403 forbidden|just a moment|one last step|verifying you'?re not a bot|please verify you are a human|verify you are human|complete the challenge|protected by altcha|switch to traditional captcha|captcha|unusual traffic|our systems have detected unusual traffic|enable javascript|before you continue to google|bots use duckduckgo|bots are using duckduckgo|select all squares|verify you are not a bot)/i;
+      /(http error 5|isn't working|access denied|403 forbidden|just a moment|one last step|verifying you'?re not a bot|please verify you are a human|verify you are human|complete the challenge|protected by altcha|switch to traditional captcha|captcha|unusual traffic|our systems have detected unusual traffic|enable javascript|before you continue to google|bots use duckduckgo|bots are using duckduckgo|select all squares|verify you are not a bot|something went wrong|an error occurred|temporarily unavailable|service unavailable|too many requests|rate limit exceeded|bad gateway|gateway timeout)/i;
 
     let lastFrame: BrowserFrame | null = null;
     for (const url of providers) {
@@ -1549,11 +1549,24 @@ export class EphemeralVMManager {
     searchResults: Array<{ index: number; title: string; url: string; snippet: string }>;
     elements: DOMElementSnapshot[];
   }> {
-    const page = await this.ensureBooted();
-    const url = page.url();
-    const title = await page.title().catch(() => '');
+    const isTransientNavErr = (err: unknown): boolean => {
+      const m = err instanceof Error ? err.message : String(err);
+      return /execution context was destroyed|cannot find context|most likely because of a navigation|context is not available|frame was detached/i.test(
+        m
+      );
+    };
 
-    const data = await page.evaluate(() => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const page = await this.ensureBooted();
+      try {
+        if (attempt > 0) {
+          await page.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
+          await page.waitForTimeout(550);
+        }
+        const url = page.url();
+        const title = await page.title().catch(() => '');
+
+        const data = await page.evaluate(() => {
       document.querySelectorAll('[data-haven-idx]').forEach((el) => el.removeAttribute('data-haven-idx'));
 
       const host = window.location.hostname.toLowerCase();
@@ -1975,10 +1988,26 @@ export class EphemeralVMManager {
         if (elements.length >= 32) break;
       }
 
-      return { visibleText, searchResults, elements };
-    });
+          return { visibleText, searchResults, elements };
+        });
 
-    return { url, title, ...data };
+        return { url, title, ...data };
+      } catch (err) {
+        if (isTransientNavErr(err) && attempt < 2) {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    const fallbackPage = await this.ensureBooted();
+    return {
+      url: fallbackPage.url(),
+      title: await fallbackPage.title().catch(() => ''),
+      visibleText: '',
+      searchResults: [],
+      elements: [],
+    };
   }
 
   async shred(reason = 'Cleared private browser session'): Promise<void> {
