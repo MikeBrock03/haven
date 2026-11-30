@@ -703,37 +703,70 @@ export class EphemeralVMManager {
     }
     const tagName = await locator.evaluate((el) => el.tagName.toLowerCase()).catch(() => '');
     if (tagName === 'select') {
-      // Resolve exact value, exact label, normalized punctuation-stripped match (handles "···4321" vs "...4321" / "(4321)"),
-      // or token overlap in ~1ms so selectOption NEVER stalls 30-60s!
+      // Strict, safe dropdown option resolution in ~1ms (skips disabled/blank placeholders, NEVER mismatches
+      // account numbers like ···9999 vs ···1122, and refuses ambiguous ties!):
       const matchedVal = await locator.evaluate((el, wanted) => {
         const sel = el as HTMLSelectElement;
         const rawW = String(wanted || '').toLowerCase().trim();
         const normW = rawW.replace(/[^a-z0-9]+/g, ' ').trim();
-        const wTokens = normW.split(' ').filter((t) => t.length >= 2);
-        const opts = Array.from(sel.options);
+        if (!normW) return null;
 
+        const wDigits = normW.match(/\d{3,}/g) || [];
+        const wTokens = normW.split(' ').filter((t) => t.length >= 2);
+        const opts = Array.from(sel.options).filter((o) => {
+          if (o.disabled) return false;
+          const nt = o.text.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+          const nv = o.value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+          return Boolean(nt || nv);
+        });
+
+        const digitsCompatible = (o: HTMLOptionElement): boolean => {
+          if (!wDigits.length) return true;
+          const hay = `${o.text} ${o.value}`.toLowerCase();
+          return wDigits.every((d) => hay.includes(d));
+        };
+
+        // 1. Exact value or text match (case-insensitive)
         const exact = opts.find((o) => o.value.toLowerCase() === rawW || o.text.trim().toLowerCase() === rawW);
         if (exact) return exact.value;
 
-        const normMatch = opts.find((o) => {
+        // 2. Exact normalized match (handles punctuation like "Roth IRA ···4321" vs "Roth IRA ...4321")
+        const normExact = opts.find((o) => {
           const nt = o.text.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
           const nv = o.value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-          return Boolean(normW && (nt.includes(normW) || nv.includes(normW) || normW.includes(nt)));
+          return nt === normW || nv === normW;
         });
-        if (normMatch) return normMatch.value;
+        if (normExact) return normExact.value;
 
+        // 3. Unique normalized substring match where option contains wanted (e.g. wanted="Roth IRA" -> "Roth IRA ···4321")
+        const containsHits = opts.filter((o) => {
+          if (!digitsCompatible(o)) return false;
+          const nt = o.text.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+          const nv = o.value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+          return nt.includes(normW) || nv.includes(normW);
+        });
+        if (containsHits.length === 1) return containsHits[0].value;
+
+        // 4. Token-overlap match (strictly requires ALL digit masks to match AND a strict unique winner!)
         if (wTokens.length > 0) {
-          let bestOpt: HTMLOptionElement | null = null;
-          let bestHits = 0;
-          for (const o of opts) {
-            const hay = `${o.text} ${o.value}`.toLowerCase().replace(/[^a-z0-9]+/g, ' ');
-            const hits = wTokens.filter((t) => hay.includes(t)).length;
-            if (hits > bestHits) {
-              bestHits = hits;
-              bestOpt = o;
-            }
+          const scored = opts
+            .filter((o) => digitsCompatible(o))
+            .map((o) => {
+              const hayTokens = `${o.text} ${o.value}`
+                .toLowerCase()
+                .replace(/[^a-z0-9]+/g, ' ')
+                .trim()
+                .split(' ')
+                .filter(Boolean);
+              const hits = wTokens.filter((t) => hayTokens.includes(t)).length;
+              return { opt: o, hits };
+            })
+            .filter((x) => x.hits >= Math.ceil(wTokens.length * 0.6))
+            .sort((a, b) => b.hits - a.hits);
+
+          if (scored.length === 1 || (scored.length > 1 && scored[0].hits > scored[1].hits)) {
+            return scored[0].opt.value;
           }
-          if (bestOpt && bestHits >= Math.ceil(wTokens.length * 0.6)) return bestOpt.value;
         }
         return null;
       }, value);
@@ -747,9 +780,7 @@ export class EphemeralVMManager {
           }, matchedVal);
         });
       } else {
-        await locator.selectOption(value, { timeout: 4000 }).catch(async () => {
-          await locator.selectOption({ label: value }, { timeout: 4000 });
-        });
+        throw new Error(`Could not find an unambiguous option matching "${value}" in dropdown [${index}].`);
       }
     } else {
       await locator.click({ timeout: 5000 });
@@ -2107,10 +2138,9 @@ export class EphemeralVMManager {
         }
         if (!resolvedFormLabel && (tag === 'input' || tag === 'select' || tag === 'textarea')) {
           if (el.id) {
-            const safeId = el.id.replace(/["\\]/g, '\\$&');
             const lbl =
-              root.querySelector<HTMLLabelElement>(`label[for="${safeId}"]`) ||
-              document.querySelector<HTMLLabelElement>(`label[for="${safeId}"]`);
+              Array.from(root.querySelectorAll<HTMLLabelElement>('label')).find((l) => l.htmlFor === el.id) ||
+              Array.from(document.querySelectorAll<HTMLLabelElement>('label')).find((l) => l.htmlFor === el.id);
             if (lbl?.textContent) resolvedFormLabel = lbl.textContent.trim();
           }
           if (!resolvedFormLabel) {
@@ -2155,6 +2185,7 @@ export class EphemeralVMManager {
           (tag === 'input' && (type === 'radio' || type === 'checkbox')) ||
           role === 'tab' ||
           role === 'radio' ||
+          role === 'option' ||
           role === 'switch'
         ) {
           const isSelected =
@@ -2162,6 +2193,8 @@ export class EphemeralVMManager {
             el.getAttribute('aria-selected') === 'true' ||
             el.getAttribute('aria-checked') === 'true';
           if (isSelected) rawVal = 'selected';
+        } else if (role === 'combobox') {
+          rawVal = ('value' in inputEl && inputEl.value ? String(inputEl.value) : el.innerText || '').trim();
         } else if ('value' in inputEl && tag !== 'button') {
           rawVal = String(inputEl.value || '');
         }

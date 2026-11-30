@@ -119,23 +119,46 @@ const KNOWN_LOGIN_SITES: Array<{
 ];
 
 const HIGH_STAKES_CLICK_RE =
-  /\b(place\s+(?:buy\s+|sell\s+|market\s+|limit\s+)?(?:order|trade)|submit\s+(?:buy\s+|sell\s+|market\s+|limit\s+)?(?:order|trade)|confirm\s+(?:&\s*|and\s+)?(?:submit|place|buy|sell|order|trade|pay|transfer)|send\s+(?:buy\s+|sell\s+)?order|execute\s+(?:buy\s+|sell\s+)?(?:order|trade)|buy\s+now|sell\s+now|complete\s+(?:purchase|order|trade)|pay\s+now|make\s+payment|submit\s+payment|send\s+money|transfer\s+now|authorize)\b/i;
+  /\b(place\s+(?:(?:your|this|my|a|an)\s+)?(?:buy\s+|sell\s+|market\s+|limit\s+)?(?:order|trade)|submit\s+(?:(?:your|this|my|a|an)\s+)?(?:(?:[a-z0-9]{1,6}\s+)?(?:buy\s+|sell\s+|market\s+|limit\s+)?)?(?:order|trade)|(?:confirm|review|preview)\s+(?:&\s*|and\s+)(?:confirm|submit|place|buy|sell|order|trade|pay|purchase|transfer)|confirm\s+(?:purchase|payment|transfer|order|trade)|send\s+(?:(?:buy|sell)\s+)?(?:order|payment|transfer|money)|execute\s+(?:(?:buy|sell)\s+)?(?:order|trade)|buy\s+now|sell\s+now|complete\s+(?:purchase|order|trade)|pay\s+now|make\s+(?:a\s+)?payment|submit\s+(?:a\s+)?payment|transfer\s+now|authorize)\b/i;
 
-export function isHighStakesSubmitClick(targetLabel: string, pageUrl: string, pageText: string): boolean {
-  const lbl = targetLabel.trim();
+export function isSafePreviewOrderLabel(label: string): boolean {
+  const lbl = label.trim();
   if (!lbl) return false;
-  // Safe preview/review buttons NEVER execute an order or payment!
-  if (/^(preview|review)\b/i.test(lbl) && !/\b(submit|place|execute|confirm\s+and\s+submit)\b/i.test(lbl)) {
-    return false;
-  }
-  if (HIGH_STAKES_CLICK_RE.test(lbl)) return true;
-  // Generic "Submit" / "Confirm" on a brokerage Order Preview or checkout review screen MUST also pause for Yes/No!
-  if (/^(submit|confirm|confirm\s+order|place|execute|finish\s*&?\s*pay|complete)$/i.test(lbl)) {
-    const contextBlob = `${pageUrl} ${pageText.slice(0, 2000)}`;
+  return (
+    /^(preview|review)\b/i.test(lbl) &&
+    !/\b(submit|place|execute|confirm|buy|sell|pay|purchase|send|transfer|authorize)\b/i.test(lbl)
+  );
+}
+
+export function isHighStakesSubmitClick(
+  targetLabel: string | Array<string | undefined>,
+  pageUrl: string,
+  pageText: string
+): boolean {
+  const candidates = (Array.isArray(targetLabel) ? targetLabel : [targetLabel])
+    .map((s) => (s || '').replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+  if (candidates.length === 0) return false;
+
+  // Check EACH label candidate individually (button text AND aria-label separately!) so aria-label concatenation
+  // like "Submit Submit VTI order" can NEVER defeat anchored review-screen matching!
+  const allSafePreview = candidates.every((c) => isSafePreviewOrderLabel(c));
+  if (allSafePreview) return false;
+
+  const contextBlob = `${pageUrl} ${pageText.slice(0, 2000)}`;
+  const isReviewOrPreviewContext =
+    /(review\s+(?:your\s+)?order|order\s+preview|preview\s+order|order\s+summary|estimated\s+(?:total|cost|proceeds|value)|confirm\s+your\s+(?:order|trade|transfer|payment)|review\s+and\s+submit|\/(?:review|preview|confirm)\b)/i.test(
+      contextBlob
+    );
+
+  for (const raw of candidates) {
+    if (isSafePreviewOrderLabel(raw)) continue;
+    if (HIGH_STAKES_CLICK_RE.test(raw)) return true;
+    const stripped = raw.replace(/[\u2190-\u21ff\u25b6\u25ba\u279c\u27a1>→]+/g, '').trim();
     if (
-      /(review\s+(?:your\s+)?order|order\s+preview|preview\s+order|order\s+summary|estimated\s+(?:total|cost|proceeds|value)|confirm\s+your\s+(?:order|trade|transfer|payment)|review\s+and\s+submit|\/(?:review|preview|confirm)\b)/i.test(
-        contextBlob
-      )
+      isReviewOrPreviewContext &&
+      (/^(submit|confirm|confirm\s+order|place|execute|send|finish\s*&?\s*pay|complete|buy|sell)$/i.test(stripped) ||
+        /^(submit|confirm|place|buy|sell|send)\s+[a-z0-9.&-]{1,12}(?:\s+order)?$/i.test(stripped))
     ) {
       return true;
     }
@@ -5565,7 +5588,9 @@ export class AgentOrchestrator {
       }
     }
 
+    let prematureDoneNudges = 0;
     const runLoop = async (startStep: number) => {
+      try {
       for (let stepNum = startStep; stepNum <= maxSteps; stepNum++) {
         let ctx;
         try {
@@ -5610,28 +5635,42 @@ export class AgentOrchestrator {
         const act = plan.action;
 
         if (act.type === 'done') {
-          // Anti-laziness harness guard for brokerage trades/orders:
-          // NEVER let the model bail out with "Sure thing, I'll place the order!" while the trade form still has empty inputs
-          // or a Preview/Submit button and the user has not approved the trade yet!
-          const isTradeGoal = taskKind === 'action' && /\b(buy|sell|trade|place\s+(?:an?\s+)?order)\b/i.test(goal);
-          const alreadyApprovedOnce = stepsHistory.some((h) => h.includes('User approved') || h.includes('User tapped Yes'));
-          if (isTradeGoal && !alreadyApprovedOnce && stepNum < maxSteps - 1) {
-            const hasEmptyFormField = ctx.elements.some(
-              (e) =>
-                e.tag === 'input' &&
-                (!e.type || e.type === 'text' || e.type === 'number') &&
-                !e.valuePreview
+          // Anti-laziness harness guard for brokerage trades/orders (bounded to max 2 nudges, ignoring search bars & real blockers):
+          const isTradeGoal =
+            taskKind === 'action' &&
+            /\b(buy|sell|trade|place\s+(?:an?\s+)?order)\b/i.test(goal) &&
+            /\b(shares?|etf|stock|ira|roth|401k|brokerage|vanguard|fidelity|schwab|robinhood|market|limit|[A-Z]{2,5})\b/.test(
+              goal
             );
-            const hasPreviewOrSubmitBtn = ctx.elements.some((e) => {
-              const lbl = `${e.text || ''} ${e.ariaLabel || ''}`.trim();
-              return /^(preview|review)\s+order\b/i.test(lbl) || isHighStakesSubmitClick(lbl, ctx.url, safeText);
+          const alreadyApprovedOnce = stepsHistory.some((h) => h.includes('User approved') || h.includes('User tapped Yes'));
+          const candidateDoneMsg = String(act.finalMessage || '');
+          const reportsRealBlocker =
+            /\b(market is closed|insufficient funds|not enough|cannot|can't|unable|blocked|error|failed|don't have|unavailable)\b/i.test(
+              candidateDoneMsg
+            );
+          if (isTradeGoal && !alreadyApprovedOnce && !reportsRealBlocker && prematureDoneNudges < 2 && stepNum < maxSteps - 1) {
+            const hasEmptyTradeInput = ctx.elements.some((e) => {
+              if (e.tag !== 'input' || (e.type && e.type !== 'text' && e.type !== 'number')) return false;
+              if (e.valuePreview) return false;
+              const fieldLabel = `${e.text || ''} ${e.placeholder || ''} ${e.ariaLabel || ''}`.toLowerCase();
+              if (/search|query|find|filter|limit|stop|note|memo/i.test(fieldLabel)) return false;
+              return /symbol|ticker|share|qty|quantity|amount|dollar/i.test(fieldLabel);
             });
-            if (hasEmptyFormField || hasPreviewOrSubmitBtn) {
+            const hasPreviewOrSubmitBtn = ctx.elements.some((e) => {
+              const labels = [e.text, e.ariaLabel];
+              return (
+                labels.some((l) => Boolean(l && isSafePreviewOrderLabel(l))) ||
+                isHighStakesSubmitClick(labels, ctx.url, safeText)
+              );
+            });
+            if (hasEmptyTradeInput || hasPreviewOrSubmitBtn) {
+              prematureDoneNudges += 1;
               stepsHistory.push(
-                hasEmptyFormField
+                hasEmptyTradeInput
                   ? 'Keep going: required trade inputs are still (empty) — fill the remaining empty fields, then click Preview Order.'
                   : 'Keep going: do NOT emit done before user approval — click Preview Order (if on trade ticket) or emit request_approval for the Submit button (if on Order Preview screen).'
               );
+              syncCard();
               continue;
             }
           }
@@ -5685,27 +5724,26 @@ export class AgentOrchestrator {
           const requestedTargetEl = Number.isFinite(approvalClickIdx)
             ? ctx.elements.find((e) => e.index === approvalClickIdx)
             : undefined;
-          const requestedTargetLabel = `${requestedTargetEl?.text || ''} ${requestedTargetEl?.ariaLabel || ''}`.trim();
+          const requestedLabels = [requestedTargetEl?.text, requestedTargetEl?.ariaLabel].filter(
+            (s): s is string => Boolean(s && s.trim())
+          );
 
-          // If the model prematurely asked approval before clicking a safe non-executing "Preview Order" / "Review Order" button,
+          // If the model prematurely asked approval before clicking a strictly safe non-executing "Preview Order" / "Review Order" button,
           // click Preview/Review automatically so the user sees the real Order Preview + Estimated Total before approving Submit!
-          if (
-            requestedTargetEl &&
-            /^(preview|review)\b/i.test(requestedTargetLabel) &&
-            !/\b(submit|place|execute|confirm\s+and\s+submit|buy\s+now|sell\s+now)\b/i.test(requestedTargetLabel)
-          ) {
-            steps[steps.length - 1].label = `Opening ${requestedTargetLabel.slice(0, 32)}`;
+          if (requestedTargetEl && requestedLabels.length > 0 && requestedLabels.every((l) => isSafePreviewOrderLabel(l))) {
+            const displayLabel = requestedLabels[0];
+            steps[steps.length - 1].label = `Opening ${displayLabel.slice(0, 32)}`;
             syncCard();
-            const previewFrame = await this.vm.clickElementByIndex(approvalClickIdx, `Opened ${requestedTargetLabel}`);
+            const previewFrame = await this.vm.clickElementByIndex(approvalClickIdx, `Opened ${displayLabel}`);
             steps[steps.length - 1].status = 'done';
             syncCard(previewFrame);
-            stepsHistory.push(`Clicked [${approvalClickIdx}] (${requestedTargetLabel}) to load Order Preview before approval`);
+            stepsHistory.push(`Clicked [${approvalClickIdx}] (${displayLabel}) to load Order Preview before approval`);
             continue;
           }
 
           if (!Number.isFinite(approvalClickIdx) || !ctx.elements.some((e) => e.index === approvalClickIdx)) {
             const fallbackSubmit = ctx.elements.find((e) =>
-              isHighStakesSubmitClick(`${e.text || ''} ${e.ariaLabel || ''}`.trim(), ctx.url, safeText)
+              isHighStakesSubmitClick([e.text, e.ariaLabel], ctx.url, safeText)
             );
             if (fallbackSubmit) approvalClickIdx = fallbackSubmit.index;
           }
@@ -5804,11 +5842,12 @@ export class AgentOrchestrator {
             // Deterministic safety gate: intercept ANY final trade/payment/order/submit click
             // and require explicit Yes/No confirmation via an in-chat card!
             const targetEl = ctx.elements.find((e) => e.index === clickIdx);
-            const targetLabel = `${targetEl?.text || ''} ${targetEl?.ariaLabel || ''}`.trim();
+            const targetLabels = [targetEl?.text, targetEl?.ariaLabel];
+            const targetLabel = (targetEl?.text || targetEl?.ariaLabel || '').trim();
             if (
               config.requireApprovalForPayments &&
               targetLabel &&
-              isHighStakesSubmitClick(targetLabel, ctx.url, safeText)
+              isHighStakesSubmitClick(targetLabels, ctx.url, safeText)
             ) {
               steps[steps.length - 1] = {
                 id: stepId,
@@ -5972,6 +6011,12 @@ export class AgentOrchestrator {
         text: synthesized,
         ...(offerLocationPrompt ? { locationPrompt: true } : {}),
       });
+      } catch (loopErr) {
+        if (!this.pendingApproval && this.vm.isRunning()) {
+          await this.vm.shred('Closed private browser after unexpected error').catch(() => {});
+        }
+        throw loopErr;
+      }
     };
 
     await runLoop(1);

@@ -291,36 +291,48 @@ async function postChatCompletion(
   const endpoint = chatCompletionsUrl(config.baseUrl);
   const primaryModel = String(body.model || config.model);
   const attemptModels = [primaryModel, ...getFallbackCloudModels(config, primaryModel)];
+  const overallDeadline = Date.now() + Math.max(8000, timeoutMs);
 
   let lastRes: Response | null = null;
+  let lastErr: unknown = null;
   for (let round = 0; round < 2; round++) {
     if (round > 0) {
-      await new Promise((r) => setTimeout(r, 2500));
+      if (Date.now() + 3000 >= overallDeadline) break;
+      await new Promise((r) => setTimeout(r, 2000));
     }
     for (let i = 0; i < attemptModels.length; i++) {
+      const remainingMs = overallDeadline - Date.now();
+      if (remainingMs < 1500) break;
       const model = attemptModels[i];
+      const perAttemptTimeout = attemptModels.length > 1 ? Math.min(remainingMs, 22000) : remainingMs;
       const payload = { ...ollamaOnlyOpts(config), ...body, model, ...cloudModelOpts(config, model, body) };
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: getHeaders(config),
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      lastRes = res;
-      if (res.ok || (res.status !== 429 && res.status !== 503 && res.status !== 404)) {
-        return res;
-      }
-      // Drain error body before trying the next open-weights fallback model cleanly (keep body intact on final attempt!)
-      const isVeryLast = round === 1 && i === attemptModels.length - 1;
-      if (!isVeryLast) {
-        await res.text().catch(() => {});
+      try {
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: getHeaders(config),
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(perAttemptTimeout),
+        });
+        lastRes = res;
+        lastErr = null;
+        if (res.ok || (res.status !== 429 && res.status !== 503 && res.status !== 404)) {
+          return res;
+        }
+        const isVeryLast = round === 1 && i === attemptModels.length - 1;
+        if (!isVeryLast) {
+          await res.text().catch(() => {});
+        }
+      } catch (err) {
+        lastErr = err;
+        // Network reset or per-model timeout: fall through cleanly to the next open-weights fallback model!
       }
     }
     if (lastRes && lastRes.status !== 429 && lastRes.status !== 503) {
       return lastRes;
     }
   }
-  return lastRes!;
+  if (lastRes) return lastRes;
+  throw lastErr instanceof Error ? lastErr : new Error('Open-source model request timed out.');
 }
 
 async function resolveActiveModel(config: EngineConfig): Promise<string> {
@@ -743,7 +755,7 @@ export async function planBrowserStep(
       : baseModel;
 
   const elLines = params.elements
-    .slice(0, 40)
+    .slice(0, 44)
     .map((e) => {
       const bits = [`[${e.index}] <${e.tag}${e.type ? ` type=${e.type}` : ''}>`];
       if (e.text) bits.push(`"${e.text}"`);
