@@ -85,6 +85,20 @@ export interface BankTransaction {
   flag?: string;
 }
 
+export interface InvestmentHolding {
+  id: string;
+  ticker?: string;
+  name: string;
+  type?: string;
+  quantity: number;
+  price?: number | null;
+  value: number;
+  costBasis?: number | null;
+  account: string;
+  institution: string;
+  currency: string;
+}
+
 export interface ReminderItem {
   id: string;
   title: string;
@@ -136,6 +150,7 @@ interface PersistedConnectorsData {
   learnedContacts?: LearnedContact[];
   accounts: BankAccount[];
   transactions: BankTransaction[];
+  holdings?: InvestmentHolding[];
   reminders: ReminderItem[];
   contacts: ContactItem[];
   driveFiles: DriveFileItem[];
@@ -196,10 +211,10 @@ export const CONNECTOR_META: Record<
   },
   plaid: {
     id: 'plaid',
-    name: 'Banks & Cards',
+    name: 'Banks, Cards & Investments',
     providerLabel: 'Connect securely with Plaid',
-    shortDesc: 'Check balances, bills, subscriptions, and recent charges',
-    permissionSummary: 'Connect view-only through Plaid — checks balances, bills, and charges without ever sharing your bank password or moving money.',
+    shortDesc: 'Check bank balances, credit cards, Vanguard/brokerage holdings, and recent activity',
+    permissionSummary: 'Connect view-only through Plaid — checks bank balances, cards, investments, and transactions without ever sharing your password or moving money.',
     accessLevel: 'Strictly view-only · Never moves money',
   },
   reminders: {
@@ -470,7 +485,7 @@ export class LocalConnectorsStore {
       case 'gmail':
         return this.data.emails.length;
       case 'plaid':
-        return this.data.transactions.length;
+        return this.data.transactions.length || (this.data.holdings?.length || 0) || this.data.accounts.length;
       case 'reminders':
         return this.data.reminders.filter((r) => !r.done).length;
       case 'contacts':
@@ -533,6 +548,7 @@ export class LocalConnectorsStore {
     } else if (id === 'plaid') {
       this.data.accounts = [];
       this.data.transactions = [];
+      this.data.holdings = [];
     } else if (id === 'reminders') {
       this.data.reminders = [];
     }
@@ -764,10 +780,15 @@ export class LocalConnectorsStore {
     return [...(this.data.accounts || [])];
   }
 
+  getInvestmentHoldings(): InvestmentHolding[] {
+    return [...(this.data.holdings || [])];
+  }
+
   replaceRealPlaidData(
     accounts: BankAccount[],
     transactions: BankTransaction[],
-    institutionNames: string[] = []
+    institutionNames: string[] = [],
+    holdings?: InvestmentHolding[]
   ) {
     const cleanInsts = Array.from(new Set(institutionNames.map((n) => n.trim()).filter(Boolean)));
     const sourceLabel = cleanInsts.length
@@ -777,6 +798,9 @@ export class LocalConnectorsStore {
         : 'Plaid Bank Link';
     this.data.accounts = accounts;
     this.data.transactions = transactions;
+    if (Array.isArray(holdings)) {
+      this.data.holdings = holdings;
+    }
     this.data.enabled.plaid = true;
     this.data.connectedAt.plaid = new Date().toISOString();
     this.data.sourceLabels = { ...(this.data.sourceLabels || {}), plaid: sourceLabel };
@@ -948,17 +972,28 @@ export class LocalConnectorsStore {
         const kind = a.subtype || a.type;
         return `- ${instPrefix}${a.name}${maskSuffix} [${kind}]: balance ${cur}${avail}${lim}`;
       });
+      const holdingLines = (this.data.holdings || []).slice(0, 35).map((h) => {
+        const sym = h.ticker ? `${h.ticker} (${h.name})` : h.name;
+        const val = `$${h.value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+        const qty = Number.isInteger(h.quantity) ? String(h.quantity) : h.quantity.toFixed(4).replace(/\.?0+$/, '');
+        const basis =
+          typeof h.costBasis === 'number'
+            ? `, cost basis $${h.costBasis.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+            : '';
+        return `- ${h.account}: ${sym} — ${qty} shares, value ${val}${basis}`;
+      });
       const txLines = this.data.transactions.map(
         (t) =>
           `- ${t.date}: ${t.merchant} ${t.amount} (${t.category}, ${t.account})${t.flag ? ` [FLAG: ${t.flag}]` : ''}`
       );
-      if (acctLines.length > 0 || txLines.length > 0) {
+      if (acctLines.length > 0 || holdingLines.length > 0 || txLines.length > 0) {
         sections.push(
-          `BANK & CARDS VIA PLAID (connected, read-only — ${this.data.sourceLabels?.plaid || 'Plaid'}):\n` +
+          `BANKS, CARDS & INVESTMENTS VIA PLAID (connected, read-only — ${this.data.sourceLabels?.plaid || 'Plaid'}):\n` +
             (acctLines.length ? `Accounts & Balances:\n${acctLines.join('\n')}\n` : '') +
+            (holdingLines.length ? `Investment Holdings:\n${holdingLines.join('\n')}\n` : '') +
             (txLines.length
-              ? `Recent Transactions:\n${txLines.join('\n')}`
-              : 'Recent Transactions: (none synced yet)')
+              ? `Recent Activity & Transactions:\n${txLines.join('\n')}`
+              : 'Recent Activity & Transactions: (none synced yet)')
         );
       }
     }

@@ -420,13 +420,13 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
             } else {
               if (exData.connectors) onConnectorsUpdated(exData.connectors);
               const accts = exData.accountsCount ?? 0;
+              const holds = exData.holdingsCount ?? 0;
               const txs = exData.transactionsCount ?? exData.count ?? 0;
-              const bankName = exData.institutionName ? `${exData.institutionName} connected! ` : 'Bank connected! ';
-              setSuccessMsg(
-                txs > 0
-                  ? `${bankName}Loaded ${accts} ${accts === 1 ? 'account' : 'accounts'} and ${txs} recent transactions strictly view-only.`
-                  : `${bankName}Synced ${accts} ${accts === 1 ? 'account' : 'accounts'} strictly view-only.`
-              );
+              const bankName = exData.institutionName ? `${exData.institutionName} connected! ` : 'Account connected! ';
+              const parts: string[] = [`${accts} ${accts === 1 ? 'account' : 'accounts'}`];
+              if (holds > 0) parts.push(`${holds} investment ${holds === 1 ? 'holding' : 'holdings'}`);
+              if (txs > 0) parts.push(`${txs} recent ${txs === 1 ? 'transaction' : 'transactions'}`);
+              setSuccessMsg(`${bankName}Loaded ${parts.join(', ')} strictly view-only.`);
               onConnectedSuccess?.('plaid');
             }
           } catch {
@@ -463,9 +463,10 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
         return;
       }
       if (data.connectors) onConnectorsUpdated(data.connectors);
-      setSuccessMsg(
-        `Synced ${data.accountsCount ?? 0} accounts and ${data.transactionsCount ?? 0} recent transactions.`
-      );
+      const parts: string[] = [`${data.accountsCount ?? 0} accounts`];
+      if ((data.holdingsCount ?? 0) > 0) parts.push(`${data.holdingsCount} holdings`);
+      parts.push(`${data.transactionsCount ?? 0} recent transactions`);
+      setSuccessMsg(`Synced ${parts.join(', ')}.`);
     } catch {
       setError('Could not sync Plaid right now.');
     } finally {

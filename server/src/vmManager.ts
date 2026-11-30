@@ -897,7 +897,7 @@ export class EphemeralVMManager {
   }
 
   async inspectAuthState(): Promise<{
-    state: 'authenticated' | 'login_form' | 'two_factor' | 'interstitial' | 'captcha' | 'login_error';
+    state: 'authenticated' | 'login_form' | 'two_factor' | 'interstitial' | 'captcha' | 'waf_blocked' | 'login_error';
     promptHint?: string;
     url: string;
   }> {
@@ -955,7 +955,22 @@ export class EphemeralVMManager {
               (/^(login|logon|signin|auth|verified)\./i.test(host) ||
                 /(^|\/)(login|logon|signin|sign-in|auth|oauth|authorize)\b/i.test(path));
 
-            // 1. Detect human verification / CAPTCHA / anti-bot telemetry wall (never solve or bypass!)
+            // 1. Detect edge firewall / datacenter IP hard-blocks FIRST (Akamai errors.edgesuite.net, Cloudflare 403)
+            // — no human clicking in Watch Live can bypass an edge 403 block, so surface Plaid / local guidance cleanly!
+            const isWafBlocked =
+              host.includes('edgesuite.net') ||
+              lower.includes('errors.edgesuite.net') ||
+              /(access denied.*you don'?t have permission|you don'?t have permission to access|access denied.*reference #|temporarily unavailable.*reference|403 forbidden|error 1020|your ip has been blocked|request blocked by security)/i.test(
+                lower.slice(0, 1400)
+              );
+            if (isWafBlocked) {
+              return {
+                state: 'waf_blocked' as const,
+                promptHint: 'This website blocked cloud server access (Access Denied from its firewall).',
+              };
+            }
+
+            // 1b. Detect human verification / CAPTCHA / anti-bot telemetry wall (never solve or bypass!)
             const hasCaptchaFrame = Boolean(
               document.querySelector(
                 'iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], iframe[title*="captcha" i], .g-recaptcha, .h-captcha, #cf-challenge-running'
@@ -965,7 +980,7 @@ export class EphemeralVMManager {
               hasCaptchaFrame ||
               host.includes('cdn-path.com') ||
               lower.includes('collector_submission_success') ||
-              /(verify you are human|verifying you'?re not a bot|complete the captcha|security challenge|i'?m not a robot|access denied.*reference #|temporarily unavailable.*reference)/i.test(
+              /(verify you are human|verifying you'?re not a bot|complete the captcha|security challenge|i'?m not a robot)/i.test(
                 lower.slice(0, 1400)
               )
             ) {
@@ -1064,15 +1079,16 @@ export class EphemeralVMManager {
           });
 
         const frameResults: Array<{
-          state: 'authenticated' | 'login_form' | 'two_factor' | 'interstitial' | 'captcha' | 'login_error';
+          state: 'authenticated' | 'login_form' | 'two_factor' | 'interstitial' | 'captcha' | 'waf_blocked' | 'login_error';
           promptHint?: string;
         }> = [];
         for (const f of page.frames()) {
           const r = await evalFrame(f).catch(() => null);
           if (r) frameResults.push(r);
         }
-        // Priority order across main + child iframes (catches Chase/Schwab iframe login boxes!)
-        const priority: Array<'captcha' | 'login_error' | 'two_factor' | 'interstitial' | 'login_form'> = [
+        // Priority order across main + child iframes (catches Chase/Schwab iframe login boxes & Akamai edge blocks!)
+        const priority: Array<'waf_blocked' | 'captcha' | 'login_error' | 'two_factor' | 'interstitial' | 'login_form'> = [
+          'waf_blocked',
           'captcha',
           'login_error',
           'two_factor',
@@ -1332,7 +1348,10 @@ export class EphemeralVMManager {
       const frame = await this.captureFrame(`Checked ${params.siteName}`, true);
       return {
         ok: authState.state === 'authenticated',
-        error: authState.state === 'authenticated' ? undefined : `Couldn’t locate login fields on ${params.siteName}.`,
+        error:
+          authState.state === 'authenticated' || authState.state === 'waf_blocked' || authState.state === 'captcha'
+            ? undefined
+            : `Couldn’t locate login fields on ${params.siteName}.`,
         authState,
         frame,
       };

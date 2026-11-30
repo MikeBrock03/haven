@@ -1170,16 +1170,22 @@ app.post('/api/plaid/exchange', async (req, res) => {
   }
   try {
     const synced = await exchangePlaidPublicToken(public_token, ws.dataDir, institution);
-    ws.connectors.replaceRealPlaidData(synced.accounts, synced.transactions, synced.institutionNames);
+    ws.connectors.replaceRealPlaidData(
+      synced.accounts,
+      synced.transactions,
+      synced.institutionNames,
+      synced.holdings
+    );
     ws.vault.recordAudit({
       category: 'egress_allow',
       summary: `Connected ${synced.institutionName} via Plaid (read-only)`,
-      detail: `Loaded ${synced.accounts.length} accounts and ${synced.transactions.length} recent transactions`,
+      detail: `Loaded ${synced.accounts.length} accounts, ${synced.holdings.length} holdings, and ${synced.transactions.length} recent transactions`,
     });
     res.json({
       ok: true,
       count: synced.transactions.length,
       accountsCount: synced.accounts.length,
+      holdingsCount: synced.holdings.length,
       transactionsCount: synced.transactions.length,
       institutionName: synced.institutionName,
       needsRelinkInstitutions: synced.needsRelinkInstitutions,
@@ -1198,12 +1204,18 @@ app.post('/api/plaid/sync', async (_req, res) => {
   }
   try {
     const synced = await syncAllPlaidItems(ws.dataDir);
-    if (synced.accounts.length > 0 || synced.transactions.length > 0) {
-      ws.connectors.replaceRealPlaidData(synced.accounts, synced.transactions, synced.institutionNames);
+    if (synced.accounts.length > 0 || synced.transactions.length > 0 || synced.holdings.length > 0) {
+      ws.connectors.replaceRealPlaidData(
+        synced.accounts,
+        synced.transactions,
+        synced.institutionNames,
+        synced.holdings
+      );
     }
     res.json({
       ok: true,
       accountsCount: synced.accounts.length,
+      holdingsCount: synced.holdings.length,
       transactionsCount: synced.transactions.length,
       needsRelinkInstitutions: synced.needsRelinkInstitutions,
       connectors: ws.connectors.getSnapshot(),

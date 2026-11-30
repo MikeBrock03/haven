@@ -9,6 +9,7 @@ import {
   type BankTransaction,
   type CalendarEvent,
   type EmailSnippet,
+  type InvestmentHolding,
 } from './connectors.js';
 import { decryptAesGcmJson, encryptAesGcmJson, writeFileSafe } from './cryptoHelper.js';
 import { sanitizeTimeZone, zonedWallClockToDate } from './timeUtils.js';
@@ -777,6 +778,7 @@ interface StoredPlaidItem {
   institutionId?: string;
   cursor?: string;
   cachedTransactions?: BankTransaction[];
+  cachedHoldings?: InvestmentHolding[];
   needsRelink?: boolean;
   connectedAt: string;
 }
@@ -859,37 +861,41 @@ export async function createPlaidLinkToken(params?: {
   const clientUserId = `haven-${(params?.workspaceId || 'owner').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}`;
   const redirectUri = (params?.redirectUri || process.env.PLAID_REDIRECT_URI || '').trim();
 
-  const buildPayload = (includeRedirect: boolean) => ({
+  const buildPayload = (includeRedirect: boolean, includeInvestments: boolean) => ({
     client_id,
     secret,
     user: { client_user_id: clientUserId },
     client_name: 'Haven',
     products: ['transactions'],
+    ...(includeInvestments ? { optional_products: ['investments'] } : {}),
     country_codes: ['US'],
     language: 'en',
     ...(includeRedirect && redirectUri ? { redirect_uri: redirectUri } : {}),
   });
 
+  let usedRedirect = Boolean(redirectUri);
+  let includeInvestments = true;
   let res = await fetch(`${plaidBaseUrl()}/link/token/create`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(buildPayload(Boolean(redirectUri))),
+    body: JSON.stringify(buildPayload(usedRedirect, includeInvestments)),
   });
-  let usedRedirect = Boolean(redirectUri);
 
-  // If Plaid rejects an unregistered redirect_uri, fall back cleanly without redirect_uri so non-OAuth / Sandbox links still work!
-  if (!res.ok && usedRedirect) {
+  // Gracefully recover if Plaid rejects optional_products (e.g. account without Investments) or an unregistered redirect_uri!
+  for (let retry = 0; retry < 2 && !res.ok; retry++) {
     const errBody = await res.text().catch(() => '');
-    if (/redirect_uri/i.test(errBody)) {
+    if (usedRedirect && /redirect_uri/i.test(errBody)) {
       usedRedirect = false;
-      res = await fetch(`${plaidBaseUrl()}/link/token/create`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(buildPayload(false)),
-      });
+    } else if (includeInvestments && /optional_products|INVALID_PRODUCT|investments/i.test(errBody)) {
+      includeInvestments = false;
     } else {
       throw new Error(`Plaid link token failed (${res.status}): ${errBody.slice(0, 220)}`);
     }
+    res = await fetch(`${plaidBaseUrl()}/link/token/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildPayload(usedRedirect, includeInvestments)),
+    });
   }
 
   if (!res.ok) {
@@ -951,6 +957,7 @@ function formatPlaidTx(t: PlaidRawTx, accountLabelMap: Map<string, string>, fall
 export async function syncAllPlaidItems(dataDir: string = process.cwd()): Promise<{
   accounts: BankAccount[];
   transactions: BankTransaction[];
+  holdings: InvestmentHolding[];
   institutionNames: string[];
   needsRelinkInstitutions: string[];
 }> {
@@ -961,7 +968,7 @@ export async function syncAllPlaidItems(dataDir: string = process.cwd()): Promis
   }
   const items = loadPlaidItems(dataDir);
   if (!items.length) {
-    return { accounts: [], transactions: [], institutionNames: [], needsRelinkInstitutions: [] };
+    return { accounts: [], transactions: [], holdings: [], institutionNames: [], needsRelinkInstitutions: [] };
   }
 
   let itemsChanged = false;
@@ -991,6 +998,7 @@ export async function syncAllPlaidItems(dataDir: string = process.cwd()): Promis
           institutionName: item.institutionName || 'Connected Bank',
           accounts: [] as BankAccount[],
           transactions: item.cachedTransactions || [],
+          holdings: item.cachedHoldings || [],
         };
       }
 
@@ -1125,6 +1133,7 @@ export async function syncAllPlaidItems(dataDir: string = process.cwd()): Promis
           institutionName: bankLabel,
           accounts: itemAccounts,
           transactions: Array.from(txMap.values()),
+          holdings: item.cachedHoldings || [],
         };
       }
 
@@ -1158,14 +1167,152 @@ export async function syncAllPlaidItems(dataDir: string = process.cwd()): Promis
         }
       }
 
+      // 4. Fetch Plaid Investments holdings & recent investment transactions (Vanguard, Fidelity, Schwab, Robinhood, etc.)
+      let itemHoldings: InvestmentHolding[] = item.cachedHoldings || [];
+      const looksInvestmentInstitution =
+        itemAccounts.some((a) => a.type === 'investment') ||
+        /\b(vanguard|fidelity|schwab|robinhood|etrade|e\*trade|wealthfront|betterment|merrill|interactive brokers)\b/i.test(
+          bankLabel
+        );
+      if (looksInvestmentInstitution) {
+        const end = new Date();
+        const start = new Date(end.getTime() - 45 * 24 * 60 * 60 * 1000);
+        const fmt = (d: Date) => d.toISOString().slice(0, 10);
+        const [holdRes, invTxRes] = await Promise.all([
+          fetch(`${plaidBaseUrl()}/investments/holdings/get`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ client_id, secret, access_token: item.accessToken }),
+            signal: AbortSignal.timeout(12000),
+          }).catch(() => null),
+          fetch(`${plaidBaseUrl()}/investments/transactions/get`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              client_id,
+              secret,
+              access_token: item.accessToken,
+              start_date: fmt(start),
+              end_date: fmt(end),
+              options: { count: 40, offset: 0 },
+            }),
+            signal: AbortSignal.timeout(12000),
+          }).catch(() => null),
+        ]);
+
+        const secMap = new Map<string, { ticker?: string; name: string; type?: string }>();
+        if (holdRes?.ok) {
+          try {
+            const holdJson = (await holdRes.json()) as {
+              securities?: Array<{
+                security_id: string;
+                ticker_symbol?: string | null;
+                name?: string | null;
+                type?: string | null;
+              }>;
+              holdings?: Array<{
+                account_id: string;
+                security_id: string;
+                quantity?: number;
+                institution_price?: number | null;
+                institution_value?: number | null;
+                cost_basis?: number | null;
+                iso_currency_code?: string | null;
+              }>;
+            };
+            for (const sec of holdJson.securities || []) {
+              secMap.set(sec.security_id, {
+                ticker: sec.ticker_symbol?.trim() || undefined,
+                name: sec.name?.trim() || sec.ticker_symbol?.trim() || 'Holding',
+                type: sec.type?.trim() || undefined,
+              });
+            }
+            const parsedHoldings: InvestmentHolding[] = [];
+            for (const h of holdJson.holdings || []) {
+              const sec = secMap.get(h.security_id);
+              const val = Number(h.institution_value ?? 0);
+              const qty = Number(h.quantity ?? 0);
+              if (!Number.isFinite(val) && !Number.isFinite(qty)) continue;
+              parsedHoldings.push({
+                id: `${h.account_id}-${h.security_id}`,
+                ticker: sec?.ticker,
+                name: sec?.name || 'Security',
+                type: sec?.type,
+                quantity: qty,
+                price: typeof h.institution_price === 'number' ? h.institution_price : null,
+                value: val,
+                costBasis: typeof h.cost_basis === 'number' ? h.cost_basis : null,
+                account: accountLabelMap.get(h.account_id) || bankLabel,
+                institution: bankLabel,
+                currency: h.iso_currency_code || 'USD',
+              });
+            }
+            itemHoldings = parsedHoldings.sort((a, b) => b.value - a.value).slice(0, 40);
+          } catch {
+            // preserve cachedHoldings on parse error
+          }
+        }
+
+        if (invTxRes?.ok) {
+          try {
+            const invTxJson = (await invTxRes.json()) as {
+              securities?: Array<{ security_id: string; ticker_symbol?: string | null; name?: string | null }>;
+              investment_transactions?: Array<{
+                investment_transaction_id: string;
+                account_id?: string;
+                security_id?: string | null;
+                date: string;
+                name?: string;
+                amount: number;
+                type?: string;
+                subtype?: string;
+              }>;
+            };
+            for (const sec of invTxJson.securities || []) {
+              if (!secMap.has(sec.security_id)) {
+                secMap.set(sec.security_id, {
+                  ticker: sec.ticker_symbol?.trim() || undefined,
+                  name: sec.name?.trim() || sec.ticker_symbol?.trim() || 'Investment',
+                });
+              }
+            }
+            for (const itx of invTxJson.investment_transactions || []) {
+              const sec = itx.security_id ? secMap.get(itx.security_id) : undefined;
+              const abs = Math.abs(Number(itx.amount || 0)).toFixed(2);
+              const amount = itx.amount < 0 ? `+$${abs}` : `$${abs}`;
+              const kindLabel = (itx.subtype || itx.type || 'Activity')
+                .replace(/_/g, ' ')
+                .replace(/\b\w/g, (c) => c.toUpperCase());
+              const label = sec?.ticker ? `${sec.ticker} · ${itx.name || kindLabel}` : itx.name || kindLabel;
+              txMap.set(`inv-${itx.investment_transaction_id}`, {
+                id: `inv-${itx.investment_transaction_id}`,
+                merchant: label.trim().slice(0, 80),
+                amount,
+                date: itx.date,
+                category: `Investment · ${kindLabel}`,
+                account: (itx.account_id && accountLabelMap.get(itx.account_id)) || bankLabel,
+              });
+            }
+          } catch {
+            // non-fatal
+          }
+        }
+      }
+
       const itemTxs = Array.from(txMap.values())
         .sort((a, b) => b.date.localeCompare(a.date))
-        .slice(0, 35);
+        .slice(0, 40);
 
       const nextCursorToSave = syncOutcome.completed ? syncOutcome.nextCursor : item.cursor;
-      if (nextCursorToSave !== item.cursor || itemTxs.length !== (item.cachedTransactions || []).length) {
+      const holdingsChanged = JSON.stringify(itemHoldings) !== JSON.stringify(item.cachedHoldings || []);
+      if (
+        nextCursorToSave !== item.cursor ||
+        itemTxs.length !== (item.cachedTransactions || []).length ||
+        holdingsChanged
+      ) {
         item.cursor = nextCursorToSave;
         item.cachedTransactions = itemTxs;
+        item.cachedHoldings = itemHoldings;
         itemsChanged = true;
       }
 
@@ -1174,6 +1321,7 @@ export async function syncAllPlaidItems(dataDir: string = process.cwd()): Promis
         institutionName: bankLabel,
         accounts: itemAccounts,
         transactions: itemTxs,
+        holdings: itemHoldings,
       };
     })
   );
@@ -1203,11 +1351,13 @@ export async function syncAllPlaidItems(dataDir: string = process.cwd()): Promis
 
   const allAccounts: BankAccount[] = [];
   const allTxMap = new Map<string, BankTransaction>();
+  const allHoldings: InvestmentHolding[] = [];
   const institutionNames: string[] = [];
 
   for (const r of perItemResults) {
     institutionNames.push(r.institutionName);
     allAccounts.push(...r.accounts);
+    allHoldings.push(...(r.holdings || []));
     for (const tx of r.transactions) {
       allTxMap.set(tx.id, tx);
     }
@@ -1216,10 +1366,12 @@ export async function syncAllPlaidItems(dataDir: string = process.cwd()): Promis
   const transactions = Array.from(allTxMap.values())
     .sort((a, b) => b.date.localeCompare(a.date))
     .slice(0, 80);
+  const holdings = allHoldings.sort((a, b) => b.value - a.value).slice(0, 80);
 
   return {
     accounts: allAccounts,
     transactions,
+    holdings,
     institutionNames: Array.from(new Set(institutionNames.filter(Boolean))),
     needsRelinkInstitutions,
   };
@@ -1232,6 +1384,7 @@ export async function exchangePlaidPublicToken(
 ): Promise<{
   accounts: BankAccount[];
   transactions: BankTransaction[];
+  holdings: InvestmentHolding[];
   institutionName: string;
   institutionNames: string[];
   needsRelinkInstitutions: string[];
@@ -1293,8 +1446,8 @@ export async function exchangePlaidPublicToken(
   savePlaidItems(filtered, dataDir);
 
   let synced = await syncAllPlaidItems(dataDir);
-  // Brand-new Plaid items frequently need ~1.5s before initial transactions finish populating (PRODUCT_NOT_READY)
-  if (synced.transactions.length === 0 && synced.accounts.length > 0) {
+  // Brand-new Plaid items frequently need ~1.5s before initial transactions/holdings finish populating (PRODUCT_NOT_READY)
+  if (synced.transactions.length === 0 && synced.holdings.length === 0 && synced.accounts.length > 0) {
     await new Promise((r) => setTimeout(r, 1800));
     synced = await syncAllPlaidItems(dataDir);
   }

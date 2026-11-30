@@ -2225,8 +2225,12 @@ export class AgentOrchestrator {
       // or take a write/payment/trade action!
       const loginSite = !options?.internalPrompt ? detectSiteLoginRequest(text) : null;
       if (loginSite) {
-        const hasExplicitWebsiteLogin =
-          /\b(log\s*in(to)?|sign\s*in(to)?|login\s+to|signin\s+to|log\s*on(\s+to)?|website|browser)\b/i.test(text);
+        // Only bypass Official Plaid Link if the user explicitly asked for a direct browser/website login
+        // or requested an active write/trade/payment action (since banks/brokerages like Vanguard block cloud-server logins via WAF!).
+        const hasExplicitBrowserRequest =
+          /\b(website directly|in the browser|open the browser|via browser|via website|web portal|directly on [a-z0-9.-]+\.com)\b/i.test(
+            text
+          );
         const plaidConnected = this.connectors.isConnected('plaid') || hasPlaidItems(this.dataDir);
         const plaidAccounts = plaidConnected ? this.connectors.getBankAccounts() : [];
         const normSite = loginSite.siteName.toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -2237,6 +2241,9 @@ export class AgentOrchestrator {
           charlesschwab: ['charlesschwab', 'schwab'],
           chase: ['chase', 'jpmorgan'],
           capitalone: ['capitalone'],
+          vanguard: ['vanguard'],
+          fidelity: ['fidelity'],
+          robinhood: ['robinhood'],
         };
         const siteTokens = bankAliases[normSite] || [normSite];
         const plaidCoversBank =
@@ -2251,30 +2258,20 @@ export class AgentOrchestrator {
           /\b(vanguard|capitalone|fidelity|schwab|chase|bankofamerica|americanexpress|citi|wellsfargo|robinhood|coinbase)\./i.test(
             loginSite.domain
           );
-        const hasVaultForThisDomain = this.vault
-          .listMasked()
-          .some((v) =>
-            v.pinnedDomains.some(
-              (d) => d.toLowerCase() === loginSite.domain || d.toLowerCase().endsWith(`.${loginSite.domain}`)
-            )
-          );
         const plaidConfigured = Boolean(process.env.PLAID_CLIENT_ID?.trim() && process.env.PLAID_SECRET?.trim());
-        const wantsPlaidReadOnly =
-          isFinancialSite &&
-          !loginSite.isActionIntent &&
-          !hasExplicitWebsiteLogin &&
-          !hasVaultForThisDomain;
+        const wantsPlaidReadOnly = isFinancialSite && !loginSite.isActionIntent && !hasExplicitBrowserRequest;
 
         let effectivePlaidCovers = plaidCoversBank;
         if (plaidConnected && wantsPlaidReadOnly && !effectivePlaidCovers && hasPlaidItems(this.dataDir)) {
-          // Refresh once in case this bank was freshly linked via Plaid before deciding it's unlinked
+          // Refresh once in case this bank/brokerage was freshly linked via Plaid before deciding it's unlinked
           try {
             const refreshed = await syncAllPlaidItems(this.dataDir);
-            if (refreshed.accounts.length > 0 || refreshed.transactions.length > 0) {
+            if (refreshed.accounts.length > 0 || refreshed.transactions.length > 0 || refreshed.holdings.length > 0) {
               this.connectors.replaceRealPlaidData(
                 refreshed.accounts,
                 refreshed.transactions,
-                refreshed.institutionNames
+                refreshed.institutionNames,
+                refreshed.holdings
               );
             }
             effectivePlaidCovers = this.connectors.getBankAccounts().some((a) => {
@@ -2288,8 +2285,8 @@ export class AgentOrchestrator {
           }
         }
 
-        // If Plaid is configured and user asked a read-only bank/card question for a bank not yet in Plaid,
-        // offer 1-tap view-only Plaid Link instead of asking for their bank website username & password!
+        // If Plaid is configured and user asked to log in / check a bank or brokerage not yet in Plaid,
+        // offer 1-tap Official Plaid Link instead of routing to Cloud Run's browser (where Akamai blocks bank logins)!
         if (plaidConfigured && wantsPlaidReadOnly && !effectivePlaidCovers) {
           const meta = CONNECTOR_META.plaid;
           const promptId = uuid();
@@ -2297,8 +2294,8 @@ export class AgentOrchestrator {
             sender: 'haven',
             kind: 'connect_prompt',
             text: plaidConnected
-              ? `I don’t see ${loginSite.siteName} linked in Plaid yet — tap below to add ${loginSite.siteName} securely through Plaid in seconds (strictly view-only, and you never share your bank password with Haven).`
-              : `I can check your ${loginSite.siteName} balances and recent transactions securely through Plaid — tap below to link it in seconds (strictly view-only, and you never share your bank password with Haven).`,
+              ? `I don’t see ${loginSite.siteName} linked in Plaid yet — tap below to connect ${loginSite.siteName} directly through **Plaid** (uses ${loginSite.siteName}’s official sign-in screen, strictly view-only, and avoids bank firewall blocks so I can check your balances, holdings, and recent activity).`
+              : `I can connect **${loginSite.siteName}** securely through **Plaid** — tap below to sign in on ${loginSite.siteName}’s official screen (strictly view-only, zero password shared with Haven, and avoids bank firewall blocks so I can check your balances, holdings, and recent activity).`,
             connectPrompt: {
               id: promptId,
               connectorId: 'plaid',
@@ -2401,14 +2398,19 @@ export class AgentOrchestrator {
       // 1.6 If Plaid bank accounts are linked and the user asks about balances, cards, spending, bills, or transactions,
       // refresh live Plaid balances & transactions (at most once per 60s) so Haven always reports up-to-date numbers!
       const mentionsBankData =
-        /\b(bank|balance|balances|checking|savings|credit card|debit card|card|transactions?|spending|spent|charge|charges|charged|bill|bills|subscription|subscriptions|statement|direct deposit|deposit|paycheck|refund|money in my|capital one|chase|bank of america|wells fargo|citi|amex|discover|vanguard|fidelity|schwab|robinhood)\b/i.test(
+        /\b(bank|balance|balances|checking|savings|credit card|debit card|card|transactions?|spending|spent|charge|charges|charged|bill|bills|subscription|subscriptions|statement|direct deposit|deposit|paycheck|refund|money in my|holdings?|portfolio|stocks?|etfs?|mutual funds?|shares|ira|roth|401k|brokerage|investments?|dividends?|positions?|capital one|chase|bank of america|wells fargo|citi|amex|discover|vanguard|fidelity|schwab|robinhood)\b/i.test(
           text
         );
       if (mentionsBankData && hasPlaidItems(this.dataDir) && Date.now() - this.lastPlaidSyncMs > 60_000) {
         try {
           const synced = await syncAllPlaidItems(this.dataDir);
-          if (synced.accounts.length > 0 || synced.transactions.length > 0) {
-            this.connectors.replaceRealPlaidData(synced.accounts, synced.transactions, synced.institutionNames);
+          if (synced.accounts.length > 0 || synced.transactions.length > 0 || synced.holdings.length > 0) {
+            this.connectors.replaceRealPlaidData(
+              synced.accounts,
+              synced.transactions,
+              synced.institutionNames,
+              synced.holdings
+            );
           }
           this.lastPlaidSyncMs = Date.now();
           // If one specific institution needs re-auth and the user asked about that institution, prompt to refresh it
@@ -3077,6 +3079,9 @@ export class AgentOrchestrator {
         privacyTag: 'Private',
       });
       syncCard();
+    } else if (initialAuth.state === 'waf_blocked') {
+      await this.handleWafBlockedSiteLogin(site, originalGoal, progressMsg.id, steps);
+      return;
     } else if (initialAuth.state === 'captcha') {
       steps.push({
         id: 'captcha',
@@ -3221,6 +3226,66 @@ export class AgentOrchestrator {
     });
   }
 
+  private async handleWafBlockedSiteLogin(
+    site: SiteLoginTarget,
+    originalGoal: string,
+    progressMsgId: string,
+    steps: NonNullable<ChatMessage['browserSteps']>
+  ) {
+    steps.push({
+      id: 'waf-blocked',
+      label: `${site.siteName} blocked cloud browser`,
+      status: 'paused',
+    });
+    this.updateMessage(progressMsgId, {
+      browserSteps: [...steps],
+      browserCompleted: true,
+    });
+    await this.vm.shred(`${site.siteName} blocked cloud server access`).catch(() => {});
+
+    const isFinancial =
+      /\b(vanguard|capitalone|fidelity|schwab|chase|bankofamerica|americanexpress|citi|wellsfargo|robinhood|coinbase)\./i.test(
+        site.domain
+      );
+    const plaidConfigured = Boolean(process.env.PLAID_CLIENT_ID?.trim() && process.env.PLAID_SECRET?.trim());
+
+    if (isFinancial && plaidConfigured) {
+      const meta = CONNECTOR_META.plaid;
+      const promptId = uuid();
+      const actionCaveat = site.isActionIntent
+        ? ` *(Plaid is view-only for checking balances, holdings, and activity; for placing trades or moving money directly on ${site.siteName}, you’d need to run Haven locally on your own computer so traffic comes from your home network.)*`
+        : '';
+      const msg = this.pushMessage({
+        sender: 'haven',
+        kind: 'connect_prompt',
+        text: `**${site.siteName}** blocked our cloud server before the sign-in screen even loaded (\`Access Denied\` from their firewall — nothing was wrong with your username or password). Tap below to link **${site.siteName}** through **Plaid** instead so it uses ${site.siteName}’s official sign-in screen and loads your balances, holdings, and activity cleanly.${actionCaveat}`,
+        connectPrompt: {
+          id: promptId,
+          connectorId: 'plaid',
+          name: meta.name,
+          providerLabel: meta.providerLabel,
+          reason: meta.shortDesc,
+          permissionSummary: meta.permissionSummary,
+          accessLevel: meta.accessLevel,
+          status: 'pending',
+        },
+      });
+      this.pendingConnects.set(promptId, {
+        promptId,
+        messageId: msg.id,
+        connectorId: 'plaid',
+        originalUserMessage: originalGoal,
+      });
+      return;
+    }
+
+    this.pushMessage({
+      sender: 'haven',
+      kind: 'text',
+      text: `**${site.siteName}** blocked our cloud server’s browser before the sign-in screen even loaded (\`Access Denied\` from their firewall — nothing was wrong with your login). To sign directly into ${site.siteName}’s website, Haven needs to run locally on your own computer from your home network.`,
+    });
+  }
+
   private async handlePostAuthState(params: {
     authState: Awaited<ReturnType<EphemeralVMManager['inspectAuthState']>>;
     site: SiteLoginTarget;
@@ -3300,6 +3365,11 @@ export class AgentOrchestrator {
         steps,
         attemptCount: twoFactorAttempts + 1,
       });
+      return;
+    }
+
+    if (authState.state === 'waf_blocked') {
+      await this.handleWafBlockedSiteLogin(site, originalGoal, progressMsgId, steps);
       return;
     }
 

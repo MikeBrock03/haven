@@ -671,9 +671,13 @@ export default function App() {
                 );
               } else {
                 if (exData.connectors) setConnectors(exData.connectors);
+                const holdPart =
+                  (exData.holdingsCount ?? 0) > 0
+                    ? ` and ${exData.holdingsCount} investment ${exData.holdingsCount === 1 ? 'holding' : 'holdings'}`
+                    : '';
                 showBanner(
                   assistantNameRef.current,
-                  `${exData.institutionName || 'Bank'} connected via Plaid! Loaded ${exData.accountsCount ?? 0} accounts.`
+                  `${exData.institutionName || 'Account'} connected via Plaid! Loaded ${exData.accountsCount ?? 0} ${exData.accountsCount === 1 ? 'account' : 'accounts'}${holdPart}.`
                 );
                 // Resume any pending in-chat Connect card that triggered this bank OAuth flow
                 try {
