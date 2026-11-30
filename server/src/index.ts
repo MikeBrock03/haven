@@ -1046,13 +1046,13 @@ app.get('/api/oauth/google/callback', async (req, res) => {
   try {
     const ws = workspaces.getOrCreateRuntime(verifiedState.wid);
     const baseUrl = resolvePublicBaseUrl(req);
-    const { email, events, emails } = await exchangeGoogleAuthCode(
+    const { email, events, emails, sentEmails } = await exchangeGoogleAuthCode(
       code,
       baseUrl,
       ws.dataDir,
       ws.profile.getTimeZone()
     );
-    ws.connectors.replaceRealGoogleData(events, emails, email, { forceCalendar: true });
+    ws.connectors.replaceRealGoogleData(events, emails, email, { forceCalendar: true, sentEmails });
     ws.vault.recordAudit({
       category: 'egress_allow',
       summary: `Connected Google Calendar & Gmail${email ? ` (${email})` : ''}`,
@@ -1100,8 +1100,11 @@ app.get('/api/oauth/google/callback', async (req, res) => {
 app.post('/api/oauth/google/sync', async (_req, res) => {
   const ws = getReqWorkspace(res);
   try {
-    const { email, events, emails } = await syncGoogleCalendarAndGmail(ws.dataDir, ws.profile.getTimeZone());
-    ws.connectors.replaceRealGoogleData(events, emails, email);
+    const { email, events, emails, sentEmails } = await syncGoogleCalendarAndGmail(
+      ws.dataDir,
+      ws.profile.getTimeZone()
+    );
+    ws.connectors.replaceRealGoogleData(events, emails, email, { sentEmails });
     res.json({
       ok: true,
       email,

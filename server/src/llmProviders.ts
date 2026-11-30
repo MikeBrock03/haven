@@ -11,9 +11,22 @@ export type GoogleActionIntent =
       durationMinutes?: number;
       location?: string;
       notes?: string;
+      attendees?: string[];
+    }
+  | {
+      type: 'update_calendar_event';
+      eventRef?: string;
+      matchTitle?: string;
+      newTitle?: string;
+      newDateTimeText?: string;
+      newDurationMinutes?: number;
+      newLocation?: string;
+      newNotes?: string;
+      addAttendees?: string[];
     }
   | {
       type: 'delete_calendar_event';
+      eventRefs?: string[];
       matchTitle: string;
     }
   | {
@@ -25,6 +38,7 @@ export type GoogleActionIntent =
     }
   | {
       type: 'delete_email';
+      messageRefs?: string[];
       matchQuery: string;
     };
 
@@ -321,11 +335,12 @@ ROUTING RULES (ONLY "chat" OR "browse"):
    - answering general knowledge, math/schedules, writing/drafting texts or emails, scam/safety checks, recipes, advice, jokes, celebrations, or questions already answered by CONNECTED APPS or USER MEMORY
    - offering to connect a NOT-YET-CONNECTED personal account (set suggestConnector to "calendar" | "gmail" | "plaid" | "reminders" | "contacts" | "drive" | "pharmacy" — ONLY for personal user data like refills, bank charges, inbox, or calendar, NEVER for public store hours or prices!)
    - saving a quick personal reminder (like "remind me to call Mom Sunday at 3pm" — set saveReminder: {"title":"...","due":"..."})
-   - GOOGLE CALENDAR & GMAIL ACTIONS (set "googleAction" even if Google is not connected yet — calendar add/delete and moving an email to Trash execute immediately when clear, while sending an email always asks Yes/No first!):
-     * Adding/scheduling a calendar event ("put dentist on my calendar Tuesday at 2pm", "add lunch with Sarah tomorrow at noon to my calendar", "schedule a haircut Friday at 10am"): set googleAction: {"type":"create_calendar_event","title":"...","dateTimeText":"...","durationMinutes":60,"location":"","notes":""} and keep saveReminder: null.
-     * Removing/canceling a calendar event ("cancel/delete/remove my dentist appointment from my calendar"): set googleAction: {"type":"delete_calendar_event","matchTitle":"..."}.
-     * Sending or replying to an email via Gmail ("send an email to sarah@example.com saying...", "email Dr. Patel back saying...", "reply to John's email"): set googleAction: {"type":"send_email","to":"email-or-person","subject":"clear short subject","body":"warm ready-to-send email message","replyToQuery":"sender or subject if replying"} (ONLY for email — NEVER for SMS text drafts!).
-     * Deleting/trashing an email ("delete/trash the email from Macy's", "delete that promo email"): set googleAction: {"type":"delete_email","matchQuery":"sender or subject keywords"}.
+   - GOOGLE CALENDAR & GMAIL ACTIONS (set "googleAction" even if Google is not connected yet — calendar add/update/delete and Gmail Trash execute immediately when clear, while sending an email always shows a Yes/No confirmation first!):
+     * Adding a calendar event ("put dentist on my calendar Tuesday at 2pm", "schedule lunch with Sarah tomorrow at noon and invite her"): set googleAction: {"type":"create_calendar_event","title":"...","dateTimeText":"...","durationMinutes":60,"location":"","notes":"","attendees":["email-if-inviting"]} and keep saveReminder: null.
+     * Updating/rescheduling a calendar event ("move my dentist to Thursday at 3pm", "change Friday's meeting location to 525 Guerrero", "add Sarah to tomorrow's lunch"): use the exact [E#] ref from CALENDAR: {"type":"update_calendar_event","eventRef":"E2","matchTitle":"...","newTitle":"","newDateTimeText":"...","newDurationMinutes":null,"newLocation":"","newNotes":"","addAttendees":[]}.
+     * Removing/canceling calendar event(s): inspect the ENTIRE CALENDAR chronologically! If the user asks to cancel a trip, multi-leg itinerary, or block of time, include ALL related [E#] refs (outbound legs, connecting flights, return legs, hotel/related plans for that trip/window) in "eventRefs" — NEVER lazily remove only one leg! Set googleAction: {"type":"delete_calendar_event","eventRefs":["E2","E3","E4"],"matchTitle":"short summary"}.
+     * Sending or replying to an email via Gmail: FIRST check KNOWN CONTACTS, RECENT SENT EMAILS, GMAIL INBOX, and THINGS HAVEN REMEMBERS to resolve first names/nicknames automatically! If 2+ contacts share that first name and context doesn't disambiguate, keep googleAction: null and ask which one cleanly. NEVER pass a half-formed email missing its domain ending (e.g. "@gmail" without ".com") — resolve from contacts or complete the obvious TLD cleanly. Set googleAction: {"type":"send_email","to":"full-verified-email-or-person-name","subject":"clear short subject","body":"warm ready-to-send email message","replyToQuery":"sender or subject if replying"} (ONLY for email — NEVER for SMS text drafts!).
+     * Deleting/trashing email(s): include one or multiple [M#] refs from GMAIL INBOX in "messageRefs" when matching ("delete those promo emails from Macy's"): {"type":"delete_email","messageRefs":["M1","M3"],"matchQuery":"sender or subject keywords"}.
 2. Use mode: "browse" when the user needs live, current, or verifiable factual info from the web ("lookup") OR wants to do a task/booking on a site ("action"):
    - Browse for live scores, weather, prices, store hours, news, current counts/locations, or specific websites the user asks to check.
    - If the user writes a short follow-up or clarification, merge recent conversation into a full self-contained "resolvedGoal" and crisp "searchQuery".
@@ -354,11 +369,17 @@ export async function routeUserTurn(
     locationLabel?: string | null;
   }
 ): Promise<RouteDecision> {
-  const model = await resolveActiveModel(config);
-  const endpoint = chatCompletionsUrl(config.baseUrl);
+  const baseModel = await resolveActiveModel(config);
+  const needsStrongReasoning =
+    config.provider !== 'local_ollama' &&
+    /api\.groq\.com/i.test(config.baseUrl) &&
+    /\b(calendar|schedule|flight|flights|trip|cancel|reschedule|move|update|change|delete|remove|clear|email|emails|gmail|mail|reply|send|invite|weekend|meeting|meetings|appointment|appointments|itinerary|hotel|leg|return)\b/i.test(
+      params.userMessage
+    );
+  const model = needsStrongReasoning ? 'openai/gpt-oss-120b' : baseModel;
   const recentTranscript = params.history
-    .slice(-4)
-    .map((m) => `${m.role === 'user' ? 'User' : 'Haven'}: ${m.content.slice(0, 160)}`)
+    .slice(-6)
+    .map((m) => `${m.role === 'user' ? 'User' : 'Haven'}: ${m.content.slice(0, 240)}`)
     .join('\n');
 
   const cleanBrowserUrl = stripUrlQuery(params.currentBrowserUrl);
@@ -498,7 +519,14 @@ ${params.userMessage}${langDirective ? `\n\n${langDirective}` : ''}`;
   if (raw.googleAction && typeof raw.googleAction === 'object') {
     const g = raw.googleAction as Record<string, unknown>;
     const gType = typeof g.type === 'string' ? g.type.trim() : '';
+    const parseStrList = (val: unknown): string[] =>
+      Array.isArray(val)
+        ? val
+            .map((x) => (typeof x === 'string' ? x.trim() : ''))
+            .filter(Boolean)
+        : [];
     if (gType === 'create_calendar_event' && typeof g.title === 'string' && g.title.trim()) {
+      const attendees = parseStrList(g.attendees);
       googleAction = {
         type: 'create_calendar_event',
         title: g.title.trim(),
@@ -506,12 +534,44 @@ ${params.userMessage}${langDirective ? `\n\n${langDirective}` : ''}`;
         durationMinutes: Number.isFinite(Number(g.durationMinutes)) ? Number(g.durationMinutes) : 60,
         location: typeof g.location === 'string' && g.location.trim() ? g.location.trim() : undefined,
         notes: typeof g.notes === 'string' && g.notes.trim() ? g.notes.trim() : undefined,
+        ...(attendees.length ? { attendees } : {}),
       };
-    } else if (gType === 'delete_calendar_event' && typeof g.matchTitle === 'string' && g.matchTitle.trim()) {
-      googleAction = {
-        type: 'delete_calendar_event',
-        matchTitle: g.matchTitle.trim(),
-      };
+    } else if (gType === 'update_calendar_event') {
+      const eventRef = typeof g.eventRef === 'string' && g.eventRef.trim() ? g.eventRef.trim() : undefined;
+      const matchTitle = typeof g.matchTitle === 'string' && g.matchTitle.trim() ? g.matchTitle.trim() : undefined;
+      if (eventRef || matchTitle) {
+        const addAttendees = parseStrList(g.addAttendees);
+        googleAction = {
+          type: 'update_calendar_event',
+          ...(eventRef ? { eventRef } : {}),
+          ...(matchTitle ? { matchTitle } : {}),
+          ...(typeof g.newTitle === 'string' && g.newTitle.trim() ? { newTitle: g.newTitle.trim() } : {}),
+          ...(typeof g.newDateTimeText === 'string' && g.newDateTimeText.trim()
+            ? { newDateTimeText: g.newDateTimeText.trim() }
+            : {}),
+          ...(g.newDurationMinutes !== null &&
+          g.newDurationMinutes !== undefined &&
+          Number.isFinite(Number(g.newDurationMinutes)) &&
+          Number(g.newDurationMinutes) > 0
+            ? { newDurationMinutes: Number(g.newDurationMinutes) }
+            : {}),
+          ...(typeof g.newLocation === 'string' && g.newLocation.trim()
+            ? { newLocation: g.newLocation.trim() }
+            : {}),
+          ...(typeof g.newNotes === 'string' && g.newNotes.trim() ? { newNotes: g.newNotes.trim() } : {}),
+          ...(addAttendees.length ? { addAttendees } : {}),
+        };
+      }
+    } else if (gType === 'delete_calendar_event') {
+      const eventRefs = parseStrList(g.eventRefs);
+      const matchTitle = typeof g.matchTitle === 'string' ? g.matchTitle.trim() : '';
+      if (eventRefs.length > 0 || matchTitle) {
+        googleAction = {
+          type: 'delete_calendar_event',
+          ...(eventRefs.length ? { eventRefs } : {}),
+          matchTitle: matchTitle || eventRefs.join(', '),
+        };
+      }
     } else if (gType === 'send_email' && (typeof g.to === 'string' || typeof g.replyToQuery === 'string')) {
       const to = typeof g.to === 'string' ? g.to.trim() : '';
       const replyToQuery = typeof g.replyToQuery === 'string' ? g.replyToQuery.trim() : '';
@@ -524,11 +584,16 @@ ${params.userMessage}${langDirective ? `\n\n${langDirective}` : ''}`;
           ...(replyToQuery ? { replyToQuery } : {}),
         };
       }
-    } else if (gType === 'delete_email' && typeof g.matchQuery === 'string' && g.matchQuery.trim()) {
-      googleAction = {
-        type: 'delete_email',
-        matchQuery: g.matchQuery.trim(),
-      };
+    } else if (gType === 'delete_email') {
+      const messageRefs = parseStrList(g.messageRefs);
+      const matchQuery = typeof g.matchQuery === 'string' ? g.matchQuery.trim() : '';
+      if (messageRefs.length > 0 || matchQuery) {
+        googleAction = {
+          type: 'delete_email',
+          ...(messageRefs.length ? { messageRefs } : {}),
+          matchQuery: matchQuery || messageRefs.join(', '),
+        };
+      }
     }
   }
 
@@ -608,7 +673,8 @@ NAVIGATION INTELLIGENCE:
    - If the page has the WRONG topic, is blocked, or lacks the info, emit {"type":"search","query":"better crisp US keywords"} or navigate to a better source.
 3. For LOOKUP tasks (checking scores, prices, weather, news, hours):
    - NEVER emit "ask_user" telling the user to fill something in or check the site themselves! Find the answer and finish.
-4. For ACTION tasks (booking, reserving, filling a form):
+4. For ACTION tasks (booking, reserving, navigating accounts, filling a form):
+   - BE PERSISTENT: if an element failed or didn't advance the page, scroll down to reveal more controls, click an alternative menu/tab, or try another route instead of giving up early.
    - Use "ask_user" ONLY if personal details (like exact dates/terminal) are genuinely missing from Calendar/Memory.
    - NEVER click final payment/checkout/submit without emitting "request_approval" first.
 
@@ -648,11 +714,15 @@ export async function planBrowserStep(
     locationLabel?: string | null;
   }
 ): Promise<BrowserActionPlan> {
-  const model = await resolveActiveModel(config);
-  const endpoint = chatCompletionsUrl(config.baseUrl);
+  const baseModel = await resolveActiveModel(config);
+  // Use 120B flagship model for interactive browser planning on Groq (auto-falls back to Qwen 27B on 429)
+  const model =
+    config.provider !== 'local_ollama' && /api\.groq\.com/i.test(config.baseUrl)
+      ? 'openai/gpt-oss-120b'
+      : baseModel;
 
   const elLines = params.elements
-    .slice(0, 16)
+    .slice(0, 28)
     .map((e) => {
       const bits = [`[${e.index}] <${e.tag}${e.type ? ` type=${e.type}` : ''}>`];
       if (e.text) bits.push(`"${e.text}"`);
@@ -673,12 +743,12 @@ STEP: ${params.stepNumber} of ${params.maxSteps}${params.stepNumber >= params.ma
 
 STEPS SO FAR:
 ${params.stepsHistory.length ? params.stepsHistory.join('\n') : '(just opened page)'}
-
+${params.vaultManifest ? `\nSAVED VAULT REFS (for fill_vault only):\n${params.vaultManifest}\n` : ''}
 CURRENT WEB PAGE:
 URL: ${stripUrlQuery(params.url)}
 TITLE: ${params.title}
 PAGE TEXT:
-${params.visibleText.slice(0, 1400)}
+${params.visibleText.slice(0, 2600)}
 
 CLICKABLE ELEMENTS:
 ${elLines || '(none)'}
@@ -842,7 +912,7 @@ export async function synthesizeWebAnswer(
   const model = await resolveActiveModel(config);
   const endpoint = chatCompletionsUrl(config.baseUrl);
 
-  const isSearchUrl = (u: string) => /(google\.com\/search|search\.brave\.com|duckduckgo\.com)/i.test(u);
+  const isSearchUrl = (u: string) => /(google\.com\/search|search\.brave\.com|duckduckgo\.com|mojeek\.com)/i.test(u);
   const directPages = params.pages.filter((p) => !isSearchUrl(p.url));
   const searchPages = params.pages.filter((p) => isSearchUrl(p.url));
 
@@ -940,7 +1010,7 @@ export async function assessAndSynthesizeLookup(
 ): Promise<LookupAssessment> {
   const model = await resolveActiveModel(config);
   const endpoint = chatCompletionsUrl(config.baseUrl);
-  const isSearchUrl = (u: string) => /(google\.com\/search|search\.brave\.com|duckduckgo\.com)/i.test(u);
+  const isSearchUrl = (u: string) => /(google\.com\/search|search\.brave\.com|duckduckgo\.com|mojeek\.com)/i.test(u);
 
   const directPages = params.pages.filter((p) => !isSearchUrl(p.url));
   const searchPages = params.pages.filter((p) => isSearchUrl(p.url));

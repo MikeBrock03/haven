@@ -2,7 +2,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
-import type { BankAccount, BankTransaction, CalendarEvent, EmailSnippet } from './connectors.js';
+import {
+  isAutomatedContactEmail,
+  parseAddressHeaderList,
+  type BankAccount,
+  type BankTransaction,
+  type CalendarEvent,
+  type EmailSnippet,
+} from './connectors.js';
 import { decryptAesGcmJson, encryptAesGcmJson, writeFileSafe } from './cryptoHelper.js';
 import { sanitizeTimeZone, zonedWallClockToDate } from './timeUtils.js';
 
@@ -199,12 +206,12 @@ export function buildGoogleOAuthUrl(baseUrl: string, state?: string): string | n
 async function fetchGoogleCalendarAndGmailWithToken(
   accessToken: string,
   userTimeZone?: string
-): Promise<{ email?: string; events: CalendarEvent[]; emails: EmailSnippet[] }> {
+): Promise<{ email?: string; events: CalendarEvent[]; emails: EmailSnippet[]; sentEmails: EmailSnippet[] }> {
   const authHeader = { Authorization: `Bearer ${accessToken}` };
   const tz = sanitizeTimeZone(userTimeZone);
 
-  // Fetch userinfo, upcoming calendar events (in user's real local timezone!), and Gmail message IDs in parallel!
-  const [infoRes, calRes, msgListRes] = await Promise.all([
+  // Fetch userinfo, upcoming 40 calendar events (with attendees!), recent Inbox AND Sent Gmail messages in parallel!
+  const [infoRes, calRes, inboxListRes, sentListRes] = await Promise.all([
     fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
       headers: authHeader,
       signal: AbortSignal.timeout(10000),
@@ -212,10 +219,14 @@ async function fetchGoogleCalendarAndGmailWithToken(
     fetch(
       `https://www.googleapis.com/calendar/v3/calendars/primary/events?timeMin=${encodeURIComponent(
         new Date().toISOString()
-      )}&timeZone=${encodeURIComponent(tz)}&maxResults=15&singleEvents=true&orderBy=startTime`,
+      )}&timeZone=${encodeURIComponent(tz)}&maxResults=40&singleEvents=true&orderBy=startTime`,
       { headers: authHeader, signal: AbortSignal.timeout(12000) }
     ).catch(() => null),
-    fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=10&q=in:inbox', {
+    fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=16&q=in:inbox', {
+      headers: authHeader,
+      signal: AbortSignal.timeout(12000),
+    }).catch(() => null),
+    fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=22&q=in:sent', {
       headers: authHeader,
       signal: AbortSignal.timeout(12000),
     }).catch(() => null),
@@ -242,10 +253,18 @@ async function fetchGoogleCalendarAndGmailWithToken(
           end?: { dateTime?: string; date?: string };
           location?: string;
           description?: string;
+          attendees?: Array<{ email?: string; displayName?: string; self?: boolean; resource?: boolean }>;
         }>;
       };
       for (const ev of calJson.items || []) {
         const rawStart = ev.start?.dateTime || ev.start?.date || '';
+        const attendees = (ev.attendees || [])
+          .filter((a) => a.email && !a.self && !a.resource && !isAutomatedContactEmail(a.email))
+          .slice(0, 10)
+          .map((a) => ({
+            email: a.email!.trim().toLowerCase(),
+            ...(a.displayName?.trim() ? { name: a.displayName.trim() } : {}),
+          }));
         events.push({
           id: ev.id,
           title: ev.summary || 'Untitled event',
@@ -253,7 +272,8 @@ async function fetchGoogleCalendarAndGmailWithToken(
           startIso: rawStart || undefined,
           end: ev.end?.dateTime || ev.end?.date || '',
           location: ev.location,
-          notes: ev.description?.slice(0, 140),
+          notes: ev.description?.replace(/\s+/g, ' ').trim().slice(0, 220),
+          ...(attendees.length ? { attendees } : {}),
         });
       }
     } catch {
@@ -263,16 +283,21 @@ async function fetchGoogleCalendarAndGmailWithToken(
     console.warn(`[Google OAuth] Calendar API returned ${calRes.status}`);
   }
 
-  const emails: EmailSnippet[] = [];
-  if (msgListRes?.ok) {
+  const fetchGmailMetadataBatch = async (
+    listRes: Response | null,
+    limit: number,
+    direction: 'inbox' | 'sent'
+  ): Promise<EmailSnippet[]> => {
+    if (!listRes?.ok) return [];
+    const out: EmailSnippet[] = [];
     try {
-      const listJson = (await msgListRes.json()) as { messages?: Array<{ id: string; threadId?: string }> };
-      const topMsgs = (listJson.messages || []).slice(0, 8);
+      const listJson = (await listRes.json()) as { messages?: Array<{ id: string; threadId?: string }> };
+      const topMsgs = (listJson.messages || []).slice(0, limit);
       const details = await Promise.all(
         topMsgs.map(async (m) => {
           try {
             const detailRes = await fetch(
-              `https://gmail.googleapis.com/gmail/v1/users/me/messages/${m.id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`,
+              `https://gmail.googleapis.com/gmail/v1/users/me/messages/${m.id}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date`,
               { headers: authHeader, signal: AbortSignal.timeout(10000) }
             );
             if (!detailRes.ok) return null;
@@ -295,25 +320,32 @@ async function fetchGoogleCalendarAndGmailWithToken(
         const emailMatch = rawFrom.match(/<([^>]+)>/) || rawFrom.match(/([^\s<>]+@[^\s<>]+)/);
         const fromEmail = emailMatch?.[1]?.trim() || undefined;
         const fromDisplay = rawFrom.replace(/<[^>]+>/g, '').replace(/"/g, '').trim() || fromEmail || 'Unknown sender';
-        emails.push({
+        const rawTo = [hdr('To'), hdr('Cc')].filter(Boolean).join(', ');
+        out.push({
           id: d.id,
           threadId: d.threadId,
           from: fromDisplay,
           fromEmail,
+          ...(rawTo ? { to: rawTo.slice(0, 320) } : {}),
+          direction,
           subject: hdr('Subject') || '(No subject)',
-          receivedAt: hdr('Date').slice(0, 16),
+          receivedAt: hdr('Date').slice(0, 22),
           snippet: d.snippet || '',
-          actionable: true,
+          actionable: direction === 'inbox',
         });
       }
     } catch {
       // non-fatal
     }
-  } else if (msgListRes) {
-    console.warn(`[Google OAuth] Gmail API returned ${msgListRes.status}`);
-  }
+    return out;
+  };
 
-  return { email, events, emails };
+  const [emails, sentEmails] = await Promise.all([
+    fetchGmailMetadataBatch(inboxListRes, 15, 'inbox'),
+    fetchGmailMetadataBatch(sentListRes, 20, 'sent'),
+  ]);
+
+  return { email, events, emails, sentEmails };
 }
 
 export async function exchangeGoogleAuthCode(
@@ -321,7 +353,7 @@ export async function exchangeGoogleAuthCode(
   baseUrl: string,
   dataDir: string = process.cwd(),
   userTimeZone?: string
-): Promise<{ email?: string; events: CalendarEvent[]; emails: EmailSnippet[] }> {
+): Promise<{ email?: string; events: CalendarEvent[]; emails: EmailSnippet[]; sentEmails: EmailSnippet[] }> {
   const clientId = process.env.GOOGLE_CLIENT_ID || '';
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET || '';
   const redirectUri = `${baseUrl.replace(/\/+$/, '')}/api/oauth/google/callback`;
@@ -374,6 +406,7 @@ export async function syncGoogleCalendarAndGmail(
   email?: string;
   events: CalendarEvent[];
   emails: EmailSnippet[];
+  sentEmails: EmailSnippet[];
 }> {
   const token = await getValidGoogleAccessToken(dataDir);
   return fetchGoogleCalendarAndGmailWithToken(token, userTimeZone);
@@ -386,12 +419,16 @@ export async function createGoogleCalendarEvent(
     endIso: string;
     location?: string;
     notes?: string;
+    attendees?: string[];
   },
   dataDir: string = process.cwd(),
   userTimeZone?: string
 ): Promise<CalendarEvent> {
   const token = await getValidGoogleAccessToken(dataDir);
   const timeZone = sanitizeTimeZone(userTimeZone);
+  const validAttendees = (params.attendees || [])
+    .map((e) => e.trim().toLowerCase())
+    .filter((e) => /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(e));
   const res = await fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events', {
     method: 'POST',
     headers: {
@@ -402,6 +439,7 @@ export async function createGoogleCalendarEvent(
       summary: params.title,
       ...(params.location ? { location: params.location } : {}),
       ...(params.notes ? { description: params.notes } : {}),
+      ...(validAttendees.length ? { attendees: validAttendees.map((email) => ({ email })) } : {}),
       start: { dateTime: params.startIso, timeZone },
       end: { dateTime: params.endIso, timeZone },
     }),
@@ -424,8 +462,138 @@ export async function createGoogleCalendarEvent(
     start: ev.start?.dateTime || ev.start?.date || params.startIso,
     end: ev.end?.dateTime || ev.end?.date || params.endIso,
     location: ev.location || params.location,
-    notes: ev.description?.slice(0, 140),
+    notes: ev.description?.slice(0, 220),
   };
+}
+
+export async function updateGoogleCalendarEvent(
+  eventId: string,
+  patch: {
+    title?: string;
+    startIso?: string;
+    endIso?: string;
+    location?: string;
+    notes?: string;
+    attendees?: string[];
+  },
+  dataDir: string = process.cwd(),
+  userTimeZone?: string
+): Promise<CalendarEvent> {
+  const token = await getValidGoogleAccessToken(dataDir);
+  const timeZone = sanitizeTimeZone(userTimeZone);
+  const body: Record<string, unknown> = {};
+  if (patch.title) body.summary = patch.title;
+  if (patch.location !== undefined) body.location = patch.location;
+  if (patch.notes !== undefined) body.description = patch.notes;
+  if (patch.startIso && patch.endIso) {
+    body.start = { dateTime: patch.startIso, timeZone };
+    body.end = { dateTime: patch.endIso, timeZone };
+  }
+  if (patch.attendees?.length) {
+    const valid = patch.attendees
+      .map((e) => e.trim().toLowerCase())
+      .filter((e) => /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(e));
+    if (valid.length) body.attendees = valid.map((email) => ({ email }));
+  }
+
+  const res = await fetch(
+    `https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(eventId)}`,
+    {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    }
+  );
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Could not update calendar event (${res.status}): ${errText.slice(0, 160)}`);
+  }
+  const ev = (await res.json()) as {
+    id: string;
+    summary?: string;
+    start?: { dateTime?: string; date?: string };
+    end?: { dateTime?: string; date?: string };
+    location?: string;
+    description?: string;
+  };
+  return {
+    id: ev.id,
+    title: ev.summary || patch.title || 'Event',
+    start: ev.start?.dateTime || ev.start?.date || patch.startIso || '',
+    end: ev.end?.dateTime || ev.end?.date || patch.endIso || '',
+    location: ev.location ?? patch.location,
+    notes: ev.description?.slice(0, 220),
+  };
+}
+
+/**
+ * Searches the user's wider Gmail history (Sent + Inbox) for a real person's email address
+ * when they aren't already in the top cached Learned Contacts.
+ */
+export async function searchGmailForContact(
+  personQuery: string,
+  dataDir: string = process.cwd()
+): Promise<Array<{ name: string; email: string; count: number }>> {
+  const cleanQ = personQuery.replace(/["'<>]/g, ' ').trim();
+  if (cleanQ.length < 2) return [];
+  try {
+    const token = await getValidGoogleAccessToken(dataDir);
+    const selfEmail = (getConnectedGoogleEmail(dataDir) || '').toLowerCase();
+    const authHeader = { Authorization: `Bearer ${token}` };
+    const listRes = await fetch(
+      `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=10&q=${encodeURIComponent(cleanQ)}`,
+      { headers: authHeader, signal: AbortSignal.timeout(7000) }
+    );
+    if (!listRes.ok) return [];
+    const listJson = (await listRes.json()) as { messages?: Array<{ id: string }> };
+    const msgs = (listJson.messages || []).slice(0, 8);
+    if (!msgs.length) return [];
+
+    const details = await Promise.all(
+      msgs.map(async (m) => {
+        try {
+          const r = await fetch(
+            `https://gmail.googleapis.com/gmail/v1/users/me/messages/${m.id}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc`,
+            { headers: authHeader, signal: AbortSignal.timeout(7000) }
+          );
+          if (!r.ok) return null;
+          return (await r.json()) as { payload?: { headers?: Array<{ name: string; value: string }> } };
+        } catch {
+          return null;
+        }
+      })
+    );
+
+    const qTokens = cleanQ
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 2);
+    const hits = new Map<string, { name: string; email: string; count: number }>();
+
+    for (const d of details) {
+      if (!d) continue;
+      const hdrs = (d.payload?.headers || []).map((h) => h.value).join(', ');
+      for (const parsed of parseAddressHeaderList(hdrs)) {
+        if (parsed.email === selfEmail || isAutomatedContactEmail(parsed.email)) continue;
+        const blob = `${parsed.name} ${parsed.email}`.toLowerCase();
+        if (!qTokens.some((tok) => blob.includes(tok))) continue;
+        const prev = hits.get(parsed.email);
+        if (prev) {
+          prev.count += 1;
+          if (!prev.name && parsed.name) prev.name = parsed.name;
+        } else {
+          hits.set(parsed.email, { name: parsed.name || parsed.email, email: parsed.email, count: 1 });
+        }
+      }
+    }
+
+    return Array.from(hits.values()).sort((a, b) => b.count - a.count);
+  } catch {
+    return [];
+  }
 }
 
 export async function deleteGoogleCalendarEvent(

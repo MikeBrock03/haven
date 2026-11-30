@@ -34,6 +34,7 @@ export interface CalendarEvent {
   end: string;
   location?: string;
   notes?: string;
+  attendees?: Array<{ name?: string; email: string }>;
 }
 
 export interface EmailSnippet {
@@ -41,10 +42,22 @@ export interface EmailSnippet {
   threadId?: string;
   from: string;
   fromEmail?: string;
+  to?: string;
+  direction?: 'inbox' | 'sent';
   subject: string;
   receivedAt: string;
   snippet: string;
   actionable?: boolean;
+}
+
+export interface LearnedContact {
+  email: string;
+  name: string;
+  sentCount: number;
+  receivedCount: number;
+  calendarCount: number;
+  lastInteractionAt: string;
+  source: 'sent' | 'inbox' | 'calendar' | 'chat';
 }
 
 export interface BankAccount {
@@ -118,6 +131,8 @@ interface PersistedConnectorsData {
   nudgedKeys: string[];
   events: CalendarEvent[];
   emails: EmailSnippet[];
+  sentEmails?: EmailSnippet[];
+  learnedContacts?: LearnedContact[];
   accounts: BankAccount[];
   transactions: BankTransaction[];
   reminders: ReminderItem[];
@@ -236,6 +251,8 @@ function createDefaultData(): PersistedConnectorsData {
     nudgedKeys: [],
     events: [],
     emails: [],
+    sentEmails: [],
+    learnedContacts: [],
     accounts: [],
     transactions: [],
     reminders: [],
@@ -243,6 +260,84 @@ function createDefaultData(): PersistedConnectorsData {
     driveFiles: [],
     prescriptions: [],
   };
+}
+
+const AUTOMATED_EMAIL_RE =
+  /(no[-_.]?reply|do[-_.]?not[-_.]?reply|mailer[-_.]?daemon|postmaster|notifications?@|alerts?@|newsletter|updates?@|support@|help@|billing@|receipts?@|orders?@|info@|hello@|team@|news@|marketing@|promo@|bounce|unsubscribe|calendar-notification@google\.com|@docs\.google\.com|@group\.calendar\.google\.com|@resource\.calendar\.google\.com)/i;
+
+export function isAutomatedContactEmail(email: string): boolean {
+  const clean = email.trim().toLowerCase();
+  if (!clean || !/^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(clean)) return true;
+  return AUTOMATED_EMAIL_RE.test(clean);
+}
+
+export function parseAddressHeaderList(rawHeader: string): Array<{ name: string; email: string }> {
+  if (!rawHeader) return [];
+  const results: Array<{ name: string; email: string }> = [];
+  // Split comma-separated RFC-5322 recipients while respecting quoted display names ("Smith, John" <j@x.com>)
+  const parts: string[] = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < rawHeader.length; i++) {
+    const ch = rawHeader[i];
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      cur += ch;
+    } else if (ch === ',' && !inQuotes) {
+      if (cur.trim()) parts.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) parts.push(cur.trim());
+
+  for (const part of parts) {
+    const angle = part.match(/<([^>\s]+@[^>\s]+)>/);
+    const bare = !angle ? part.match(/([^\s<>",]+@[^\s<>",]+)/) : null;
+    const email = (angle?.[1] || bare?.[1] || '').trim().toLowerCase();
+    if (!email || !/^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(email)) continue;
+    const display = part
+      .replace(/<[^>]+>/g, '')
+      .replace(/"/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const cleanName = display && !display.includes('@') ? display : '';
+    results.push({ name: cleanName, email });
+  }
+  return results;
+}
+
+function pickBetterContactName(existingName: string, incomingName: string, email: string): string {
+  const cleanIncoming = (incomingName || '').replace(/"/g, '').trim();
+  const cleanExisting = (existingName || '').replace(/"/g, '').trim();
+  const isRealName = (n: string) => Boolean(n && !n.includes('@') && /[a-z]/i.test(n) && n.length >= 2);
+  if (isRealName(cleanIncoming) && !isRealName(cleanExisting)) return cleanIncoming;
+  if (isRealName(cleanIncoming) && isRealName(cleanExisting)) {
+    // Prefer "First Last" over single-word name
+    const inWords = cleanIncoming.split(/\s+/).length;
+    const exWords = cleanExisting.split(/\s+/).length;
+    if (inWords > exWords) return cleanIncoming;
+    return cleanExisting;
+  }
+  if (isRealName(cleanExisting)) return cleanExisting;
+  // Fall back to humanized local-part (e.g. "camilo.brockman@gmail.com" -> "Camilo Brockman")
+  const local = email.split('@')[0] || '';
+  const humanized = local
+    .replace(/[._-]+/g, ' ')
+    .replace(/\d+$/g, '')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
+    .join(' ');
+  return humanized || email;
+}
+
+function scoreLearnedContact(c: LearnedContact): number {
+  const ageDays = Math.max(0, (Date.now() - new Date(c.lastInteractionAt || 0).getTime()) / 86_400_000);
+  const recencyBonus = Math.max(0, 10 - ageDays * 0.15);
+  return c.sentCount * 4 + c.calendarCount * 2.5 + c.receivedCount * 1 + recencyBonus;
 }
 
 export class LocalConnectorsStore {
@@ -321,6 +416,8 @@ export class LocalConnectorsStore {
           ),
           events,
           emails,
+          sentEmails: Array.isArray(loaded.sentEmails) ? loaded.sentEmails : [],
+          learnedContacts: Array.isArray(loaded.learnedContacts) ? loaded.learnedContacts : [],
           accounts,
           transactions,
           reminders,
@@ -424,8 +521,11 @@ export class LocalConnectorsStore {
     if (id === 'calendar') {
       this.data.events = [];
       delete this.data.calendarIcsUrl;
+      if (!this.data.enabled.gmail) this.data.learnedContacts = [];
     } else if (id === 'gmail') {
       this.data.emails = [];
+      this.data.sentEmails = [];
+      if (!this.data.enabled.calendar) this.data.learnedContacts = [];
     } else if (id === 'plaid') {
       this.data.accounts = [];
       this.data.transactions = [];
@@ -466,11 +566,138 @@ export class LocalConnectorsStore {
     return [...this.data.emails];
   }
 
+  getSentEmails(): EmailSnippet[] {
+    return [...(this.data.sentEmails || [])];
+  }
+
+  getLearnedContacts(): LearnedContact[] {
+    return [...(this.data.learnedContacts || [])].sort((a, b) => scoreLearnedContact(b) - scoreLearnedContact(a));
+  }
+
+  recordContactInteraction(params: {
+    email: string;
+    name?: string;
+    source: 'sent' | 'inbox' | 'calendar' | 'chat';
+  }): void {
+    const cleanEmail = params.email.trim().toLowerCase();
+    if (isAutomatedContactEmail(cleanEmail)) return;
+    const list = this.data.learnedContacts || [];
+    const existing = list.find((c) => c.email === cleanEmail);
+    const nowIso = new Date().toISOString();
+    if (existing) {
+      existing.name = pickBetterContactName(existing.name, params.name || '', cleanEmail);
+      if (params.source === 'sent') existing.sentCount += 1;
+      else if (params.source === 'calendar') existing.calendarCount += 1;
+      else existing.receivedCount += 1;
+      existing.lastInteractionAt = nowIso;
+    } else {
+      list.push({
+        email: cleanEmail,
+        name: pickBetterContactName('', params.name || '', cleanEmail),
+        sentCount: params.source === 'sent' ? 1 : 0,
+        receivedCount: params.source === 'inbox' || params.source === 'chat' ? 1 : 0,
+        calendarCount: params.source === 'calendar' ? 1 : 0,
+        lastInteractionAt: nowIso,
+        source: params.source,
+      });
+    }
+    this.data.learnedContacts = list.sort((a, b) => scoreLearnedContact(b) - scoreLearnedContact(a)).slice(0, 150);
+    this.persist();
+  }
+
+  private mergeLearnedContactsFromSync(
+    events: CalendarEvent[],
+    inboxEmails: EmailSnippet[],
+    sentEmails: EmailSnippet[],
+    ownerEmail?: string
+  ) {
+    const selfEmail = (ownerEmail || '').trim().toLowerCase();
+    const syncMap = new Map<
+      string,
+      { name: string; sent: number; received: number; cal: number; lastSeen: string; source: LearnedContact['source'] }
+    >();
+
+    const touch = (rawEmail: string, rawName: string, kind: 'sent' | 'inbox' | 'calendar', whenIso?: string) => {
+      const email = rawEmail.trim().toLowerCase();
+      if (!email || email === selfEmail || isAutomatedContactEmail(email)) return;
+      const prev = syncMap.get(email);
+      const ts = whenIso && !Number.isNaN(new Date(whenIso).getTime()) ? new Date(whenIso).toISOString() : new Date().toISOString();
+      if (prev) {
+        prev.name = pickBetterContactName(prev.name, rawName, email);
+        if (kind === 'sent') prev.sent += 1;
+        else if (kind === 'calendar') prev.cal += 1;
+        else prev.received += 1;
+        if (ts > prev.lastSeen) prev.lastSeen = ts;
+      } else {
+        syncMap.set(email, {
+          name: pickBetterContactName('', rawName, email),
+          sent: kind === 'sent' ? 1 : 0,
+          received: kind === 'inbox' ? 1 : 0,
+          cal: kind === 'calendar' ? 1 : 0,
+          lastSeen: ts,
+          source: kind,
+        });
+      }
+    };
+
+    for (const m of sentEmails) {
+      const parsedRecipients = parseAddressHeaderList(m.to || '');
+      for (const r of parsedRecipients) {
+        touch(r.email, r.name, 'sent', m.receivedAt);
+      }
+    }
+    for (const m of inboxEmails) {
+      if (m.fromEmail) {
+        touch(m.fromEmail, m.from, 'inbox', m.receivedAt);
+      }
+    }
+    for (const ev of events) {
+      for (const att of ev.attendees || []) {
+        if (att.email) {
+          touch(att.email, att.name || '', 'calendar', ev.startIso || ev.start);
+        }
+      }
+    }
+
+    const byEmail = new Map<string, LearnedContact>();
+    for (const existing of this.data.learnedContacts || []) {
+      if (existing.email && existing.email !== selfEmail && !isAutomatedContactEmail(existing.email)) {
+        byEmail.set(existing.email.toLowerCase(), { ...existing });
+      }
+    }
+
+    for (const [email, fresh] of syncMap.entries()) {
+      const existing = byEmail.get(email);
+      if (existing) {
+        existing.name = pickBetterContactName(existing.name, fresh.name, email);
+        // Use Math.max so routine re-syncs never artificially inflate counts while preserving manual send boosts!
+        existing.sentCount = Math.max(existing.sentCount, fresh.sent);
+        existing.receivedCount = Math.max(existing.receivedCount, fresh.received);
+        existing.calendarCount = Math.max(existing.calendarCount, fresh.cal);
+        if (fresh.lastSeen > existing.lastInteractionAt) existing.lastInteractionAt = fresh.lastSeen;
+      } else {
+        byEmail.set(email, {
+          email,
+          name: fresh.name,
+          sentCount: fresh.sent,
+          receivedCount: fresh.received,
+          calendarCount: fresh.cal,
+          lastInteractionAt: fresh.lastSeen,
+          source: fresh.source,
+        });
+      }
+    }
+
+    this.data.learnedContacts = Array.from(byEmail.values())
+      .sort((a, b) => scoreLearnedContact(b) - scoreLearnedContact(a))
+      .slice(0, 150);
+  }
+
   replaceRealGoogleData(
     events: CalendarEvent[],
     emails: EmailSnippet[],
     accountEmail?: string,
-    options?: { forceCalendar?: boolean }
+    options?: { forceCalendar?: boolean; sentEmails?: EmailSnippet[] }
   ) {
     const labelSuffix = accountEmail ? ` (${accountEmail})` : '';
     const hasAppleIcs = Boolean(
@@ -491,12 +718,21 @@ export class LocalConnectorsStore {
     }
 
     this.data.emails = emails;
+    if (Array.isArray(options?.sentEmails)) {
+      this.data.sentEmails = options.sentEmails;
+    }
     this.data.enabled.gmail = true;
     this.data.connectedAt.gmail = this.data.connectedAt.gmail || new Date().toISOString();
     this.data.sourceLabels = {
       ...(this.data.sourceLabels || {}),
       gmail: `Gmail${labelSuffix}`,
     };
+    this.mergeLearnedContactsFromSync(
+      this.data.events,
+      this.data.emails,
+      this.data.sentEmails || [],
+      accountEmail
+    );
     this.persist();
     this.emit();
   }
@@ -614,12 +850,19 @@ export class LocalConnectorsStore {
     if (this.data.enabled.calendar) {
       const isGoogleCal = Boolean(this.data.sourceLabels?.calendar?.includes('Google'));
       sections.push(
-        `CALENDAR (${isGoogleCal ? 'connected via Google — can read, add, and remove events' : 'connected view-only'} — all times converted to your local timezone ${tz} — ${this.data.sourceLabels?.calendar || 'live feed'}):\n` +
+        `CALENDAR (${isGoogleCal ? 'connected via Google — can read, add, update/reschedule, and remove single or multiple events using [E#] refs' : 'connected view-only'} — all times converted to your local timezone ${tz} — ${this.data.sourceLabels?.calendar || 'live feed'}):\n` +
           (this.data.events.length
             ? this.data.events
-                .map((e) => {
+                .slice(0, 35)
+                .map((e, idx) => {
                   const humanWindow = formatCalendarEventWindow(e.startIso || e.start, e.end, tz);
-                  return `- ${e.title} | ${humanWindow}${e.location ? ` | ${e.location}` : ''}${e.notes ? ` (${e.notes})` : ''}`;
+                  const attBit = e.attendees?.length
+                    ? ` | With: ${e.attendees
+                        .slice(0, 4)
+                        .map((a) => (a.name ? `${a.name} <${a.email}>` : a.email))
+                        .join(', ')}`
+                    : '';
+                  return `- [E${idx + 1}] ${e.title} | ${humanWindow}${e.location ? ` | ${e.location}` : ''}${attBit}${e.notes ? ` (${e.notes.slice(0, 180)})` : ''}`;
                 })
                 .join('\n')
             : '(Connected — no upcoming events listed)')
@@ -627,15 +870,40 @@ export class LocalConnectorsStore {
     }
     if (this.data.enabled.gmail) {
       sections.push(
-        `GMAIL (connected via Google — can read, send, reply, and delete emails — ${this.data.sourceLabels?.gmail || 'live inbox'}):\n` +
+        `GMAIL INBOX (connected via Google — can read, send, reply, and trash single or multiple emails using [M#] refs — ${this.data.sourceLabels?.gmail || 'live inbox'}):\n` +
           (this.data.emails.length
             ? this.data.emails
+                .slice(0, 15)
                 .map(
-                  (m) =>
-                    `- ${m.from}${m.fromEmail ? ` <${m.fromEmail}>` : ''}: "${m.subject}" (${m.receivedAt})${m.snippet ? ` — ${m.snippet}` : ''}`
+                  (m, idx) =>
+                    `- [M${idx + 1}] ${m.from}${m.fromEmail ? ` <${m.fromEmail}>` : ''}: "${m.subject}" (${m.receivedAt})${m.snippet ? ` — ${m.snippet}` : ''}`
                 )
                 .join('\n')
             : '(Connected — inbox has no recent messages)')
+      );
+      const recentSent = (this.data.sentEmails || []).slice(0, 6);
+      if (recentSent.length > 0) {
+        sections.push(
+          'RECENT SENT EMAILS (for context on who you recently emailed):\n' +
+            recentSent
+              .map((m) => `- To ${m.to || 'recipient'}: "${m.subject}" (${m.receivedAt})`)
+              .join('\n')
+        );
+      }
+    }
+    const topContacts = this.getLearnedContacts().slice(0, 20);
+    if (topContacts.length > 0) {
+      sections.push(
+        'KNOWN CONTACTS (learned automatically from your sent mail, inbox & calendar — use these exact addresses when the user says a first name or nickname; if two contacts match the same first name, ask which one!):\n' +
+          topContacts
+            .map((c) => {
+              const freqParts: string[] = [];
+              if (c.sentCount > 0) freqParts.push(`emailed ${c.sentCount}x`);
+              if (c.calendarCount > 0) freqParts.push(`${c.calendarCount} cal`);
+              if (c.receivedCount > 0 && c.sentCount === 0) freqParts.push(`${c.receivedCount} inbox`);
+              return `- ${c.name} <${c.email}>${freqParts.length ? ` (${freqParts.join(', ')})` : ''}`;
+            })
+            .join('\n')
       );
     }
     if (this.data.enabled.plaid) {

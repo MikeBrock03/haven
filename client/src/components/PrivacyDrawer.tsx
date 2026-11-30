@@ -1054,10 +1054,12 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                   </div>
                   <div>
                     <h4 className="text-[16px] font-semibold tracking-[-0.015em] text-[#18181B]">
-                      No password needed — easy to move to a new device.
+                      Easy encrypted backup &amp; device transfer.
                     </h4>
                     <p className="text-[13.5px] text-zinc-600 leading-relaxed mt-1">
-                      Because {assistantName} lives privately on this device, there’s no cloud account password to forget. If you ever get a new phone or computer, save a locked Recovery Backup below and open it on your new device.
+                      {config.provider === 'local_ollama'
+                        ? `Because ${assistantName} is running locally on your own device, nothing leaves your computer. Save a locked Recovery Backup anytime to move to a new device.`
+                        : `Your private ${assistantName} workspace runs on open-source models with zero AI training on your data — and your vault stays AES-256 encrypted. Download a locked Recovery Backup anytime to move to a new phone or run locally.`}
                     </p>
                   </div>
                 </div>

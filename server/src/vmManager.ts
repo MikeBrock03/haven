@@ -500,34 +500,47 @@ export class EphemeralVMManager {
   }
 
   async searchWeb(query: string): Promise<BrowserFrame> {
-    // Clean multi-provider public search (NO Bing, NO Yahoo!): Brave -> Google -> DuckDuckGo HTML.
-    // Respects any human verification gate cleanly (never bypasses) and moves to the next open engine.
-    const providers = [
-      `https://search.brave.com/search?q=${encodeURIComponent(query)}`,
-      `https://www.google.com/search?q=${encodeURIComponent(query)}&hl=en&gl=us`,
-      `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`,
+    // Persistent multi-provider public search (NO Bing, NO Yahoo!): Brave -> Google -> DuckDuckGo HTML -> Mojeek.
+    // Respects any human verification gate cleanly (never bypasses), tries alternate providers, and
+    // falls back to a simplified keyword query if the full query yields empty/blocked results.
+    const buildProviders = (q: string) => [
+      `https://search.brave.com/search?q=${encodeURIComponent(q)}`,
+      `https://www.google.com/search?q=${encodeURIComponent(q)}&hl=en&gl=us`,
+      `https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`,
+      `https://www.mojeek.com/search?q=${encodeURIComponent(q)}`,
     ];
 
     const blockedRe =
       /(http error 5|isn't working|access denied|403 forbidden|just a moment|one last step|verifying you'?re not a bot|please verify you are a human|verify you are human|complete the challenge|protected by altcha|switch to traditional captcha|captcha|unusual traffic|our systems have detected unusual traffic|enable javascript|before you continue to google|bots use duckduckgo|bots are using duckduckgo|select all squares|verify you are not a bot|something went wrong|an error occurred|temporarily unavailable|service unavailable|too many requests|rate limit exceeded|bad gateway|gateway timeout)/i;
 
+    const simplified = query
+      .replace(/\b(today|tonight|right now|latest|current|please|check)\b/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const queryAttempts =
+      simplified && simplified.length >= 3 && simplified.toLowerCase() !== query.trim().toLowerCase()
+        ? [query.trim(), simplified]
+        : [query.trim()];
+
     let lastFrame: BrowserFrame | null = null;
-    for (const url of providers) {
-      try {
-        const frame = await this.navigate(url, `Searching “${query}”`, 9000);
-        lastFrame = frame;
-        const ctx = await this.extractPageContext();
-        const text = (ctx.visibleText || '').trim();
-        const isBroken =
-          ctx.url.startsWith('chrome-error://') ||
-          ctx.url.includes('/sorry/') ||
-          ctx.url.includes('consent.google.com') ||
-          text.length < 150 ||
-          blockedRe.test(text.slice(0, 750)) ||
-          (ctx.searchResults.length === 0 && text.length < 400);
-        if (!isBroken) return frame;
-      } catch {
-        // Try next open search provider cleanly
+    for (const qAttempt of queryAttempts) {
+      for (const url of buildProviders(qAttempt)) {
+        try {
+          const frame = await this.navigate(url, `Searching “${qAttempt}”`, 9000);
+          lastFrame = frame;
+          const ctx = await this.extractPageContext();
+          const text = (ctx.visibleText || '').trim();
+          const isBroken =
+            ctx.url.startsWith('chrome-error://') ||
+            ctx.url.includes('/sorry/') ||
+            ctx.url.includes('consent.google.com') ||
+            text.length < 150 ||
+            blockedRe.test(text.slice(0, 750)) ||
+            (ctx.searchResults.length === 0 && text.length < 400);
+          if (!isBroken) return frame;
+        } catch {
+          // Try next open search provider cleanly
+        }
       }
     }
     return lastFrame || this.captureFrame(`Searching “${query}”`);
@@ -1573,16 +1586,19 @@ export class EphemeralVMManager {
       const isGoogleSearch = host.includes('google.com') && window.location.pathname.startsWith('/search');
       const isBraveSearch = host.includes('search.brave.com');
       const isDdgSearch = host.includes('duckduckgo.com');
-      const isSearchEngine = isGoogleSearch || isBraveSearch || isDdgSearch;
+      const isMojeekSearch = host.includes('mojeek.com');
+      const isSearchEngine = isGoogleSearch || isBraveSearch || isDdgSearch || isMojeekSearch;
       const searchResults: Array<{ index: number; title: string; url: string; snippet: string }> = [];
       let visibleText = '';
 
-      if (isGoogleSearch || isDdgSearch) {
-        // Extract Google / DuckDuckGo organic external links cleanly (skipping internal chrome, maps, privacy footers)
+      if (isGoogleSearch || isDdgSearch || isMojeekSearch) {
+        // Extract Google / DuckDuckGo / Mojeek organic external links cleanly (skipping internal chrome, maps, privacy footers)
         const seenUrls = new Set<string>();
         const scopeRoot = isGoogleSearch
           ? document.querySelector('#search, #rso, main') || document
-          : document;
+          : isMojeekSearch
+            ? document.querySelector('.results-standard, main') || document
+            : document;
         const allLinks = Array.from(scopeRoot.querySelectorAll<HTMLAnchorElement>('a[href]'));
         let rIdx = 1;
         for (const link of allLinks) {
@@ -1610,7 +1626,7 @@ export class EphemeralVMManager {
           if (!/^https?:\/\//i.test(href)) continue;
           if (
             seenUrls.has(href) ||
-            /(\.|^)(google\.com|googleusercontent\.com|gstatic\.com|googleapis\.com|youtube\.com\/redirect|duckduckgo\.com|maps\.apple\.com|here\.com)/i.test(
+            /(\.|^)(google\.com|googleusercontent\.com|gstatic\.com|googleapis\.com|youtube\.com\/redirect|duckduckgo\.com|mojeek\.com|maps\.apple\.com|here\.com)/i.test(
               href
             )
           ) {
@@ -1921,11 +1937,23 @@ export class EphemeralVMManager {
         return { visibleText, searchResults, elements };
       }
 
-      const candidates = Array.from(
-        document.querySelectorAll<HTMLElement>(
-          'a[href], button, input, select, textarea, [role="button"], [role="link"]'
-        )
-      );
+      // Collect interactive controls across BOTH light DOM and open Shadow DOM (Vanguard, Capital One, modern Web Components!)
+      const INTERACTIVE_SEL = 'a[href], button, input, select, textarea, [role="button"], [role="link"]';
+      const candidates: HTMLElement[] = [];
+      const seenEls = new Set<HTMLElement>();
+      const rootsToScan: Array<Document | ShadowRoot> = [document];
+      while (rootsToScan.length > 0 && candidates.length < 180) {
+        const root = rootsToScan.shift()!;
+        root.querySelectorAll<HTMLElement>(INTERACTIVE_SEL).forEach((el) => {
+          if (!seenEls.has(el)) {
+            seenEls.add(el);
+            candidates.push(el);
+          }
+        });
+        root.querySelectorAll<HTMLElement>('*').forEach((el) => {
+          if (el.shadowRoot) rootsToScan.push(el.shadowRoot);
+        });
+      }
 
       const NOISE_LABEL =
         /^(privacy policy|terms of (use|service)|cookie|manage cookies|skip to|sign in|log in|advertise|careers|help center|facebook|twitter|instagram|youtube|tiktok)$/i;
@@ -1990,6 +2018,17 @@ export class EphemeralVMManager {
 
           return { visibleText, searchResults, elements };
         });
+
+        // Modern React / Auth0 / Web-Component SPAs (like Vanguard login) often hydrate 1-2s after domcontentloaded:
+        // if an HTTP page appears empty on the first pass, wait briefly once for hydration before giving up!
+        if (
+          attempt === 0 &&
+          /^https?:\/\//i.test(url) &&
+          data.visibleText.trim().length < 60
+        ) {
+          await page.waitForTimeout(1400);
+          continue;
+        }
 
         return { url, title, ...data };
       } catch (err) {

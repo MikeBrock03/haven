@@ -3,7 +3,12 @@ import path from 'node:path';
 import { v4 as uuid } from 'uuid';
 import {
   CONNECTOR_META,
+  isAutomatedContactEmail,
+  parseAddressHeaderList,
+  type CalendarEvent,
   type ConnectorId,
+  type EmailSnippet,
+  type LearnedContact,
   type LocalConnectorsStore,
 } from './connectors.js';
 import { decryptAesGcmJson, encryptAesGcmJson } from './cryptoHelper.js';
@@ -27,10 +32,12 @@ import {
   deleteGoogleCalendarEvent,
   hasGoogleOAuthTokens,
   hasPlaidItems,
+  searchGmailForContact,
   sendGoogleEmail,
   syncAllPlaidItems,
   syncGoogleCalendarAndGmail,
   trashGoogleEmail,
+  updateGoogleCalendarEvent,
 } from './realIntegrations.js';
 import {
   addCalendarDays,
@@ -355,7 +362,7 @@ function looksBlockedOrEmpty(text: string): boolean {
 }
 
 function isSearchEngineUrl(url: string): boolean {
-  return /(google\.com\/search|search\.brave\.com|duckduckgo\.com)/i.test(url);
+  return /(google\.com\/search|search\.brave\.com|duckduckgo\.com|mojeek\.com)/i.test(url);
 }
 
 export function isScamVerificationQuestion(text: string): boolean {
@@ -617,6 +624,238 @@ export function scoreItemMatch(
       ? (secondaryOnlyHits / tokens.length) * 10
       : Math.min(45, (secondaryOnlyHits / tokens.length) * 45);
   return Math.round(primaryScore + secondaryBonus);
+}
+
+const KNOWN_MISSING_TLD_MAP: Record<string, string> = {
+  gmail: 'gmail.com',
+  googlemail: 'googlemail.com',
+  yahoo: 'yahoo.com',
+  ymail: 'ymail.com',
+  icloud: 'icloud.com',
+  me: 'me.com',
+  mac: 'mac.com',
+  outlook: 'outlook.com',
+  hotmail: 'hotmail.com',
+  live: 'live.com',
+  msn: 'msn.com',
+  aol: 'aol.com',
+  protonmail: 'protonmail.com',
+  proton: 'proton.me',
+  comcast: 'comcast.net',
+  verizon: 'verizon.net',
+  att: 'att.net',
+  sbcglobal: 'sbcglobal.net',
+};
+
+const KNOWN_TYPO_DOMAIN_MAP: Record<string, string> = {
+  'gamil.com': 'gmail.com',
+  'gmial.com': 'gmail.com',
+  'gmal.com': 'gmail.com',
+  'gmali.com': 'gmail.com',
+  'gmaill.com': 'gmail.com',
+  'gmail.co': 'gmail.com',
+  'gmail.con': 'gmail.com',
+  'gmail.cm': 'gmail.com',
+  'gmail.om': 'gmail.com',
+  'yaho.com': 'yahoo.com',
+  'yahoo.co': 'yahoo.com',
+  'yahoo.con': 'yahoo.com',
+  'hotmial.com': 'hotmail.com',
+  'hotmail.con': 'hotmail.com',
+  'outlok.com': 'outlook.com',
+  'outlook.con': 'outlook.com',
+  'iclod.com': 'icloud.com',
+  'icloud.con': 'icloud.com',
+};
+
+export interface NormalizedEmailResult {
+  valid: boolean;
+  email?: string;
+  correctedFrom?: string;
+  partialAddress?: string;
+}
+
+/**
+ * Validates and smartly normalizes user-entered email addresses:
+ * - Rejects incomplete addresses like "john@mycompany" instead of silently sending to them
+ * - Automatically completes obvious missing TLDs ("michael@gmail" -> "michael@gmail.com")
+ *   and repairs common provider typos ("@gamil.com" -> "@gmail.com"), setting `correctedFrom`
+ *   so the Yes/No confirmation card surfaces the fix transparently!
+ */
+export function normalizeAndValidateEmail(raw: string): NormalizedEmailResult {
+  const cleaned = (raw || '')
+    .trim()
+    .replace(/^[<("']+|[>)"'.,;:!?]+$/g, '')
+    .trim();
+  if (!cleaned) return { valid: false };
+
+  // Extract a candidate token containing "@" (handles both full and missing-TLD tokens!)
+  const candidateMatch = cleaned.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+/);
+  if (!candidateMatch) return { valid: false };
+  const candidate = candidateMatch[0].replace(/\.+$/, '');
+  const parts = candidate.split('@');
+  if (parts.length !== 2) return { valid: false, partialAddress: candidate };
+  const [local, rawDomain] = parts;
+  const domain = rawDomain.toLowerCase();
+  if (!local || !domain || /\s/.test(local) || /\s/.test(domain) || domain.startsWith('.')) {
+    return { valid: false, partialAddress: candidate };
+  }
+
+  // 1. Missing TLD on a well-known consumer email provider (e.g. "michael@gmail" -> "michael@gmail.com")
+  if (!domain.includes('.')) {
+    const fixedDomain = KNOWN_MISSING_TLD_MAP[domain];
+    if (fixedDomain) {
+      return {
+        valid: true,
+        email: `${local}@${fixedDomain}`,
+        correctedFrom: candidate,
+      };
+    }
+    return { valid: false, partialAddress: candidate };
+  }
+
+  // 2. Common provider typo (e.g. "sarah@gamil.com" -> "sarah@gmail.com")
+  if (KNOWN_TYPO_DOMAIN_MAP[domain]) {
+    return {
+      valid: true,
+      email: `${local}@${KNOWN_TYPO_DOMAIN_MAP[domain]}`,
+      correctedFrom: candidate,
+    };
+  }
+
+  // 3. Strict RFC-style validation (requires real TLD >= 2 letters, no double dots)
+  if (!/^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$/.test(candidate)) {
+    return { valid: false, partialAddress: candidate };
+  }
+
+  return { valid: true, email: candidate };
+}
+
+export interface ContactMatchCandidate {
+  name: string;
+  email: string;
+  score: number;
+  frequency: number;
+}
+
+export function resolveRecipientFromContacts(
+  query: string,
+  learnedContacts: LearnedContact[],
+  inboxEmails: EmailSnippet[] = [],
+  sentEmails: EmailSnippet[] = [],
+  memoryItems: Array<{ title: string; detail: string }> = []
+):
+  | { status: 'matched'; contact: ContactMatchCandidate }
+  | { status: 'ambiguous'; candidates: ContactMatchCandidate[] }
+  | { status: 'none' } {
+  const cleanQ = (query || '').trim().toLowerCase();
+  if (!cleanQ || cleanQ.length < 2) return { status: 'none' };
+
+  // Build unified contact pool (learned contacts first, supplemented by inbox/sent/memory addresses)
+  const pool = new Map<string, { name: string; email: string; freq: number }>();
+  for (const c of learnedContacts) {
+    const em = c.email.trim().toLowerCase();
+    if (!em || isAutomatedContactEmail(em)) continue;
+    pool.set(em, {
+      name: c.name || em,
+      email: em,
+      freq: c.sentCount * 4 + c.calendarCount * 2.5 + c.receivedCount,
+    });
+  }
+  for (const m of sentEmails) {
+    for (const r of parseAddressHeaderList(m.to || '')) {
+      if (isAutomatedContactEmail(r.email)) continue;
+      const ex = pool.get(r.email);
+      if (ex) ex.freq = Math.max(ex.freq, 4);
+      else pool.set(r.email, { name: r.name || r.email, email: r.email, freq: 4 });
+    }
+  }
+  for (const m of inboxEmails) {
+    const em = (m.fromEmail || '').trim().toLowerCase();
+    if (!em || isAutomatedContactEmail(em)) continue;
+    if (!pool.has(em)) {
+      pool.set(em, { name: m.from || em, email: em, freq: 1 });
+    }
+  }
+  for (const mem of memoryItems) {
+    const blob = `${mem.title} ${mem.detail}`;
+    const found = blob.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || [];
+    for (const rawEm of found) {
+      const em = rawEm.toLowerCase();
+      if (isAutomatedContactEmail(em)) continue;
+      if (!pool.has(em)) {
+        pool.set(em, { name: mem.title || em, email: em, freq: 3 });
+      }
+    }
+  }
+
+  const qStrip = cleanQ
+    .replace(/^(?:email|send|mail|reply\s+to|to)\s+/i, '')
+    .replace(/[^a-z0-9@._\s-]/g, ' ')
+    .trim();
+  if (!qStrip) return { status: 'none' };
+
+  const isPartialEmailQ = qStrip.includes('@');
+  const [qLocal, qDom] = isPartialEmailQ ? qStrip.split('@') : [qStrip, ''];
+  const qTokens = qStrip
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 2 && !['email', 'mail', 'gmail', 'yahoo', 'icloud', 'outlook', 'hotmail', 'com'].includes(t));
+
+  const scored: ContactMatchCandidate[] = [];
+  for (const c of pool.values()) {
+    const nameLower = c.name.toLowerCase();
+    const emailLower = c.email.toLowerCase();
+    const [emLocal, emDom] = emailLower.split('@');
+    let score = 0;
+
+    if (isPartialEmailQ) {
+      if (emailLower === qStrip) score = 120;
+      else if (emailLower.startsWith(qStrip)) score = 105;
+      else if (qLocal && emLocal && (emLocal === qLocal || emLocal.includes(qLocal)) && (!qDom || emDom.startsWith(qDom))) {
+        score = emLocal === qLocal ? 95 : 75;
+      }
+    } else {
+      if (nameLower === qStrip || emailLower === qStrip) {
+        score = 110;
+      } else if (hasWordBoundaryMatch(nameLower, qStrip)) {
+        score = 90;
+      } else if (qTokens.length > 0) {
+        let nameHits = 0;
+        let emailHits = 0;
+        for (const tok of qTokens) {
+          if (hasWordBoundaryMatch(nameLower, tok)) nameHits++;
+          else if (hasWordBoundaryMatch(emLocal.replace(/[._-]+/g, ' '), tok)) emailHits++;
+        }
+        if (nameHits === qTokens.length) score = 88;
+        else if (nameHits + emailHits === qTokens.length) score = 78;
+        else if (nameHits > 0) score = Math.round((nameHits / qTokens.length) * 65);
+        else if (emailHits > 0) score = Math.round((emailHits / qTokens.length) * 55);
+      }
+    }
+
+    if (score >= 55) {
+      scored.push({ name: c.name, email: c.email, score, frequency: c.freq });
+    }
+  }
+
+  if (!scored.length) return { status: 'none' };
+  scored.sort((a, b) => b.score - a.score || b.frequency - a.frequency);
+
+  if (scored.length === 1) {
+    return { status: 'matched', contact: scored[0] };
+  }
+
+  const top = scored[0];
+  const second = scored[1];
+  // Clear winner by text match score OR overwhelmingly more frequently contacted (e.g. emailed 3x+ vs 1x inbox)
+  if (top.score - second.score >= 15) {
+    return { status: 'matched', contact: top };
+  }
+  if (top.frequency >= 6 && top.frequency >= second.frequency * 3) {
+    return { status: 'matched', contact: top };
+  }
+
+  return { status: 'ambiguous', candidates: scored.slice(0, 4) };
 }
 
 export function cleanReminderTitle(rawTitle: string): string {
@@ -2107,14 +2346,18 @@ export class AgentOrchestrator {
         }
       }
 
-      // 1.5 If Google is signed in via official OAuth and the user mentions calendar or email,
-      // silently refresh live Google Calendar & Gmail so Haven always works with up-to-date events & inbox!
+      // 1.5 If Google is signed in via official OAuth and the user mentions calendar, trips, flights, email, or contacts,
+      // silently refresh live Google Calendar & Gmail (including Sent & Attendees) so Haven works with up-to-date context!
       const mentionsGoogleData =
-        /\b(calendar|schedule|appointment|meeting|event|events|email|emails|gmail|inbox|mail|reply|trash)\b/i.test(text);
+        /\b(calendar|schedule|appointment|appointments|meeting|meetings|event|events|flight|flights|trip|weekend|cancel|reschedule|move|invite|email|emails|gmail|inbox|mail|reply|trash|sent|contact)\b/i.test(
+          text
+        );
       if (mentionsGoogleData && hasGoogleOAuthTokens(this.dataDir)) {
         try {
           const synced = await syncGoogleCalendarAndGmail(this.dataDir, this.profile.getTimeZone());
-          this.connectors.replaceRealGoogleData(synced.events, synced.emails, synced.email);
+          this.connectors.replaceRealGoogleData(synced.events, synced.emails, synced.email, {
+            sentEmails: synced.sentEmails,
+          });
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err);
           // Surface expired Testing-mode / revoked tokens honestly instead of silently serving stale mail!
@@ -3407,7 +3650,10 @@ export class AgentOrchestrator {
     rawUserText: string,
     safeReply: string
   ): Promise<void> {
-    const isCal = action.type === 'create_calendar_event' || action.type === 'delete_calendar_event';
+    const isCal =
+      action.type === 'create_calendar_event' ||
+      action.type === 'update_calendar_event' ||
+      action.type === 'delete_calendar_event';
     const connectorId: ConnectorId = isCal ? 'calendar' : 'gmail';
     const meta = CONNECTOR_META[connectorId];
 
@@ -3445,10 +3691,54 @@ export class AgentOrchestrator {
     const syncAfterMutation = async () => {
       try {
         const synced = await syncGoogleCalendarAndGmail(this.dataDir, userTimeZone);
-        this.connectors.replaceRealGoogleData(synced.events, synced.emails, synced.email);
+        this.connectors.replaceRealGoogleData(synced.events, synced.emails, synced.email, {
+          sentEmails: synced.sentEmails,
+        });
       } catch {
         // non-fatal
       }
+    };
+
+    const resolveAttendeeEmails = async (rawList?: string[]): Promise<string[]> => {
+      if (!rawList?.length) return [];
+      const learned = this.connectors.getLearnedContacts();
+      const inbox = this.connectors.getEmails();
+      const sent = this.connectors.getSentEmails();
+      const mems = this.memory.list();
+      const resolved: string[] = [];
+      for (const entry of rawList) {
+        const norm = normalizeAndValidateEmail(entry);
+        if (norm.valid && norm.email) {
+          resolved.push(norm.email.toLowerCase());
+          continue;
+        }
+        const localMatch = resolveRecipientFromContacts(entry, learned, inbox, sent, mems);
+        if (localMatch.status === 'matched') {
+          resolved.push(localMatch.contact.email);
+          continue;
+        }
+        if (localMatch.status === 'none') {
+          const remote = await searchGmailForContact(entry, this.dataDir);
+          if (remote.length === 1 || (remote.length > 1 && remote[0].count >= remote[1].count * 2)) {
+            resolved.push(remote[0].email);
+          }
+        }
+      }
+      return Array.from(new Set(resolved));
+    };
+
+    const parseEventIndex = (ref: string, maxLen: number): number | null => {
+      const m = ref.trim().match(/^\[?E(\d+)\]?$/i);
+      if (!m) return null;
+      const idx = Number(m[1]) - 1;
+      return idx >= 0 && idx < maxLen ? idx : null;
+    };
+
+    const parseMessageIndex = (ref: string, maxLen: number): number | null => {
+      const m = ref.trim().match(/^\[?M(\d+)\]?$/i);
+      if (!m) return null;
+      const idx = Number(m[1]) - 1;
+      return idx >= 0 && idx < maxLen ? idx : null;
     };
 
     if (action.type === 'create_calendar_event') {
@@ -3486,6 +3776,7 @@ export class AgentOrchestrator {
         minute: '2-digit',
         timeZoneName: 'short',
       });
+      const attendees = await resolveAttendeeEmails(action.attendees);
 
       // Low-risk reversible action on the user's own calendar: execute immediately without a confirmation card!
       try {
@@ -3496,16 +3787,21 @@ export class AgentOrchestrator {
             endIso,
             location: action.location,
             notes: action.notes,
+            attendees,
           },
           this.dataDir,
           userTimeZone
         );
+        for (const att of attendees) {
+          this.connectors.recordContactInteraction({ email: att, source: 'calendar' });
+        }
         await syncAfterMutation();
         const locBit = action.location ? ` at **${action.location}**` : '';
+        const invBit = attendees.length ? ` *(invited ${attendees.join(', ')})*` : '';
         this.pushMessage({
           sender: 'haven',
           kind: 'text',
-          text: `Added **${created.title}** to your Google Calendar for **${resolved.dueLabel} – ${endTimeLabel}**${locBit}.`,
+          text: `Added **${created.title}** to your Google Calendar for **${resolved.dueLabel} – ${endTimeLabel}**${locBit}${invBit}.`,
         });
       } catch (err) {
         this.pushMessage({
@@ -3517,129 +3813,470 @@ export class AgentOrchestrator {
       return;
     }
 
-    if (action.type === 'delete_calendar_event') {
+    if (action.type === 'update_calendar_event') {
       const events = this.connectors.getEvents();
-      const ranked = events
-        .map((ev) => ({
-          ev,
-          score: Math.max(
-            scoreItemMatch(action.matchTitle, [ev.title], [ev.location, ev.notes]),
-            scoreItemMatch(rawUserText, [ev.title], [ev.location])
-          ),
-        }))
-        .filter((x) => x.score >= 30)
-        .sort((a, b) => b.score - a.score);
-
-      const top = ranked[0];
-      const target = top?.ev;
+      let target: CalendarEvent | undefined;
+      if (action.eventRef) {
+        const idx = parseEventIndex(action.eventRef, Math.min(events.length, 35));
+        if (idx !== null) target = events[idx];
+      }
+      if (!target && action.matchTitle) {
+        const ranked = events
+          .map((ev) => ({
+            ev,
+            score: Math.max(
+              scoreItemMatch(action.matchTitle || '', [ev.title], [ev.location, ev.notes]),
+              scoreItemMatch(rawUserText, [ev.title], [ev.location])
+            ),
+          }))
+          .filter((x) => x.score >= 35)
+          .sort((a, b) => b.score - a.score);
+        if (ranked[0] && ranked[0].score >= 55 && (!ranked[1] || ranked[0].score - ranked[1].score >= 15)) {
+          target = ranked[0].ev;
+        } else if (ranked.length > 0) {
+          const choices = ranked
+            .slice(0, 4)
+            .map((r) => `- **${r.ev.title}** (${formatCalendarEventWindow(r.ev.startIso || r.ev.start, r.ev.end, userTimeZone)})`)
+            .join('\n');
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `Which event did you want me to update?\n\n${choices}`,
+          });
+          return;
+        }
+      }
       if (!target) {
-        const listPreview = events.length
-          ? `\n\nHere’s what I see coming up:\n${events
-              .slice(0, 5)
-              .map((e) => `- **${e.title}** (${formatCalendarEventWindow(e.startIso || e.start, e.end, userTimeZone)})`)
-              .join('\n')}`
-          : '';
         this.pushMessage({
           sender: 'haven',
           kind: 'text',
-          text: `I couldn’t find an upcoming event matching “${action.matchTitle}” on your Google Calendar.${listPreview}`,
+          text: `I couldn’t find that upcoming event on your Google Calendar to update.`,
         });
         return;
       }
 
-      // Require a confident primary-field match (>= 55) and clear separation (>= 15) before deleting without asking
-      const runnerUp = ranked[1];
-      if (top.score < 55 || (runnerUp && top.score - runnerUp.score < 15)) {
-        const choices = ranked
-          .slice(0, 3)
-          .map((r) => `- **${r.ev.title}** (${formatCalendarEventWindow(r.ev.startIso || r.ev.start, r.ev.end, userTimeZone)})`)
-          .join('\n');
+      const patch: {
+        title?: string;
+        startIso?: string;
+        endIso?: string;
+        location?: string;
+        notes?: string;
+        attendees?: string[];
+      } = {};
+      if (action.newTitle) patch.title = cleanReminderTitle(action.newTitle);
+      if (action.newLocation) patch.location = action.newLocation;
+      if (action.newNotes) patch.notes = action.newNotes;
+
+      let newWhenLabel = '';
+      if (action.newDateTimeText) {
+        const resolved = resolveReminderDue(action.newDateTimeText, rawUserText, new Date(), userTimeZone);
+        if (resolved.inferredFallback || !resolved.hasTimeSpec) {
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `Sure — what exact day and time should I move **${target.title}** to?`,
+          });
+          return;
+        }
+        const origStartMs = new Date(target.startIso || target.start).getTime();
+        const origEndMs = target.end ? new Date(target.end).getTime() : Number.NaN;
+        const origDurationMin =
+          !Number.isNaN(origStartMs) && !Number.isNaN(origEndMs) && origEndMs > origStartMs
+            ? Math.min(480, Math.max(15, Math.round((origEndMs - origStartMs) / 60_000)))
+            : 60;
+        const durationMin = action.newDurationMinutes
+          ? Math.min(480, Math.max(15, action.newDurationMinutes))
+          : origDurationMin;
+        const nextStartMs = new Date(resolved.dueAt).getTime();
+        const nextEndDate = new Date(nextStartMs + durationMin * 60_000);
+        patch.startIso = resolved.dueAt;
+        patch.endIso = nextEndDate.toISOString();
+        const endTimeLabel = nextEndDate.toLocaleTimeString('en-US', {
+          timeZone: userTimeZone,
+          hour: 'numeric',
+          minute: '2-digit',
+          timeZoneName: 'short',
+        });
+        newWhenLabel = `${resolved.dueLabel} – ${endTimeLabel}`;
+      }
+
+      const addedAtts = await resolveAttendeeEmails(action.addAttendees);
+      if (addedAtts.length) {
+        const existingAtts = (target.attendees || []).map((a) => a.email.toLowerCase());
+        patch.attendees = Array.from(new Set([...existingAtts, ...addedAtts]));
+      }
+
+      if (Object.keys(patch).length === 0) {
         this.pushMessage({
           sender: 'haven',
           kind: 'text',
-          text:
-            ranked.length === 1
-              ? `Just to be sure I remove the right event — did you mean this one?\n\n${choices}`
-              : `I see a few matching events — which one would you like me to remove?\n\n${choices}`,
+          text: `What would you like me to change on **${target.title}** (new time, title, or location)?`,
         });
         return;
       }
 
-      const targetWhen = formatCalendarEventWindow(target.startIso || target.start, target.end, userTimeZone);
-      // Low-risk reversible action on the user's own calendar: remove immediately when unambiguously matched!
       try {
-        await deleteGoogleCalendarEvent(target.id, this.dataDir);
+        const updated = await updateGoogleCalendarEvent(target.id, patch, this.dataDir, userTimeZone);
+        for (const att of addedAtts) {
+          this.connectors.recordContactInteraction({ email: att, source: 'calendar' });
+        }
         await syncAfterMutation();
+        const whenPart = newWhenLabel ? ` to **${newWhenLabel}**` : '';
+        const locPart = patch.location ? ` at **${patch.location}**` : '';
+        const attPart = addedAtts.length ? ` *(invited ${addedAtts.join(', ')})*` : '';
         this.pushMessage({
           sender: 'haven',
           kind: 'text',
-          text: `Removed **${target.title}** (${targetWhen}) from your Google Calendar.`,
+          text: `Updated **${updated.title}**${whenPart}${locPart}${attPart} on your Google Calendar.`,
         });
       } catch (err) {
         this.pushMessage({
           sender: 'haven',
           kind: 'text',
-          text: `I couldn’t remove **${target.title}** right now (${err instanceof Error ? err.message : 'please try again'}).`,
+          text: `I couldn’t update **${target.title}** right now (${err instanceof Error ? err.message : 'please try again'}).`,
         });
       }
       return;
     }
 
+    if (action.type === 'delete_calendar_event') {
+      const events = this.connectors.getEvents();
+      const targets: CalendarEvent[] = [];
+      const seenIds = new Set<string>();
+
+      // 1. Prefer explicit [E#] refs chosen holistically by the 120B router (handles multi-leg trips, blocks, return flights!)
+      if (Array.isArray(action.eventRefs) && action.eventRefs.length > 0) {
+        for (const ref of action.eventRefs) {
+          const idx = parseEventIndex(ref, Math.min(events.length, 35));
+          if (idx !== null) {
+            const ev = events[idx];
+            if (!seenIds.has(ev.id)) {
+              seenIds.add(ev.id);
+              targets.push(ev);
+            }
+          }
+        }
+      }
+
+      // 2. Fallback to weighted keyword match when router didn't supply valid [E#] refs
+      if (targets.length === 0) {
+        const ranked = events
+          .map((ev) => ({
+            ev,
+            score: Math.max(
+              scoreItemMatch(action.matchTitle, [ev.title], [ev.location, ev.notes]),
+              scoreItemMatch(rawUserText, [ev.title], [ev.location])
+            ),
+          }))
+          .filter((x) => x.score >= 30)
+          .sort((a, b) => b.score - a.score);
+
+        const top = ranked[0];
+        if (!top) {
+          const listPreview = events.length
+            ? `\n\nHere’s what I see coming up:\n${events
+                .slice(0, 6)
+                .map((e) => `- **${e.title}** (${formatCalendarEventWindow(e.startIso || e.start, e.end, userTimeZone)})`)
+                .join('\n')}`
+            : '';
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `I couldn’t find an upcoming event matching “${action.matchTitle}” on your Google Calendar.${listPreview}`,
+          });
+          return;
+        }
+
+        const wantsMultiple = /\b(all|both|trip|weekend|flights|legs|everything|meetings|events|entire|whole)\b/i.test(
+          rawUserText
+        );
+        const runnerUp = ranked[1];
+        if (wantsMultiple) {
+          for (const r of ranked) {
+            if (r.score >= 65 && !seenIds.has(r.ev.id)) {
+              seenIds.add(r.ev.id);
+              targets.push(r.ev);
+            }
+          }
+        }
+        if (targets.length === 0) {
+          if (top.score < 55 || (runnerUp && top.score - runnerUp.score < 15)) {
+            const choices = ranked
+              .slice(0, 4)
+              .map((r) => `- **${r.ev.title}** (${formatCalendarEventWindow(r.ev.startIso || r.ev.start, r.ev.end, userTimeZone)})`)
+              .join('\n');
+            this.pushMessage({
+              sender: 'haven',
+              kind: 'text',
+              text:
+                ranked.length === 1
+                  ? `Just to be sure I remove the right event — did you mean this one?\n\n${choices}`
+                  : `I see a few matching events — did you want me to remove all of these or just one?\n\n${choices}`,
+            });
+            return;
+          }
+          targets.push(top.ev);
+        }
+      }
+
+      const executeCalendarRemovals = async () => {
+        const removed: CalendarEvent[] = [];
+        const failed: string[] = [];
+        for (const ev of targets) {
+          try {
+            await deleteGoogleCalendarEvent(ev.id, this.dataDir);
+            removed.push(ev);
+          } catch {
+            failed.push(ev.title);
+          }
+        }
+        await syncAfterMutation();
+        if (removed.length === 1 && failed.length === 0) {
+          const ev = removed[0];
+          const when = formatCalendarEventWindow(ev.startIso || ev.start, ev.end, userTimeZone);
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `Removed **${ev.title}** (${when}) from your Google Calendar.`,
+          });
+          return;
+        }
+        const bullets = removed
+          .map((ev) => `- **${ev.title}** (${formatCalendarEventWindow(ev.startIso || ev.start, ev.end, userTimeZone)})`)
+          .join('\n');
+        const failNote = failed.length ? `\n\n*(Couldn’t remove: ${failed.join(', ')})*` : '';
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text:
+            removed.length > 0
+              ? `Removed all **${removed.length}** related events from your Google Calendar:\n\n${bullets}${failNote}`
+              : `I couldn’t remove those calendar events right now — please try again.`,
+        });
+      };
+
+      // 1-4 clearly matched events: execute immediately (covers full multi-leg trips without nagging!)
+      // 5+ events (large bulk wipe): ask a quick 1-tap Yes/No safety confirmation listing every event!
+      if (targets.length >= 5) {
+        const approvalId = uuid();
+        const approvalMsg = this.pushMessage({
+          sender: 'haven',
+          kind: 'approval',
+          text: '',
+          approval: {
+            id: approvalId,
+            title: `Remove ${targets.length} Calendar Events`,
+            description: 'Double-check the list below — tap Yes to remove all of these from your Google Calendar.',
+            merchantOrSite: 'Google Calendar',
+            details: targets.slice(0, 8).map((ev) => ({
+              label: ev.title.slice(0, 36),
+              value: formatCalendarEventWindow(ev.startIso || ev.start, ev.end, userTimeZone),
+            })),
+            riskLevel: 'submission',
+            status: 'pending',
+          },
+        });
+        this.pendingApproval = {
+          approvalId,
+          messageId: approvalMsg.id,
+          onApprove: executeCalendarRemovals,
+          onReject: async () => {
+            this.pushMessage({
+              sender: 'haven',
+              kind: 'text',
+              text: 'No problem — I kept all of those events on your calendar.',
+            });
+          },
+        };
+        return;
+      }
+
+      await executeCalendarRemovals();
+      return;
+    }
+
     if (action.type === 'send_email') {
       const emails = this.connectors.getEmails();
-      let resolvedTo = (action.to || '').trim();
+      const sentEmails = this.connectors.getSentEmails();
+      const learnedContacts = this.connectors.getLearnedContacts();
+      const memoryItems = this.memory.list();
+
+      const rawActionTo = (action.to || '').trim();
+      let resolvedTo = '';
+      let resolvedRecipientName = '';
+      let correctedFrom: string | undefined;
+      let alternateContactHint = '';
       let threadId: string | undefined;
       let resolvedSubject = (action.subject || '').trim();
       let resolvedBody = (action.body || '').trim();
 
-      const emailRe = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
-      const extractAddr = (s: string) => s.match(emailRe)?.[0] || '';
-
-      // 1. Prefer an explicit email address in the model's action or current user message FIRST
-      const directCurrentAddr = extractAddr(resolvedTo) || extractAddr(rawUserText);
       const priorHavenMsg = [...this.messages]
         .reverse()
         .find((m) => m.sender === 'haven' && m.kind === 'text');
       const isFollowUpToEmailPrompt = Boolean(
         priorHavenMsg &&
-          /what email address should i send it to|what would you like me to say in the email to/i.test(
+          /what email address should i send it to|what would you like me to say in the email to|which .* should i email|missing its ending/i.test(
             priorHavenMsg.text
           )
       );
       const recentUserTexts = this.messages
         .filter((m) => m.sender === 'user')
-        .slice(-3)
+        .slice(-4)
         .reverse()
         .map((m) => m.text);
 
-      if (directCurrentAddr) {
-        resolvedTo = directCurrentAddr;
-      } else {
-        // 2. Next, resolve by matching a recent Gmail sender (e.g., "reply to Dr. Patel")
-        const query = action.replyToQuery || resolvedTo || rawUserText;
-        const ranked = emails
-          .map((em) => ({
-            em,
-            score: scoreItemMatch(query, [em.from, em.fromEmail, em.subject], [em.snippet]),
-          }))
-          .filter((x) => x.score >= 30 && Boolean(x.em.fromEmail))
-          .sort((a, b) => b.score - a.score);
-        const match = ranked[0]?.em;
-        if (match?.fromEmail) {
-          resolvedTo = match.fromEmail;
-          threadId = match.threadId;
-          if (!resolvedSubject) {
-            resolvedSubject = /^re:/i.test(match.subject) ? match.subject : `Re: ${match.subject}`;
+      // 1. Check for an explicit email (complete OR partial/missing-TLD like "michael@gmail") in current turn / action
+      const userNorm = normalizeAndValidateEmail(rawUserText);
+      const actionNorm = normalizeAndValidateEmail(rawActionTo);
+
+      // Prefer user's raw text if it had a partial email that we want to check against Learned Contacts FIRST!
+      const rawPartialFromUser = rawUserText.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+/)?.[0] || '';
+      const chosenNorm = userNorm.valid ? userNorm : actionNorm.valid ? actionNorm : null;
+
+      if (chosenNorm?.valid && chosenNorm.email) {
+        if (chosenNorm.correctedFrom) {
+          // User typed a partial/typoed address like "michael@gmail" — check Learned Contacts first in case we know their exact address!
+          const partialCheck = resolveRecipientFromContacts(
+            chosenNorm.correctedFrom,
+            learnedContacts,
+            emails,
+            sentEmails,
+            memoryItems
+          );
+          if (
+            partialCheck.status === 'matched' &&
+            partialCheck.contact.email.toLowerCase() === chosenNorm.email.toLowerCase()
+          ) {
+            resolvedTo = partialCheck.contact.email;
+            resolvedRecipientName = partialCheck.contact.name;
+            correctedFrom = chosenNorm.correctedFrom;
+          } else {
+            resolvedTo = chosenNorm.email;
+            correctedFrom = chosenNorm.correctedFrom;
+            if (partialCheck.status === 'matched') {
+              alternateContactHint = ` (Note: your contacts also have ${partialCheck.contact.name} <${partialCheck.contact.email}>)`;
+            }
           }
-        } else if (isFollowUpToEmailPrompt) {
-          // 3. Only fall back to an address from the immediately preceding email-prompt exchange
-          const followUpAddr =
-            extractAddr(priorHavenMsg?.text || '') || recentUserTexts.map(extractAddr).find(Boolean) || '';
-          if (followUpAddr) {
-            resolvedTo = followUpAddr;
+        } else {
+          resolvedTo = chosenNorm.email;
+        }
+      } else if (rawPartialFromUser || userNorm.partialAddress || actionNorm.partialAddress) {
+        const partial = rawPartialFromUser || userNorm.partialAddress || actionNorm.partialAddress || '';
+        const partialCheck = resolveRecipientFromContacts(
+          partial,
+          learnedContacts,
+          emails,
+          sentEmails,
+          memoryItems
+        );
+        if (partialCheck.status === 'matched') {
+          resolvedTo = partialCheck.contact.email;
+          resolvedRecipientName = partialCheck.contact.name;
+          correctedFrom = partial;
+        } else {
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `“**${partial}**” looks incomplete (missing its domain ending like \`.com\` or \`.org\`) — what’s the full email address you’d like me to send it to?`,
+          });
+          return;
+        }
+      } else {
+        // 2. Resolve person name or reply target via Learned Contacts (Sent + Inbox + Calendar + Memory) -> Live Gmail History!
+        const lookupQuery = (action.replyToQuery || rawActionTo || '').trim();
+        if (action.replyToQuery) {
+          const rankedInbox = emails
+            .map((em) => ({
+              em,
+              score: scoreItemMatch(action.replyToQuery || '', [em.from, em.fromEmail, em.subject], [em.snippet]),
+            }))
+            .filter((x) => x.score >= 45 && Boolean(x.em.fromEmail))
+            .sort((a, b) => b.score - a.score);
+          if (rankedInbox[0]?.em.fromEmail) {
+            resolvedTo = rankedInbox[0].em.fromEmail;
+            resolvedRecipientName = rankedInbox[0].em.from;
+            threadId = rankedInbox[0].em.threadId;
+            if (!resolvedSubject) {
+              resolvedSubject = /^re:/i.test(rankedInbox[0].em.subject)
+                ? rankedInbox[0].em.subject
+                : `Re: ${rankedInbox[0].em.subject}`;
+            }
+          }
+        }
+
+        if (!resolvedTo && lookupQuery) {
+          const contactRes = resolveRecipientFromContacts(
+            lookupQuery,
+            learnedContacts,
+            emails,
+            sentEmails,
+            memoryItems
+          );
+          if (contactRes.status === 'matched') {
+            resolvedTo = contactRes.contact.email;
+            resolvedRecipientName = contactRes.contact.name;
+          } else if (contactRes.status === 'ambiguous') {
+            const list = contactRes.candidates
+              .map((c) => `- **${c.name}** (${c.email})`)
+              .join('\n');
+            this.pushMessage({
+              sender: 'haven',
+              kind: 'text',
+              text: `I found a few contacts matching **${lookupQuery}** — which one should I email?\n\n${list}`,
+            });
+            return;
+          } else {
+            // Search the user's wider Gmail history (older Sent + Inbox threads) before ever asking!
+            const remoteHits = await searchGmailForContact(lookupQuery, this.dataDir);
+            if (remoteHits.length === 1 || (remoteHits.length > 1 && remoteHits[0].count >= remoteHits[1].count * 2)) {
+              resolvedTo = remoteHits[0].email;
+              resolvedRecipientName = remoteHits[0].name;
+              this.connectors.recordContactInteraction({
+                email: remoteHits[0].email,
+                name: remoteHits[0].name,
+                source: 'inbox',
+              });
+            } else if (remoteHits.length > 1) {
+              const list = remoteHits
+                .slice(0, 4)
+                .map((c) => `- **${c.name}** (${c.email})`)
+                .join('\n');
+              this.pushMessage({
+                sender: 'haven',
+                kind: 'text',
+                text: `I found a few people matching **${lookupQuery}** in your Gmail history — which one should I email?\n\n${list}`,
+              });
+              return;
+            }
+          }
+        }
+
+        // 3. Follow-up recovery if user just answered Haven's previous "what email address?" prompt
+        if (!resolvedTo && isFollowUpToEmailPrompt) {
+          for (const candidateTxt of [priorHavenMsg?.text || '', ...recentUserTexts]) {
+            const prevNorm = normalizeAndValidateEmail(candidateTxt);
+            if (prevNorm.valid && prevNorm.email) {
+              resolvedTo = prevNorm.email;
+              correctedFrom = prevNorm.correctedFrom;
+              break;
+            }
           }
         }
       }
+
+      // Final strict RFC email validation — NEVER put a broken or half-formed address on a send card!
+      const finalCheck = normalizeAndValidateEmail(resolvedTo);
+      if (!finalCheck.valid || !finalCheck.email) {
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: rawActionTo
+            ? `I checked your contacts and recent Gmail, and couldn’t find an email address for **${rawActionTo}** yet — what email address should I send it to?`
+            : `I’d be happy to send that email — what email address should I send it to?`,
+        });
+        return;
+      }
+      resolvedTo = finalCheck.email;
 
       // Recover quoted body from the current turn (or immediately preceding email request if answering Haven's address prompt)
       if (!resolvedBody || resolvedBody === resolvedTo) {
@@ -3652,27 +4289,27 @@ export class AgentOrchestrator {
           }
         }
       }
-      if (!resolvedBody && safeReply && !/what email address/i.test(safeReply)) {
+      if (!resolvedBody && safeReply && !/what email address|which .* should i email/i.test(safeReply)) {
         resolvedBody = safeReply;
       }
 
-      if (!resolvedTo || !/@/.test(resolvedTo)) {
-        this.pushMessage({
-          sender: 'haven',
-          kind: 'text',
-          text: `I’d be happy to send that email — what email address should I send it to?`,
-        });
-        return;
-      }
       if (!resolvedSubject) resolvedSubject = 'Quick note';
       if (!resolvedBody) {
         this.pushMessage({
           sender: 'haven',
           kind: 'text',
-          text: `What would you like me to say in the email to **${resolvedTo}**?`,
+          text: `What would you like me to say in the email to **${resolvedRecipientName ? `${resolvedRecipientName} (${resolvedTo})` : resolvedTo}**?`,
         });
         return;
       }
+
+      const toDisplay =
+        resolvedRecipientName && resolvedRecipientName.toLowerCase() !== resolvedTo.toLowerCase()
+          ? `${resolvedRecipientName} <${resolvedTo}>`
+          : resolvedTo;
+      const cardDescription = correctedFrom
+        ? `Updated “${correctedFrom}” → ${resolvedTo}${alternateContactHint} — double-check before tapping Yes.`
+        : 'Review your message below — tap Yes to send it from your Gmail.';
 
       const approvalId = uuid();
       const approvalMsg = this.pushMessage({
@@ -3682,10 +4319,10 @@ export class AgentOrchestrator {
         approval: {
           id: approvalId,
           title: threadId ? 'Send Reply via Gmail' : 'Send Email via Gmail',
-          description: 'Review your message below — tap Yes to send it from your Gmail.',
+          description: cardDescription,
           merchantOrSite: 'Gmail',
           details: [
-            { label: 'To', value: resolvedTo },
+            { label: 'To', value: toDisplay },
             { label: 'Subject', value: resolvedSubject },
             { label: 'Message', value: resolvedBody.slice(0, 1200) },
           ],
@@ -3707,10 +4344,15 @@ export class AgentOrchestrator {
             },
             this.dataDir
           );
+          this.connectors.recordContactInteraction({
+            email: resolvedTo,
+            name: resolvedRecipientName || undefined,
+            source: 'sent',
+          });
           this.pushMessage({
             sender: 'haven',
             kind: 'text',
-            text: `Sent your email to **${resolvedTo}** (*${resolvedSubject}*).`,
+            text: `Sent your email to **${toDisplay}** (*${resolvedSubject}*).`,
           });
         },
         onReject: async () => {
@@ -3726,68 +4368,153 @@ export class AgentOrchestrator {
 
     if (action.type === 'delete_email') {
       const emails = this.connectors.getEmails();
-      const ranked = emails
-        .map((em) => ({
-          em,
-          score: Math.max(
-            scoreItemMatch(action.matchQuery, [em.from, em.fromEmail, em.subject], [em.snippet]),
-            scoreItemMatch(rawUserText, [em.from, em.fromEmail, em.subject])
-          ),
-        }))
-        .filter((x) => x.score >= 30)
-        .sort((a, b) => b.score - a.score);
+      const targets: EmailSnippet[] = [];
+      const seenIds = new Set<string>();
 
-      const top = ranked[0];
-      const target = top?.em;
-      if (!target) {
-        const listPreview = emails.length
-          ? `\n\nHere are the most recent emails in your inbox:\n${emails
-              .slice(0, 5)
-              .map((m) => `- **${m.from}:** ${m.subject}`)
-              .join('\n')}`
-          : '';
-        this.pushMessage({
-          sender: 'haven',
-          kind: 'text',
-          text: `I couldn’t find an email matching “${action.matchQuery}” in your recent inbox.${listPreview}`,
-        });
-        return;
+      // 1. Prefer explicit [M#] refs chosen by the 120B router (supports single or multi-email cleanup!)
+      if (Array.isArray(action.messageRefs) && action.messageRefs.length > 0) {
+        for (const ref of action.messageRefs) {
+          const idx = parseMessageIndex(ref, Math.min(emails.length, 15));
+          if (idx !== null) {
+            const em = emails[idx];
+            if (!seenIds.has(em.id)) {
+              seenIds.add(em.id);
+              targets.push(em);
+            }
+          }
+        }
       }
 
-      // Require a confident primary-field match (>= 55) and clear separation (>= 15) before trashing without asking
-      const runnerUp = ranked[1];
-      if (top.score < 55 || (runnerUp && top.score - runnerUp.score < 15)) {
-        const choices = ranked
-          .slice(0, 3)
-          .map((r) => `- **${r.em.from}:** ${r.em.subject}`)
-          .join('\n');
-        this.pushMessage({
-          sender: 'haven',
-          kind: 'text',
-          text:
-            ranked.length === 1
-              ? `Just to be sure I trash the right email — did you mean this one?\n\n${choices}`
-              : `I found a couple matching emails — which one should I move to Trash?\n\n${choices}`,
-        });
-        return;
+      // 2. Fallback to weighted keyword matcher
+      if (targets.length === 0) {
+        const ranked = emails
+          .map((em) => ({
+            em,
+            score: Math.max(
+              scoreItemMatch(action.matchQuery, [em.from, em.fromEmail, em.subject], [em.snippet]),
+              scoreItemMatch(rawUserText, [em.from, em.fromEmail, em.subject])
+            ),
+          }))
+          .filter((x) => x.score >= 30)
+          .sort((a, b) => b.score - a.score);
+
+        const top = ranked[0];
+        if (!top) {
+          const listPreview = emails.length
+            ? `\n\nHere are the most recent emails in your inbox:\n${emails
+                .slice(0, 5)
+                .map((m) => `- **${m.from}:** ${m.subject}`)
+                .join('\n')}`
+            : '';
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `I couldn’t find an email matching “${action.matchQuery}” in your recent inbox.${listPreview}`,
+          });
+          return;
+        }
+
+        const wantsMultiple = /\b(all|those|these|emails|promos|newsletters|messages)\b/i.test(rawUserText);
+        if (wantsMultiple) {
+          for (const r of ranked) {
+            if (r.score >= 65 && !seenIds.has(r.em.id)) {
+              seenIds.add(r.em.id);
+              targets.push(r.em);
+            }
+          }
+        }
+        if (targets.length === 0) {
+          const runnerUp = ranked[1];
+          if (top.score < 55 || (runnerUp && top.score - runnerUp.score < 15)) {
+            const choices = ranked
+              .slice(0, 4)
+              .map((r) => `- **${r.em.from}:** ${r.em.subject}`)
+              .join('\n');
+            this.pushMessage({
+              sender: 'haven',
+              kind: 'text',
+              text:
+                ranked.length === 1
+                  ? `Just to be sure I trash the right email — did you mean this one?\n\n${choices}`
+                  : `I found a couple matching emails — which one should I move to Trash?\n\n${choices}`,
+            });
+            return;
+          }
+          targets.push(top.em);
+        }
       }
 
-      // Low-risk reversible action (Gmail Trash keeps messages recoverable for 30 days): execute immediately!
-      try {
-        await trashGoogleEmail(target.id, this.dataDir);
+      const executeTrash = async () => {
+        const trashed: EmailSnippet[] = [];
+        for (const em of targets) {
+          try {
+            await trashGoogleEmail(em.id, this.dataDir);
+            trashed.push(em);
+          } catch {
+            // continue trashing remaining
+          }
+        }
         await syncAfterMutation();
+        if (trashed.length === 1) {
+          const em = trashed[0];
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `Moved **“${em.subject}”** from **${em.from}** to Gmail Trash *(recoverable for 30 days if you ever need it back)*.`,
+          });
+          return;
+        }
+        if (trashed.length > 1) {
+          const bullets = trashed.map((em) => `- **${em.from}:** “${em.subject}”`).join('\n');
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `Moved **${trashed.length}** emails to Gmail Trash *(recoverable for 30 days)*:\n\n${bullets}`,
+          });
+          return;
+        }
         this.pushMessage({
           sender: 'haven',
           kind: 'text',
-          text: `Moved **“${target.subject}”** from **${target.from}** to Gmail Trash *(recoverable for 30 days if you ever need it back)*.`,
+          text: `I couldn’t move those emails to Trash right now — please try again.`,
         });
-      } catch (err) {
-        this.pushMessage({
+      };
+
+      if (targets.length >= 6) {
+        const approvalId = uuid();
+        const approvalMsg = this.pushMessage({
           sender: 'haven',
-          kind: 'text',
-          text: `I couldn’t move that email to Trash right now (${err instanceof Error ? err.message : 'please try again'}).`,
+          kind: 'approval',
+          text: '',
+          approval: {
+            id: approvalId,
+            title: `Trash ${targets.length} Emails`,
+            description: 'Tap Yes to move all of these messages to Gmail Trash (recoverable for 30 days).',
+            merchantOrSite: 'Gmail',
+            details: targets.slice(0, 8).map((em) => ({
+              label: em.from.slice(0, 32),
+              value: em.subject.slice(0, 60),
+            })),
+            riskLevel: 'submission',
+            status: 'pending',
+          },
         });
+        this.pendingApproval = {
+          approvalId,
+          messageId: approvalMsg.id,
+          onApprove: executeTrash,
+          onReject: async () => {
+            this.pushMessage({
+              sender: 'haven',
+              kind: 'text',
+              text: 'No problem — I left all of those emails in your inbox.',
+            });
+          },
+        };
+        return;
       }
+
+      await executeTrash();
     }
   }
 
@@ -3868,7 +4595,7 @@ export class AgentOrchestrator {
       connectorsContext,
       offerLocationPrompt,
     } = params;
-    const maxSteps = taskKind === 'lookup' ? 3 : 5;
+    const maxSteps = taskKind === 'lookup' ? 3 : 8;
     const isSilentLookup = taskKind === 'lookup' && !existingProgress;
     const topStatus = friendlyStatus || buildFriendlyStatus(goal);
 
@@ -4510,7 +5237,13 @@ export class AgentOrchestrator {
 
     const runLoop = async (startStep: number) => {
       for (let stepNum = startStep; stepNum <= maxSteps; stepNum++) {
-        const ctx = await this.vm.extractPageContext();
+        let ctx;
+        try {
+          ctx = await this.vm.extractPageContext();
+        } catch {
+          stepsHistory.push(`Page was still loading on step ${stepNum} — retrying extraction`);
+          continue;
+        }
         const { redacted: safeText } = config.redactPiiBeforeModel
           ? this.vault.redactTextForModel(ctx.visibleText)
           : { redacted: ctx.visibleText };
@@ -4522,10 +5255,9 @@ export class AgentOrchestrator {
           else gatheredPages.push(entry);
         }
 
-        const frameForModel = await this.vm.captureFrame(
-          `Reading ${ctx.title || ctx.url}`,
-          config.redactPiiBeforeModel
-        );
+        const frameForModel = await this.vm
+          .captureFrame(`Reading ${ctx.title || ctx.url}`, config.redactPiiBeforeModel)
+          .catch(() => null);
 
         const plan = await planBrowserStep(config, {
           goal,
@@ -4535,7 +5267,7 @@ export class AgentOrchestrator {
           title: ctx.title,
           visibleText: safeText,
           elements: ctx.elements,
-          screenshotDataUrl: frameForModel.screenshotDataUrl,
+          screenshotDataUrl: frameForModel?.screenshotDataUrl,
           vaultManifest: this.vault.getPromptManifest(),
           memoryContext,
           connectorsContext,
