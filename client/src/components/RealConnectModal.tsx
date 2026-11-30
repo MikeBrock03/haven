@@ -811,7 +811,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                 <div className="flex items-start gap-2.5">
                   <CheckCircle2 className="w-[18px] h-[18px] text-[#146C4B] shrink-0 mt-0.5" />
                   <span>
-                    <strong>Full Calendar &amp; Gmail help:</strong> {assistantName} can check or add calendar events, and read, reply, send, or delete emails — always asking <strong>Yes or No</strong> before making changes.
+                    <strong>Full Calendar &amp; Gmail help:</strong> {assistantName} adds or removes calendar events and cleans up trash right away, and always asks <strong>Yes or No</strong> before sending emails.
                   </span>
                 </div>
               </div>

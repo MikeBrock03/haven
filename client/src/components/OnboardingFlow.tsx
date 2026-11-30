@@ -946,8 +946,8 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                   )}
 
                   <div>
-                    <label htmlFor="onboard-user-name" className="sr-only">
-                      Your first name
+                    <label htmlFor="onboard-user-name" className="block text-[12.5px] font-semibold text-[#57534E] mb-1 pl-1">
+                      First name
                     </label>
                     <input
                       id="onboard-user-name"
@@ -971,12 +971,14 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                   {needsAuth && (
                     <>
                       <div>
-                        <label htmlFor="onboard-handle" className="sr-only">
-                          Your email address
+                        <label htmlFor="onboard-email" className="block text-[12.5px] font-semibold text-[#57534E] mb-1 pl-1">
+                          Email address
                         </label>
                         <input
-                          id="onboard-handle"
+                          id="onboard-email"
+                          name="email"
                           type="email"
+                          inputMode="email"
                           required
                           autoComplete="email"
                           value={regHandle}
@@ -984,16 +986,17 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                             setRegHandle(e.target.value);
                             if (regError) setRegError(null);
                           }}
-                          placeholder="Your email address (e.g. you@gmail.com)"
+                          placeholder="you@gmail.com"
                           className="w-full px-4 py-3.5 rounded-[18px] bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] placeholder:text-[#A8A29E] outline-none transition"
                         />
                       </div>
                       <div>
-                        <label htmlFor="onboard-passcode" className="sr-only">
-                          Private passcode (at least 6 characters)
+                        <label htmlFor="onboard-passcode" className="block text-[12.5px] font-semibold text-[#57534E] mb-1 pl-1">
+                          Private passcode
                         </label>
                         <input
                           id="onboard-passcode"
+                          name="password"
                           type="password"
                           required
                           minLength={6}
@@ -1003,7 +1006,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                             setRegPasscode(e.target.value);
                             if (regError) setRegError(null);
                           }}
-                          placeholder="Private passcode (6+ characters)"
+                          placeholder="At least 6 characters"
                           className="w-full px-4 py-3.5 rounded-[18px] bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] placeholder:text-[#A8A29E] outline-none transition"
                         />
                       </div>
@@ -1446,30 +1449,45 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
             )}
 
             <form onSubmit={(e) => void handleSignInSubmit(e)} className="space-y-3">
-              <input
-                type="text"
-                autoComplete="email"
-                value={loginHandle}
-                onChange={(e) => {
-                  setLoginHandle(e.target.value);
-                  if (loginError) setLoginError(null);
-                }}
-                placeholder="Email address"
-                className="w-full px-4 py-3.5 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none transition"
-              />
-              <input
-                type="password"
-                autoFocus
-                autoComplete="current-password"
-                required
-                value={loginPasscode}
-                onChange={(e) => {
-                  setLoginPasscode(e.target.value);
-                  if (loginError) setLoginError(null);
-                }}
-                placeholder="Your Haven passcode"
-                className="w-full px-4 py-3.5 rounded-2xl bg-[#F6F4EE] focus:bg-white border-2 border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none transition"
-              />
+              <div>
+                <label htmlFor="signin-email" className="block text-[12.5px] font-semibold text-[#57534E] mb-1 pl-1">
+                  Email address
+                </label>
+                <input
+                  id="signin-email"
+                  name="email"
+                  type="email"
+                  inputMode="email"
+                  autoFocus
+                  autoComplete="email"
+                  value={loginHandle}
+                  onChange={(e) => {
+                    setLoginHandle(e.target.value);
+                    if (loginError) setLoginError(null);
+                  }}
+                  placeholder="you@gmail.com"
+                  className="w-full px-4 py-3.5 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none transition"
+                />
+              </div>
+              <div>
+                <label htmlFor="signin-passcode" className="block text-[12.5px] font-semibold text-[#57534E] mb-1 pl-1">
+                  Passcode
+                </label>
+                <input
+                  id="signin-passcode"
+                  name="password"
+                  type="password"
+                  autoComplete="current-password"
+                  required
+                  value={loginPasscode}
+                  onChange={(e) => {
+                    setLoginPasscode(e.target.value);
+                    if (loginError) setLoginError(null);
+                  }}
+                  placeholder="Your Haven passcode"
+                  className="w-full px-4 py-3.5 rounded-2xl bg-[#F6F4EE] focus:bg-white border-2 border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none transition"
+                />
+              </div>
               <button
                 type="submit"
                 disabled={loginBusy || !loginPasscode.trim()}

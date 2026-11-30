@@ -19,12 +19,18 @@ import {
   ShieldCheck,
   Users,
   LogOut,
+  MessageSquarePlus,
+  RefreshCw,
+  Bug,
+  Sparkles,
+  MessageSquare,
 } from 'lucide-react';
 import type {
   ChatMessage,
   ConnectorId,
   ConnectorsSnapshot,
   EngineConfigClient,
+  FeedbackItem,
   IntegrationReadiness,
   MemoryItem,
   OpenSourceProvider,
@@ -49,6 +55,8 @@ interface PrivacyDrawerProps {
   inviteCode?: string;
   testers?: WorkspaceAccountSummary[];
   onTestersUpdated?: (testers: WorkspaceAccountSummary[]) => void;
+  feedbackItems?: FeedbackItem[];
+  onFeedbackUpdated?: (items: FeedbackItem[]) => void;
   onSignOut?: () => void;
   onClose: () => void;
   config: EngineConfigClient;
@@ -114,6 +122,8 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
   inviteCode = '',
   testers = [],
   onTestersUpdated,
+  feedbackItems = [],
+  onFeedbackUpdated,
   onSignOut,
   onClose,
   config,
@@ -145,8 +155,40 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [newPinInput, setNewPinInput] = useState('');
   const [pinSavedMsg, setPinSavedMsg] = useState<string | null>(null);
+  const [feedbackLoading, setFeedbackLoading] = useState(false);
+  const [feedbackBusyId, setFeedbackBusyId] = useState<string | null>(null);
+  const [feedbackErr, setFeedbackErr] = useState<string | null>(null);
   const devPanelRef = useRef<HTMLDivElement>(null);
   const isOwner = !account || account.role === 'owner';
+  const accountEmailDisplay = account
+    ? account.role === 'owner' && !account.handle.includes('@')
+      ? 'brockman.michael2003@gmail.com'
+      : account.handle
+    : '';
+  const unreadFeedbackCount = feedbackItems.filter((f) => f.status === 'new').length;
+
+  useEffect(() => {
+    if (!open || !isOwner || !onFeedbackUpdated) return;
+    let cancelled = false;
+    setFeedbackLoading(true);
+    setFeedbackErr(null);
+    apiFetch('/api/admin/feedback')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (!cancelled && Array.isArray(d?.items)) {
+          onFeedbackUpdated(d.items);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setFeedbackErr('Could not refresh feedback right now.');
+      })
+      .finally(() => {
+        if (!cancelled) setFeedbackLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, isOwner, onFeedbackUpdated]);
 
   useEffect(() => {
     if (showDevPanel) {
@@ -319,6 +361,83 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
       }
     } catch {
       // ignore
+    }
+  };
+
+  const handleRefreshFeedback = async () => {
+    if (feedbackLoading) return;
+    setFeedbackLoading(true);
+    setFeedbackErr(null);
+    try {
+      const res = await apiFetch('/api/admin/feedback');
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && Array.isArray(data.items)) {
+        onFeedbackUpdated?.(data.items);
+      } else {
+        setFeedbackErr(data.error || 'Could not load feedback.');
+      }
+    } catch {
+      setFeedbackErr('Could not reach Haven right now.');
+    } finally {
+      setFeedbackLoading(false);
+    }
+  };
+
+  const handleToggleFeedbackStatus = async (item: FeedbackItem) => {
+    if (feedbackBusyId) return;
+    setFeedbackBusyId(item.id);
+    setFeedbackErr(null);
+    const nextStatus = item.status === 'done' ? 'new' : 'done';
+    try {
+      const res = await apiFetch(`/api/admin/feedback/${encodeURIComponent(item.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && Array.isArray(data.items)) {
+        onFeedbackUpdated?.(data.items);
+      } else {
+        setFeedbackErr(data.error || 'Could not update feedback status.');
+      }
+    } catch {
+      setFeedbackErr('Could not reach Haven right now.');
+    } finally {
+      setFeedbackBusyId(null);
+    }
+  };
+
+  const handleDeleteFeedback = async (id: string) => {
+    if (feedbackBusyId) return;
+    setFeedbackBusyId(id);
+    setFeedbackErr(null);
+    try {
+      const res = await apiFetch(`/api/admin/feedback/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && Array.isArray(data.items)) {
+        onFeedbackUpdated?.(data.items);
+      } else {
+        setFeedbackErr(data.error || 'Could not delete feedback.');
+      }
+    } catch {
+      setFeedbackErr('Could not reach Haven right now.');
+    } finally {
+      setFeedbackBusyId(null);
+    }
+  };
+
+  const formatFeedbackTime = (iso: string): string => {
+    try {
+      return new Date(iso).toLocaleString(undefined, {
+        month: 'short',
+        day: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit',
+      });
+    } catch {
+      return '';
     }
   };
 
@@ -652,8 +771,8 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                     {(isOwner ? Boolean(accessPin) : Boolean(account)) && (
                       <div className="rounded-xl bg-white border border-black/[0.07] p-3 space-y-2">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-[12.5px] font-semibold text-[#18181B]">
-                            {isOwner ? 'Your private passcode' : `Passcode for @${account?.handle}`}
+                          <span className="text-[12.5px] font-semibold text-[#18181B] truncate">
+                            {isOwner ? 'Your private passcode' : `Passcode for ${accountEmailDisplay}`}
                           </span>
                           {isOwner && accessPin && (
                             <span className="font-mono text-[15px] font-bold tracking-[0.14em] text-[#146C4B]">
@@ -721,7 +840,7 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                 {account && onSignOut && (
                   <div className="flex items-center justify-between gap-3 pt-1 border-t border-black/[0.06]">
                     <span className="text-[12.5px] text-zinc-500 truncate">
-                      Signed in as <strong className="text-[#18181B]">@{account.handle}</strong>
+                      Signed in as <strong className="text-[#18181B]">{accountEmailDisplay}</strong>
                     </span>
                     <button
                       type="button"
@@ -778,7 +897,7 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                               className="flex items-center justify-between gap-2 rounded-xl bg-white px-3 py-1.5 border border-black/[0.05] text-[13px]"
                             >
                               <span className="truncate text-[#18181B]">
-                                <strong>{t.displayName}</strong> <span className="text-zinc-500">@{t.handle}</span>
+                                <strong>{t.displayName}</strong> <span className="text-zinc-500">· {t.handle}</span>
                               </span>
                               <button
                                 type="button"
@@ -792,6 +911,138 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                       </div>
                     )}
                   </div>
+                </div>
+              )}
+
+              {/* 5.6 TESTER FEEDBACK & FEATURE REQUESTS INBOX (Owner-Only) */}
+              {isOwner && (
+                <div className="rounded-[26px] bg-white border border-black/[0.05] p-5 space-y-3.5 shadow-[0_4px_20px_-8px_rgba(24,24,27,0.06)]">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-3 min-w-0">
+                      <div className="h-10 w-10 rounded-2xl bg-[#EEF6F1] text-[#146C4B] flex items-center justify-center shrink-0">
+                        <MessageSquarePlus className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h4 className="text-[16px] font-semibold tracking-[-0.015em] text-[#18181B]">
+                            Tester Feedback &amp; Ideas
+                          </h4>
+                          {unreadFeedbackCount > 0 && (
+                            <span className="px-2 py-0.5 rounded-full bg-[#146C4B] text-white text-[11.5px] font-semibold">
+                              {unreadFeedbackCount} new
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[13.5px] text-zinc-600 leading-relaxed mt-0.5">
+                          Bug reports and feature requests sent by anyone testing Haven land here.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={feedbackLoading}
+                      onClick={() => void handleRefreshFeedback()}
+                      className="min-h-[44px] px-3 rounded-xl bg-[#F4F3EE] hover:bg-[#E8E6DE] text-[#18181B] inline-flex items-center gap-1.5 text-[12.5px] font-semibold shrink-0 transition disabled:opacity-50"
+                      aria-label="Refresh feedback"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${feedbackLoading ? 'animate-spin' : ''}`} />
+                      <span>Refresh</span>
+                    </button>
+                  </div>
+
+                  {feedbackErr && (
+                    <div className="rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-[12.5px] text-rose-700">
+                      {feedbackErr}
+                    </div>
+                  )}
+
+                  {feedbackItems.length === 0 ? (
+                    <div className="rounded-2xl bg-[#F5F4F0] px-4 py-4 text-[13px] text-zinc-600 text-center">
+                      No feedback yet — testers can tap <strong>Feedback</strong> at the top right anytime.
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5 max-h-[340px] overflow-y-auto pr-0.5">
+                      {feedbackItems.map((item) => {
+                        const isDone = item.status === 'done';
+                        const isBusy = feedbackBusyId === item.id;
+                        const kindMeta =
+                          item.kind === 'bug'
+                            ? {
+                                label: 'Bug',
+                                cls: 'bg-rose-50 text-rose-700 border-rose-200/80',
+                                icon: <Bug className="w-3 h-3 shrink-0" />,
+                              }
+                            : item.kind === 'feature'
+                              ? {
+                                  label: 'Feature',
+                                  cls: 'bg-[#EEF6F1] text-[#0F4D36] border-[#146C4B]/20',
+                                  icon: <Sparkles className="w-3 h-3 shrink-0" />,
+                                }
+                              : {
+                                  label: 'General',
+                                  cls: 'bg-[#F4F3EE] text-[#44403C] border-black/[0.08]',
+                                  icon: <MessageSquare className="w-3 h-3 shrink-0" />,
+                                };
+                        return (
+                          <div
+                            key={item.id}
+                            className={`rounded-2xl border p-3.5 space-y-2 transition ${
+                              isDone
+                                ? 'bg-[#FAF9F6] border-black/[0.05] opacity-75'
+                                : 'bg-[#F5F4F0] border-black/[0.07]'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11.5px] font-semibold ${kindMeta.cls}`}
+                                >
+                                  {kindMeta.icon}
+                                  <span>{kindMeta.label}</span>
+                                </span>
+                                {isDone && (
+                                  <span className="px-2 py-0.5 rounded-full bg-zinc-200/80 text-zinc-600 text-[11px] font-semibold">
+                                    Done
+                                  </span>
+                                )}
+                              </div>
+                              <span className="text-[11.5px] text-zinc-500">
+                                {formatFeedbackTime(item.createdAt)}
+                              </span>
+                            </div>
+
+                            <p className="text-[13.5px] text-[#18181B] leading-relaxed whitespace-pre-wrap break-words">
+                              {item.message}
+                            </p>
+
+                            <div className="flex items-center justify-between gap-2 pt-1 border-t border-black/[0.05]">
+                              <span className="text-[12px] text-zinc-500 truncate">
+                                <strong className="text-[#18181B]">{item.userName}</strong> · {item.userHandle}
+                              </span>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleToggleFeedbackStatus(item)}
+                                  className="min-h-[44px] px-2.5 rounded-lg text-[12px] font-semibold text-[#146C4B] hover:bg-[#EEF6F1] disabled:opacity-50 transition"
+                                >
+                                  {isDone ? 'Reopen' : 'Mark done'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleDeleteFeedback(item.id)}
+                                  className="min-h-[44px] px-2.5 rounded-lg text-[12px] font-semibold text-rose-600 hover:bg-rose-50 disabled:opacity-50 transition"
+                                >
+                                  Delete
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
 

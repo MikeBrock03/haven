@@ -2934,8 +2934,8 @@ export class AgentOrchestrator {
     if (!hasGoogleOAuthTokens(this.dataDir)) {
       const promptId = uuid();
       const promptText = isCal
-        ? 'I can add or update that right on your Google Calendar — tap below to sign in with Google once, and I’ll confirm the details with you first.'
-        : 'I can send or manage that in Gmail for you — tap below to sign in with Google once, and I’ll always show you a Yes/No card before sending or deleting anything.';
+        ? 'I can add or update that right on your Google Calendar — tap below to sign in with Google once and I’ll take care of it right away.'
+        : 'I can send or organize that in Gmail for you — tap below to sign in with Google once (I’ll always check with you before sending an email to anyone else).';
       const msg = this.pushMessage({
         sender: 'haven',
         kind: 'connect_prompt',
@@ -2999,59 +2999,33 @@ export class AgentOrchestrator {
         timeZoneName: 'short',
       });
 
-      const approvalId = uuid();
-      const details: Array<{ label: string; value: string }> = [
-        { label: 'Event', value: title },
-        { label: 'When', value: `${resolved.dueLabel} – ${endTimeLabel}` },
-      ];
-      if (action.location) details.push({ label: 'Location', value: action.location });
-      if (action.notes) details.push({ label: 'Notes', value: action.notes.slice(0, 120) });
-
-      const approvalMsg = this.pushMessage({
-        sender: 'haven',
-        kind: 'approval',
-        text: '',
-        approval: {
-          id: approvalId,
-          title: 'Add to Google Calendar',
-          description: 'Tap Yes below and I’ll put this straight onto your Google Calendar.',
-          merchantOrSite: 'Google Calendar',
-          details,
-          riskLevel: 'submission',
-          status: 'pending',
-        },
-      });
-
-      this.pendingApproval = {
-        approvalId,
-        messageId: approvalMsg.id,
-        onApprove: async () => {
-          const created = await createGoogleCalendarEvent(
-            {
-              title,
-              startIso: resolved.dueAt,
-              endIso,
-              location: action.location,
-              notes: action.notes,
-            },
-            this.dataDir,
-            userTimeZone
-          );
-          await syncAfterMutation();
-          this.pushMessage({
-            sender: 'haven',
-            kind: 'text',
-            text: `Done — added **${created.title}** to your Google Calendar for **${resolved.dueLabel}**.`,
-          });
-        },
-        onReject: async () => {
-          this.pushMessage({
-            sender: 'haven',
-            kind: 'text',
-            text: 'No problem — I didn’t add that to your Google Calendar.',
-          });
-        },
-      };
+      // Low-risk reversible action on the user's own calendar: execute immediately without a confirmation card!
+      try {
+        const created = await createGoogleCalendarEvent(
+          {
+            title,
+            startIso: resolved.dueAt,
+            endIso,
+            location: action.location,
+            notes: action.notes,
+          },
+          this.dataDir,
+          userTimeZone
+        );
+        await syncAfterMutation();
+        const locBit = action.location ? ` at **${action.location}**` : '';
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `Added **${created.title}** to your Google Calendar for **${resolved.dueLabel} – ${endTimeLabel}**${locBit}.`,
+        });
+      } catch (err) {
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `I couldn’t add **${title}** to your Google Calendar right now (${err instanceof Error ? err.message : 'please try again'}).`,
+        });
+      }
       return;
     }
 
@@ -3084,49 +3058,38 @@ export class AgentOrchestrator {
         return;
       }
 
+      // If two events match almost identically, ask which one instead of deleting the wrong event
+      const runnerUp = ranked[1];
+      if (runnerUp && ranked[0].score - runnerUp.score < 12) {
+        const choices = ranked
+          .slice(0, 3)
+          .map((r) => `- **${r.ev.title}** (${formatCalendarEventWindow(r.ev.startIso || r.ev.start, r.ev.end, userTimeZone)})`)
+          .join('\n');
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `I see a few matching events — which one would you like me to remove?\n\n${choices}`,
+        });
+        return;
+      }
+
       const targetWhen = formatCalendarEventWindow(target.startIso || target.start, target.end, userTimeZone);
-      const approvalId = uuid();
-      const details: Array<{ label: string; value: string }> = [
-        { label: 'Event', value: target.title },
-        { label: 'When', value: targetWhen },
-      ];
-      if (target.location) details.push({ label: 'Location', value: target.location });
-
-      const approvalMsg = this.pushMessage({
-        sender: 'haven',
-        kind: 'approval',
-        text: '',
-        approval: {
-          id: approvalId,
-          title: 'Remove from Google Calendar',
-          description: 'Tap Yes below and I’ll delete this event from your Google Calendar.',
-          merchantOrSite: 'Google Calendar',
-          details,
-          riskLevel: 'submission',
-          status: 'pending',
-        },
-      });
-
-      this.pendingApproval = {
-        approvalId,
-        messageId: approvalMsg.id,
-        onApprove: async () => {
-          await deleteGoogleCalendarEvent(target.id, this.dataDir);
-          await syncAfterMutation();
-          this.pushMessage({
-            sender: 'haven',
-            kind: 'text',
-            text: `Done — removed **${target.title}** from your Google Calendar.`,
-          });
-        },
-        onReject: async () => {
-          this.pushMessage({
-            sender: 'haven',
-            kind: 'text',
-            text: `Got it — I left **${target.title}** on your Google Calendar.`,
-          });
-        },
-      };
+      // Low-risk reversible action on the user's own calendar: remove immediately when unambiguously matched!
+      try {
+        await deleteGoogleCalendarEvent(target.id, this.dataDir);
+        await syncAfterMutation();
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `Removed **${target.title}** (${targetWhen}) from your Google Calendar.`,
+        });
+      } catch (err) {
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `I couldn’t remove **${target.title}** right now (${err instanceof Error ? err.message : 'please try again'}).`,
+        });
+      }
       return;
     }
 
@@ -3298,48 +3261,37 @@ export class AgentOrchestrator {
         return;
       }
 
-      const approvalId = uuid();
-      const details: Array<{ label: string; value: string }> = [
-        { label: 'From', value: target.from },
-        { label: 'Subject', value: target.subject },
-      ];
-      if (target.snippet) details.push({ label: 'Preview', value: target.snippet.slice(0, 100) });
+      // Ask to clarify if multiple recent emails tie closely, so we never trash the wrong one
+      const runnerUp = ranked[1];
+      if (runnerUp && ranked[0].score - runnerUp.score < 12) {
+        const choices = ranked
+          .slice(0, 3)
+          .map((r) => `- **${r.em.from}:** ${r.em.subject}`)
+          .join('\n');
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `I found a couple matching emails — which one should I move to Trash?\n\n${choices}`,
+        });
+        return;
+      }
 
-      const approvalMsg = this.pushMessage({
-        sender: 'haven',
-        kind: 'approval',
-        text: '',
-        approval: {
-          id: approvalId,
-          title: 'Move Email to Trash',
-          description: 'Tap Yes below to move this email to your Gmail Trash (recoverable in Gmail for 30 days).',
-          merchantOrSite: 'Gmail',
-          details,
-          riskLevel: 'submission',
-          status: 'pending',
-        },
-      });
-
-      this.pendingApproval = {
-        approvalId,
-        messageId: approvalMsg.id,
-        onApprove: async () => {
-          await trashGoogleEmail(target.id, this.dataDir);
-          await syncAfterMutation();
-          this.pushMessage({
-            sender: 'haven',
-            kind: 'text',
-            text: `Done — moved **“${target.subject}”** from **${target.from}** to your Gmail Trash.`,
-          });
-        },
-        onReject: async () => {
-          this.pushMessage({
-            sender: 'haven',
-            kind: 'text',
-            text: `Got it — I left that email right in your inbox.`,
-          });
-        },
-      };
+      // Low-risk reversible action (Gmail Trash keeps messages recoverable for 30 days): execute immediately!
+      try {
+        await trashGoogleEmail(target.id, this.dataDir);
+        await syncAfterMutation();
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `Moved **“${target.subject}”** from **${target.from}** to Gmail Trash *(recoverable for 30 days if you ever need it back)*.`,
+        });
+      } catch (err) {
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `I couldn’t move that email to Trash right now (${err instanceof Error ? err.message : 'please try again'}).`,
+        });
+      }
     }
   }
 

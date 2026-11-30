@@ -242,6 +242,20 @@ export interface WorkspaceAccountSummary {
   lastActiveAt?: string;
 }
 
+export type FeedbackKind = 'bug' | 'feature' | 'general';
+
+export interface FeedbackItem {
+  id: string;
+  kind: FeedbackKind;
+  message: string;
+  workspaceId: string;
+  userHandle: string;
+  userName: string;
+  pageContext?: string;
+  status: 'new' | 'done';
+  createdAt: string;
+}
+
 export interface PushStatus {
   publicKey: string;
   subscribers: number;

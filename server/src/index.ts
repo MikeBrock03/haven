@@ -8,6 +8,7 @@ import express from 'express';
 import type { PushSubscription } from 'web-push';
 import { WebSocketServer } from 'ws';
 import { CONNECTOR_META, type ConnectorId } from './connectors.js';
+import { FeedbackStore, type FeedbackKind } from './feedbackStore.js';
 import { listAvailableModels, testEngineConnection } from './llmProviders.js';
 import { reverseGeocodeLocation } from './locationService.js';
 import type { MemoryCategory } from './memoryStore.js';
@@ -120,6 +121,23 @@ const workspaces = new WorkspaceManager({
   getConfig: () => engineConfig,
   ownerPin: initialOwnerPin,
 });
+const feedbackStore = new FeedbackStore(DATA_ROOT);
+const feedbackTimestamps = new Map<string, number[]>();
+
+function isFeedbackThrottled(workspaceId: string): boolean {
+  const now = Date.now();
+  const recent = (feedbackTimestamps.get(workspaceId) || []).filter((ts) => now - ts < 60 * 60 * 1000);
+  if (recent.length === 0) feedbackTimestamps.delete(workspaceId);
+  else feedbackTimestamps.set(workspaceId, recent);
+  return recent.length >= 15;
+}
+
+function recordFeedbackAttempt(workspaceId: string): void {
+  const now = Date.now();
+  const recent = (feedbackTimestamps.get(workspaceId) || []).filter((ts) => now - ts < 60 * 60 * 1000);
+  recent.push(now);
+  feedbackTimestamps.set(workspaceId, recent);
+}
 
 // Pre-warm Michael's owner workspace cleanly on startup
 workspaces.getOrCreateRuntime('owner');
@@ -542,6 +560,88 @@ app.delete('/api/admin/testers/:id', (req, res) => {
   res.json({ ok: deleted, testers: workspaces.listTestersSummary() });
 });
 
+// Tester Feedback & Feature Requests (any signed-in user can submit; owner-only inbox!)
+app.post('/api/feedback', (req, res) => {
+  const ws = getReqWorkspace(res);
+  if (isFeedbackThrottled(ws.id)) {
+    res.status(429).json({ error: 'You’ve sent a lot of feedback recently — please wait a bit and try again.' });
+    return;
+  }
+  const { kind, message, pageContext } = (req.body || {}) as {
+    kind?: string;
+    message?: string;
+    pageContext?: string;
+  };
+  const cleanKind: FeedbackKind = kind === 'bug' || kind === 'feature' || kind === 'general' ? kind : 'general';
+  const cleanMsg = typeof message === 'string' ? message.trim() : '';
+  if (cleanMsg.length < 3) {
+    res.status(400).json({ error: 'Please write at least a few words of feedback.' });
+    return;
+  }
+  if (cleanMsg.length > 2000) {
+    res.status(400).json({ error: 'Feedback must be 2,000 characters or less.' });
+    return;
+  }
+  const summary = workspaces.getAccountSummary(ws.id);
+  const userHandle =
+    ws.role === 'owner' && summary?.handle && !summary.handle.includes('@')
+      ? 'brockman.michael2003@gmail.com'
+      : summary?.handle || ws.id;
+  const userName = ws.profile.get().userName || summary?.displayName || 'Tester';
+  const saved = feedbackStore.submit({
+    kind: cleanKind,
+    message: cleanMsg,
+    workspaceId: ws.id,
+    userHandle,
+    userName,
+    pageContext: typeof pageContext === 'string' ? pageContext : undefined,
+  });
+  recordFeedbackAttempt(ws.id);
+  res.status(201).json({ ok: true, item: saved });
+});
+
+app.get('/api/admin/feedback', (_req, res) => {
+  const ws = getReqWorkspace(res);
+  if (ws.role !== 'owner') {
+    res.status(403).json({ error: 'Only the Haven owner can view tester feedback.' });
+    return;
+  }
+  res.json({ ok: true, items: feedbackStore.list(), unreadCount: feedbackStore.countUnread() });
+});
+
+app.patch('/api/admin/feedback/:id', (req, res) => {
+  const ws = getReqWorkspace(res);
+  if (ws.role !== 'owner') {
+    res.status(403).json({ error: 'Only the Haven owner can update tester feedback.' });
+    return;
+  }
+  const status = (req.body as { status?: string })?.status;
+  if (status !== 'new' && status !== 'done') {
+    res.status(400).json({ error: 'status must be new or done' });
+    return;
+  }
+  const updated = feedbackStore.setStatus(req.params.id, status);
+  if (!updated) {
+    res.status(404).json({ error: 'Feedback item not found.' });
+    return;
+  }
+  res.json({ ok: true, item: updated, items: feedbackStore.list() });
+});
+
+app.delete('/api/admin/feedback/:id', (req, res) => {
+  const ws = getReqWorkspace(res);
+  if (ws.role !== 'owner') {
+    res.status(403).json({ error: 'Only the Haven owner can delete tester feedback.' });
+    return;
+  }
+  const removed = feedbackStore.remove(req.params.id);
+  if (!removed) {
+    res.status(404).json({ error: 'Feedback item not found.' });
+    return;
+  }
+  res.json({ ok: true, items: feedbackStore.list() });
+});
+
 function sanitizeConfigForClient(cfg: EngineConfig, availableModels: string[] = []) {
   return {
     ...cfg,
@@ -618,6 +718,7 @@ app.get('/api/bootstrap', async (req, res) => {
           accessPin: workspaces.getOwnerPin(),
           inviteCode: workspaces.getInviteCode(),
           testers: workspaces.listTestersSummary(),
+          feedbackItems: feedbackStore.list(),
         }
       : {}),
     push: {

@@ -6,6 +6,7 @@ import {
   Menu,
   Mic,
   MicOff,
+  MessageSquarePlus,
 } from 'lucide-react';
 import type {
   BrowserFrame,
@@ -14,6 +15,7 @@ import type {
   ConnectorId,
   ConnectorsSnapshot,
   EngineConfigClient,
+  FeedbackItem,
   IntegrationReadiness,
   MemoryCategory,
   MemoryItem,
@@ -31,6 +33,7 @@ import { MemoryView } from './components/MemoryView';
 import { NavMenuDrawer, type NavDestination } from './components/NavMenuDrawer';
 import { PersonalizeView } from './components/PersonalizeView';
 import { OnboardingFlow } from './components/OnboardingFlow';
+import { FeedbackModal } from './components/FeedbackModal';
 import {
   countSavedBanksInVault,
   RealConnectModal,
@@ -206,6 +209,8 @@ export default function App() {
   const [serverAccessPin, setServerAccessPin] = useState('');
   const [inviteCode, setInviteCode] = useState('');
   const [testers, setTesters] = useState<WorkspaceAccountSummary[]>([]);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const [feedbackItems, setFeedbackItems] = useState<FeedbackItem[]>([]);
   const [, setServerUrlInput] = useState(() => getApiBase());
   const [bootstrapTick, setBootstrapTick] = useState(0);
 
@@ -423,6 +428,8 @@ export default function App() {
           else setInviteCode('');
           if (Array.isArray(data.testers)) setTesters(data.testers);
           else setTesters([]);
+          if (Array.isArray(data.feedbackItems)) setFeedbackItems(data.feedbackItems);
+          else setFeedbackItems([]);
           if (data.push?.publicKey) setVapidPublicKey(data.push.publicKey);
           if (data.config) setConfig(data.config);
           setBootstrapped(true);
@@ -1416,6 +1423,8 @@ export default function App() {
     setServerAccessPin('');
     setInviteCode('');
     setTesters([]);
+    setFeedbackItems([]);
+    setFeedbackOpen(false);
     setPinError(null);
     setSignInPromptOpen(true);
     setPinRequired(true);
@@ -1540,8 +1549,8 @@ export default function App() {
 
       {/* Edge-to-Edge Native App Shell on iPhone, Framed Porcelain Sheet on Desktop */}
       <div className="h-full w-full max-w-[660px] bg-white sm:rounded-[30px] sm:border sm:border-black/[0.06] sm:shadow-[0_26px_80px_-28px_rgba(24,24,27,0.16)] flex flex-col overflow-hidden pt-[env(safe-area-inset-top)]">
-        {/* Native Centered-Profile App Bar with Clear Labeled Menu Button */}
-        <header className="shrink-0 px-3 sm:px-4 pt-1.5 pb-1.5 sm:pt-2.5 sm:pb-2.5 bg-white/95 backdrop-blur-md border-b border-black/[0.06] grid grid-cols-[92px_1fr_92px] items-center z-20">
+        {/* Native Centered-Profile App Bar with Clear Labeled Menu & Feedback Buttons */}
+        <header className="shrink-0 px-3 sm:px-4 pt-1.5 pb-1.5 sm:pt-2.5 sm:pb-2.5 bg-white/95 backdrop-blur-md border-b border-black/[0.06] grid grid-cols-[104px_1fr_104px] sm:grid-cols-[118px_1fr_118px] items-center z-20">
           {/* Left: Clear Labeled Menu Button (44px+ touch target, zero icon mystery!) */}
           <div className="flex items-center justify-start">
             <button
@@ -1597,7 +1606,7 @@ export default function App() {
             </div>
           </button>
 
-          {/* Right: Contextual Action Only When Browser Is Live (No Duplicate Back Controls!) */}
+          {/* Right: Live Browser View When Active, Otherwise Always-Reachable Feedback Button */}
           <div className="flex items-center justify-end">
             {vmIsLive ? (
               <button
@@ -1611,7 +1620,16 @@ export default function App() {
                 <span className="hidden sm:inline">View</span>
               </button>
             ) : (
-              <div className="w-11" aria-hidden="true" />
+              <button
+                type="button"
+                onClick={() => setFeedbackOpen(true)}
+                className="h-11 px-2.5 sm:px-3 rounded-2xl bg-[#F5F4F0] hover:bg-[#EAE8E0] text-[#18181B] inline-flex items-center justify-center gap-1.5 text-[13px] sm:text-[13.5px] font-semibold transition active:scale-[0.96] whitespace-nowrap"
+                title="Send feedback or feature request"
+                aria-label="Send feedback or feature request"
+              >
+                <MessageSquarePlus className="w-4 h-4 text-[#146C4B] stroke-[2.1] shrink-0" />
+                <span>Feedback</span>
+              </button>
             )}
           </div>
         </header>
@@ -1812,6 +1830,12 @@ export default function App() {
         savedVaultCount={vault.length}
         unreadChat={unreadProactive}
         isWorking={isWorking}
+        onOpenFeedback={() => setFeedbackOpen(true)}
+        unreadFeedbackCount={
+          account?.role === 'owner'
+            ? feedbackItems.filter((f) => f.status === 'new').length
+            : 0
+        }
       />
 
       {/* Official Connection Modal (Google OAuth, Plaid Link, Apple Calendar) */}
@@ -1874,6 +1898,8 @@ export default function App() {
         inviteCode={inviteCode}
         testers={testers}
         onTestersUpdated={setTesters}
+        feedbackItems={feedbackItems}
+        onFeedbackUpdated={setFeedbackItems}
         onSignOut={handleSignOut}
         onClose={() => setDrawerOpen(false)}
         config={config}
@@ -1902,6 +1928,24 @@ export default function App() {
         onDeleteVaultEntry={handleDeleteVaultEntry}
         onShredVm={handleShredVm}
         onReplayOnboarding={() => void handleSaveProfile({ onboardingCompleted: false })}
+      />
+
+      {/* Quick Tester Feedback & Feature Request Modal */}
+      <FeedbackModal
+        open={feedbackOpen}
+        onClose={() => setFeedbackOpen(false)}
+        pageContext={activeView}
+        largeText={isLarge}
+        onSubmitted={() => {
+          if (account?.role === 'owner') {
+            apiFetch('/api/admin/feedback')
+              .then((r) => (r.ok ? r.json() : null))
+              .then((d) => {
+                if (Array.isArray(d?.items)) setFeedbackItems(d.items);
+              })
+              .catch(() => {});
+          }
+        }}
       />
     </div>
   );

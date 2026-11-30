@@ -10,6 +10,7 @@ import {
   Lock,
   ChevronRight,
   Type,
+  MessageSquarePlus,
 } from 'lucide-react';
 import type { UserProfile } from '../types';
 import { HavenAvatar } from './HavenAvatar';
@@ -34,6 +35,8 @@ interface NavMenuDrawerProps {
   savedVaultCount: number;
   unreadChat: boolean;
   isWorking: boolean;
+  onOpenFeedback?: () => void;
+  unreadFeedbackCount?: number;
 }
 
 export const NavMenuDrawer: React.FC<NavMenuDrawerProps> = ({
@@ -48,6 +51,8 @@ export const NavMenuDrawer: React.FC<NavMenuDrawerProps> = ({
   savedVaultCount,
   unreadChat,
   isWorking,
+  onOpenFeedback,
+  unreadFeedbackCount = 0,
 }) => {
   if (!open) return null;
 
@@ -101,6 +106,7 @@ export const NavMenuDrawer: React.FC<NavMenuDrawerProps> = ({
       label: 'Privacy & How It Works',
       subtitle: `How ${name} keeps you safe`,
       icon: <ShieldCheck className="w-5 h-5" />,
+      badge: unreadFeedbackCount > 0 ? unreadFeedbackCount : undefined,
     },
   ];
 
@@ -195,6 +201,32 @@ export const NavMenuDrawer: React.FC<NavMenuDrawerProps> = ({
               </button>
             );
           })}
+
+          {onOpenFeedback && (
+            <div className="pt-2 mt-2 border-t border-black/[0.06]">
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenFeedback();
+                }}
+                className="w-full min-h-[58px] px-3 py-2.5 rounded-[20px] flex items-center gap-3 text-left text-[#18181B] hover:bg-[#EEF6F1] transition"
+              >
+                <div className="h-10 w-10 rounded-2xl bg-[#EEF6F1] text-[#146C4B] flex items-center justify-center shrink-0">
+                  <MessageSquarePlus className="w-5 h-5" />
+                </div>
+                <div className="flex-1 min-w-0">
+                  <div className={`font-semibold leading-snug ${isLarge ? 'text-[16.5px]' : 'text-[15px]'}`}>
+                    Send Feedback &amp; Ideas
+                  </div>
+                  <p className={`text-zinc-600 leading-snug mt-0.5 ${isLarge ? 'text-[14px]' : 'text-[13px]'}`}>
+                    Report a bug or request a feature
+                  </p>
+                </div>
+                <ChevronRight className="w-4 h-4 text-zinc-600 shrink-0" />
+              </button>
+            </div>
+          )}
         </nav>
 
         {/* Quick Elderly-Friendly Text Size Toggle + Privacy Footer */}
