@@ -368,18 +368,21 @@ export function resolveReminderDue(
   userText: string,
   now = new Date(),
   userTimeZone?: string
-): { dueLabel: string; dueAt: string } {
+): { dueLabel: string; dueAt: string; inferredFallback?: boolean; hasTimeSpec?: boolean } {
   const tz = sanitizeTimeZone(userTimeZone);
   const combined = `${rawDue || ''} ${userText || ''}`.toLowerCase();
   let target: Date;
+  let hasTimeSpec = false;
 
   // Relative offset ("in 30 minutes", "in 2 hours")
   const relMin = combined.match(/\bin\s+(\d+)\s*(?:min|mins|minute|minutes)\b/);
   const relHr = combined.match(/\bin\s+(\d+)\s*(?:hr|hrs|hour|hours)\b/);
   if (relMin) {
     target = new Date(now.getTime() + Number(relMin[1]) * 60_000);
+    hasTimeSpec = true;
   } else if (relHr) {
     target = new Date(now.getTime() + Number(relHr[1]) * 60 * 60_000);
+    hasTimeSpec = true;
   } else {
     const nowZ = getZonedParts(now, tz);
     let wallDate = { year: nowZ.year, month: nowZ.month, day: nowZ.day };
@@ -394,6 +397,8 @@ export function resolveReminderDue(
           return {
             dueLabel: formatDayAndTimeInZone(parsedIso, tz, true),
             dueAt: parsedIso.toISOString(),
+            inferredFallback: false,
+            hasTimeSpec: true,
           };
         }
       } else {
@@ -411,6 +416,8 @@ export function resolveReminderDue(
         return {
           dueLabel: formatDayAndTimeInZone(dt, tz, true),
           dueAt: dt.toISOString(),
+          inferredFallback: false,
+          hasTimeSpec: true,
         };
       }
     }
@@ -498,30 +505,39 @@ export function resolveReminderDue(
       if (isPm && hr < 12) hr += 12;
       if (!isPm && hr === 12) hr = 0;
       explicitTime = true;
+      hasTimeSpec = true;
     } else if (time24Match) {
       hr = Number(time24Match[1]);
       min = Number(time24Match[2]);
       explicitTime = true;
+      hasTimeSpec = true;
     } else if (/\bnoon\b|\bmidday\b/.test(combined)) {
       hr = 12;
       explicitTime = true;
+      hasTimeSpec = true;
     } else if (/\bmidnight\b/.test(combined)) {
       hr = 0;
       explicitTime = true;
+      hasTimeSpec = true;
     } else if (/\bmorning\b/.test(combined)) {
       hr = 9;
+      hasTimeSpec = true;
     } else if (/\bafternoon\b/.test(combined)) {
       hr = 14;
+      hasTimeSpec = true;
     } else if (/\bevening\b|\btonight\b/.test(combined)) {
       hr = 19;
+      hasTimeSpec = true;
     } else if (matchedDate) {
       hr = 9;
     } else {
-      // Fallback: 1 hour from now
+      // Fallback: 1 hour from now (flagged so instant calendar writes can ask instead of guessing!)
       target = new Date(now.getTime() + 60 * 60_000);
       return {
         dueLabel: formatDayAndTimeInZone(target, tz, true),
         dueAt: target.toISOString(),
+        inferredFallback: true,
+        hasTimeSpec: false,
       };
     }
 
@@ -535,7 +551,68 @@ export function resolveReminderDue(
   return {
     dueLabel: formatDayAndTimeInZone(target, tz, true),
     dueAt: target.toISOString(),
+    inferredFallback: false,
+    hasTimeSpec,
   };
+}
+
+const ITEM_MATCH_STOP_WORDS = new Set([
+  'email', 'emails', 'mail', 'message', 'messages', 'inbox', 'from', 'the', 'about',
+  'that', 'this', 'event', 'events', 'calendar', 'meeting', 'appointment', 'delete',
+  'remove', 'cancel', 'trash', 'please', 'can', 'you', 'my', 'for', 'with', 'and',
+]);
+
+function escapeMatchRegex(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function hasWordBoundaryMatch(haystack: string, needle: string): boolean {
+  if (!haystack || !needle) return false;
+  const re = new RegExp(`(?:^|[^a-z0-9])${escapeMatchRegex(needle)}(?:$|[^a-z0-9])`, 'i');
+  return re.test(haystack);
+}
+
+/**
+ * Field-weighted, word-boundary matcher used before unconfirmed calendar/email deletions.
+ * Primary fields (title / sender / subject) can score up to 100; secondary-only matches
+ * (notes / email snippet) are capped at 45 — strictly below the instant-delete threshold (55).
+ */
+export function scoreItemMatch(
+  query: string,
+  primaryFields: Array<string | undefined>,
+  secondaryFields: Array<string | undefined> = []
+): number {
+  const q = query.toLowerCase().trim();
+  if (!q) return 0;
+  const primary = primaryFields.filter(Boolean).join(' ').toLowerCase();
+  const secondary = secondaryFields.filter(Boolean).join(' ').toLowerCase();
+  if (!primary && !secondary) return 0;
+
+  if (q.length >= 3 && hasWordBoundaryMatch(primary, q)) return 100;
+
+  const tokens = q
+    .split(/[^a-z0-9@.]+/)
+    .map((t) => t.replace(/^\.+|\.+$/g, ''))
+    .filter((t) => t.length > 2 && !ITEM_MATCH_STOP_WORDS.has(t));
+  if (!tokens.length) return 0;
+
+  let primaryHits = 0;
+  let secondaryOnlyHits = 0;
+  for (const tok of tokens) {
+    if (hasWordBoundaryMatch(primary, tok)) {
+      primaryHits++;
+    } else if (hasWordBoundaryMatch(secondary, tok)) {
+      secondaryOnlyHits++;
+    }
+  }
+  if (primaryHits === 0 && secondaryOnlyHits === 0) return 0;
+
+  const primaryScore = (primaryHits / tokens.length) * 90;
+  const secondaryBonus =
+    primaryHits > 0
+      ? (secondaryOnlyHits / tokens.length) * 10
+      : Math.min(45, (secondaryOnlyHits / tokens.length) * 45);
+  return Math.round(primaryScore + secondaryBonus);
 }
 
 export function cleanReminderTitle(rawTitle: string): string {
@@ -2970,24 +3047,31 @@ export class AgentOrchestrator {
       }
     };
 
-    const scoreMatch = (query: string, haystacks: Array<string | undefined>): number => {
-      const q = query.toLowerCase().trim();
-      if (!q) return 0;
-      const joined = haystacks.filter(Boolean).join(' ').toLowerCase();
-      if (!joined) return 0;
-      if (joined.includes(q)) return 100;
-      const tokens = q.split(/\W+/).filter((t) => t.length > 2 && !['email', 'mail', 'from', 'the', 'about', 'that', 'this', 'event', 'calendar'].includes(t));
-      if (!tokens.length) return 0;
-      let hits = 0;
-      for (const tok of tokens) {
-        if (joined.includes(tok)) hits++;
-      }
-      return (hits / tokens.length) * 80;
-    };
-
     if (action.type === 'create_calendar_event') {
       const title = cleanReminderTitle(action.title);
       const resolved = resolveReminderDue(action.dateTimeText || '', rawUserText, new Date(), userTimeZone);
+      if (resolved.inferredFallback) {
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `Sure — what day and time should I put **${title}** on your Google Calendar?`,
+        });
+        return;
+      }
+      if (!resolved.hasTimeSpec) {
+        const dayOnly = new Date(resolved.dueAt).toLocaleDateString('en-US', {
+          timeZone: userTimeZone,
+          weekday: 'long',
+          month: 'short',
+          day: 'numeric',
+        });
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `Sure — what time should I put **${title}** on your Google Calendar for **${dayOnly}**?`,
+        });
+        return;
+      }
       const startMs = new Date(resolved.dueAt).getTime();
       const durationMin = Math.min(480, Math.max(15, Number(action.durationMinutes) || 60));
       const endDate = new Date(startMs + durationMin * 60_000);
@@ -3035,14 +3119,15 @@ export class AgentOrchestrator {
         .map((ev) => ({
           ev,
           score: Math.max(
-            scoreMatch(action.matchTitle, [ev.title, ev.location, ev.notes]),
-            scoreMatch(rawUserText, [ev.title, ev.location])
+            scoreItemMatch(action.matchTitle, [ev.title], [ev.location, ev.notes]),
+            scoreItemMatch(rawUserText, [ev.title], [ev.location])
           ),
         }))
-        .filter((x) => x.score >= 35)
+        .filter((x) => x.score >= 30)
         .sort((a, b) => b.score - a.score);
 
-      const target = ranked[0]?.ev;
+      const top = ranked[0];
+      const target = top?.ev;
       if (!target) {
         const listPreview = events.length
           ? `\n\nHere’s what I see coming up:\n${events
@@ -3058,9 +3143,9 @@ export class AgentOrchestrator {
         return;
       }
 
-      // If two events match almost identically, ask which one instead of deleting the wrong event
+      // Require a confident primary-field match (>= 55) and clear separation (>= 15) before deleting without asking
       const runnerUp = ranked[1];
-      if (runnerUp && ranked[0].score - runnerUp.score < 12) {
+      if (top.score < 55 || (runnerUp && top.score - runnerUp.score < 15)) {
         const choices = ranked
           .slice(0, 3)
           .map((r) => `- **${r.ev.title}** (${formatCalendarEventWindow(r.ev.startIso || r.ev.start, r.ev.end, userTimeZone)})`)
@@ -3068,7 +3153,10 @@ export class AgentOrchestrator {
         this.pushMessage({
           sender: 'haven',
           kind: 'text',
-          text: `I see a few matching events — which one would you like me to remove?\n\n${choices}`,
+          text:
+            ranked.length === 1
+              ? `Just to be sure I remove the right event — did you mean this one?\n\n${choices}`
+              : `I see a few matching events — which one would you like me to remove?\n\n${choices}`,
         });
         return;
       }
@@ -3128,7 +3216,7 @@ export class AgentOrchestrator {
         const ranked = emails
           .map((em) => ({
             em,
-            score: scoreMatch(query, [em.from, em.fromEmail, em.subject, em.snippet]),
+            score: scoreItemMatch(query, [em.from, em.fromEmail, em.subject], [em.snippet]),
           }))
           .filter((x) => x.score >= 30 && Boolean(x.em.fromEmail))
           .sort((a, b) => b.score - a.score);
@@ -3238,14 +3326,15 @@ export class AgentOrchestrator {
         .map((em) => ({
           em,
           score: Math.max(
-            scoreMatch(action.matchQuery, [em.from, em.fromEmail, em.subject, em.snippet]),
-            scoreMatch(rawUserText, [em.from, em.subject])
+            scoreItemMatch(action.matchQuery, [em.from, em.fromEmail, em.subject], [em.snippet]),
+            scoreItemMatch(rawUserText, [em.from, em.fromEmail, em.subject])
           ),
         }))
         .filter((x) => x.score >= 30)
         .sort((a, b) => b.score - a.score);
 
-      const target = ranked[0]?.em;
+      const top = ranked[0];
+      const target = top?.em;
       if (!target) {
         const listPreview = emails.length
           ? `\n\nHere are the most recent emails in your inbox:\n${emails
@@ -3261,9 +3350,9 @@ export class AgentOrchestrator {
         return;
       }
 
-      // Ask to clarify if multiple recent emails tie closely, so we never trash the wrong one
+      // Require a confident primary-field match (>= 55) and clear separation (>= 15) before trashing without asking
       const runnerUp = ranked[1];
-      if (runnerUp && ranked[0].score - runnerUp.score < 12) {
+      if (top.score < 55 || (runnerUp && top.score - runnerUp.score < 15)) {
         const choices = ranked
           .slice(0, 3)
           .map((r) => `- **${r.em.from}:** ${r.em.subject}`)
@@ -3271,7 +3360,10 @@ export class AgentOrchestrator {
         this.pushMessage({
           sender: 'haven',
           kind: 'text',
-          text: `I found a couple matching emails — which one should I move to Trash?\n\n${choices}`,
+          text:
+            ranked.length === 1
+              ? `Just to be sure I trash the right email — did you mean this one?\n\n${choices}`
+              : `I found a couple matching emails — which one should I move to Trash?\n\n${choices}`,
         });
         return;
       }

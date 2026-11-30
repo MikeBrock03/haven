@@ -1550,7 +1550,7 @@ export default function App() {
       {/* Edge-to-Edge Native App Shell on iPhone, Framed Porcelain Sheet on Desktop */}
       <div className="h-full w-full max-w-[660px] bg-white sm:rounded-[30px] sm:border sm:border-black/[0.06] sm:shadow-[0_26px_80px_-28px_rgba(24,24,27,0.16)] flex flex-col overflow-hidden pt-[env(safe-area-inset-top)]">
         {/* Native Centered-Profile App Bar with Clear Labeled Menu & Feedback Buttons */}
-        <header className="shrink-0 px-3 sm:px-4 pt-1.5 pb-1.5 sm:pt-2.5 sm:pb-2.5 bg-white/95 backdrop-blur-md border-b border-black/[0.06] grid grid-cols-[104px_1fr_104px] sm:grid-cols-[118px_1fr_118px] items-center z-20">
+        <header className="shrink-0 px-3 sm:px-4 pt-1.5 pb-1.5 sm:pt-2.5 sm:pb-2.5 bg-white/95 backdrop-blur-md border-b border-black/[0.06] grid grid-cols-[1fr_auto_1fr] gap-1 items-center z-20">
           {/* Left: Clear Labeled Menu Button (44px+ touch target, zero icon mystery!) */}
           <div className="flex items-center justify-start">
             <button
@@ -1572,7 +1572,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => setActiveView((v) => (v === 'personalize' ? 'chat' : 'personalize'))}
-            className="flex flex-col items-center justify-center min-w-0 group py-0.5 rounded-2xl hover:bg-[#F7F6F1]/80 transition px-1.5"
+            className="flex flex-col items-center justify-center min-w-0 max-w-[164px] sm:max-w-[260px] group py-0.5 rounded-2xl hover:bg-[#F7F6F1]/80 transition px-1.5"
             title={`Customize ${assistantName}`}
             aria-label={`${assistantName} profile — tap to personalize`}
           >
@@ -1932,6 +1932,7 @@ export default function App() {
 
       {/* Quick Tester Feedback & Feature Request Modal */}
       <FeedbackModal
+        key={account?.id || 'guest'}
         open={feedbackOpen}
         onClose={() => setFeedbackOpen(false)}
         pageContext={activeView}

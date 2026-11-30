@@ -126,6 +126,7 @@ const feedbackTimestamps = new Map<string, number[]>();
 
 function isFeedbackThrottled(workspaceId: string): boolean {
   const now = Date.now();
+  pruneRateLimitMaps(now);
   const recent = (feedbackTimestamps.get(workspaceId) || []).filter((ts) => now - ts < 60 * 60 * 1000);
   if (recent.length === 0) feedbackTimestamps.delete(workspaceId);
   else feedbackTimestamps.set(workspaceId, recent);
@@ -170,6 +171,13 @@ function pruneRateLimitMaps(now: number): void {
       const fresh = list.filter((ts) => now - ts < 60 * 60 * 1000);
       if (fresh.length === 0) registerTimestamps.delete(k);
       else registerTimestamps.set(k, fresh);
+    }
+  }
+  if (feedbackTimestamps.size > 500) {
+    for (const [k, list] of feedbackTimestamps.entries()) {
+      const fresh = list.filter((ts) => now - ts < 60 * 60 * 1000);
+      if (fresh.length === 0) feedbackTimestamps.delete(k);
+      else feedbackTimestamps.set(k, fresh);
     }
   }
 }
@@ -583,10 +591,7 @@ app.post('/api/feedback', (req, res) => {
     return;
   }
   const summary = workspaces.getAccountSummary(ws.id);
-  const userHandle =
-    ws.role === 'owner' && summary?.handle && !summary.handle.includes('@')
-      ? 'brockman.michael2003@gmail.com'
-      : summary?.handle || ws.id;
+  const userHandle = summary?.handle || ws.id;
   const userName = ws.profile.get().userName || summary?.displayName || 'Tester';
   const saved = feedbackStore.submit({
     kind: cleanKind,

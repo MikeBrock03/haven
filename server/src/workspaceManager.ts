@@ -22,6 +22,10 @@ import { EphemeralVMManager } from './vmManager.js';
 
 export type WorkspaceRole = 'owner' | 'tester';
 
+function getOwnerEmailAlias(): string {
+  return (process.env.HAVEN_OWNER_EMAIL || 'brockman.michael2003@gmail.com').trim().toLowerCase();
+}
+
 export interface WorkspaceAccountRecord {
   id: string;
   handle: string;
@@ -358,9 +362,10 @@ export class WorkspaceManager {
 
     // If handle/email is provided, match strictly against that account
     if (cleanHandle) {
+      const ownerEmail = getOwnerEmailAlias();
       for (const rec of this.accounts.values()) {
         const isOwnerEmailAlias =
-          rec.id === 'owner' && cleanHandle === 'brockman.michael2003@gmail.com';
+          rec.id === 'owner' && Boolean(ownerEmail) && cleanHandle === ownerEmail;
         if (rec.handle === cleanHandle || isOwnerEmailAlias) {
           const matched =
             rec.id === 'owner'
@@ -426,7 +431,8 @@ export class WorkspaceManager {
     if (this.ownerPinMatches(cleanPass)) {
       return { ok: false, error: 'Please choose a different personal passcode.', status: 400 };
     }
-    const reservedOwnerHandles = new Set(['michael', 'owner', 'brockman.michael2003@gmail.com']);
+    const ownerEmail = getOwnerEmailAlias();
+    const reservedOwnerHandles = new Set(['michael', 'owner', ...(ownerEmail ? [ownerEmail] : [])]);
     if (reservedOwnerHandles.has(handle)) {
       return {
         ok: false,
@@ -601,9 +607,14 @@ export class WorkspaceManager {
   getAccountSummary(workspaceId: string) {
     const rec = this.accounts.get(workspaceId);
     if (!rec) return null;
+    const ownerEmail = getOwnerEmailAlias();
+    const displayHandle =
+      rec.role === 'owner' && !rec.handle.includes('@') && ownerEmail
+        ? ownerEmail
+        : rec.handle;
     return {
       id: rec.id,
-      handle: rec.handle,
+      handle: displayHandle,
       displayName: rec.displayName,
       role: rec.role,
       createdAt: rec.createdAt,

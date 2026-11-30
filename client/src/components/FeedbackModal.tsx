@@ -46,7 +46,12 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
   const [sent, setSent] = useState(false);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setMessage('');
+      setError(null);
+      setSent(false);
+      return;
+    }
     setError(null);
     setSent(false);
   }, [open]);

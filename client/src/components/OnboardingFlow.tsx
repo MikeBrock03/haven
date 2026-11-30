@@ -1448,7 +1448,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
               </div>
             )}
 
-            <form onSubmit={(e) => void handleSignInSubmit(e)} className="space-y-3">
+            <form noValidate onSubmit={(e) => void handleSignInSubmit(e)} className="space-y-3">
               <div>
                 <label htmlFor="signin-email" className="block text-[12.5px] font-semibold text-[#57534E] mb-1 pl-1">
                   Email address

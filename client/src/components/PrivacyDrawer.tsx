@@ -160,11 +160,7 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
   const [feedbackErr, setFeedbackErr] = useState<string | null>(null);
   const devPanelRef = useRef<HTMLDivElement>(null);
   const isOwner = !account || account.role === 'owner';
-  const accountEmailDisplay = account
-    ? account.role === 'owner' && !account.handle.includes('@')
-      ? 'brockman.michael2003@gmail.com'
-      : account.handle
-    : '';
+  const accountEmailDisplay = account?.handle || '';
   const unreadFeedbackCount = feedbackItems.filter((f) => f.status === 'new').length;
 
   useEffect(() => {
@@ -173,8 +169,12 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
     setFeedbackLoading(true);
     setFeedbackErr(null);
     apiFetch('/api/admin/feedback')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => {
+      .then(async (r) => {
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          if (!cancelled) setFeedbackErr(d.error || 'Could not load feedback right now.');
+          return;
+        }
         if (!cancelled && Array.isArray(d?.items)) {
           onFeedbackUpdated(d.items);
         }
