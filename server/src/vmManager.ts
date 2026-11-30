@@ -698,9 +698,62 @@ export class EphemeralVMManager {
     const page = await this.ensureBooted();
     this.touchActivity();
     const locator = page.locator(`[data-haven-idx="${index}"]`).first();
-    await locator.selectOption(value).catch(async () => {
-      await locator.selectOption({ label: value });
-    });
+    if ((await locator.count()) === 0) {
+      throw new Error(`Dropdown [${index}] is no longer on the page.`);
+    }
+    const tagName = await locator.evaluate((el) => el.tagName.toLowerCase()).catch(() => '');
+    if (tagName === 'select') {
+      // Resolve exact value, exact label, normalized punctuation-stripped match (handles "···4321" vs "...4321" / "(4321)"),
+      // or token overlap in ~1ms so selectOption NEVER stalls 30-60s!
+      const matchedVal = await locator.evaluate((el, wanted) => {
+        const sel = el as HTMLSelectElement;
+        const rawW = String(wanted || '').toLowerCase().trim();
+        const normW = rawW.replace(/[^a-z0-9]+/g, ' ').trim();
+        const wTokens = normW.split(' ').filter((t) => t.length >= 2);
+        const opts = Array.from(sel.options);
+
+        const exact = opts.find((o) => o.value.toLowerCase() === rawW || o.text.trim().toLowerCase() === rawW);
+        if (exact) return exact.value;
+
+        const normMatch = opts.find((o) => {
+          const nt = o.text.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+          const nv = o.value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+          return Boolean(normW && (nt.includes(normW) || nv.includes(normW) || normW.includes(nt)));
+        });
+        if (normMatch) return normMatch.value;
+
+        if (wTokens.length > 0) {
+          let bestOpt: HTMLOptionElement | null = null;
+          let bestHits = 0;
+          for (const o of opts) {
+            const hay = `${o.text} ${o.value}`.toLowerCase().replace(/[^a-z0-9]+/g, ' ');
+            const hits = wTokens.filter((t) => hay.includes(t)).length;
+            if (hits > bestHits) {
+              bestHits = hits;
+              bestOpt = o;
+            }
+          }
+          if (bestOpt && bestHits >= Math.ceil(wTokens.length * 0.6)) return bestOpt.value;
+        }
+        return null;
+      }, value);
+      if (matchedVal !== null) {
+        await locator.selectOption(matchedVal, { timeout: 5000 }).catch(async () => {
+          await locator.evaluate((el, val) => {
+            const sel = el as HTMLSelectElement;
+            sel.value = val;
+            sel.dispatchEvent(new Event('input', { bubbles: true }));
+            sel.dispatchEvent(new Event('change', { bubbles: true }));
+          }, matchedVal);
+        });
+      } else {
+        await locator.selectOption(value, { timeout: 4000 }).catch(async () => {
+          await locator.selectOption({ label: value }, { timeout: 4000 });
+        });
+      }
+    } else {
+      await locator.click({ timeout: 5000 });
+    }
     await page.waitForTimeout(350);
     return this.captureFrame(stepLabel || `Selected option ${value}`);
   }
@@ -1990,20 +2043,21 @@ export class EphemeralVMManager {
         return { visibleText, searchResults, elements };
       }
 
-      // Collect interactive controls across BOTH light DOM and open Shadow DOM (Vanguard, Capital One, modern Web Components!)
-      const INTERACTIVE_SEL = 'a[href], button, input, select, textarea, [role="button"], [role="link"]';
-      const candidates: HTMLElement[] = [];
+      // Collect interactive controls across BOTH light DOM and open Shadow DOM (Vanguard, Capital One, brokerage tickets!)
+      const INTERACTIVE_SEL =
+        'a[href], button, input, select, textarea, [role="button"], [role="link"], [role="tab"], [role="radio"], [role="option"], [role="combobox"], [role="menuitem"], [role="switch"]';
+      const rawCandidates: Array<{ el: HTMLElement; root: Document | ShadowRoot }> = [];
       const seenEls = new Set<HTMLElement>();
       const visitedRoots = new Set<Document | ShadowRoot>();
       const rootsToScan: Array<Document | ShadowRoot> = [document];
-      while (rootsToScan.length > 0 && candidates.length < 180) {
+      while (rootsToScan.length > 0 && rawCandidates.length < 220) {
         const root = rootsToScan.shift()!;
         if (visitedRoots.has(root)) continue;
         visitedRoots.add(root);
         root.querySelectorAll<HTMLElement>(INTERACTIVE_SEL).forEach((el) => {
           if (!seenEls.has(el)) {
             seenEls.add(el);
-            candidates.push(el);
+            rawCandidates.push({ el, root });
           }
         });
         root.querySelectorAll<HTMLElement>('*').forEach((el) => {
@@ -2011,11 +2065,17 @@ export class EphemeralVMManager {
         });
       }
 
+      // Prioritize form controls, tabs, radios, dropdowns, and buttons ahead of top-bar nav links
+      // so brokerage header navs never push trade-ticket fields past the element cap!
+      const formAndActionCandidates = rawCandidates.filter(({ el }) => el.tagName.toLowerCase() !== 'a');
+      const linkCandidates = rawCandidates.filter(({ el }) => el.tagName.toLowerCase() === 'a');
+      const candidates = [...formAndActionCandidates, ...linkCandidates];
+
       const NOISE_LABEL =
         /^(privacy policy|terms of (use|service)|cookie|manage cookies|skip to|sign in|log in|advertise|careers|help center|facebook|twitter|instagram|youtube|tiktok)$/i;
 
       let idx = 1;
-      for (const el of candidates) {
+      for (const { el, root } of candidates) {
         const rect = el.getBoundingClientRect();
         if (rect.width < 4 || rect.height < 4) continue;
         if (rect.bottom < -120 || rect.top > window.innerHeight * 2.2) continue;
@@ -2024,12 +2084,47 @@ export class EphemeralVMManager {
         if (style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0') continue;
 
         const tag = el.tagName.toLowerCase();
+        const role = (el.getAttribute('role') || '').toLowerCase();
         const inputEl = el as HTMLInputElement;
-        const type = inputEl.type || undefined;
+        const type = inputEl.type || (role ? role : undefined);
         if (tag === 'input' && type === 'hidden') continue;
 
         const ariaLabel = el.getAttribute('aria-label')?.trim() || undefined;
-        const rawLabel = (el.innerText || ariaLabel || inputEl.placeholder || inputEl.value || '')
+        let resolvedFormLabel = '';
+        const labelledBy = el.getAttribute('aria-labelledby');
+        if (labelledBy) {
+          resolvedFormLabel = labelledBy
+            .split(/\s+/)
+            .map((id) => {
+              const target =
+                ('getElementById' in root && typeof root.getElementById === 'function'
+                  ? root.getElementById(id)
+                  : null) || document.getElementById(id);
+              return target?.textContent?.trim() || '';
+            })
+            .filter(Boolean)
+            .join(' ');
+        }
+        if (!resolvedFormLabel && (tag === 'input' || tag === 'select' || tag === 'textarea')) {
+          if (el.id) {
+            const safeId = el.id.replace(/["\\]/g, '\\$&');
+            const lbl =
+              root.querySelector<HTMLLabelElement>(`label[for="${safeId}"]`) ||
+              document.querySelector<HTMLLabelElement>(`label[for="${safeId}"]`);
+            if (lbl?.textContent) resolvedFormLabel = lbl.textContent.trim();
+          }
+          if (!resolvedFormLabel) {
+            const wrapLbl = el.closest('label');
+            if (wrapLbl?.textContent) resolvedFormLabel = wrapLbl.textContent.trim();
+          }
+        }
+
+        const isTextualInput = tag === 'input' || tag === 'select' || tag === 'textarea';
+        const rawLabel = (
+          isTextualInput
+            ? resolvedFormLabel || ariaLabel || inputEl.placeholder || inputEl.name || el.id || ''
+            : el.innerText || ariaLabel || resolvedFormLabel || inputEl.placeholder || inputEl.value || ''
+        )
           .replace(/\s+/g, ' ')
           .trim()
           .slice(0, 95);
@@ -2049,13 +2144,28 @@ export class EphemeralVMManager {
         el.setAttribute('data-haven-idx', String(idx));
 
         let options: Array<{ value: string; text: string }> | undefined;
+        let rawVal = '';
         if (tag === 'select') {
-          options = Array.from((el as HTMLSelectElement).options)
+          const selEl = el as HTMLSelectElement;
+          options = Array.from(selEl.options)
             .slice(0, 15)
-            .map((o) => ({ value: o.value, text: o.text.trim().slice(0, 40) }));
+            .map((o) => ({ value: o.value, text: o.text.trim().slice(0, 48) }));
+          rawVal = selEl.selectedOptions?.[0]?.text?.trim() || selEl.value || '';
+        } else if (
+          (tag === 'input' && (type === 'radio' || type === 'checkbox')) ||
+          role === 'tab' ||
+          role === 'radio' ||
+          role === 'switch'
+        ) {
+          const isSelected =
+            Boolean(inputEl.checked) ||
+            el.getAttribute('aria-selected') === 'true' ||
+            el.getAttribute('aria-checked') === 'true';
+          if (isSelected) rawVal = 'selected';
+        } else if ('value' in inputEl && tag !== 'button') {
+          rawVal = String(inputEl.value || '');
         }
 
-        const rawVal = 'value' in inputEl && tag !== 'button' ? String(inputEl.value || '') : '';
         elements.push({
           index: idx++,
           tag,
@@ -2069,7 +2179,7 @@ export class EphemeralVMManager {
           options,
         });
 
-        if (elements.length >= 32) break;
+        if (elements.length >= 44) break;
       }
 
           return { visibleText, searchResults, elements };

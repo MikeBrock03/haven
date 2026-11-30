@@ -119,7 +119,29 @@ const KNOWN_LOGIN_SITES: Array<{
 ];
 
 const HIGH_STAKES_CLICK_RE =
-  /\b(place\s+order|submit\s+order|confirm\s+order|buy\s+now|execute\s+trade|confirm\s+trade|submit\s+trade|complete\s+purchase|confirm\s*&?\s*pay|pay\s+now|make\s+payment|submit\s+payment|send\s+money|confirm\s+transfer|transfer\s+now|authorize|place\s+trade|sell\s+now)\b/i;
+  /\b(place\s+(?:buy\s+|sell\s+|market\s+|limit\s+)?(?:order|trade)|submit\s+(?:buy\s+|sell\s+|market\s+|limit\s+)?(?:order|trade)|confirm\s+(?:&\s*|and\s+)?(?:submit|place|buy|sell|order|trade|pay|transfer)|send\s+(?:buy\s+|sell\s+)?order|execute\s+(?:buy\s+|sell\s+)?(?:order|trade)|buy\s+now|sell\s+now|complete\s+(?:purchase|order|trade)|pay\s+now|make\s+payment|submit\s+payment|send\s+money|transfer\s+now|authorize)\b/i;
+
+export function isHighStakesSubmitClick(targetLabel: string, pageUrl: string, pageText: string): boolean {
+  const lbl = targetLabel.trim();
+  if (!lbl) return false;
+  // Safe preview/review buttons NEVER execute an order or payment!
+  if (/^(preview|review)\b/i.test(lbl) && !/\b(submit|place|execute|confirm\s+and\s+submit)\b/i.test(lbl)) {
+    return false;
+  }
+  if (HIGH_STAKES_CLICK_RE.test(lbl)) return true;
+  // Generic "Submit" / "Confirm" on a brokerage Order Preview or checkout review screen MUST also pause for Yes/No!
+  if (/^(submit|confirm|confirm\s+order|place|execute|finish\s*&?\s*pay|complete)$/i.test(lbl)) {
+    const contextBlob = `${pageUrl} ${pageText.slice(0, 2000)}`;
+    if (
+      /(review\s+(?:your\s+)?order|order\s+preview|preview\s+order|order\s+summary|estimated\s+(?:total|cost|proceeds|value)|confirm\s+your\s+(?:order|trade|transfer|payment)|review\s+and\s+submit|\/(?:review|preview|confirm)\b)/i.test(
+        contextBlob
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export function detectSiteLoginRequest(text: string): SiteLoginTarget | null {
   const hasExplicitLogin = /\b(log\s*in(to)?|sign\s*in(to)?|login\s+to|signin\s+to|log\s*on(\s+to)?)\b/i.test(text);
@@ -4903,7 +4925,7 @@ export class AgentOrchestrator {
       connectorsContext,
       offerLocationPrompt,
     } = params;
-    const maxSteps = taskKind === 'lookup' ? 3 : 8;
+    const maxSteps = taskKind === 'lookup' ? 3 : 14;
     const isSilentLookup = taskKind === 'lookup' && !existingProgress;
     const topStatus = friendlyStatus || buildFriendlyStatus(goal);
 
@@ -5588,6 +5610,32 @@ export class AgentOrchestrator {
         const act = plan.action;
 
         if (act.type === 'done') {
+          // Anti-laziness harness guard for brokerage trades/orders:
+          // NEVER let the model bail out with "Sure thing, I'll place the order!" while the trade form still has empty inputs
+          // or a Preview/Submit button and the user has not approved the trade yet!
+          const isTradeGoal = taskKind === 'action' && /\b(buy|sell|trade|place\s+(?:an?\s+)?order)\b/i.test(goal);
+          const alreadyApprovedOnce = stepsHistory.some((h) => h.includes('User approved') || h.includes('User tapped Yes'));
+          if (isTradeGoal && !alreadyApprovedOnce && stepNum < maxSteps - 1) {
+            const hasEmptyFormField = ctx.elements.some(
+              (e) =>
+                e.tag === 'input' &&
+                (!e.type || e.type === 'text' || e.type === 'number') &&
+                !e.valuePreview
+            );
+            const hasPreviewOrSubmitBtn = ctx.elements.some((e) => {
+              const lbl = `${e.text || ''} ${e.ariaLabel || ''}`.trim();
+              return /^(preview|review)\s+order\b/i.test(lbl) || isHighStakesSubmitClick(lbl, ctx.url, safeText);
+            });
+            if (hasEmptyFormField || hasPreviewOrSubmitBtn) {
+              stepsHistory.push(
+                hasEmptyFormField
+                  ? 'Keep going: required trade inputs are still (empty) — fill the remaining empty fields, then click Preview Order.'
+                  : 'Keep going: do NOT emit done before user approval — click Preview Order (if on trade ticket) or emit request_approval for the Submit button (if on Order Preview screen).'
+              );
+              continue;
+            }
+          }
+
           const finalFrame = await this.vm.captureFrame('Done');
           syncCard(finalFrame);
 
@@ -5633,6 +5681,40 @@ export class AgentOrchestrator {
         syncCard();
 
         if (act.type === 'request_approval') {
+          let approvalClickIdx = Number(act.elementIndexToClick);
+          const requestedTargetEl = Number.isFinite(approvalClickIdx)
+            ? ctx.elements.find((e) => e.index === approvalClickIdx)
+            : undefined;
+          const requestedTargetLabel = `${requestedTargetEl?.text || ''} ${requestedTargetEl?.ariaLabel || ''}`.trim();
+
+          // If the model prematurely asked approval before clicking a safe non-executing "Preview Order" / "Review Order" button,
+          // click Preview/Review automatically so the user sees the real Order Preview + Estimated Total before approving Submit!
+          if (
+            requestedTargetEl &&
+            /^(preview|review)\b/i.test(requestedTargetLabel) &&
+            !/\b(submit|place|execute|confirm\s+and\s+submit|buy\s+now|sell\s+now)\b/i.test(requestedTargetLabel)
+          ) {
+            steps[steps.length - 1].label = `Opening ${requestedTargetLabel.slice(0, 32)}`;
+            syncCard();
+            const previewFrame = await this.vm.clickElementByIndex(approvalClickIdx, `Opened ${requestedTargetLabel}`);
+            steps[steps.length - 1].status = 'done';
+            syncCard(previewFrame);
+            stepsHistory.push(`Clicked [${approvalClickIdx}] (${requestedTargetLabel}) to load Order Preview before approval`);
+            continue;
+          }
+
+          if (!Number.isFinite(approvalClickIdx) || !ctx.elements.some((e) => e.index === approvalClickIdx)) {
+            const fallbackSubmit = ctx.elements.find((e) =>
+              isHighStakesSubmitClick(`${e.text || ''} ${e.ariaLabel || ''}`.trim(), ctx.url, safeText)
+            );
+            if (fallbackSubmit) approvalClickIdx = fallbackSubmit.index;
+          }
+          if (!Number.isFinite(approvalClickIdx) || !ctx.elements.some((e) => e.index === approvalClickIdx)) {
+            steps[steps.length - 1].status = 'done';
+            stepsHistory.push('Approval requested before final submit button was visible — continuing to order preview');
+            syncCard();
+            continue;
+          }
           steps[steps.length - 1].status = 'paused';
           const pausedFrame = await this.vm.captureFrame('Paused for your okay');
           syncCard(pausedFrame);
@@ -5668,16 +5750,17 @@ export class AgentOrchestrator {
             onApprove: async () => {
               this.vm.setStatus('active');
               const afterClick = await this.vm.clickElementByIndex(
-                act.elementIndexToClick,
+                approvalClickIdx,
                 `Confirmed: ${act.title}`
               );
               steps[steps.length - 1].status = 'done';
               syncCard(afterClick);
-              stepsHistory.push(`User approved and clicked [${act.elementIndexToClick}]`);
+              stepsHistory.push(`User approved and clicked [${approvalClickIdx}]`);
               await runLoop(stepNum + 1);
             },
             onReject: async () => {
-              await this.vm.shred('Cancelled by user');
+              await this.vm.shred('Cancelled by user').catch(() => {});
+              syncCard(undefined, true);
               this.pushMessage({
                 sender: 'haven',
                 kind: 'text',
@@ -5725,7 +5808,7 @@ export class AgentOrchestrator {
             if (
               config.requireApprovalForPayments &&
               targetLabel &&
-              HIGH_STAKES_CLICK_RE.test(targetLabel)
+              isHighStakesSubmitClick(targetLabel, ctx.url, safeText)
             ) {
               steps[steps.length - 1] = {
                 id: stepId,
@@ -5744,7 +5827,10 @@ export class AgentOrchestrator {
                   return ctx.url;
                 }
               })();
-              const amountMatch = goal.match(/\$[\d,]+(?:\.\d{1,2})?/)?.[0];
+              const estTotalMatch =
+                safeText.match(/(?:estimated\s+(?:total|cost|proceeds|amount)|order\s+total|total)\s*[:\-]?\s*(\$[\d,]+(?:\.\d{1,2})?)/i)?.[1] ||
+                goal.match(/\$[\d,]+(?:\.\d{1,2})?/)?.[0];
+              const isTradeOrder = /\b(buy|sell|trade|order|shares?|etf|stock)\b/i.test(`${goal} ${targetLabel} ${safeText.slice(0, 800)}`);
 
               this.vault.recordAudit({
                 category: 'approval_gate',
@@ -5758,16 +5844,17 @@ export class AgentOrchestrator {
                 text: '',
                 approval: {
                   id: approvalId,
-                  title: `Confirm “${targetLabel.slice(0, 40)}”`,
-                  description: `Ready to execute on ${host}. Say Yes below and I’ll complete it right away.`,
+                  title: isTradeOrder ? `Confirm Trade · ${targetLabel.slice(0, 36)}` : `Confirm “${targetLabel.slice(0, 40)}”`,
+                  description: `Ready to execute on ${host}. Review the details and preview screenshot, then tap Yes or No.`,
                   merchantOrSite: host,
-                  amount: amountMatch,
+                  amount: estTotalMatch,
                   details: [
                     { label: 'Website', value: host },
                     { label: 'Action', value: targetLabel.slice(0, 48) },
-                    { label: 'Requested', value: goal.slice(0, 56) },
+                    { label: 'Requested', value: goal.slice(0, 64) },
+                    ...(estTotalMatch ? [{ label: 'Est. Total', value: estTotalMatch }] : []),
                   ],
-                  riskLevel: amountMatch ? 'payment' : 'submission',
+                  riskLevel: estTotalMatch || isTradeOrder ? 'payment' : 'submission',
                   status: 'pending',
                   screenshotDataUrl: pausedFrame.screenshotDataUrl,
                 },
@@ -5786,6 +5873,7 @@ export class AgentOrchestrator {
                 },
                 onReject: async () => {
                   await this.vm.shred('Cancelled by user').catch(() => {});
+                  syncCard(undefined, true);
                   this.pushMessage({
                     sender: 'haven',
                     kind: 'text',

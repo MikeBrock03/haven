@@ -254,23 +254,30 @@ function ollamaOnlyOpts(config: EngineConfig): Record<string, unknown> {
   return config.provider === 'local_ollama' ? { keep_alive: -1 } : {};
 }
 
-function getFallbackCloudModel(config: EngineConfig, currentModel: string): string | null {
-  if (config.provider === 'local_ollama') return null;
+function getFallbackCloudModels(config: EngineConfig, currentModel: string): string[] {
+  if (config.provider === 'local_ollama') return [];
   if (/api\.groq\.com/i.test(config.baseUrl)) {
-    return currentModel === 'qwen/qwen3.8-27b' ? 'openai/gpt-oss-120b' : 'qwen/qwen3.8-27b';
+    // Active open-weights fallback chain on Groq so multi-step browser actions & trades never stall on a single model's 429 cap!
+    const chain = ['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'qwen/qwen3.8-27b'];
+    return chain.filter((m) => m !== currentModel);
   }
-  return null;
+  return [];
 }
 
-function cloudModelOpts(config: EngineConfig, body: Record<string, unknown>): Record<string, unknown> {
+function cloudModelOpts(config: EngineConfig, model: string, body: Record<string, unknown>): Record<string, unknown> {
   if (config.provider === 'local_ollama') return {};
   if (/api\.groq\.com/i.test(config.baseUrl)) {
-    // Groq reasoning models (qwen/qwen3.8-27b, openai/gpt-oss-120b) count reasoning tokens toward max_tokens.
-    // Give generous headroom (>= 1400) + low reasoning_effort so JSON/chat replies stay sub-second and never starve!
+    // Groq reasoning models (qwen3, gpt-oss) count reasoning tokens toward max_tokens and accept reasoning_effort.
+    const isReasoningModel = /gpt-oss|qwen3|deepseek-r1/i.test(model);
     const currentMax = Number(body.max_tokens || 0);
+    if (isReasoningModel) {
+      return {
+        reasoning_effort: 'low',
+        max_tokens: Math.max(1400, currentMax),
+      };
+    }
     return {
-      reasoning_effort: 'low',
-      max_tokens: Math.max(1400, currentMax),
+      max_tokens: Math.max(700, currentMax),
     };
   }
   return {};
@@ -282,26 +289,38 @@ async function postChatCompletion(
   timeoutMs: number
 ): Promise<Response> {
   const endpoint = chatCompletionsUrl(config.baseUrl);
-  const payload = { ...ollamaOnlyOpts(config), ...body, ...cloudModelOpts(config, body) };
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: getHeaders(config),
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  // If Groq hits transient 429 rate-limit or 503 capacity bursts, seamlessly fall back to open-source GPT-OSS 120B (or Qwen 3.8 27B)
-  if (res.status === 429 || res.status === 503) {
-    const fbModel = getFallbackCloudModel(config, String(body.model || config.model));
-    if (fbModel) {
-      return fetch(endpoint, {
+  const primaryModel = String(body.model || config.model);
+  const attemptModels = [primaryModel, ...getFallbackCloudModels(config, primaryModel)];
+
+  let lastRes: Response | null = null;
+  for (let round = 0; round < 2; round++) {
+    if (round > 0) {
+      await new Promise((r) => setTimeout(r, 2500));
+    }
+    for (let i = 0; i < attemptModels.length; i++) {
+      const model = attemptModels[i];
+      const payload = { ...ollamaOnlyOpts(config), ...body, model, ...cloudModelOpts(config, model, body) };
+      const res = await fetch(endpoint, {
         method: 'POST',
         headers: getHeaders(config),
-        body: JSON.stringify({ ...payload, model: fbModel }),
+        body: JSON.stringify(payload),
         signal: AbortSignal.timeout(timeoutMs),
       });
+      lastRes = res;
+      if (res.ok || (res.status !== 429 && res.status !== 503 && res.status !== 404)) {
+        return res;
+      }
+      // Drain error body before trying the next open-weights fallback model cleanly (keep body intact on final attempt!)
+      const isVeryLast = round === 1 && i === attemptModels.length - 1;
+      if (!isVeryLast) {
+        await res.text().catch(() => {});
+      }
+    }
+    if (lastRes && lastRes.status !== 429 && lastRes.status !== 503) {
+      return lastRes;
     }
   }
-  return res;
+  return lastRes!;
 }
 
 async function resolveActiveModel(config: EngineConfig): Promise<string> {
@@ -671,10 +690,14 @@ NAVIGATION INTELLIGENCE:
    - If the page has the WRONG topic, is blocked, or lacks the info, emit {"type":"search","query":"better crisp US keywords"} or navigate to a better source.
 3. For LOOKUP tasks (checking scores, prices, weather, news, hours):
    - NEVER emit "ask_user" telling the user to fill something in or check the site themselves! Find the answer and finish.
-4. For ACTION tasks (booking, reserving, navigating accounts, filling a form):
+4. For ACTION tasks (booking, reserving, navigating accounts, filling forms, staging stock/ETF trades):
    - BE PERSISTENT: if an element failed or didn't advance the page, scroll down to reveal more controls, click an alternative menu/tab, or try another route instead of giving up early.
-   - Use "ask_user" ONLY if personal details (like exact dates/terminal) are genuinely missing from Calendar/Memory.
-   - NEVER click final payment/checkout/submit without emitting "request_approval" first.
+   - Use "ask_user" ONLY if critical details are genuinely missing from the user request / Calendar / Memory (for example: missing ticker symbol, missing share count or dollar amount, missing limit price on a limit order, or choosing between multiple accounts when user didn't say which one).
+   - BROKERAGE BUY / SELL TRADE STAGING (ONE ACTION PER STEP — NEVER SKIP FIELDS!):
+     * Navigate to Trade / Buy & Sell, select the requested account, select Buy or Sell tab/radio, fill the ticker symbol (submit: false), fill the quantity/shares (submit: false), select the order type (Market unless user specified Limit + price), and click "Preview Order" / "Review Order" (safe, non-executing).
+     * Check every input's val="..." carefully: if any required field is still val="(empty)", fill it BEFORE clicking Preview Order!
+     * NEVER emit "done" saying "I'll place the order" while still on the form — you MUST fill all fields, click Preview Order, reach the Preview/Review screen, and emit "request_approval" pointing elementIndexToClick at the final Submit/Place button (including Action, Symbol, Quantity, Order Type, Account, and Estimated Total in "details", riskLevel: "payment").
+     * NEVER emit "click" on a final Submit / Place Order / Confirm & Pay / Transfer button — ALWAYS use "request_approval" first!
 
 Respond ONLY with valid JSON:
 {
@@ -720,13 +743,16 @@ export async function planBrowserStep(
       : baseModel;
 
   const elLines = params.elements
-    .slice(0, 28)
+    .slice(0, 40)
     .map((e) => {
       const bits = [`[${e.index}] <${e.tag}${e.type ? ` type=${e.type}` : ''}>`];
       if (e.text) bits.push(`"${e.text}"`);
       if (e.placeholder) bits.push(`placeholder="${e.placeholder}"`);
       if (e.href) bits.push(`href="${e.href}"`);
       if (e.valuePreview) bits.push(`val="${e.valuePreview}"`);
+      else if (e.tag === 'input' && (!e.type || e.type === 'text' || e.type === 'number' || e.type === 'email' || e.type === 'tel')) {
+        bits.push('val="(empty)"');
+      }
       if (e.options?.length) {
         bits.push(`options=[${e.options.map((o) => `${o.value}:${o.text}`).join(', ')}]`);
       }
