@@ -100,6 +100,19 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
   return output;
 }
 
+function pushServerKeyMatches(
+  existingKey: ArrayBuffer | null | undefined,
+  expected: Uint8Array
+): boolean {
+  if (!existingKey) return false;
+  const actual = new Uint8Array(existingKey);
+  if (actual.length !== expected.length) return false;
+  for (let i = 0; i < actual.length; i++) {
+    if (actual[i] !== expected[i]) return false;
+  }
+  return true;
+}
+
 function playGentleChime() {
   try {
     const AudioCtx =
@@ -149,9 +162,7 @@ export default function App() {
     publicUrl: null,
   });
   const [vapidPublicKey, setVapidPublicKey] = useState('');
-  const [notificationsEnabled, setNotificationsEnabled] = useState(
-    typeof Notification !== 'undefined' && Notification.permission === 'granted'
-  );
+  const [notificationsEnabled, setNotificationsEnabled] = useState(false);
   const [vm, setVm] = useState<VMState>({
     vmId: null,
     status: 'sleeping',
@@ -225,6 +236,7 @@ export default function App() {
   const speechRef = useRef<BrowserSpeechRecognition | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const plaidOauthHandledRef = useRef(false);
+  const syncedPushKeyRef = useRef<string>('');
 
   const supportsSpeech =
     typeof window !== 'undefined' &&
@@ -430,7 +442,58 @@ export default function App() {
           else setTesters([]);
           if (Array.isArray(data.feedbackItems)) setFeedbackItems(data.feedbackItems);
           else setFeedbackItems([]);
-          if (data.push?.publicKey) setVapidPublicKey(data.push.publicKey);
+          if (data.push?.publicKey) {
+            setVapidPublicKey(data.push.publicKey);
+            const serverHasSub = typeof data.push?.subscribers === 'number' && data.push.subscribers > 0;
+            const syncMarker = `${data.account?.id || 'owner'}::${data.push.publicKey}`;
+            const browserGranted = typeof Notification !== 'undefined' && Notification.permission === 'granted';
+            if (!browserGranted) {
+              setNotificationsEnabled(false);
+            } else if (serverHasSub && syncedPushKeyRef.current === syncMarker) {
+              setNotificationsEnabled(true);
+            } else if ('serviceWorker' in navigator && 'PushManager' in window) {
+              // Reflect actual server state until sync confirms subscription succeeded
+              setNotificationsEnabled(serverHasSub);
+              navigator.serviceWorker.ready
+                .then(async (reg) => {
+                  if (disposed) return;
+                  const expectedKey = urlBase64ToUint8Array(data.push.publicKey);
+                  let existingSub = await reg.pushManager.getSubscription();
+                  if (existingSub && !pushServerKeyMatches(existingSub.options?.applicationServerKey, expectedKey)) {
+                    await existingSub.unsubscribe().catch(() => {});
+                    existingSub = null;
+                  }
+                  const sub =
+                    existingSub ||
+                    (await reg.pushManager.subscribe({
+                      userVisibleOnly: true,
+                      applicationServerKey: expectedKey as BufferSource,
+                    }));
+                  if (sub && !disposed) {
+                    const subRes = await apiFetch('/api/push/subscribe', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify(sub),
+                    });
+                    if (!disposed) {
+                      if (subRes.ok) {
+                        syncedPushKeyRef.current = syncMarker;
+                        setNotificationsEnabled(true);
+                      } else {
+                        setNotificationsEnabled(false);
+                      }
+                    }
+                  }
+                })
+                .catch(() => {
+                  if (!disposed && !serverHasSub) {
+                    setNotificationsEnabled(false);
+                  }
+                });
+            } else {
+              setNotificationsEnabled(false);
+            }
+          }
           if (data.config) setConfig(data.config);
           setBootstrapped(true);
           connectWs();
@@ -754,8 +817,8 @@ export default function App() {
   useEffect(() => {
     if (activeView !== 'chat') return;
     setUnreadProactive(false);
-    const hasUserMessage = messages.some((m) => m.sender === 'user');
-    if (!hasUserMessage && !waitingReply) return;
+    const hasConversationOrProactive = messages.some((m) => m.sender === 'user' || m.isProactive);
+    if (!hasConversationOrProactive && !waitingReply) return;
     const t = setTimeout(() => {
       const container = chatScrollRef.current;
       if (container && container.scrollHeight > container.clientHeight + 24) {
@@ -772,51 +835,166 @@ export default function App() {
   ]);
 
   const handleSaveProfile = async (patch: Partial<UserProfile>) => {
+    const isStaticOnboardingPreview =
+      typeof window !== 'undefined' &&
+      new URLSearchParams(window.location.search).get('onboarding') === '1';
     try {
       const res = await apiFetch('/api/profile', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(patch),
       });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || 'Could not save your settings right now.');
+      }
       const data = await res.json();
       if (data.profile) setProfile(data.profile);
-    } catch {
-      // Allow testing onboarding cleanly even on static GitHub Pages preview when local Mac server is offline
-      setProfile((prev) => ({ ...prev, ...patch }));
+    } catch (err) {
+      if (isStaticOnboardingPreview) {
+        // Allow testing onboarding cleanly even on static GitHub Pages preview when local Mac server is offline
+        setProfile((prev) => ({ ...prev, ...patch }));
+        return;
+      }
+      showBanner(
+        assistantNameRef.current,
+        err instanceof Error ? err.message : 'Could not save your settings right now — please try again.'
+      );
+      throw err;
     }
   };
 
   const handleEnableNotifications = async () => {
     try {
-      if (typeof Notification !== 'undefined') {
-        const perm = await Notification.requestPermission();
-        if (perm === 'granted') {
-          setNotificationsEnabled(true);
-          if ('serviceWorker' in navigator && 'PushManager' in window && vapidPublicKey) {
-            const reg = await navigator.serviceWorker.ready;
-            const sub =
-              (await reg.pushManager.getSubscription()) ||
-              (await reg.pushManager.subscribe({
-                userVisibleOnly: true,
-                applicationServerKey: urlBase64ToUint8Array(vapidPublicKey) as BufferSource,
-              }));
-            await apiFetch('/api/push/subscribe', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(sub),
-            });
+      if (typeof Notification === 'undefined') {
+        setNotificationsEnabled(false);
+        showBanner(
+          assistantNameRef.current,
+          'On iPhone, tap Share → Add to Home Screen first to turn on background push alerts.'
+        );
+        return;
+      }
+      const perm = await Notification.requestPermission();
+      if (perm !== 'granted') {
+        setNotificationsEnabled(false);
+        showBanner(
+          assistantNameRef.current,
+          perm === 'denied'
+            ? 'Alerts are blocked in your browser settings — allow notifications for Haven there to receive phone alerts.'
+            : 'Notifications were not enabled yet — you can turn them on anytime.'
+        );
+        return;
+      }
+      if (!('serviceWorker' in navigator && 'PushManager' in window)) {
+        setNotificationsEnabled(false);
+        showBanner(
+          assistantNameRef.current,
+          'This browser does not support background push alerts — in-app check-ins will still appear right here.'
+        );
+        return;
+      }
+      let activeVapidKey = vapidPublicKey;
+      if (!activeVapidKey) {
+        const keyRes = await apiFetch('/api/push/public-key');
+        if (keyRes.ok) {
+          const keyData = await keyRes.json().catch(() => ({}));
+          if (typeof keyData.publicKey === 'string' && keyData.publicKey) {
+            activeVapidKey = keyData.publicKey;
+            setVapidPublicKey(activeVapidKey);
           }
         }
       }
+      if (!activeVapidKey) {
+        setNotificationsEnabled(false);
+        showBanner(
+          assistantNameRef.current,
+          'Could not load push alert keys from Haven right now — please try again in a moment.'
+        );
+        return;
+      }
+      const reg = await navigator.serviceWorker.ready;
+      const expectedKey = urlBase64ToUint8Array(activeVapidKey);
+      let existingSub = await reg.pushManager.getSubscription();
+      if (existingSub && !pushServerKeyMatches(existingSub.options?.applicationServerKey, expectedKey)) {
+        await existingSub.unsubscribe().catch(() => {});
+        existingSub = null;
+      }
+      const sub =
+        existingSub ||
+        (await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: expectedKey as BufferSource,
+        }));
+      const subRes = await apiFetch('/api/push/subscribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(sub),
+      });
+      if (!subRes.ok) {
+        setNotificationsEnabled(false);
+        showBanner(
+          assistantNameRef.current,
+          'Could not register push alerts with Haven right now — please tap Turn on push alerts again.'
+        );
+        return;
+      }
+      syncedPushKeyRef.current = `${account?.id || 'owner'}::${activeVapidKey}`;
+      setNotificationsEnabled(true);
+      await apiFetch('/api/push/test', { method: 'POST' });
     } catch {
-      // Fallback to in-app live banner notifications
+      setNotificationsEnabled(false);
+      showBanner(
+        assistantNameRef.current,
+        'Could not finish setting up push alerts on this browser — in-app check-ins will still appear right here.'
+      );
     }
-    setNotificationsEnabled(true);
-    await apiFetch('/api/push/test', { method: 'POST' });
   };
 
   const handleSendTestNotification = async () => {
-    await apiFetch('/api/push/test', { method: 'POST' });
+    try {
+      const res = await apiFetch('/api/push/test', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.subscribers || !data.delivered) {
+        // Stale or missing server subscription -> recover automatically by re-registering!
+        setNotificationsEnabled(false);
+        await handleEnableNotifications();
+      }
+    } catch {
+      setNotificationsEnabled(false);
+      showBanner(
+        assistantNameRef.current,
+        'Could not send a test push alert right now — tap Turn on push alerts to reconnect.'
+      );
+    }
+  };
+
+  const handleCheckProactiveNow = async (): Promise<{
+    ok: boolean;
+    triggered: boolean;
+    summary?: string;
+  }> => {
+    try {
+      const res = await apiFetch('/api/proactive/check', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return {
+          ok: false,
+          triggered: false,
+          summary: data.error || 'Could not check your calendar and inbox right now.',
+        };
+      }
+      return {
+        ok: true,
+        triggered: Boolean(data.triggered),
+        summary: data.summary,
+      };
+    } catch {
+      return {
+        ok: false,
+        triggered: false,
+        summary: 'Could not reach Haven right now — please try again.',
+      };
+    }
   };
 
   const handleShareLocation = async (opts?: {
@@ -1235,19 +1413,53 @@ export default function App() {
     if (data.entries) setVault(data.entries);
   };
 
-  const handleAddMemory = async (item: { category: MemoryCategory; title: string; detail: string }) => {
+  const handleAddMemory = async (item: {
+    category: MemoryCategory;
+    title: string;
+    detail: string;
+    subject?: string;
+    relevantDate?: string;
+  }) => {
     const res = await apiFetch('/api/memory', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(item),
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || 'Could not save that note.');
+    }
+    if (data.items) setMemory(data.items);
+  };
+
+  const handleUpdateMemory = async (
+    id: string,
+    patch: {
+      category?: MemoryCategory;
+      title?: string;
+      detail?: string;
+      subject?: string | null;
+      relevantDate?: string | null;
+    }
+  ) => {
+    const res = await apiFetch(`/api/memory/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || 'Could not update that note.');
+    }
     if (data.items) setMemory(data.items);
   };
 
   const handleDeleteMemory = async (id: string) => {
-    const res = await apiFetch(`/api/memory/${id}`, { method: 'DELETE' });
-    const data = await res.json();
+    const res = await apiFetch(`/api/memory/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || 'Could not remove that note.');
+    }
     if (data.items) setMemory(data.items);
   };
 
@@ -1420,8 +1632,37 @@ export default function App() {
     }
   };
 
-  const handleSignOut = () => {
+  const handleSignOut = async () => {
+    // Sever Web Push subscription from this workspace BEFORE clearing session auth so a shared/switched browser NEVER receives this account's proactive alerts!
+    try {
+      if ('serviceWorker' in navigator && 'PushManager' in window) {
+        const reg = await navigator.serviceWorker.getRegistration().catch(() => undefined);
+        const sub = reg ? await reg.pushManager.getSubscription().catch(() => null) : null;
+        if (sub) {
+          let abortTimer: number | undefined;
+          try {
+            await Promise.race([
+              apiFetch('/api/push/unsubscribe', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ endpoint: sub.endpoint }),
+              }).catch(() => {}),
+              new Promise<void>((r) => {
+                abortTimer = window.setTimeout(r, 2500);
+              }),
+            ]);
+          } finally {
+            if (abortTimer) window.clearTimeout(abortTimer);
+          }
+          await sub.unsubscribe().catch(() => {});
+        }
+      }
+    } catch {
+      // always complete sign-out cleanly
+    }
     clearSessionAuth();
+    syncedPushKeyRef.current = '';
+    setNotificationsEnabled(false);
     setDrawerOpen(false);
     setMenuOpen(false);
     setAccount(null);
@@ -1725,6 +1966,9 @@ export default function App() {
                       onOpenPrivacy={() => openPrivacyTo('story')}
                       hasLocation={Boolean(profile.currentLocation || profile.homeLocation?.trim())}
                       onShareLocation={() => handleShareLocation({ resumeInChat: true })}
+                      isLatestMessage={idx === messages.length - 1 && !waitingReply}
+                      onQuickReply={(replyText) => void sendMessage(replyText)}
+                      onOpenMemory={() => setActiveView('memory')}
                     />
                   );
                 })}
@@ -1820,6 +2064,10 @@ export default function App() {
             onSave={handleSaveProfile}
             onShareLocation={handleShareLocation}
             onClearLocation={handleClearLocation}
+            notificationsEnabled={notificationsEnabled}
+            onEnableNotifications={handleEnableNotifications}
+            onSendTestNotification={handleSendTestNotification}
+            onCheckProactiveNow={handleCheckProactiveNow}
             onBackToChat={() => setActiveView('chat')}
           />
         ) : (
@@ -1828,8 +2076,13 @@ export default function App() {
             assistantName={assistantName}
             largeText={isLarge}
             onAdd={handleAddMemory}
+            onUpdate={handleUpdateMemory}
             onDelete={handleDeleteMemory}
             onBackToChat={() => setActiveView('chat')}
+            onStartChatWithPrompt={(promptText) => {
+              setActiveView('chat');
+              setInput(promptText);
+            }}
           />
         )}
       </div>

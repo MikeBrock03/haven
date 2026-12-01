@@ -11,25 +11,29 @@ import {
   type LearnedContact,
   type LocalConnectorsStore,
 } from './connectors.js';
-import { decryptAesGcmJson, encryptAesGcmJson } from './cryptoHelper.js';
+import { decryptAesGcmJson, encryptAesGcmJson, writeFileSafe } from './cryptoHelper.js';
 import {
   assessAndSynthesizeLookup,
-  extractMemoryFromMessage,
+  generateMorningBriefing,
   generateProactiveMessage,
   planBrowserStep,
   routeUserTurn,
   runGroqBrowserSearch,
+  syncMemoriesFromTurn,
   synthesizeWebAnswer,
+  triageProactiveGmail,
   type GoogleActionIntent,
+  type MemorySyncOp,
 } from './llmProviders.js';
 import { analyzeLinkSafety, probeDomainMetadataSafely } from './linkSafety.js';
 import { estimateTravelTime } from './locationService.js';
-import type { EncryptedMemoryStore } from './memoryStore.js';
+import { isUnsafeSecretMemory, type EncryptedMemoryStore } from './memoryStore.js';
 import type { LocalProfileStore } from './profileStore.js';
 import type { PushNotificationService } from './pushService.js';
 import {
   createGoogleCalendarEvent,
   deleteGoogleCalendarEvent,
+  fetchRealIcsCalendar,
   hasGoogleOAuthTokens,
   hasPlaidItems,
   searchGmailForContact,
@@ -408,6 +412,84 @@ function looksBlockedOrEmpty(text: string): boolean {
 
 function isSearchEngineUrl(url: string): boolean {
   return /(google\.com\/search|search\.brave\.com|duckduckgo\.com|mojeek\.com)/i.test(url);
+}
+
+export function shouldSyncMemoryForMessage(rawText: string, prevAssistantText?: string): boolean {
+  const normalized = (rawText || '')
+    .replace(/[’‘]/g, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (normalized.length < 4) return false;
+  const lower = normalized.toLowerCase();
+
+  // Skip tiny non-substantive acknowledgements
+  if (/^(hi|hey|hello|ok|okay|k|yes|yeah|yep|no|nope|nah|thanks|thank you|thx|ty|cool|great|awesome|got it|sounds good|lol|haha|nice|sure)[!?. ]*$/i.test(lower)) {
+    return false;
+  }
+
+  // Pure memory-recall questions don't add/edit memory unless they also include new context
+  if (/^(what do you remember( about me)?|do you remember me|show my memories|what did i tell you)\??$/i.test(lower)) {
+    return false;
+  }
+
+  // Explicit remember / forget / update directives ALWAYS run
+  if (isExplicitMemoryCommand(normalized)) {
+    return true;
+  }
+
+  // Focused personal-fact patterns (avoids burning 120B calls on everyday lookups like "Tell me the score" or "Check my calendar"!)
+  const personalStatementRe =
+    /\b(?:i'?m\s+(?:a\b|an\b|not\b|allergic|vegetarian|vegan|pescatarian|gluten|dairy|kosher|halal|moving|living|flying|going|planning|working|studying|trying|saving|training|into|from|based|taking|getting|pregnant|married|engaged|single)|i\s+(?:am|live|lived|moved|work|worked|prefer|love|hate|dislike|enjoy|usually|always|never|take|have\s+a|got\s+a|own\s+a|drink|eat|fly|stay|wake|sleep|speak|was\s+born)\b|i'?ve\s+(?:been|lived|worked|got|always|never)\b|we\s+(?:are|live|moved|prefer|love|hate|have\s+a|plan|are\s+planning|are\s+going|are\s+flying)\b|we'?re\s+(?:moving|going|planning|flying|getting)\b|our\s+(?:anniversary|wedding|dog|cat|pet|baby|son|daughter|kid|kids|family|trip|flight|house|apartment|home|doctor|dentist|vet)\b|my\s+(?:name|nickname|mom|mother|dad|father|parents?|wife|husband|spouse|partner|girlfriend|boyfriend|fianc[eé]e?|sister|brother|sibling|son|daughter|kid|kids|child|children|baby|family|dog|cat|pet|puppy|kitten|doctor|dentist|vet|therapist|birthday|anniversary|allergy|allergies|diet|favorite|favourite|goal|goals|job|work|company|school|college|home|address|neighborhood|city|airline|seat|coffee|tea|meds|medication|prescription|car|hobby|hobbies)\b)/i;
+  if (personalStatementRe.test(lower)) {
+    return true;
+  }
+
+  // Direct mentions of family, pets, allergies, diet, birthdays/anniversaries, or travel/food preferences
+  const durableTopicRe =
+    /\b(?:mom|mother|dad|father|wife|husband|spouse|partner|girlfriend|boyfriend|fianc[eé]e?|sister|brother|daughter|son|puppy|kitten|birthday|anniversary|allergic|allergy|allergies|vegetarian|vegan|pescatarian|gluten[- ]?free|dairy[- ]?free|kosher|halal|aisle seat|window seat|favorite|favourite|prefer\b)\b/i;
+  if (durableTopicRe.test(lower) && !/^(?:what|who|when|where|how|why|can you|could you)\s+(?:is|are|was|were|did|does|do)\s+(?:the|a|an)\b/i.test(lower)) {
+    return true;
+  }
+
+  // Non-English personal sharing (Spanish, Chinese, French, etc.)
+  if (/(mi |mis |soy |vivo |prefiero |favorit|cumpleaños|aniversario|alérgic|perro|gato|mamá|papá|espos|novi|我|我的|喜欢|生日|过敏|je suis|j'habite|je préfère|mon anniversaire)/i.test(normalized)) {
+    return true;
+  }
+
+  // If Haven just asked a direct personal question and user replied with a substantive answer (e.g. "Sarah, May 4")
+  if (prevAssistantText && prevAssistantText.trim().endsWith('?') && normalized.length >= 6) {
+    if (/\b(name|who|birthday|when|where|prefer|favorite|allergy|diet|city|live|neighborhood|detail|remember)\b/i.test(prevAssistantText)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function isExplicitMemoryCommand(rawText: string): boolean {
+  const normalized = (rawText || '').replace(/[’‘]/g, "'").trim();
+  return (
+    /\b(remember\s+(?:that|my|i'?m|i\s+|we\s+|this)|don't forget|dont forget|keep in mind|note that|forget that|forget about|stop remembering|delete .* memory|remove .* memory|scratch that|no longer|not anymore|actually i|actually we|call me|my name is)\b/i.test(
+      normalized
+    ) || /(recuerda|no olvides|olvida|mi nombre es|llámame|记住|别忘了|忘了)/i.test(normalized)
+  );
+}
+
+/**
+ * Computes whether a local wall-clock time falls in the daily Morning Check-In window.
+ * Even if Quiet Hours are turned Off (start === end, e.g. 0..0), clamps start to 8 AM — NEVER midnight!
+ */
+export function isInMorningBriefingWindow(
+  localHour: number,
+  localMinute: number,
+  quietHoursStart?: number,
+  quietHoursEnd?: number
+): boolean {
+  const qStart = typeof quietHoursStart === 'number' ? quietHoursStart : 22;
+  const qEnd = typeof quietHoursEnd === 'number' ? quietHoursEnd : 8;
+  const quietOff = qStart === qEnd;
+  const morningStart = !quietOff && qEnd >= 6 && qEnd <= 10 ? qEnd : 8;
+  return (localHour >= morningStart && localHour < 11) || (localHour === 11 && localMinute <= 30);
 }
 
 export function isScamVerificationQuestion(text: string): boolean {
@@ -1701,6 +1783,15 @@ export class AgentOrchestrator {
   }> = [];
   private lastActivityAt = Date.now();
   private proactiveTimer: NodeJS.Timeout | null = null;
+  private pendingMemorySync: Promise<void> | null = null;
+  private proactiveSyncInFlight = false;
+  private proactiveRunPromise: Promise<{
+    triggered: boolean;
+    source?: string;
+    message?: string;
+    syncedGoogle?: boolean;
+  }> | null = null;
+  private proactiveRunIsManual = false;
   private readonly dataDir: string;
   private readonly messagesFile: string;
   private vault: EncryptedVault;
@@ -1760,9 +1851,12 @@ export class AgentOrchestrator {
       const first = this.messages.find((m) => m.id === greetingId);
       if (first) {
         const nextGreetingName = updated.userName ? ` ${updated.userName}` : '';
-        first.text = `Hey${nextGreetingName} — I’m ${updated.assistantName}. Text me anything you need help with, in any language.`;
-        this.persistMessages();
-        this.broadcast('message_update', first);
+        const nextText = `Hey${nextGreetingName} — I’m ${updated.assistantName}. Text me anything you need help with, in any language.`;
+        if (first.text !== nextText) {
+          first.text = nextText;
+          this.persistMessages();
+          this.broadcast('message_update', first);
+        }
       }
     });
 
@@ -1800,125 +1894,563 @@ export class AgentOrchestrator {
     }
   }
 
-  private persistMessagesTimer: NodeJS.Timeout | null = null;
-
   private writeMessagesNow() {
     try {
       const slice = this.messages.slice(-120);
-      fs.writeFileSync(
-        this.messagesFile,
-        encryptAesGcmJson(slice, 'haven-chat-history-salt-v1'),
-        { mode: 0o600 }
-      );
+      writeFileSafe(this.messagesFile, encryptAesGcmJson(slice, 'haven-chat-history-salt-v1'));
     } catch {
       // non-fatal
     }
   }
 
   private persistMessages() {
-    // On Cloud Run GCS FUSE, coalesce rapid bursts (<= 1 write / 1.2s per object) to respect GCS mutation limits
-    if (process.env.K_SERVICE) {
-      if (this.persistMessagesTimer) return;
-      this.persistMessagesTimer = setTimeout(() => {
-        this.persistMessagesTimer = null;
-        this.writeMessagesNow();
-      }, 1250);
-      return;
-    }
+    // Route through writeFileSafe (leading-edge immediate + trailing coalesce under Cloud Run GCS FUSE)
     this.writeMessagesNow();
   }
 
+  cancelPendingMessageWrites() {
+    // Message persistence routes directly through cryptoHelper.writeFileSafe, which is cancelled via cancelPendingWritesUnder(dataDir).
+  }
+
   flushPendingWrites() {
-    if (this.persistMessagesTimer) {
-      clearTimeout(this.persistMessagesTimer);
-      this.persistMessagesTimer = null;
-      this.writeMessagesNow();
-    }
+    // Message persistence routes directly through cryptoHelper.writeFileSafe, flushed via flushAllPendingFileWritesAsync().
   }
 
   private startProactiveWatcher() {
     this.proactiveTimer = setInterval(() => {
       void this.maybeSendAutonomousProactiveMessage();
-    }, 6000);
+    }, 15000);
+  }
+
+  private async syncConnectorsForProactive(opts?: {
+    force?: boolean;
+  }): Promise<{ syncedGoogle: boolean; googleAuthExpired: boolean }> {
+    if (this.proactiveSyncInFlight) {
+      return { syncedGoogle: false, googleAuthExpired: false };
+    }
+    this.proactiveSyncInFlight = true;
+    let syncedGoogle = false;
+    let googleAuthExpired = false;
+    const nowMs = Date.now();
+    const userTz = this.profile.getTimeZone();
+
+    try {
+      // 1. Refresh Google Calendar + Gmail (at most once every 4 minutes unless forced)
+      const googleDue =
+        Boolean(opts?.force) || nowMs - this.connectors.getLastGoogleBackgroundSyncMs() >= 4 * 60_000;
+      if (
+        googleDue &&
+        hasGoogleOAuthTokens(this.dataDir) &&
+        (this.connectors.isConnected('calendar') || this.connectors.isConnected('gmail'))
+      ) {
+        try {
+          const synced = await syncGoogleCalendarAndGmail(this.dataDir, userTz);
+          this.connectors.replaceRealGoogleData(synced.events, synced.emails, synced.email, {
+            sentEmails: synced.sentEmails,
+            calendarOk: synced.calendarOk,
+            inboxOk: synced.inboxOk,
+            sentOk: synced.sentOk,
+            markBackgroundSynced: true,
+          });
+          syncedGoogle = true;
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          // Only flag OAuth expiration on real auth errors — NEVER on transient 5xx Google outages!
+          if (
+            !/\b5\d\d\b/.test(errMsg) &&
+            /\b(400|401|403|invalid_grant|revoked|session expired)\b/i.test(errMsg)
+          ) {
+            googleAuthExpired = true;
+          }
+          // Preserve cached events & emails on transient outages
+        }
+      }
+
+      // 2. Refresh Apple iCloud / Outlook .ics calendar (at most every 15 minutes)
+      const icsUrl = this.connectors.getCalendarIcsUrl();
+      const icsDue =
+        Boolean(opts?.force) || nowMs - this.connectors.getLastIcsBackgroundSyncMs() >= 15 * 60_000;
+      if (icsDue && icsUrl && this.connectors.isConnected('calendar')) {
+        try {
+          const { normalizedUrl, events } = await fetchRealIcsCalendar(icsUrl, userTz);
+          // Re-verify calendar is STILL connected to the same ICS URL after network await (never resurrect a disconnected calendar!)
+          if (this.connectors.isConnected('calendar') && this.connectors.getCalendarIcsUrl() === icsUrl) {
+            const existing = this.connectors.getSnapshot().connectors.find((c) => c.id === 'calendar');
+            this.connectors.connectRealCalendar(
+              events,
+              existing?.sourceLabel || new URL(normalizedUrl).hostname,
+              normalizedUrl,
+              { markBackgroundSynced: true }
+            );
+          }
+        } catch {
+          // non-fatal
+        }
+      }
+
+      // 3. Refresh Plaid transactions/balances (at most every 6 hours)
+      const plaidDue =
+        Boolean(opts?.force) || nowMs - this.connectors.getLastPlaidBackgroundSyncMs() >= 6 * 60 * 60_000;
+      if (plaidDue && this.connectors.isConnected('plaid') && hasPlaidItems(this.dataDir)) {
+        try {
+          const synced = await syncAllPlaidItems(this.dataDir);
+          // Re-verify Plaid is STILL connected after network await (never resurrect a disconnected bank link!)
+          if (this.connectors.isConnected('plaid')) {
+            if (synced.accounts.length > 0 || synced.transactions.length > 0 || synced.holdings.length > 0) {
+              this.connectors.replaceRealPlaidData(
+                synced.accounts,
+                synced.transactions,
+                synced.institutionNames,
+                synced.holdings,
+                { markBackgroundSynced: true }
+              );
+            } else {
+              this.connectors.markPlaidBackgroundSynced();
+            }
+          }
+        } catch {
+          // non-fatal
+        }
+      }
+    } finally {
+      this.proactiveSyncInFlight = false;
+    }
+
+    return { syncedGoogle, googleAuthExpired };
+  }
+
+  private async deliverProactiveMessage(params: {
+    key: string;
+    source: NonNullable<ChatMessage['proactiveSource']>;
+    text: string;
+    quickReplies?: string[];
+    evaluatedEmailIds?: string[];
+    awaitPush?: boolean;
+  }): Promise<boolean> {
+    // Synchronous atomic idempotency guard: never double-deliver the same nudge key!
+    if (this.connectors.hasNudged(params.key)) {
+      return false;
+    }
+
+    const assistantName = this.profile.get().assistantName || 'Haven';
+    this.pushMessage({
+      sender: 'haven',
+      kind: 'text',
+      isProactive: true,
+      proactiveSource: params.source,
+      quickReplies: params.quickReplies?.length ? params.quickReplies : undefined,
+      text: params.text,
+    });
+    // Transactional single-write commit: ONLY mark nudged & update cooldown AFTER the message is generated and saved!
+    this.connectors.markProactiveDelivered(params.key, params.evaluatedEmailIds || []);
+
+    this.broadcast('notification', {
+      title: assistantName,
+      body: params.text,
+      kind: 'proactive',
+      source: params.source,
+    });
+
+    const pushPromise = this.push.sendAll({
+      title: assistantName,
+      body: params.text,
+      tag: `haven-proactive-${params.key}`,
+    });
+    if (params.awaitPush) {
+      let pushTimeout: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          pushPromise.catch(() => 0),
+          new Promise<void>((r) => {
+            pushTimeout = setTimeout(r, 6000);
+          }),
+        ]);
+      } finally {
+        if (pushTimeout) clearTimeout(pushTimeout);
+      }
+    } else {
+      void pushPromise;
+    }
+    return true;
   }
 
   private async maybeSendAutonomousProactiveMessage(opts?: {
     ignoreIdleCooldown?: boolean;
     awaitPush?: boolean;
-  }) {
-    if (this.isBusy) return;
+    forceSync?: boolean;
+    manualTrigger?: boolean;
+  }): Promise<{ triggered: boolean; source?: string; message?: string; syncedGoogle?: boolean }> {
+    // Single-flight loop: cleanly coalesces overlapping manual & background checks so two scans NEVER race!
+    while (this.proactiveRunPromise) {
+      if (!opts?.awaitPush && !opts?.manualTrigger) {
+        return { triggered: false };
+      }
+      const inFlightWasManual = this.proactiveRunIsManual;
+      const prev = await this.proactiveRunPromise.catch(() => ({ triggered: false }));
+      if (prev.triggered || !opts?.manualTrigger || inFlightWasManual) {
+        return prev;
+      }
+    }
+    if (this.isBusy && !opts?.manualTrigger) return { triggered: false };
+
     const p = this.profile.get();
-    if (!p.onboardingCompleted) return;
-    if (!opts?.ignoreIdleCooldown && Date.now() - this.lastActivityAt < 9000) return;
+    if (!p.onboardingCompleted && !opts?.manualTrigger) return { triggered: false };
+    if (p.proactiveEnabled === false && !opts?.manualTrigger) return { triggered: false };
+    if (!opts?.ignoreIdleCooldown && !opts?.manualTrigger && Date.now() - this.lastActivityAt < 9000) {
+      return { triggered: false };
+    }
 
-    const userTz = this.profile.getTimeZone();
-    const userLocLabel = this.profile.getLocationSummary();
-    const trigger = this.connectors.findNextProactiveTrigger(userTz);
-    if (!trigger) return;
+    const isManual = Boolean(opts?.manualTrigger);
+    this.proactiveRunIsManual = isManual;
+    const runPromise = this.executeProactiveScan(opts).finally(() => {
+      if (this.proactiveRunPromise === runPromise) {
+        this.proactiveRunPromise = null;
+        this.proactiveRunIsManual = false;
+      }
+    });
+    this.proactiveRunPromise = runPromise;
+    return runPromise;
+  }
 
-    this.isBusy = true;
+  private async executeProactiveScan(opts?: {
+    ignoreIdleCooldown?: boolean;
+    awaitPush?: boolean;
+    forceSync?: boolean;
+    manualTrigger?: boolean;
+  }): Promise<{ triggered: boolean; source?: string; message?: string; syncedGoogle?: boolean }> {
     try {
-      this.connectors.markNudged(trigger.key);
+      const p = this.profile.get();
+      const now = new Date();
+      const userTz = this.profile.getTimeZone();
+      const userLocLabel = this.profile.getLocationSummary();
+      const { syncedGoogle, googleAuthExpired } = await this.syncConnectorsForProactive({
+        force: Boolean(opts?.forceSync || opts?.manualTrigger),
+      });
+
+      // If user started a chat turn while background sync was running, bail cleanly without interrupting!
+      if (this.isBusy && !opts?.manualTrigger) {
+        return { triggered: false, syncedGoogle };
+      }
+
       const cfg = this.getConfig();
       const shouldRedact = Boolean(cfg.redactPiiBeforeModel && cfg.provider !== 'local_ollama');
       const redact = (val: string) =>
         shouldRedact ? this.vault.redactTextForModel(val, { preserveEmails: true }).redacted : val;
       const lastUserMsg = [...this.messages].reverse().find((m) => m.sender === 'user')?.text;
-      const text = await generateProactiveMessage(cfg, {
-        triggerSummary: redact(trigger.summary),
-        memoryContext: redact(`${this.profile.toPromptContext()}\n${this.memory.toPromptContext()}`),
-        userName: p.userName,
-        assistantName: p.assistantName,
-        recentUserLanguageSample: lastUserMsg ? redact(lastUserMsg) : undefined,
-        userTimeZone: userTz,
-        locationLabel: userLocLabel,
-      });
+      const safeLangSample = lastUserMsg ? redact(lastUserMsg) : undefined;
+      const buildMemCtx = (hint?: string) =>
+        redact(`${this.profile.toPromptContext()}\n${this.memory.toPromptContext(hint)}`);
 
-      this.pushMessage({
-        sender: 'haven',
-        kind: 'text',
-        isProactive: true,
-        text,
-      });
+      const inQuietHours = !opts?.manualTrigger && this.profile.isInQuietHours(now);
+      const msSinceLastProactive = now.getTime() - this.connectors.getLastProactiveSentMs();
+      const inGeneralCooldown = !opts?.manualTrigger && msSinceLastProactive < 25 * 60_000;
+      const inUrgentCooldown = !opts?.manualTrigger && msSinceLastProactive < 8 * 60_000;
 
-      this.broadcast('notification', {
-        title: this.profile.get().assistantName || 'Haven',
-        body: text,
-        kind: 'proactive',
-      });
-      const pushPromise = this.push.sendAll({
-        title: 'Haven',
-        body: text,
-        tag: `haven-proactive-${trigger.key}`,
-      });
-      if (opts?.awaitPush) {
-        await Promise.race([
-          pushPromise.catch(() => 0),
-          new Promise<void>((r) => setTimeout(r, 6000)),
-        ]);
-      } else {
-        void pushPromise;
+      // 1. PRIORITY 1 — Due user-set Reminders (ALWAYS fires on time, even during quiet hours!)
+      const remTrigger = this.connectors.findDueReminderTrigger(now);
+      if (remTrigger) {
+        const res = await generateProactiveMessage(cfg, {
+          triggerSummary: redact(remTrigger.summary),
+          triggerKind: 'reminder',
+          memoryContext: buildMemCtx(remTrigger.reminder.title),
+          userName: p.userName,
+          assistantName: p.assistantName,
+          recentUserLanguageSample: safeLangSample,
+          userTimeZone: userTz,
+          locationLabel: userLocLabel,
+        });
+        if (this.isBusy && !opts?.manualTrigger) return { triggered: false, syncedGoogle };
+        const sent = await this.deliverProactiveMessage({
+          key: remTrigger.key,
+          source: 'reminder',
+          text: res.text,
+          quickReplies: res.quickReplies,
+          awaitPush: opts?.awaitPush,
+        });
+        return sent ? { triggered: true, source: 'reminder', message: res.text, syncedGoogle } : { triggered: false, syncedGoogle };
       }
+
+      // 2. PRIORITY 2 — Imminent Timed Calendar Event (10–105 min away, with REAL travel-time awareness!)
+      // During Quiet Hours, strictly limit to urgent flights/travel/medical events — never wake for routine Zoom calls!
+      if (!inUrgentCooldown) {
+        const soonCal = this.connectors.findImminentCalendarTrigger(userTz, now, {
+          urgentOnly: inQuietHours,
+        });
+        if (soonCal) {
+          let travelNote = '';
+          if (soonCal.physicalLocation && (p.currentLocation || p.homeLocation?.trim())) {
+            try {
+              const est = await estimateTravelTime(
+                p.currentLocation
+                  ? {
+                      lat: p.currentLocation.lat,
+                      lon: p.currentLocation.lon,
+                      label: p.currentLocation.label,
+                    }
+                  : { addressText: p.homeLocation },
+                soonCal.physicalLocation
+              );
+              if (est) {
+                travelNote = `Live travel estimate from ${est.originLabel} to ${est.destinationLabel}: ~${est.driveMinutes} min drive (${est.distanceMiles} mi, suggest leaving ~${est.driveMinutes + 10} min early for parking/buffer) or ~${est.walkMinutes} min walk.`;
+              }
+            } catch {
+              // non-fatal
+            }
+          }
+          const res = await generateProactiveMessage(cfg, {
+            triggerSummary: redact(soonCal.summary),
+            triggerKind: 'calendar_soon',
+            extraContext: travelNote ? redact(travelNote) : undefined,
+            memoryContext: buildMemCtx(`${soonCal.event.title} ${soonCal.event.location || ''}`),
+            userName: p.userName,
+            assistantName: p.assistantName,
+            recentUserLanguageSample: safeLangSample,
+            userTimeZone: userTz,
+            locationLabel: userLocLabel,
+          });
+          if (this.isBusy && !opts?.manualTrigger) return { triggered: false, syncedGoogle };
+          const sent = await this.deliverProactiveMessage({
+            key: soonCal.key,
+            source: 'calendar',
+            text: res.text,
+            quickReplies: res.quickReplies,
+            awaitPush: opts?.awaitPush,
+          });
+          return sent ? { triggered: true, source: 'calendar', message: res.text, syncedGoogle } : { triggered: false, syncedGoogle };
+        }
+      }
+
+      // Respect quiet hours & 25-min anti-spam cooldown for non-urgent daytime check-ins
+      if (inQuietHours || inGeneralCooldown) {
+        return { triggered: false, syncedGoogle };
+      }
+
+      // 2.5 Gentle once-per-week notice if Google OAuth expired in the background (only if Calendar or Gmail is STILL connected!)
+      if (googleAuthExpired && (this.connectors.isConnected('calendar') || this.connectors.isConnected('gmail'))) {
+        const weekBucket = Math.floor(now.getTime() / (7 * 86_400_000));
+        const reauthKey = `google-reauth-w${weekBucket}`;
+        if (!this.connectors.hasNudged(reauthKey)) {
+          const connectorId: ConnectorId = this.connectors.isConnected('calendar') ? 'calendar' : 'gmail';
+          const meta = CONNECTOR_META[connectorId];
+          const promptId = uuid();
+          const noticeText = `Quick heads up${p.userName ? `, ${p.userName}` : ''} — your Google sign-in expired, so I paused watching your calendar and Gmail. Tap below to reconnect anytime.`;
+          const msg = this.pushMessage({
+            sender: 'haven',
+            kind: 'connect_prompt',
+            isProactive: true,
+            proactiveSource: connectorId === 'calendar' ? 'calendar' : 'gmail',
+            text: noticeText,
+            connectPrompt: {
+              id: promptId,
+              connectorId,
+              name: meta.name,
+              providerLabel: meta.providerLabel,
+              reason: meta.shortDesc,
+              permissionSummary: meta.permissionSummary,
+              accessLevel: meta.accessLevel,
+              status: 'pending',
+            },
+          });
+          this.pendingConnects.set(promptId, {
+            promptId,
+            messageId: msg.id,
+            connectorId,
+            originalUserMessage: 'Check my calendar and recent emails',
+          });
+          this.connectors.markProactiveDelivered(reauthKey);
+          return { triggered: true, source: connectorId, message: noticeText, syncedGoogle };
+        }
+      }
+
+      // 3. PRIORITY 3 — Intelligent Gmail Proactive Triage (cross-checks Calendar & Memories!)
+      const gmailCandidates = this.connectors.findProactiveGmailCandidates(now, {
+        maxAgeHours: opts?.manualTrigger ? 72 : 36,
+        includeEvaluated: false,
+      });
+      if (gmailCandidates.length > 0) {
+        const calBrief = this.connectors.getUpcomingCalendarBrief(userTz, 10);
+        const triage = await triageProactiveGmail(cfg, {
+          candidateEmails: gmailCandidates.map((e) => ({
+            ...e,
+            from: redact(e.from),
+            subject: redact(e.subject),
+            snippet: redact(e.snippet),
+          })),
+          calendarSummary: redact(calBrief),
+          memoryContext: buildMemCtx(gmailCandidates.map((e) => `${e.from} ${e.subject}`).join(' ')),
+          userName: p.userName,
+          assistantName: p.assistantName,
+          recentUserLanguageSample: safeLangSample,
+          userTimeZone: userTz,
+          locationLabel: userLocLabel,
+        });
+
+        // Check live chat busy BEFORE marking evaluated so interrupted urgent emails retry cleanly!
+        if (this.isBusy && !opts?.manualTrigger) {
+          return { triggered: false, syncedGoogle };
+        }
+
+        if (triage.shouldReachOut && triage.emailId && triage.message) {
+          // Only mark the delivered email evaluated so any co-arriving second urgent email is NOT silently lost!
+          const sent = await this.deliverProactiveMessage({
+            key: `real-gmail-${triage.emailId}`,
+            source: 'gmail',
+            text: triage.message,
+            quickReplies: triage.quickReplies,
+            evaluatedEmailIds: [triage.emailId],
+            awaitPush: opts?.awaitPush,
+          });
+          return sent ? { triggered: true, source: 'gmail', message: triage.message, syncedGoogle } : { triggered: false, syncedGoogle };
+        }
+
+        // None of the candidates warranted reaching out -> mark all evaluated so we don't re-spend tokens!
+        this.connectors.markEmailsEvaluated(gmailCandidates.map((e) => e.id));
+      }
+
+      // 4. PRIORITY 4 — Day-Before Heads-Up for Important Calendar Events
+      const prepCal = this.connectors.findUpcomingPrepCalendarTrigger(userTz, now, {
+        ...(opts?.manualTrigger ? { includeAnyWithinHours: 48 } : {}),
+      });
+      if (prepCal) {
+        const res = await generateProactiveMessage(cfg, {
+          triggerSummary: redact(prepCal.summary),
+          triggerKind: 'calendar_upcoming',
+          memoryContext: buildMemCtx(`${prepCal.event.title} ${prepCal.event.location || ''}`),
+          userName: p.userName,
+          assistantName: p.assistantName,
+          recentUserLanguageSample: safeLangSample,
+          userTimeZone: userTz,
+          locationLabel: userLocLabel,
+        });
+        if (this.isBusy && !opts?.manualTrigger) return { triggered: false, syncedGoogle };
+        const sent = await this.deliverProactiveMessage({
+          key: prepCal.key,
+          source: 'calendar',
+          text: res.text,
+          quickReplies: res.quickReplies,
+          awaitPush: opts?.awaitPush,
+        });
+        return sent ? { triggered: true, source: 'calendar', message: res.text, syncedGoogle } : { triggered: false, syncedGoogle };
+      }
+
+      // 5. PRIORITY 5 — Personal Memory Important Dates (birthdays, anniversaries, milestones!)
+      const upcomingMemDates = this.memory.findUpcomingDateMemories(userTz, now, 3);
+      for (const match of upcomingMemDates) {
+        const leadTag = match.daysUntil === 0 ? 'today' : 'prep';
+        const memKey = `real-mem-date-${match.item.id}-${match.targetDateIso}-${leadTag}`;
+        if (this.connectors.hasNudged(memKey)) continue;
+        const whenPhrase =
+          match.daysUntil === 0
+            ? `today (${match.targetDateLabel})`
+            : match.daysUntil === 1
+              ? `tomorrow (${match.targetDateLabel})`
+              : `in ${match.daysUntil} days (${match.targetDateLabel})`;
+        const summary = `Important personal date ${whenPhrase}: "${match.item.title}"${match.item.detail ? ` — ${match.item.detail}` : ''}.`;
+        const res = await generateProactiveMessage(cfg, {
+          triggerSummary: redact(summary),
+          triggerKind: 'memory_date',
+          memoryContext: buildMemCtx(match.item.title),
+          userName: p.userName,
+          assistantName: p.assistantName,
+          recentUserLanguageSample: safeLangSample,
+          userTimeZone: userTz,
+          locationLabel: userLocLabel,
+        });
+        if (this.isBusy && !opts?.manualTrigger) return { triggered: false, syncedGoogle };
+        const sent = await this.deliverProactiveMessage({
+          key: memKey,
+          source: 'memory',
+          text: res.text,
+          quickReplies: res.quickReplies,
+          awaitPush: opts?.awaitPush,
+        });
+        return sent ? { triggered: true, source: 'memory', message: res.text, syncedGoogle } : { triggered: false, syncedGoogle };
+      }
+
+      // 6. PRIORITY 6 — Smart Daily Morning Check-In (between 7–10 AM or quietHoursEnd and 11:30 AM local time — NEVER midnight!)
+      const localZ = getZonedParts(now, userTz);
+      const inMorningWindow = isInMorningBriefingWindow(
+        localZ.hour,
+        localZ.minute,
+        p.quietHoursStart,
+        p.quietHoursEnd
+      );
+      if (p.morningBriefEnabled !== false && (inMorningWindow || (opts?.manualTrigger && localZ.hour >= 6 && localZ.hour < 13))) {
+        const todayMemLines = upcomingMemDates
+          .filter((m) => m.daysUntil === 0)
+          .map((m) => `${m.item.title} (${m.targetDateLabel})`);
+        const morning = this.connectors.buildMorningBriefingTrigger(userTz, todayMemLines, now);
+        if (morning) {
+          const res = await generateMorningBriefing(cfg, {
+            todayItemsSummary: redact(morning.todayItemsSummary),
+            memoryContext: buildMemCtx(morning.todayItemsSummary),
+            userName: p.userName,
+            assistantName: p.assistantName,
+            recentUserLanguageSample: safeLangSample,
+            userTimeZone: userTz,
+            locationLabel: userLocLabel,
+          });
+          if (this.isBusy && !opts?.manualTrigger) return { triggered: false, syncedGoogle };
+          const sent = await this.deliverProactiveMessage({
+            key: morning.key,
+            source: 'morning_brief',
+            text: res.text,
+            quickReplies: res.quickReplies,
+            awaitPush: opts?.awaitPush,
+          });
+          return sent ? { triggered: true, source: 'morning_brief', message: res.text, syncedGoogle } : { triggered: false, syncedGoogle };
+        }
+      }
+
+      // 7. PRIORITY 7 — Real Plaid Financial Watch (duplicate or flagged charges)
+      const finTrigger = this.connectors.findProactiveFinanceTrigger(now);
+      if (finTrigger) {
+        const res = await generateProactiveMessage(cfg, {
+          triggerSummary: redact(finTrigger.summary),
+          triggerKind: 'finance',
+          memoryContext: buildMemCtx('finances'),
+          userName: p.userName,
+          assistantName: p.assistantName,
+          recentUserLanguageSample: safeLangSample,
+          userTimeZone: userTz,
+          locationLabel: userLocLabel,
+        });
+        if (this.isBusy && !opts?.manualTrigger) return { triggered: false, syncedGoogle };
+        const sent = await this.deliverProactiveMessage({
+          key: finTrigger.key,
+          source: 'finance',
+          text: res.text,
+          quickReplies: res.quickReplies,
+          awaitPush: opts?.awaitPush,
+        });
+        return sent ? { triggered: true, source: 'finance', message: res.text, syncedGoogle } : { triggered: false, syncedGoogle };
+      }
+
+      return { triggered: false, syncedGoogle };
     } catch (err) {
       console.error('[Proactive] skipped:', err);
-    } finally {
-      this.isBusy = false;
+      return { triggered: false };
     }
   }
 
-  async checkProactiveNow(): Promise<void> {
-    await this.maybeSendAutonomousProactiveMessage({ ignoreIdleCooldown: true, awaitPush: true });
+  async checkProactiveNow(opts?: {
+    forceSync?: boolean;
+    manualTrigger?: boolean;
+    ignoreIdleCooldown?: boolean;
+  }): Promise<{ triggered: boolean; source?: string; message?: string; syncedGoogle?: boolean }> {
+    const result = await this.maybeSendAutonomousProactiveMessage({
+      ignoreIdleCooldown: opts?.ignoreIdleCooldown !== false,
+      awaitPush: true,
+      forceSync: opts?.forceSync,
+      manualTrigger: opts?.manualTrigger,
+    });
     this.flushPendingWrites();
+    return result;
   }
 
   shutdown(options?: { discardPendingWrites?: boolean }) {
     if (this.proactiveTimer) clearInterval(this.proactiveTimer);
-    if (options?.discardPendingWrites) {
-      if (this.persistMessagesTimer) {
-        clearTimeout(this.persistMessagesTimer);
-        this.persistMessagesTimer = null;
-      }
-    } else {
+    if (!options?.discardPendingWrites) {
       this.flushPendingWrites();
     }
   }
@@ -2120,6 +2652,11 @@ export class AgentOrchestrator {
     const config = this.getConfig();
     this.isBusy = true;
     this.setActivity(buildFriendlyStatus(text, undefined, true));
+    const anchorMsgId = this.messages.at(-1)?.id || null;
+    let skipMemorySync = false;
+    const prevAssistantMsg = [...this.messages]
+      .reverse()
+      .find((m) => m.sender === 'haven' && !m.id.startsWith('welcome-'))?.text;
 
     const applyReaction = (emoji: '👍' | '😂' | '❤️' | '🎉' | null) => {
       if (userMsgId && emoji) {
@@ -2128,6 +2665,20 @@ export class AgentOrchestrator {
     };
 
     try {
+      // Wait briefly for any in-flight memory sync from the previous turn so follow-ups immediately see fresh memories!
+      if (this.pendingMemorySync) {
+        let syncWaitTimer: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([
+            this.pendingMemorySync.catch(() => {}),
+            new Promise<void>((r) => {
+              syncWaitTimer = setTimeout(r, 3500);
+            }),
+          ]);
+        } finally {
+          if (syncWaitTimer) clearTimeout(syncWaitTimer);
+        }
+      }
       // 0. If user asks to retry/try again right after a site sign-in attempt, proactively retry with fresh cookies!
       if (
         !options?.skipPushUser &&
@@ -2165,6 +2716,55 @@ export class AgentOrchestrator {
         return;
       }
 
+      // 0.35 Natural-language proactive check-in & morning briefing controls right inside chat
+      if (!options?.internalPrompt) {
+        const cleanPrefText = text.replace(/[’‘]/g, "'").trim();
+        if (/^(?:please\s+)?(?:turn off|disable|pause|stop)\s+(?:my\s+)?morning\s+(?:briefings?|check[- ]?ins?|summaries?)\b/i.test(cleanPrefText)) {
+          skipMemorySync = true;
+          this.profile.update({ morningBriefEnabled: false });
+          applyReaction('👍');
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: 'Got it — I’ve turned off morning check-ins. You can turn them back on anytime here or in Personalize.',
+          });
+          return;
+        }
+        if (/^(?:please\s+)?(?:turn on|enable|resume|start)\s+(?:my\s+)?morning\s+(?:briefings?|check[- ]?ins?|summaries?)\b/i.test(cleanPrefText)) {
+          skipMemorySync = true;
+          this.profile.update({ morningBriefEnabled: true, proactiveEnabled: true });
+          applyReaction('👍');
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: 'All set — I’ll send a short morning check-in on days when you have plans, reminders, or key emails.',
+          });
+          return;
+        }
+        if (/^(?:please\s+)?(?:turn off|disable|pause|stop)\s+(?:my\s+)?proactive\s+(?:check[- ]?ins?|messages?|alerts?|nudges?|outreach)\b/i.test(cleanPrefText)) {
+          skipMemorySync = true;
+          this.profile.update({ proactiveEnabled: false });
+          applyReaction('👍');
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: 'Done — I’ve paused proactive check-ins. I’ll wait for you to text first until you turn them back on.',
+          });
+          return;
+        }
+        if (/^(?:please\s+)?(?:turn on|enable|resume|start)\s+(?:my\s+)?proactive\s+(?:check[- ]?ins?|messages?|alerts?|nudges?|outreach)\b/i.test(cleanPrefText)) {
+          skipMemorySync = true;
+          this.profile.update({ proactiveEnabled: true });
+          applyReaction('👍');
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: 'Proactive check-ins are on — I’ll quietly reach out when an important email, upcoming appointment, reminder, or key date comes up.',
+          });
+          return;
+        }
+      }
+
       // 0.5 REAL MULTI-SIGNAL LINK SAFETY & PHISHING ANALYZER (zero false positives, SSRF-safe, zero web-scrape hallucination!)
       if (!options?.internalPrompt) {
         const linkAnalysis = analyzeLinkSafety(text);
@@ -2175,6 +2775,7 @@ export class AgentOrchestrator {
             linkAnalysis.verdict === 'official_verified') &&
           linkAnalysis.reply
         ) {
+          skipMemorySync = true;
           this.pushMessage({
             sender: 'haven',
             kind: 'text',
@@ -2613,7 +3214,7 @@ export class AgentOrchestrator {
 
       const currentUrl = this.vm.isRunning() ? this.vm.getState().currentUrl : null;
       const profileContext = this.profile.toPromptContext();
-      const rawMemoryContext = `${profileContext}\n${this.memory.toPromptContext()}${liveTravelContext}`;
+      const rawMemoryContext = `${profileContext}\n${this.memory.toPromptContext(text)}${liveTravelContext}`;
       const rawConnectorsContext = this.connectors.toPromptContext(this.getSavedBankNames(), userTimeZone);
       const rawUserMessage = options?.internalPrompt || text;
       const rawHistory = options?.skipPushUser ? historyBefore.slice(0, -1) : historyBefore;
@@ -2648,12 +3249,6 @@ export class AgentOrchestrator {
         const cleanTitle = cleanReminderTitle(decision.saveReminder.title);
         const resolved = resolveReminderDue(decision.saveReminder.due || '', text, new Date(), userTimeZone);
         this.connectors.addReminder(cleanTitle, resolved.dueLabel, resolved.dueAt);
-        this.memory.add({
-          category: 'plan',
-          title: cleanTitle,
-          detail: `Reminder for ${resolved.dueLabel} (${resolved.dueAt})`,
-          source: 'learned',
-        });
         resolvedReminderNote = { title: cleanTitle, dueLabel: resolved.dueLabel, dueAt: resolved.dueAt };
       }
 
@@ -2813,28 +3408,41 @@ export class AgentOrchestrator {
         text: friendlyErrorText(err),
       });
     } finally {
-      this.isBusy = false;
       this.setActivity(null);
-      const hasPersonalMemorySignal =
-        /\b(i |i'm|i've|my |we |our |remember|remind|birthday|anniversary|prefer|favorite|allergic|live in|moving to|trip to|flying to)\b/i.test(
-          text
-        );
-      if (!options?.internalPrompt && hasPersonalMemorySignal) {
-        const memInput =
-          config.redactPiiBeforeModel && config.provider !== 'local_ollama'
-            ? this.vault.redactTextForModel(text, { preserveEmails: true }).redacted
-            : text;
-        void extractMemoryFromMessage(config, memInput).then((extracted) => {
-          if (extracted.shouldSave && extracted.title && extracted.category) {
-            this.memory.add({
-              category: extracted.category,
-              title: extracted.title,
-              detail: extracted.detail || text,
-              source: 'learned',
-            });
+      const anchorIdx = anchorMsgId ? this.messages.findIndex((m) => m.id === anchorMsgId) : -1;
+      const turnMessages = anchorIdx >= 0 ? this.messages.slice(anchorIdx + 1) : this.messages;
+      const replyForTurn = [...turnMessages]
+        .reverse()
+        .find((m) => m.sender === 'haven' && m.kind === 'text');
+
+      if (!skipMemorySync && !options?.internalPrompt && shouldSyncMemoryForMessage(text, prevAssistantMsg)) {
+        const syncTask = this.runConversationalMemorySync({
+          config,
+          userMessage: text,
+          assistantReply: replyForTurn?.text || '',
+          targetReplyMsgId: replyForTurn?.id,
+        }).finally(() => {
+          if (this.pendingMemorySync === syncTask) {
+            this.pendingMemorySync = null;
           }
         });
+        this.pendingMemorySync = syncTask;
+        // For explicit "remember/forget" requests, settle briefly BEFORE releasing isBusy so queued follow-ups stay ordered!
+        if (isExplicitMemoryCommand(text)) {
+          let memTimeout: NodeJS.Timeout | undefined;
+          try {
+            await Promise.race([
+              syncTask,
+              new Promise<void>((r) => {
+                memTimeout = setTimeout(r, 4500);
+              }),
+            ]);
+          } finally {
+            if (memTimeout) clearTimeout(memTimeout);
+          }
+        }
       }
+      this.isBusy = false;
       const nextQueued = this.messageQueue.shift();
       if (nextQueued) {
         setTimeout(() => {
@@ -2842,6 +3450,100 @@ export class AgentOrchestrator {
         }, 50);
       }
     }
+  }
+
+  private async runConversationalMemorySync(params: {
+    config: EngineConfig;
+    userMessage: string;
+    assistantReply: string;
+    targetReplyMsgId?: string;
+  }): Promise<void> {
+    try {
+      const shouldRedact = Boolean(params.config.redactPiiBeforeModel && params.config.provider !== 'local_ollama');
+      const redact = (val: string) =>
+        shouldRedact ? this.vault.redactTextForModel(val, { preserveEmails: true }).redacted : val;
+
+      const recentHistory = this.messages
+        .filter((m) => (m.sender === 'user' || m.sender === 'haven') && m.text.trim() && !m.id.startsWith('welcome-'))
+        .slice(-6)
+        .map((m) => ({
+          role: (m.sender === 'user' ? 'user' : 'assistant') as 'user' | 'assistant',
+          // ALWAYS redact full message BEFORE slicing so secrets crossing index 260 can NEVER leak!
+          content: redact(m.text).slice(0, 260),
+        }));
+
+      const ops = await syncMemoriesFromTurn(params.config, {
+        userMessage: redact(params.userMessage),
+        assistantReply: redact(params.assistantReply),
+        recentHistory,
+        existingCatalog: redact(this.memory.toEditableCatalog()),
+        userTimeZone: this.profile.getTimeZone(),
+        userName: this.profile.get().userName,
+      });
+
+      if (!ops.length) return;
+      const applied = this.applyMemorySyncOps(ops);
+      if (applied.length > 0 && params.targetReplyMsgId) {
+        const target = this.messages.find((m) => m.id === params.targetReplyMsgId);
+        if (target) {
+          this.updateMessage(target.id, { memoryUpdates: applied });
+        }
+      }
+    } catch {
+      // non-fatal background learning
+    }
+  }
+
+  applyMemorySyncOps(
+    ops: MemorySyncOp[]
+  ): Array<{ op: 'added' | 'updated' | 'deleted'; id: string; title: string }> {
+    const applied: Array<{ op: 'added' | 'updated' | 'deleted'; id: string; title: string }> = [];
+    for (const op of ops.slice(0, 3)) {
+      try {
+        if (op.op === 'delete') {
+          const existing = this.memory.getById(op.id);
+          if (existing && this.memory.delete(op.id)) {
+            applied.push({ op: 'deleted', id: existing.id, title: existing.title });
+          }
+        } else if (op.op === 'update') {
+          const existing = this.memory.getById(op.id);
+          if (!existing) continue;
+          const mergedTitle = op.title || existing.title;
+          const mergedDetail = op.detail !== undefined ? op.detail : existing.detail;
+          const mergedSubject = op.subject === null ? '' : op.subject !== undefined ? op.subject : existing.subject || '';
+          if (isUnsafeSecretMemory(mergedTitle, mergedDetail, mergedSubject)) continue;
+          const updated = this.memory.update(op.id, {
+            category: op.category,
+            title: op.title,
+            detail: op.detail,
+            subject: op.subject,
+            relevantDate: op.relevantDate,
+          });
+          if (updated) {
+            applied.push({ op: 'updated', id: updated.id, title: updated.title });
+          }
+        } else if (op.op === 'add') {
+          if (isUnsafeSecretMemory(op.title, op.detail, op.subject || '')) continue;
+          const beforeIds = new Set(this.memory.list().map((m) => m.id));
+          const saved = this.memory.add({
+            category: op.category,
+            title: op.title,
+            detail: op.detail,
+            subject: op.subject,
+            relevantDate: op.relevantDate,
+            source: 'learned',
+          });
+          applied.push({
+            op: beforeIds.has(saved.id) ? 'updated' : 'added',
+            id: saved.id,
+            title: saved.title,
+          });
+        }
+      } catch {
+        // Ignore individual invalid/unsafe memory ops without failing the batch
+      }
+    }
+    return applied;
   }
 
   private presentSiteCredentialPrompt(site: SiteLoginTarget, originalGoal: string, retryNote?: string) {

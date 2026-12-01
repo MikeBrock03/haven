@@ -9,11 +9,12 @@ import {
   decryptAesGcmJson,
   encryptAesGcmJson,
   flushAllPendingFileWrites,
+  flushAllPendingFileWritesAsync,
   writeFileSafe,
 } from './cryptoHelper.js';
 import { EncryptedMemoryStore } from './memoryStore.js';
 import { LocalProfileStore } from './profileStore.js';
-import { PushNotificationService } from './pushService.js';
+import { PushNotificationService, removePushEndpointFromDisk } from './pushService.js';
 import { saveEnvVarsLocally } from './realIntegrations.js';
 import type { EngineConfig } from './types.js';
 import { clearGoogleOAuthTokens, removeAllPlaidItems } from './realIntegrations.js';
@@ -671,20 +672,63 @@ export class WorkspaceManager {
     return existed;
   }
 
-  async runProactiveTickAll(): Promise<number> {
-    let checked = 0;
+  hasAccount(workspaceId: string): boolean {
+    return this.accounts.has(workspaceId);
+  }
+
+  /**
+   * Defensively removes a browser push subscription endpoint from every OTHER workspace
+   * (both in-memory runtimes and unloaded encrypted stores on disk) so signing out or
+   * switching accounts on a shared browser/phone can NEVER leak private push notifications across workspaces!
+   */
+  revokePushEndpointFromOtherWorkspaces(endpoint: string, keepWorkspaceId?: string): number {
+    const clean = (endpoint || '').trim();
+    if (!clean) return 0;
+    let removed = 0;
     for (const id of this.accounts.keys()) {
-      try {
-        const rt = this.getOrCreateRuntime(id);
-        await rt.agent.checkProactiveNow();
-        checked++;
-      } catch {
-        // non-fatal
+      if (keepWorkspaceId && id === keepWorkspaceId) continue;
+      const rt = this.runtimes.get(id);
+      if (rt) {
+        if (rt.push.unsubscribe(clean)) removed++;
+      } else {
+        if (removePushEndpointFromDisk(this.getDataDirForWorkspace(id), clean)) removed++;
       }
     }
-    // Ensure all nudged keys & proactive messages flush to GCS before Cloud Run throttles CPU after HTTP 200
-    flushAllPendingFileWrites();
-    return checked;
+    return removed;
+  }
+
+  async runProactiveTickAll(): Promise<{ checked: number; triggered: number }> {
+    let checked = 0;
+    let triggered = 0;
+    const ids = Array.from(this.accounts.keys());
+    const BATCH_SIZE = 3;
+
+    for (let i = 0; i < ids.length; i += BATCH_SIZE) {
+      const batch = ids.slice(i, i + BATCH_SIZE);
+      await Promise.allSettled(
+        batch.map(async (id) => {
+          let timer: NodeJS.Timeout | undefined;
+          try {
+            const rt = this.getOrCreateRuntime(id);
+            const res = await Promise.race([
+              rt.agent.checkProactiveNow(),
+              new Promise<{ triggered: boolean }>((r) => {
+                timer = setTimeout(() => r({ triggered: false }), 22000);
+              }),
+            ]);
+            checked++;
+            if (res.triggered) triggered++;
+          } catch {
+            // non-fatal
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        })
+      );
+    }
+    // Ensure all nudged keys, evaluated emails & proactive messages flush safely to GCS (respecting 1-write/sec!) before HTTP 200
+    await flushAllPendingFileWritesAsync();
+    return { checked, triggered };
   }
 
   updateIdleTimeouts(idleSec: number) {

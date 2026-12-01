@@ -2,7 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { v4 as uuid } from 'uuid';
 import { decryptAesGcmJson, encryptAesGcmJson, writeFileSafe } from './cryptoHelper.js';
-import { formatCalendarEventWindow, sanitizeTimeZone } from './timeUtils.js';
+import {
+  addCalendarDays,
+  formatCalendarEventWindow,
+  getZonedParts,
+  sanitizeTimeZone,
+  zonedWallClockToDate,
+} from './timeUtils.js';
 
 export type ConnectorId =
   | 'calendar'
@@ -144,6 +150,11 @@ interface PersistedConnectorsData {
   sourceLabels?: Partial<Record<ConnectorId, string>>;
   calendarIcsUrl?: string;
   nudgedKeys: string[];
+  evaluatedEmailIds?: string[];
+  lastGoogleBackgroundSyncAt?: string;
+  lastIcsBackgroundSyncAt?: string;
+  lastPlaidBackgroundSyncAt?: string;
+  lastProactiveSentAt?: string;
   events: CalendarEvent[];
   emails: EmailSnippet[];
   sentEmails?: EmailSnippet[];
@@ -265,6 +276,7 @@ function createDefaultData(): PersistedConnectorsData {
     connectedAt: {},
     sourceLabels: {},
     nudgedKeys: [],
+    evaluatedEmailIds: [],
     events: [],
     emails: [],
     sentEmails: [],
@@ -280,7 +292,7 @@ function createDefaultData(): PersistedConnectorsData {
 }
 
 const AUTOMATED_EMAIL_RE =
-  /(no[-_.]?reply|do[-_.]?not[-_.]?reply|mailer[-_.]?daemon|postmaster|notifications?@|alerts?@|newsletter|updates?@|support@|help@|billing@|receipts?@|orders?@|info@|hello@|team@|news@|marketing@|promo@|bounce|unsubscribe|calendar-notification@google\.com|@docs\.google\.com|@group\.calendar\.google\.com|@resource\.calendar\.google\.com)/i;
+  /(no[-_.]?reply|do[-_.]?not[-_.]?reply|mailer[-_.]?daemon|postmaster|notifications?@|alerts?@|newsletter|updates?@|support@|help@|billing@|receipts?@|orders?@|info@|hello@|team@|news@|marketing@|promo@|deals@|offers@|sales@|digest@|campaigns?@|bounce|unsubscribe|calendar-notification@google\.com|@docs\.google\.com|@group\.calendar\.google\.com|@resource\.calendar\.google\.com)/i;
 
 export function isAutomatedContactEmail(email: string): boolean {
   const clean = email.trim().toLowerCase();
@@ -358,6 +370,93 @@ function scoreLearnedContact(c: LearnedContact): number {
   const ageDays = Math.max(0, (Date.now() - new Date(c.lastInteractionAt || 0).getTime()) / 86_400_000);
   const recencyBonus = Math.max(0, 10 - ageDays * 0.15);
   return c.sentCount * 4 + c.calendarCount * 2.5 + c.receivedCount * 1 + recencyBonus;
+}
+
+export function isPublicHolidayObservance(ev: Pick<CalendarEvent, 'title' | 'notes'>): boolean {
+  return /\b(observance|public holiday|holidays in|national holiday|daylight saving)\b/i.test(
+    `${ev.notes || ''} ${ev.title || ''}`
+  );
+}
+
+export function parseCalendarEventStart(
+  ev: Pick<CalendarEvent, 'start' | 'startIso'>,
+  timeZone: string
+): { startMs: number; isAllDay: boolean; dateKey: string; startKey: string } | null {
+  const tz = sanitizeTimeZone(timeZone);
+  const raw = (ev.startIso || ev.start || '').trim();
+  if (!raw) return null;
+
+  const allDay = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (allDay) {
+    const year = Number(allDay[1]);
+    const month = Number(allDay[2]);
+    const day = Number(allDay[3]);
+    const dt = zonedWallClockToDate({ year, month, day, hour: 9, minute: 0 }, tz);
+    const dateKey = `${allDay[1]}-${allDay[2]}-${allDay[3]}`;
+    return { startMs: dt.getTime(), isAllDay: true, dateKey, startKey: dateKey };
+  }
+
+  const dt = new Date(raw);
+  if (Number.isNaN(dt.getTime())) return null;
+  const z = getZonedParts(dt, tz);
+  const dateKey = `${z.year}-${String(z.month).padStart(2, '0')}-${String(z.day).padStart(2, '0')}`;
+  return {
+    startMs: dt.getTime(),
+    isAllDay: false,
+    dateKey,
+    startKey: dt.toISOString().slice(0, 16),
+  };
+}
+
+export function isPhysicalLocation(raw?: string): boolean {
+  const loc = (raw || '').trim();
+  if (loc.length < 4) return false;
+  if (/^(https?:\/\/|www\.|zoom\b|google meet\b|meet\.google|teams\.microsoft|webex|facetime|phone|call\b|remote\b|online\b|virtual\b|tbd\b|n\/a\b)/i.test(loc)) {
+    return false;
+  }
+  if (/zoom\.us\/|meet\.google\.com\/|teams\.microsoft\.com\//i.test(loc)) return false;
+  return true;
+}
+
+const HIGH_URGENCY_EMAIL_RE =
+  /\b(flight|boarding|check[- ]?in|delayed|cancelled|canceled|gate change|itinerary|appointment|reschedule|rescheduling|doctor|dentist|clinic|medical|prescription|refill|bill|past due|payment due|payment failed|autopay|invoice due|statement ready|action required|urgent|fraud|security alert|suspicious|unusual activity|out for delivery|delivery today|delivery failed|package requires|interview|offer letter|lease|rent due|rsvp|invited you|invitation:)\b/i;
+
+const OBVIOUS_PROMO_OR_NOISE_RE =
+  /\b(unsubscribe|% off|flash sale|black friday|cyber monday|promo code|discount|limited time offer|shop now|free shipping|weekly digest|daily digest|newsletter|weekly roundup|new followers?|liked your|commented on|mentioned you|trending on|recommended for you|top stories|job alert|jobs for you|people also viewed|verify your email address to get started)\b/i;
+
+const BULK_NOISE_DOMAIN_RE =
+  /@([^.]+\.)?(linkedin\.com|facebookmail\.com|instagram\.com|x\.com|twitter\.com|tiktok\.com|pinterest\.com|quora\.com|medium\.com|substack\.com|github\.com|gitlab\.com|linear\.app|jira\.com|atlassian\.net|slack\.com|discord\.com|mailchimp\.com|sendgrid\.net|klaviyo\.com)$/i;
+
+export function classifyProactiveGmailCandidate(
+  email: Pick<EmailSnippet, 'from' | 'fromEmail' | 'subject' | 'snippet'>,
+  isKnownContact: boolean
+): { include: boolean; score: number } {
+  const senderEmail = (email.fromEmail || '').trim().toLowerCase();
+  const textBlob = `${email.subject || ''} ${email.snippet || ''}`;
+  const hasHighUrgency = HIGH_URGENCY_EMAIL_RE.test(textBlob);
+  const isPromoNoise = OBVIOUS_PROMO_OR_NOISE_RE.test(textBlob);
+  const isBulkDomain = Boolean(senderEmail && BULK_NOISE_DOMAIN_RE.test(senderEmail));
+  const isAutomated = !senderEmail || isAutomatedContactEmail(senderEmail);
+
+  // Drop marketing promos, newsletters, and social/bot digests unless they carry urgent real-life signals
+  if (isPromoNoise && !hasHighUrgency) {
+    return { include: false, score: 0 };
+  }
+  if (isBulkDomain && !hasHighUrgency && !isKnownContact) {
+    return { include: false, score: 0 };
+  }
+
+  // Drop generic automated notifications (receipts, FYIs) unless genuinely time-sensitive/urgent
+  if (isAutomated && !hasHighUrgency && !isKnownContact) {
+    return { include: false, score: 0 };
+  }
+
+  let score = 10;
+  if (isKnownContact) score += 25;
+  if (!isAutomated) score += 15;
+  if (hasHighUrgency) score += 20;
+  if (/\?/.test(email.subject || '') || /\?/.test((email.snippet || '').slice(0, 180))) score += 6;
+  return { include: true, score };
 }
 
 export class LocalConnectorsStore {
@@ -447,6 +546,17 @@ export class LocalConnectorsStore {
                 'rem-call-mom',
               ].includes(k)
           ),
+          evaluatedEmailIds: Array.isArray(loaded.evaluatedEmailIds)
+            ? loaded.evaluatedEmailIds.filter((id): id is string => typeof id === 'string' && id.length > 0).slice(-250)
+            : [],
+          lastGoogleBackgroundSyncAt:
+            typeof loaded.lastGoogleBackgroundSyncAt === 'string' ? loaded.lastGoogleBackgroundSyncAt : undefined,
+          lastIcsBackgroundSyncAt:
+            typeof loaded.lastIcsBackgroundSyncAt === 'string' ? loaded.lastIcsBackgroundSyncAt : undefined,
+          lastPlaidBackgroundSyncAt:
+            typeof loaded.lastPlaidBackgroundSyncAt === 'string' ? loaded.lastPlaidBackgroundSyncAt : undefined,
+          lastProactiveSentAt:
+            typeof loaded.lastProactiveSentAt === 'string' ? loaded.lastProactiveSentAt : undefined,
           events,
           emails,
           sentEmails: Array.isArray(loaded.sentEmails) ? loaded.sentEmails : [],
@@ -555,29 +665,48 @@ export class LocalConnectorsStore {
     if (id === 'calendar') {
       this.data.events = [];
       delete this.data.calendarIcsUrl;
-      if (!this.data.enabled.gmail) this.data.learnedContacts = [];
+      delete this.data.lastIcsBackgroundSyncAt;
+      this.data.nudgedKeys = this.data.nudgedKeys.filter((k) => !k.startsWith('real-cal-'));
+      if (!this.data.enabled.gmail) {
+        this.data.learnedContacts = [];
+        delete this.data.lastGoogleBackgroundSyncAt;
+      }
     } else if (id === 'gmail') {
       this.data.emails = [];
       this.data.sentEmails = [];
-      if (!this.data.enabled.calendar) this.data.learnedContacts = [];
+      this.data.evaluatedEmailIds = [];
+      this.data.nudgedKeys = this.data.nudgedKeys.filter((k) => !k.startsWith('real-gmail-'));
+      if (!this.data.enabled.calendar) {
+        this.data.learnedContacts = [];
+        delete this.data.lastGoogleBackgroundSyncAt;
+      }
     } else if (id === 'plaid') {
       this.data.accounts = [];
       this.data.transactions = [];
       this.data.holdings = [];
+      delete this.data.lastPlaidBackgroundSyncAt;
+      this.data.nudgedKeys = this.data.nudgedKeys.filter((k) => !k.startsWith('real-plaid-'));
     } else if (id === 'reminders') {
       this.data.reminders = [];
+      this.data.nudgedKeys = this.data.nudgedKeys.filter((k) => !k.startsWith('real-rem-'));
     }
     this.persist();
     this.emit();
     return this.getSnapshot();
   }
 
-  connectRealCalendar(events: CalendarEvent[], sourceLabel: string, icsUrl?: string): ConnectorsSnapshot {
+  connectRealCalendar(
+    events: CalendarEvent[],
+    sourceLabel: string,
+    icsUrl?: string,
+    opts?: { markBackgroundSynced?: boolean }
+  ): ConnectorsSnapshot {
     this.data.events = events;
     this.data.enabled.calendar = true;
-    this.data.connectedAt.calendar = new Date().toISOString();
+    this.data.connectedAt.calendar = this.data.connectedAt.calendar || new Date().toISOString();
     this.data.sourceLabels = { ...(this.data.sourceLabels || {}), calendar: sourceLabel };
     if (icsUrl) this.data.calendarIcsUrl = icsUrl;
+    if (opts?.markBackgroundSynced) this.data.lastIcsBackgroundSyncAt = new Date().toISOString();
     this.persist();
     this.emit();
     return this.getSnapshot();
@@ -739,6 +868,7 @@ export class LocalConnectorsStore {
       calendarOk?: boolean;
       inboxOk?: boolean;
       sentOk?: boolean;
+      markBackgroundSynced?: boolean;
     }
   ) {
     const labelSuffix = accountEmail ? ` (${accountEmail})` : '';
@@ -787,6 +917,9 @@ export class LocalConnectorsStore {
       this.data.enabled.gmail ? this.data.sentEmails || [] : [],
       accountEmail
     );
+    if (options?.markBackgroundSynced) {
+      this.data.lastGoogleBackgroundSyncAt = new Date().toISOString();
+    }
     this.persist();
     this.emit();
   }
@@ -803,7 +936,8 @@ export class LocalConnectorsStore {
     accounts: BankAccount[],
     transactions: BankTransaction[],
     institutionNames: string[] = [],
-    holdings?: InvestmentHolding[]
+    holdings?: InvestmentHolding[],
+    opts?: { markBackgroundSynced?: boolean }
   ) {
     const cleanInsts = Array.from(new Set(institutionNames.map((n) => n.trim()).filter(Boolean)));
     const sourceLabel = cleanInsts.length
@@ -817,8 +951,11 @@ export class LocalConnectorsStore {
       this.data.holdings = holdings;
     }
     this.data.enabled.plaid = true;
-    this.data.connectedAt.plaid = new Date().toISOString();
+    this.data.connectedAt.plaid = this.data.connectedAt.plaid || new Date().toISOString();
     this.data.sourceLabels = { ...(this.data.sourceLabels || {}), plaid: sourceLabel };
+    if (opts?.markBackgroundSynced) {
+      this.data.lastPlaidBackgroundSyncAt = new Date().toISOString();
+    }
     this.persist();
     this.emit();
   }
@@ -826,7 +963,7 @@ export class LocalConnectorsStore {
   replaceRealTransactions(transactions: BankTransaction[], sourceLabel = 'Plaid Bank Link') {
     this.data.transactions = transactions;
     this.data.enabled.plaid = true;
-    this.data.connectedAt.plaid = new Date().toISOString();
+    this.data.connectedAt.plaid = this.data.connectedAt.plaid || new Date().toISOString();
     this.data.sourceLabels = { ...(this.data.sourceLabels || {}), plaid: sourceLabel };
     this.persist();
     this.emit();
@@ -850,59 +987,484 @@ export class LocalConnectorsStore {
   }
 
   /**
-   * Finds concrete un-nudged proactive opportunities STRICTLY from REAL personal user data:
-   * 1. Due Reminders saved on this device (fires within 15 minutes of dueAt or when overdue)
-   * 2. Upcoming personal calendar events (within next 24h, skipping public holiday observances)
+   * Finds due user-set Reminders saved on this device (15 min before dueAt up to 12h overdue).
    */
-  findNextProactiveTrigger(userTimeZone?: string): { key: string; summary: string } | null {
-    const nowMs = Date.now();
-    const tz = sanitizeTimeZone(userTimeZone);
-
-    // 1. Check user-set Reminders first so every reminder actually notifies when due!
-    if (this.data.enabled.reminders && this.data.reminders.length > 0) {
-      for (const rem of this.data.reminders) {
-        if (rem.done || !rem.dueAt) continue;
-        const dueMs = new Date(rem.dueAt).getTime();
-        if (Number.isNaN(dueMs)) continue;
-        // Trigger from 15 minutes before due time up to 12 hours after (if device was asleep)
-        if (dueMs <= nowMs + 15 * 60_000 && dueMs >= nowMs - 12 * 60 * 60_000) {
-          const key = `real-rem-${rem.id}`;
-          if (!this.data.nudgedKeys.includes(key)) {
-            return {
-              key,
-              summary: `Reminder due now: "${rem.title}" (scheduled for ${rem.due}).`,
-            };
-          }
+  findDueReminderTrigger(now = new Date()): { key: string; summary: string; reminder: ReminderItem } | null {
+    const nowMs = now.getTime();
+    if (!this.data.enabled.reminders || !this.data.reminders.length) return null;
+    for (const rem of this.data.reminders) {
+      if (rem.done || !rem.dueAt) continue;
+      const dueMs = new Date(rem.dueAt).getTime();
+      if (Number.isNaN(dueMs)) continue;
+      if (dueMs <= nowMs + 15 * 60_000 && dueMs >= nowMs - 12 * 60 * 60_000) {
+        const key = `real-rem-${rem.id}`;
+        if (!this.data.nudgedKeys.includes(key)) {
+          return {
+            key,
+            reminder: { ...rem },
+            summary: `Reminder due now: "${rem.title}" (scheduled for ${rem.due}).`,
+          };
         }
-      }
-    }
-
-    // 2. Check ALL real upcoming personal calendar events (within next 24 hours, skip observances)
-    if (this.data.enabled.calendar && this.data.events.length > 0) {
-      for (const ev of this.data.events) {
-        if (/\b(observance|public holiday|holidays in|national holiday)\b/i.test(ev.notes || '')) continue;
-        const key = `real-cal-${ev.id}`;
-        if (this.data.nudgedKeys.includes(key)) continue;
-        const startMs = new Date(ev.startIso || ev.start).getTime();
-        if (Number.isNaN(startMs)) continue;
-        // Only proactively nudge events happening within the next 24 hours (not weeks away!)
-        if (startMs < nowMs - 60 * 60_000 || startMs > nowMs + 24 * 60 * 60_000) continue;
-        const humanWindow = formatCalendarEventWindow(ev.startIso || ev.start, ev.end, tz);
-        return {
-          key,
-          summary: `Your connected calendar has an upcoming event: "${ev.title}" on ${humanWindow}${ev.location ? ` at ${ev.location}` : ''}.`,
-        };
       }
     }
     return null;
   }
 
+  /**
+   * Finds imminent timed calendar events (starting in 10–105 minutes) — skips public holiday observances
+   * and all-day dates, and keys by event id + start timestamp so rescheduling triggers cleanly again.
+   * When `urgentOnly` is true (e.g. during Quiet Hours), only urgent flights/travel/medical events qualify.
+   */
+  findImminentCalendarTrigger(
+    userTimeZone?: string,
+    now = new Date(),
+    opts?: { urgentOnly?: boolean }
+  ): {
+    key: string;
+    summary: string;
+    event: CalendarEvent;
+    minutesUntil: number;
+    physicalLocation?: string;
+    isUrgentEvent: boolean;
+  } | null {
+    if (!this.data.enabled.calendar || !this.data.events.length) return null;
+    const nowMs = now.getTime();
+    const tz = sanitizeTimeZone(userTimeZone);
+    const URGENT_EVENT_RE =
+      /\b(flight|fly|airport|boarding|amtrak|train|shuttle|doctor|dentist|hospital|clinic|surgery|medical|urgent|interview)\b/i;
+
+    for (const ev of this.data.events) {
+      if (isPublicHolidayObservance(ev)) continue;
+      const parsed = parseCalendarEventStart(ev, tz);
+      if (!parsed || parsed.isAllDay) continue;
+      const diffMin = Math.round((parsed.startMs - nowMs) / 60_000);
+      // Fire between 10 minutes and 105 minutes before start (and allow up to 10 min after if tick just woke up)
+      if (diffMin < -10 || diffMin > 105) continue;
+      const isUrgentEvent = URGENT_EVENT_RE.test(`${ev.title} ${ev.location || ''} ${ev.notes || ''}`);
+      if (opts?.urgentOnly && !isUrgentEvent) continue;
+      const key = `real-cal-soon-${ev.id}-${parsed.startKey}`;
+      if (this.data.nudgedKeys.includes(key)) continue;
+
+      const humanWindow = formatCalendarEventWindow(ev.startIso || ev.start, ev.end, tz);
+      const physicalLocation = isPhysicalLocation(ev.location) ? ev.location!.trim() : undefined;
+      const attPart = ev.attendees?.length
+        ? ` with ${ev.attendees
+            .slice(0, 3)
+            .map((a) => a.name || a.email)
+            .join(', ')}`
+        : '';
+      const timeLead =
+        diffMin <= 2
+          ? 'starting right now'
+          : `starting in about ${diffMin} minutes`;
+
+      return {
+        key,
+        event: { ...ev },
+        minutesUntil: diffMin,
+        physicalLocation,
+        isUrgentEvent,
+        summary: `Upcoming calendar event (${timeLead}): "${ev.title}"${attPart} on ${humanWindow}${ev.location ? ` at ${ev.location}` : ''}${ev.notes ? `. Notes: ${ev.notes.slice(0, 140)}` : ''}.`,
+      };
+    }
+    return null;
+  }
+
+  /**
+   * Finds important/high-prep upcoming calendar events happening in the next 12–28 hours
+   * (or tomorrow for all-day personal events; up to 48 hours when `includeAnySoon` is true on manual checks).
+   */
+  findUpcomingPrepCalendarTrigger(
+    userTimeZone?: string,
+    now = new Date(),
+    opts?: { includeAnyWithinHours?: number }
+  ): { key: string; summary: string; event: CalendarEvent } | null {
+    if (!this.data.enabled.calendar || !this.data.events.length) return null;
+    const nowMs = now.getTime();
+    const tz = sanitizeTimeZone(userTimeZone);
+    const todayZ = getZonedParts(now, tz);
+    const tomorrowZ = addCalendarDays(todayZ, 1);
+    const tomorrowDateStr = `${tomorrowZ.year}-${String(tomorrowZ.month).padStart(2, '0')}-${String(tomorrowZ.day).padStart(2, '0')}`;
+    const maxHours = opts?.includeAnyWithinHours || 28;
+    const minHours = opts?.includeAnyWithinHours ? 1.5 : 10;
+
+    for (const ev of this.data.events) {
+      if (isPublicHolidayObservance(ev)) continue;
+      const parsed = parseCalendarEventStart(ev, tz);
+      if (!parsed) continue;
+
+      const key = `real-cal-prep-${ev.id}-${parsed.dateKey}`;
+      // Skip if already prep-nudged OR already legacy-nudged
+      if (this.data.nudgedKeys.includes(key) || this.data.nudgedKeys.includes(`real-cal-${ev.id}`)) continue;
+
+      if (parsed.isAllDay) {
+        if (parsed.dateKey !== tomorrowDateStr) continue;
+      } else {
+        const hoursUntil = (parsed.startMs - nowMs) / 3_600_000;
+        if (hoursUntil < minHours || hoursUntil > maxHours) continue;
+      }
+
+      const isHighPrep =
+        Boolean(opts?.includeAnyWithinHours) ||
+        Boolean(ev.attendees?.length) ||
+        Boolean(ev.location?.trim()) ||
+        /\b(flight|fly|airport|doctor|dentist|checkup|vet|interview|dinner|lunch|reservation|trip|hotel|wedding|birthday|anniversary|concert|game|show|appointment|meeting|call with)\b/i.test(
+          `${ev.title} ${ev.notes || ''}`
+        );
+      if (!isHighPrep) continue;
+
+      const humanWindow = formatCalendarEventWindow(ev.startIso || ev.start, ev.end, tz);
+      const attPart = ev.attendees?.length
+        ? ` with ${ev.attendees
+            .slice(0, 3)
+            .map((a) => a.name || a.email)
+            .join(', ')}`
+        : '';
+
+      return {
+        key,
+        event: { ...ev },
+        summary: `Coming up on your calendar: "${ev.title}"${attPart} on ${humanWindow}${ev.location ? ` at ${ev.location}` : ''}${ev.notes ? `. Notes: ${ev.notes.slice(0, 140)}` : ''}.`,
+      };
+    }
+    return null;
+  }
+
+  /**
+   * Returns fresh, un-evaluated, non-spammy Gmail inbox candidates for intelligent LLM proactive triage.
+   * Automatically skips bulk promos/newsletters, threads the user already replied to, and previously evaluated IDs.
+   */
+  findProactiveGmailCandidates(
+    now = new Date(),
+    opts?: { maxAgeHours?: number; includeEvaluated?: boolean }
+  ): Array<{
+    id: string;
+    from: string;
+    fromEmail?: string;
+    subject: string;
+    receivedAt: string;
+    snippet: string;
+    isKnownContact: boolean;
+  }> {
+    if (!this.data.enabled.gmail || !this.data.emails.length) return [];
+    const nowMs = now.getTime();
+    const maxAgeMs = (opts?.maxAgeHours ?? 36) * 3_600_000;
+    const evaluatedSet = new Set(this.data.evaluatedEmailIds || []);
+    // Only treat someone as a trusted "known contact" if the user actually emailed them, met with them, or mentioned them in chat!
+    const knownContactEmails = new Set(
+      (this.data.learnedContacts || [])
+        .filter((c) => c.sentCount > 0 || c.calendarCount > 0 || c.source === 'chat')
+        .map((c) => c.email.toLowerCase())
+    );
+
+    // Track latest sent reply timestamp per thread so we NEVER nudge about an email the user already answered!
+    const latestSentByThread = new Map<string, number>();
+    for (const sent of this.data.sentEmails || []) {
+      if (!sent.threadId) continue;
+      const ms = sent.receivedAtIso ? Date.parse(sent.receivedAtIso) : Number.NaN;
+      if (!Number.isNaN(ms)) {
+        const prev = latestSentByThread.get(sent.threadId) || 0;
+        if (ms > prev) latestSentByThread.set(sent.threadId, ms);
+      }
+    }
+
+    const candidates: Array<{
+      id: string;
+      from: string;
+      fromEmail?: string;
+      subject: string;
+      receivedAt: string;
+      snippet: string;
+      isKnownContact: boolean;
+      score: number;
+    }> = [];
+
+    for (const m of this.data.emails) {
+      if (!m?.id) continue;
+      if (this.data.nudgedKeys.includes(`real-gmail-${m.id}`)) continue;
+      if (!opts?.includeEvaluated && evaluatedSet.has(m.id)) continue;
+
+      const receivedMs = m.receivedAtIso ? Date.parse(m.receivedAtIso) : Number.NaN;
+      // Never bypass recency or already-replied checks when timestamp is missing/unparseable!
+      if (Number.isNaN(receivedMs)) {
+        continue;
+      }
+      if (nowMs - receivedMs > maxAgeMs) continue;
+      if (m.threadId) {
+        const repliedAt = latestSentByThread.get(m.threadId);
+        if (repliedAt && repliedAt >= receivedMs - 60_000) continue;
+      }
+
+      const senderEmail = (m.fromEmail || '').trim().toLowerCase();
+      const isKnownContact = Boolean(senderEmail && knownContactEmails.has(senderEmail));
+      const check = classifyProactiveGmailCandidate(m, isKnownContact);
+      if (!check.include) continue;
+
+      candidates.push({
+        id: m.id,
+        from: m.from,
+        fromEmail: m.fromEmail,
+        subject: m.subject,
+        receivedAt: m.receivedAt,
+        snippet: m.snippet,
+        isKnownContact,
+        score: check.score,
+      });
+    }
+
+    return candidates
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 6)
+      .map(({ score: _score, ...rest }) => rest);
+  }
+
+  /**
+   * Builds a daily morning briefing payload for today in the user's local timezone.
+   * Returns null if already sent today OR if today has zero real highlights (never sends empty spam!).
+   */
+  buildMorningBriefingTrigger(
+    userTimeZone?: string,
+    upcomingMemoryLines: string[] = [],
+    now = new Date()
+  ): { key: string; todayItemsSummary: string } | null {
+    const tz = sanitizeTimeZone(userTimeZone);
+    const todayZ = getZonedParts(now, tz);
+    const todayKey = `${todayZ.year}-${String(todayZ.month).padStart(2, '0')}-${String(todayZ.day).padStart(2, '0')}`;
+    const key = `morning-brief-${todayKey}`;
+    if (this.data.nudgedKeys.includes(key)) return null;
+
+    const highlights: string[] = [];
+
+    if (this.data.enabled.calendar) {
+      for (const ev of this.data.events) {
+        if (isPublicHolidayObservance(ev)) continue;
+        const parsed = parseCalendarEventStart(ev, tz);
+        if (!parsed || parsed.dateKey !== todayKey) continue;
+        const win = formatCalendarEventWindow(ev.startIso || ev.start, ev.end, tz);
+        highlights.push(`- Calendar: "${ev.title}" (${win}${ev.location ? `, at ${ev.location}` : ''})`);
+        if (highlights.length >= 5) break;
+      }
+    }
+
+    if (this.data.enabled.reminders) {
+      for (const rem of this.data.reminders) {
+        if (rem.done || !rem.dueAt) continue;
+        const dt = new Date(rem.dueAt);
+        if (Number.isNaN(dt.getTime())) continue;
+        const rz = getZonedParts(dt, tz);
+        const rKey = `${rz.year}-${String(rz.month).padStart(2, '0')}-${String(rz.day).padStart(2, '0')}`;
+        if (rKey === todayKey) {
+          highlights.push(`- Reminder: "${rem.title}" (${rem.due})`);
+        }
+      }
+    }
+
+    for (const line of upcomingMemoryLines.slice(0, 2)) {
+      highlights.push(`- Personal date: ${line}`);
+    }
+
+    if (this.data.enabled.gmail && highlights.length < 6) {
+      const recentNotable = this.findProactiveGmailCandidates(now, { maxAgeHours: 18, includeEvaluated: true })
+        .filter((e) => e.isKnownContact || !isAutomatedContactEmail(e.fromEmail || ''))
+        .slice(0, 2);
+      for (const m of recentNotable) {
+        highlights.push(`- Recent email from ${m.from}: "${m.subject}"`);
+      }
+    }
+
+    if (highlights.length === 0) return null;
+    return { key, todayItemsSummary: highlights.join('\n') };
+  }
+
+  /**
+   * Detects real duplicate or explicitly flagged charges in Plaid transactions (last 7 days).
+   * Strictly ignores routine "Pending" status tags, credits/refunds ("+$XX"), pending+posted pairs,
+   * cross-account coincidences, and micro/transit/coffee repeats.
+   */
+  findProactiveFinanceTrigger(now = new Date()): { key: string; summary: string } | null {
+    if (!this.data.enabled.plaid || !this.data.transactions.length) return null;
+    const nowMs = now.getTime();
+    const sevenDaysMs = 7 * 86_400_000;
+    const isBenignPendingFlag = (flag?: string) => /^pending$/i.test((flag || '').trim());
+
+    // 1. Explicit non-benign flagged transactions first (skip ordinary Plaid "Pending" tags!)
+    for (const tx of this.data.transactions) {
+      if (!tx.flag || isBenignPendingFlag(tx.flag)) continue;
+      const key = `real-plaid-flag-${tx.id}`;
+      if (this.data.nudgedKeys.includes(key)) continue;
+      const txMs = Date.parse(tx.date);
+      if (!Number.isNaN(txMs) && nowMs - txMs > sevenDaysMs) continue;
+      return {
+        key,
+        summary: `Flagged bank/card transaction: ${tx.merchant} for ${tx.amount} on ${tx.date} (${tx.account}) — ${tx.flag}.`,
+      };
+    }
+
+    // 2. Genuine posted duplicate debit/charge >= $15 within 48h on the SAME account (skip refunds/credits "+$XX" and Pending!)
+    const parseChargeAmount = (raw: string): number | null => {
+      const trimmed = (raw || '').trim();
+      // Credits/refunds/deposits are formatted as "+$XX.XX" — never treat as a duplicate charge!
+      if (/^[+-]/.test(trimmed)) return null;
+      const cleaned = trimmed.replace(/[^0-9.]/g, '');
+      if (!cleaned) return null;
+      const n = Number(cleaned);
+      return Number.isFinite(n) && n >= 15 ? n : null;
+    };
+    const ROUTINE_REPEAT_RE = /\b(uber|lyft|waymo|mta|bart|clipper|caltrain|parking|meter|toll|fastrak|starbucks|coffee|cafe|vending|atm)\b/i;
+
+    const recentPosted = this.data.transactions.filter((tx) => {
+      if (isBenignPendingFlag(tx.flag)) return false;
+      const ms = Date.parse(tx.date);
+      return !Number.isNaN(ms) && nowMs - ms <= sevenDaysMs && nowMs - ms >= -86_400_000;
+    });
+
+    for (let i = 0; i < recentPosted.length; i++) {
+      const a = recentPosted[i];
+      if (ROUTINE_REPEAT_RE.test(a.merchant)) continue;
+      const amtA = parseChargeAmount(a.amount);
+      if (amtA === null) continue;
+      const normA = a.merchant.toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (normA.length < 3) continue;
+      const msA = Date.parse(a.date);
+
+      for (let j = i + 1; j < recentPosted.length; j++) {
+        const b = recentPosted[j];
+        // Never match two transactions across different bank/card accounts!
+        if ((a.account || '').trim().toLowerCase() !== (b.account || '').trim().toLowerCase()) continue;
+        const amtB = parseChargeAmount(b.amount);
+        if (amtB === null || Math.abs(amtA - amtB) > 0.005) continue;
+        const normB = b.merchant.toLowerCase().replace(/[^a-z0-9]/g, '');
+        if (normA !== normB) continue;
+        const msB = Date.parse(b.date);
+        if (Math.abs(msA - msB) > 2 * 86_400_000) continue;
+        const [d1, d2] = [a.date, b.date].sort();
+        const acctKey = (a.account || 'acct').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 20);
+        const key = `real-plaid-dup-${acctKey}-${normA}-${amtA.toFixed(2)}-${d1}-${d2}`;
+        if (this.data.nudgedKeys.includes(key)) continue;
+        return {
+          key,
+          summary: `Possible duplicate charge spotted on ${a.account}: ${a.merchant} charged ${a.amount} twice (${d1} and ${d2}).`,
+        };
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Compact upcoming calendar summary passed into Gmail triage so Haven can cross-check conflicts!
+   */
+  getUpcomingCalendarBrief(userTimeZone?: string, limit = 10): string {
+    if (!this.data.enabled.calendar || !this.data.events.length) return '';
+    const tz = sanitizeTimeZone(userTimeZone);
+    return this.data.events
+      .filter((ev) => !isPublicHolidayObservance(ev))
+      .slice(0, limit)
+      .map((ev) => `- ${ev.title} | ${formatCalendarEventWindow(ev.startIso || ev.start, ev.end, tz)}${ev.location ? ` | ${ev.location}` : ''}`)
+      .join('\n');
+  }
+
+  /**
+   * Legacy convenience wrapper kept for compatibility (delegates to due reminder + imminent/upcoming calendar).
+   */
+  findNextProactiveTrigger(userTimeZone?: string, now = new Date()): { key: string; summary: string } | null {
+    const rem = this.findDueReminderTrigger(now);
+    if (rem) return { key: rem.key, summary: rem.summary };
+    const soon = this.findImminentCalendarTrigger(userTimeZone, now);
+    if (soon) return { key: soon.key, summary: soon.summary };
+    const prep = this.findUpcomingPrepCalendarTrigger(userTimeZone, now);
+    if (prep) return { key: prep.key, summary: prep.summary };
+    return null;
+  }
+
+  hasNudged(key: string): boolean {
+    return this.data.nudgedKeys.includes(key);
+  }
+
   markNudged(key: string) {
     if (!this.data.nudgedKeys.includes(key)) {
       this.data.nudgedKeys.push(key);
+      if (this.data.nudgedKeys.length > 400) {
+        this.data.nudgedKeys = this.data.nudgedKeys.slice(-400);
+      }
       this.persist();
       this.emit();
     }
+  }
+
+  /**
+   * Atomically records a nudged key + proactive sent timestamp (and optional evaluated email ID)
+   * in ONE single encrypted write to respect Cloud Run GCS FUSE's 1-write/sec limit.
+   */
+  markProactiveDelivered(key: string, evaluatedEmailIds: string[] = []) {
+    if (!this.data.nudgedKeys.includes(key)) {
+      this.data.nudgedKeys.push(key);
+      if (this.data.nudgedKeys.length > 400) {
+        this.data.nudgedKeys = this.data.nudgedKeys.slice(-400);
+      }
+    }
+    if (evaluatedEmailIds.length) {
+      const set = new Set(this.data.evaluatedEmailIds || []);
+      for (const id of evaluatedEmailIds) {
+        if (id) set.add(id);
+      }
+      this.data.evaluatedEmailIds = Array.from(set).slice(-250);
+    }
+    this.data.lastProactiveSentAt = new Date().toISOString();
+    this.persist();
+    this.emit();
+  }
+
+  markEmailsEvaluated(ids: string[]) {
+    if (!ids.length) return;
+    const set = new Set(this.data.evaluatedEmailIds || []);
+    let changed = false;
+    for (const id of ids) {
+      if (id && !set.has(id)) {
+        set.add(id);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.data.evaluatedEmailIds = Array.from(set).slice(-250);
+      this.persist();
+    }
+  }
+
+  getLastGoogleBackgroundSyncMs(): number {
+    return this.data.lastGoogleBackgroundSyncAt ? Date.parse(this.data.lastGoogleBackgroundSyncAt) || 0 : 0;
+  }
+
+  markGoogleBackgroundSynced() {
+    this.data.lastGoogleBackgroundSyncAt = new Date().toISOString();
+    this.persist();
+  }
+
+  getLastIcsBackgroundSyncMs(): number {
+    return this.data.lastIcsBackgroundSyncAt ? Date.parse(this.data.lastIcsBackgroundSyncAt) || 0 : 0;
+  }
+
+  markIcsBackgroundSynced() {
+    this.data.lastIcsBackgroundSyncAt = new Date().toISOString();
+    this.persist();
+  }
+
+  getLastPlaidBackgroundSyncMs(): number {
+    return this.data.lastPlaidBackgroundSyncAt ? Date.parse(this.data.lastPlaidBackgroundSyncAt) || 0 : 0;
+  }
+
+  markPlaidBackgroundSynced() {
+    this.data.lastPlaidBackgroundSyncAt = new Date().toISOString();
+    this.persist();
+  }
+
+  getLastProactiveSentMs(): number {
+    return this.data.lastProactiveSentAt ? Date.parse(this.data.lastProactiveSentAt) || 0 : 0;
+  }
+
+  markProactiveSent() {
+    this.data.lastProactiveSentAt = new Date().toISOString();
+    this.persist();
   }
 
   toPromptContext(savedBankNames: string[] = [], userTimeZone?: string): string {

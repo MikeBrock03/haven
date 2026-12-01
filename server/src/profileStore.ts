@@ -1,12 +1,20 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { decryptAesGcmJson, encryptAesGcmJson, writeFileSafe } from './cryptoHelper.js';
-import { DEFAULT_USER_TIMEZONE, sanitizeTimeZone } from './timeUtils.js';
+import { DEFAULT_USER_TIMEZONE, getZonedParts, sanitizeTimeZone } from './timeUtils.js';
 import type { AvatarStyle, UserLocation, UserProfile } from './types.js';
 
 const SALT = 'haven-profile-salt-v1';
 
 const VALID_STYLES = new Set<AvatarStyle>(['doorway', 'pebble', 'sunbeam', 'sprout', 'owl', 'cloud']);
+
+function sanitizeHour(val: unknown, fallback: number): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  const rounded = Math.floor(n);
+  if (rounded < 0 || rounded > 23) return fallback;
+  return rounded;
+}
 
 const DEFAULT_PROFILE: UserProfile = {
   userName: '',
@@ -17,6 +25,10 @@ const DEFAULT_PROFILE: UserProfile = {
   timeZone: DEFAULT_USER_TIMEZONE,
   homeLocation: '',
   currentLocation: null,
+  proactiveEnabled: true,
+  morningBriefEnabled: true,
+  quietHoursStart: 22,
+  quietHoursEnd: 8,
 };
 
 function sanitizeUserLocation(raw: unknown): UserLocation | null {
@@ -68,6 +80,10 @@ export class LocalProfileStore {
           timeZone: sanitizeTimeZone(parsed.timeZone),
           homeLocation: typeof parsed.homeLocation === 'string' ? parsed.homeLocation.trim().slice(0, 120) : '',
           currentLocation: sanitizeUserLocation(parsed.currentLocation),
+          proactiveEnabled: parsed.proactiveEnabled !== false,
+          morningBriefEnabled: parsed.morningBriefEnabled !== false,
+          quietHoursStart: sanitizeHour(parsed.quietHoursStart, 22),
+          quietHoursEnd: sanitizeHour(parsed.quietHoursEnd, 8),
         };
         return;
       }
@@ -131,8 +147,32 @@ export class LocalProfileStore {
       const cleanLoc = sanitizeUserLocation(patch.currentLocation);
       if (cleanLoc) this.profile.currentLocation = cleanLoc;
     }
+    if (typeof patch.proactiveEnabled === 'boolean') {
+      this.profile.proactiveEnabled = patch.proactiveEnabled;
+    }
+    if (typeof patch.morningBriefEnabled === 'boolean') {
+      this.profile.morningBriefEnabled = patch.morningBriefEnabled;
+    }
+    if (patch.quietHoursStart !== undefined) {
+      this.profile.quietHoursStart = sanitizeHour(patch.quietHoursStart, this.profile.quietHoursStart ?? 22);
+    }
+    if (patch.quietHoursEnd !== undefined) {
+      this.profile.quietHoursEnd = sanitizeHour(patch.quietHoursEnd, this.profile.quietHoursEnd ?? 8);
+    }
     this.persist();
     return this.get();
+  }
+
+  isInQuietHours(now = new Date()): boolean {
+    const start = sanitizeHour(this.profile.quietHoursStart, 22);
+    const end = sanitizeHour(this.profile.quietHoursEnd, 8);
+    if (start === end) return false;
+    const { hour } = getZonedParts(now, this.getTimeZone());
+    if (start > end) {
+      // Overnight quiet hours (e.g. 22..8 -> 22,23,0..7)
+      return hour >= start || hour < end;
+    }
+    return hour >= start && hour < end;
   }
 
   getTimeZone(): string {

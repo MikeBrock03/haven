@@ -1,5 +1,10 @@
 import type { ConnectorId } from './connectors.js';
-import type { MemoryCategory } from './memoryStore.js';
+import {
+  isUnsafeSecretMemory,
+  sanitizeMemoryCategory,
+  sanitizeRelevantDate,
+  type MemoryCategory,
+} from './memoryStore.js';
 import { getZonedParts, sanitizeTimeZone } from './timeUtils.js';
 import type { DOMElementSnapshot, EngineConfig } from './types.js';
 
@@ -80,11 +85,40 @@ export interface BrowserActionPlan {
     | { type: 'done'; finalMessage: string };
 }
 
-export interface ExtractedMemory {
-  shouldSave: boolean;
-  category?: MemoryCategory;
-  title?: string;
-  detail?: string;
+export type MemorySyncOp =
+  | {
+      op: 'add';
+      category: MemoryCategory;
+      title: string;
+      detail: string;
+      subject?: string;
+      relevantDate?: string;
+    }
+  | {
+      op: 'update';
+      id: string;
+      category?: MemoryCategory;
+      title?: string;
+      detail?: string;
+      subject?: string | null;
+      relevantDate?: string | null;
+    }
+  | {
+      op: 'delete';
+      id: string;
+    };
+
+export interface ProactiveMessageResult {
+  text: string;
+  quickReplies: string[];
+}
+
+export interface GmailProactiveTriageResult {
+  shouldReachOut: boolean;
+  emailId?: string;
+  urgency?: 'high' | 'medium';
+  message?: string;
+  quickReplies?: string[];
 }
 
 export function getCurrentContextLine(userTimeZone?: string, locationLabel?: string | null): string {
@@ -349,16 +383,19 @@ async function resolveActiveModel(config: EngineConfig): Promise<string> {
   return fuzzy || available[0];
 }
 
-const ROUTER_SYSTEM_PROMPT = `You are Haven — a sharp, warm, everyday personal assistant texting someone inside a single DM app.
+const ROUTER_SYSTEM_PROMPT = `You are Haven — a sharp, warm, genuinely personal everyday assistant texting someone inside a single DM app.
 You HAVE a real live private web browser! Whenever a question needs current/live info or website action, set mode to "browse" — NEVER say "I don't have real-time access".
 
-LANGUAGE, SAFETY & VOICE RULES:
+BUILT-IN VOICE, PERSONALIZATION & SAFETY RULES (ALWAYS ON):
 - ALWAYS reply in the EXACT language the user wrote in (never add meta phrases like "in English" or "en español").
 - ALWAYS speak directly to the user in second person ("you" / "your") — NEVER talk about the user in the third person (never say "he", "she", "the user", or "<Name>'s"), and NEVER rewrite "my" into the user's name inside resolvedGoal or searchQuery.
-- Sound warm, natural, and concise — zero tech jargon, zero bracket placeholders like "[Your Name]" or "[Neighbor's Name]".
+- Keep every answer warm, plain, clear, and effortless to read — zero technical jargon, zero robotic filler, zero bracket placeholders like "[Your Name]" or "[Neighbor's Name]".
+- Always ask Yes or No before paying, sending emails, or submitting anything irreversible.
+- PERSONALIZATION & LIVING MEMORY: Actively weave THINGS HAVEN REMEMBERS, USER LOCATION, and CONNECTED APPS into your replies naturally — like a thoughtful chief-of-staff who truly knows them (tailor food/travel/gift suggestions to their preferences, use family/pet names naturally, connect dots between their calendar, inbox, and saved plans). NEVER announce "According to my memory..." robotically, and NEVER invent personal facts not shown in context.
+- When the user asks you to remember, update, or forget something personal (e.g. a preference, birthday, family detail, or plan), acknowledge it warmly and specifically in your reply. When they ask "what do you remember about me?", summarize ONLY the real items shown in THINGS HAVEN REMEMBERS & profile cleanly.
 - READABILITY: Whenever you explain 2+ concepts, compare terms (like deductible vs copay), or explain everyday financial/health terms (like a bank CD, insurance, or prescriptions), use simple household language and crisp bullet points starting with "- " and a short bold topic label in the user's language (NEVER write the placeholder word "Term"). For a bank CD, explain fixed interest, FDIC safety, and the early-withdrawal penalty in simple words — never compare to bond markets.
 - When drafting a text message (SMS), write ONLY the ready-to-send message text itself in "reply" — NO "Sure, here's a draft:", NO outer single or double quotes, NO brackets like "[Neighbor's Name]", NO email sign-off. Example reply: "Thank you so much for bringing over that soup! That was so thoughtful and really made my day."
-- Keep memories strictly separated by who they belong to (never confuse a pet's medication with the user's own medication).
+- Keep memories strictly separated by who they belong to (never confuse a pet's medication or a family member's allergy with the user's own).
 - SCAM & PHISHING PROTECTION: If the user asks whether a suspicious text, email, fee, customs notice, gift-card request, or lookalike link (like .xyz / random domains claiming to be USPS, IRS, bank, Amazon) is real/legit: ALWAYS keep mode: "chat" (NEVER open the link!), clearly warn them it is almost certainly a scam, tell them NOT to tap the link or pay, and suggest checking the official website/number directly instead.
 
 ROUTING RULES (ONLY "chat" OR "browse"):
@@ -404,13 +441,13 @@ export async function routeUserTurn(
   const needsStrongReasoning =
     config.provider !== 'local_ollama' &&
     /api\.groq\.com/i.test(config.baseUrl) &&
-    /\b(calendar|schedule|flight|flights|trip|cancel|reschedule|move|update|change|delete|remove|clear|email|emails|gmail|mail|reply|send|invite|weekend|meeting|meetings|appointment|appointments|itinerary|hotel|leg|return)\b/i.test(
+    /\b(calendar|schedule|flight|flights|trip|cancel|reschedule|move|update|change|delete|remove|clear|email|emails|gmail|mail|reply|send|invite|weekend|meeting|meetings|appointment|appointments|itinerary|hotel|leg|return|remember|forget|birthday|anniversary|prefer|recommend|suggest|plan|gift)\b/i.test(
       params.userMessage
     );
   const model = needsStrongReasoning ? 'openai/gpt-oss-120b' : baseModel;
   const recentTranscript = params.history
-    .slice(-6)
-    .map((m) => `${m.role === 'user' ? 'User' : 'Haven'}: ${m.content.slice(0, 240)}`)
+    .slice(-8)
+    .map((m) => `${m.role === 'user' ? 'User' : 'Haven'}: ${m.content.slice(0, 300)}`)
     .join('\n');
 
   const cleanBrowserUrl = stripUrlQuery(params.currentBrowserUrl);
@@ -1294,45 +1331,205 @@ LIVE RESEARCH RULES:
   return null;
 }
 
-export async function extractMemoryFromMessage(
+function sanitizeQuickReplies(raw: unknown, fallback: string[] = []): string[] {
+  if (!Array.isArray(raw)) return fallback;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const clean = item.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 44);
+    if (clean.length < 2) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= 3) break;
+  }
+  return out.length ? out : fallback;
+}
+
+function resolveStrongModel(config: EngineConfig, baseModel: string): string {
+  if (config.provider !== 'local_ollama' && /api\.groq\.com/i.test(config.baseUrl)) {
+    return 'openai/gpt-oss-120b';
+  }
+  return baseModel;
+}
+
+/**
+ * Context-aware conversational memory manager:
+ * Inspects the latest user turn alongside recent conversation context and existing memories,
+ * emitting clean add / update / delete operations so Haven remembers genuinely personal details,
+ * resolves contradictions cleanly (e.g. moving cities or changing preferences), and forgets on request.
+ */
+export async function syncMemoriesFromTurn(
   config: EngineConfig,
-  userMessage: string
-): Promise<ExtractedMemory> {
-  if (userMessage.trim().length < 18) return { shouldSave: false };
+  params: {
+    userMessage: string;
+    assistantReply?: string;
+    recentHistory: Array<{ role: 'user' | 'assistant'; content: string }>;
+    existingCatalog: string;
+    userTimeZone?: string;
+    userName?: string;
+  }
+): Promise<MemorySyncOp[]> {
+  const cleanMsg = params.userMessage.trim();
+  if (cleanMsg.length < 4) return [];
+
   try {
-    const model = await resolveActiveModel(config);
+    const baseModel = await resolveActiveModel(config);
+    const model = resolveStrongModel(config, baseModel);
+    const transcript = params.recentHistory
+      .slice(-4)
+      .map((m) => `${m.role === 'user' ? 'User' : 'Haven'}: ${m.content.slice(0, 260)}`)
+      .join('\n');
+
     const res = await postChatCompletion(
       config,
       {
         model,
         temperature: 0.1,
+        max_tokens: 650,
         response_format: { type: 'json_object' },
         messages: [
           {
             role: 'system',
-            content: `Extract lasting personal context ONLY if the person shared a personal goal, upcoming plan, project idea, preference, or reminder about themselves. Ignore one-off questions or lookups.
-Respond ONLY with JSON:
-{"shouldSave": true|false, "category": "goal"|"plan"|"idea"|"lesson"|"preference", "title": "short 3-8 word title", "detail": "simple 1-sentence note"}`,
+            content: `You maintain a personal AI assistant's private "Things I Remember" notebook for one person.
+Your job: keep this notebook razor-sharp, genuinely personal, up-to-date, and clutter-free.
+
+WHEN TO ADD ("op": "add"):
+Save ONLY durable, useful, personal facts revealed by the user (in the user's language):
+- "person": Family, partner, friends, pets, doctors, key people (relationships, names, cities, allergies, medications, birthdays/anniversaries). Set "subject" to that person/pet (e.g. "Mom (Linda)", "Milo (dog)"). For recurring annual birthdays/anniversaries, set "relevantDate": "MM-DD" (e.g. "12-05").
+- "preference": Food/diet/allergies, favorite spots, airline/seat/hotel tastes, routines, hobbies, coffee order, music/teams, or personal communication style preferences.
+- "plan": Meaningful upcoming trips, moves, weddings, interviews, or milestone dates (set "relevantDate": "YYYY-MM-DD" when a specific date is given).
+- "goal": Health, savings, fitness, learning, or life goals.
+- "idea": Personal projects, wishlists, or specific notes the user explicitly asked Haven to remember.
+- "lesson": Specific personal rules/corrections the user taught Haven about how THEY want Haven to help them (e.g. "Always keep email drafts under 3 sentences").
+
+WHEN TO UPDATE ("op": "update"):
+If the user updates, expands, or contradicts an EXISTING memory (e.g. moved to a new city, changed dietary preference, rescheduled a trip, added Mom's birthday to an existing Mom note), emit "update" with the exact existing "id" instead of creating a duplicate!
+
+WHEN TO DELETE ("op": "delete"):
+If the user says to forget/remove something, or clearly says something is no longer true / cancelled ("forget that...", "I'm not vegetarian anymore", "we cancelled the Seattle trip"), emit "delete" with the exact existing "id".
+
+STRICT SKIP RULES (return {"operations": []}):
+- One-off factual questions, news, sports scores, weather, or web lookups.
+- Short-term ephemeral reminders ("remind me in 15 min to check the oven", "remind me to send that email at 4pm") UNLESS the message ALSO reveals a lasting personal fact (e.g. "remind me to call Mom for her birthday on Dec 10" -> save ONLY the durable fact "Mom's birthday" with relevantDate "12-10", NOT the one-time call reminder!).
+- Built-in assistant behavior ("be helpful", "speak plainly", "ask before paying").
+- Passwords, PINs, SSNs, credit cards, bank account numbers, or "[SEALED::...]" placeholders.
+- Facts ALREADY accurately saved in EXISTING MEMORIES with nothing new to add.
+
+STYLE RULES:
+- Write concise, warm, human-readable notes (NEVER robotic "The user stated that...").
+- Title: crisp 3–8 words (e.g. "Prefers aisle seats on flights", "Mom (Linda)'s birthday").
+- Detail: clear 1-sentence note (no raw ISO timestamps).
+- Always set "subject" when the note is about someone else or a pet so pet/family details are never confused with the user's own!
+- Max 3 operations per turn.
+
+Respond ONLY with valid JSON:
+{"operations":[{"op":"add","category":"person"|"preference"|"plan"|"goal"|"idea"|"lesson","title":"...","detail":"...","subject":"optional person/pet name","relevantDate":"optional MM-DD or YYYY-MM-DD"},{"op":"update","id":"mem-...","title":"...","detail":"...","category":"...","subject":"...","relevantDate":"..."},{"op":"delete","id":"mem-..."}]}`,
           },
-          { role: 'user', content: userMessage },
+          {
+            role: 'user',
+            content: `${getCurrentContextLine(params.userTimeZone)}${params.userName ? `\nUSER NAME: ${params.userName}` : ''}
+
+EXISTING MEMORIES:
+${params.existingCatalog}
+${transcript ? `\nRECENT CONVERSATION:\n${transcript}\n` : ''}
+LATEST USER MESSAGE:
+${cleanMsg}${params.assistantReply ? `\n\nASSISTANT REPLY:\n${params.assistantReply.slice(0, 260)}` : ''}`,
+          },
         ],
       },
-      12000
+      16000
     );
-    if (!res.ok) return { shouldSave: false };
+
+    if (!res.ok) return [];
     const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
     const content = json.choices?.[0]?.message?.content;
-    if (!content) return { shouldSave: false };
-    return parseLooseJson<ExtractedMemory>(content);
+    if (!content) return [];
+    const parsed = parseLooseJson<{ operations?: unknown[] }>(content);
+    if (!Array.isArray(parsed.operations)) return [];
+
+    const validOps: MemorySyncOp[] = [];
+    for (const rawOp of parsed.operations.slice(0, 3)) {
+      if (!rawOp || typeof rawOp !== 'object') continue;
+      const o = rawOp as Record<string, unknown>;
+      const op = String(o.op || '').toLowerCase();
+      if (op === 'delete') {
+        const id = typeof o.id === 'string' ? o.id.trim() : '';
+        if (id) validOps.push({ op: 'delete', id });
+      } else if (op === 'update') {
+        const id = typeof o.id === 'string' ? o.id.trim() : '';
+        if (!id) continue;
+        const title = typeof o.title === 'string' && o.title.trim() ? o.title.trim().slice(0, 120) : undefined;
+        const detail = typeof o.detail === 'string' ? o.detail.trim().slice(0, 400) : undefined;
+        const subject =
+          o.subject === null
+            ? null
+            : typeof o.subject === 'string' && o.subject.trim()
+              ? o.subject.trim().slice(0, 60)
+              : undefined;
+        if (isUnsafeSecretMemory(title || '', detail || '', subject || '')) continue;
+        const relevantDate =
+          o.relevantDate === null ? null : sanitizeRelevantDate(o.relevantDate);
+        validOps.push({
+          op: 'update',
+          id,
+          ...(o.category ? { category: sanitizeMemoryCategory(o.category) } : {}),
+          ...(title ? { title } : {}),
+          ...(detail !== undefined ? { detail } : {}),
+          ...(subject !== undefined ? { subject } : {}),
+          ...(relevantDate !== undefined ? { relevantDate } : {}),
+        });
+      } else if (op === 'add') {
+        const title = typeof o.title === 'string' ? o.title.trim().slice(0, 120) : '';
+        const detail = typeof o.detail === 'string' ? o.detail.trim().slice(0, 400) : '';
+        const subject =
+          typeof o.subject === 'string' && o.subject.trim() && o.subject.trim().toLowerCase() !== 'self'
+            ? o.subject.trim().slice(0, 60)
+            : undefined;
+        if (!title || isUnsafeSecretMemory(title, detail, subject || '')) continue;
+        // Never allow generic assistant system rules back into personal memory!
+        if (
+          /^(keep answers warm|speak plainly|always ask before paying|be helpful|zero technical jargon)/i.test(title)
+        ) {
+          continue;
+        }
+        const relevantDate = sanitizeRelevantDate(o.relevantDate);
+        validOps.push({
+          op: 'add',
+          category: sanitizeMemoryCategory(o.category),
+          title,
+          detail,
+          ...(subject ? { subject } : {}),
+          ...(relevantDate ? { relevantDate } : {}),
+        });
+      }
+    }
+    return validOps;
   } catch {
-    return { shouldSave: false };
+    return [];
   }
 }
 
-export async function generateProactiveMessage(
+/**
+ * Intelligent chief-of-staff Gmail triage for proactive outreach:
+ * Reviews fresh unseen inbox emails alongside the user's Calendar, Memories, and Known Contacts,
+ * reaching out ONLY when an email genuinely merits a thoughtful tap on the shoulder.
+ */
+export async function triageProactiveGmail(
   config: EngineConfig,
   params: {
-    triggerSummary: string;
+    candidateEmails: Array<{
+      id: string;
+      from: string;
+      fromEmail?: string;
+      subject: string;
+      receivedAt: string;
+      snippet: string;
+      isKnownContact: boolean;
+    }>;
+    calendarSummary: string;
     memoryContext: string;
     userName?: string;
     assistantName?: string;
@@ -1340,8 +1537,126 @@ export async function generateProactiveMessage(
     userTimeZone?: string;
     locationLabel?: string | null;
   }
-): Promise<string> {
-  const model = await resolveActiveModel(config);
+): Promise<GmailProactiveTriageResult> {
+  if (!params.candidateEmails.length) return { shouldReachOut: false };
+
+  const baseModel = await resolveActiveModel(config);
+  const model = resolveStrongModel(config, baseModel);
+  const assistantName = params.assistantName?.trim() || 'Haven';
+  const userName = params.userName?.trim() || '';
+
+  const langHint = params.recentUserLanguageSample
+    ? `Write the message and quickReplies in the same language as this recent user text: "${params.recentUserLanguageSample.slice(0, 100)}".`
+    : 'Write in warm, natural everyday English.';
+
+  const nameRule = userName
+    ? `The user's name is ${userName}. YOUR name is ${assistantName}. Address them directly as "${userName}" or "you" — NEVER call them "${assistantName}"!`
+    : `YOUR name is ${assistantName}. Do NOT address the user as "${assistantName}".`;
+
+  const emailLines = params.candidateEmails
+    .map(
+      (e) =>
+        `- id=${e.id} | From: ${e.from}${e.fromEmail ? ` <${e.fromEmail}>` : ''}${e.isKnownContact ? ' [KNOWN CONTACT]' : ''} | Received: ${e.receivedAt}\n  Subject: "${e.subject}"\n  Preview: ${e.snippet.slice(0, 260)}`
+    )
+    .join('\n');
+
+  const res = await postChatCompletion(
+    config,
+    {
+      model,
+      temperature: 0.2,
+      max_tokens: 550,
+      response_format: { type: 'json_object' },
+      messages: [
+        {
+          role: 'system',
+          content: `You are ${assistantName}, a super-sharp, deeply thoughtful personal assistant scanning recent unread emails to decide whether ONE email deserves a proactive DM heads-up right now.
+${langHint}
+${nameRule}
+
+REACH OUT (shouldReachOut: true) ONLY FOR GENUINELY IMPORTANT EMAILS:
+1. A real person (friend, family, coworker, recruiter, doctor/dentist office, landlord, client) asking a question, waiting on a reply, inviting them, or proposing/moving a meeting or plan.
+2. Time-sensitive real-life logistics: flight check-in/delay/cancellation/gate change, appointment confirmation or reschedule, bill due soon, failed payment, security/fraud bank alert, urgent delivery/package action, lease/school/medical action needed.
+
+ALWAYS SKIP (shouldReachOut: false):
+- Marketing promos, discounts, sales, newsletters, Substack/blog digests, social media notifications (LinkedIn/X/Instagram), GitHub/Jira/automated app alerts, cold sales outreach, or routine "thanks for your order / receipt" emails with no problem.
+- Anything that would feel annoying or spammy to get texted about!
+
+CROSS-APP MAGIC:
+- Check UPCOMING CALENDAR & WHAT YOU KNOW ABOUT THEM! If an email asks to reschedule a meeting, mention whether they're free or have a conflict. If it's about an upcoming trip/person they care about, connect the dots naturally!
+- Keep "message" to 1–2 crisp, warm sentences (max ~220 chars). Zero jargon, sound like a trusted chief-of-staff texting you.
+- Include 2–3 short actionable "quickReplies" (2–5 words each) the user can tap right in chat (e.g. "Yes, draft a reply", "Add it to my calendar", "Check my conflict").
+
+Respond ONLY with valid JSON:
+{"shouldReachOut":true|false,"emailId":"exact id from list","urgency":"high"|"medium","message":"...","quickReplies":["...","..."]}`,
+        },
+        {
+          role: 'user',
+          content: `${getCurrentContextLine(params.userTimeZone, params.locationLabel)}
+
+RECENT INBOX CANDIDATES:
+${emailLines}
+
+UPCOMING CALENDAR:
+${params.calendarSummary || '(no upcoming events)'}
+
+WHAT YOU KNOW ABOUT THEM:
+${params.memoryContext}`,
+        },
+      ],
+    },
+    22000
+  );
+
+  if (!res.ok) throw new Error(`Gmail triage error (${res.status})`);
+  const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
+  const content = json.choices?.[0]?.message?.content;
+  if (!content || !content.trim()) {
+    throw new Error('Empty Gmail triage completion');
+  }
+
+  const parsed = parseLooseJson<Record<string, unknown>>(content);
+  if (!parsed.shouldReachOut) return { shouldReachOut: false };
+
+  const rawId = typeof parsed.emailId === 'string' ? parsed.emailId.trim() : '';
+  const validEmail = params.candidateEmails.find((e) => e.id === rawId);
+  const rawMsg = typeof parsed.message === 'string' ? stripThinkBlocks(parsed.message).trim() : '';
+  if (!validEmail || !rawMsg) {
+    // Throw rather than returning shouldReachOut:false so caller does NOT mark candidates evaluated on a malformed/hallucinated LLM response!
+    throw new Error('Malformed Gmail triage response (unrecognized emailId or empty message)');
+  }
+
+  const selfGreetRe = new RegExp(
+    `\\b(hey(?: there)?|hi|hello),?\\s+${assistantName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`,
+    'gi'
+  );
+  const cleanMessage = rawMsg.replace(selfGreetRe, (_m, greet) => (userName ? `${greet} ${userName}` : `${greet}`));
+
+  return {
+    shouldReachOut: true,
+    emailId: validEmail.id,
+    urgency: parsed.urgency === 'high' ? 'high' : 'medium',
+    message: cleanMessage,
+    quickReplies: sanitizeQuickReplies(parsed.quickReplies, ['Draft a reply', 'Tell me more']),
+  };
+}
+
+export async function generateProactiveMessage(
+  config: EngineConfig,
+  params: {
+    triggerSummary: string;
+    triggerKind?: 'reminder' | 'calendar_soon' | 'calendar_upcoming' | 'memory_date' | 'finance';
+    memoryContext: string;
+    extraContext?: string;
+    userName?: string;
+    assistantName?: string;
+    recentUserLanguageSample?: string;
+    userTimeZone?: string;
+    locationLabel?: string | null;
+  }
+): Promise<ProactiveMessageResult> {
+  const baseModel = await resolveActiveModel(config);
+  const model = resolveStrongModel(config, baseModel);
   const assistantName = params.assistantName?.trim() || 'Haven';
   const userName = params.userName?.trim() || '';
 
@@ -1358,17 +1673,32 @@ export async function generateProactiveMessage(
     {
       model,
       temperature: 0.35,
+      max_tokens: 380,
+      response_format: { type: 'json_object' },
       messages: [
         {
           role: 'system',
           content: `You are ${assistantName} texting a person FIRST (proactively) with one short, caring, genuinely helpful heads-up.
 ${langHint}
 ${nameRule}
-Keep it 2 short sentences max. Sound like a helpful family friend — never formal, zero tech jargon. Mention the exact helpful thing you noticed and ask if they want a hand with it.`,
+- Keep "text" to 2 short sentences max. Sound like a sharp, warm human assistant — never formal, zero tech jargon.
+- Mention the exact helpful thing you noticed using the exact local date/time shown (never shift timezones!). If travel time is provided, weave in when they should leave naturally. If a relevant personal memory connects (like a person's name or preference), weave it in lightly.
+- Include 2–3 crisp, super helpful 1-tap "quickReplies" (2–5 words each) the user can tap right away in chat (e.g. for a calendar event: "Check parking nearby", "Reschedule this"; for a birthday: "Brainstorm gift ideas", "Draft a birthday note"; for a reminder: "Remind me in 1 hour", "All done, thanks").
+
+Respond ONLY with valid JSON:
+{"text":"...","quickReplies":["...","..."]}`,
         },
         {
           role: 'user',
-          content: `${getCurrentContextLine(params.userTimeZone, params.locationLabel)}\n\nWHAT YOU JUST NOTICED:\n${params.triggerSummary}\n\nWHAT YOU KNOW ABOUT THEM:\n${params.memoryContext}\n\nWrite one short, friendly proactive text using the exact date/time shown above (never shift timezones).`,
+          content: `${getCurrentContextLine(params.userTimeZone, params.locationLabel)}
+
+WHAT YOU JUST NOTICED:
+${params.triggerSummary}${params.extraContext ? `\n\nHELPFUL CONTEXT:\n${params.extraContext}` : ''}
+
+WHAT YOU KNOW ABOUT THEM:
+${params.memoryContext}
+
+Write one warm, personal proactive text + 2–3 helpful quick replies.`,
         },
       ],
     },
@@ -1377,14 +1707,147 @@ Keep it 2 short sentences max. Sound like a helpful family friend — never form
 
   if (!res.ok) throw new Error(`Model error (${res.status})`);
   const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
-  let reply =
-    stripThinkBlocks(json.choices?.[0]?.message?.content || '') ||
-    `Hey${userName ? ` ${userName}` : ''} — quick heads up: ${params.triggerSummary} Want a hand with that?`;
+  const rawContent = json.choices?.[0]?.message?.content || '';
+  let reply = '';
+  let quickReplies: string[] = [];
+
+  try {
+    const parsed = parseLooseJson<{ text?: string; quickReplies?: unknown }>(rawContent);
+    reply = typeof parsed.text === 'string' ? stripThinkBlocks(parsed.text).trim() : '';
+    quickReplies = sanitizeQuickReplies(parsed.quickReplies);
+  } catch {
+    const plain = stripThinkBlocks(rawContent).trim();
+    // Never deliver raw/truncated JSON fragments as a user-facing DM!
+    if (plain && !/^\s*[\{\[]/.test(plain)) {
+      reply = plain;
+    }
+  }
+
+  if (!reply) {
+    reply = `Hey${userName ? ` ${userName}` : ''} — quick heads up: ${params.triggerSummary} Want a hand with that?`;
+  }
 
   // Deterministic safeguard: never accidentally greet the user by the assistant's own name!
-  const selfGreetRe = new RegExp(`\\b(hey(?: there)?|hi|hello),?\\s+${assistantName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'gi');
+  const selfGreetRe = new RegExp(
+    `\\b(hey(?: there)?|hi|hello),?\\s+${assistantName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`,
+    'gi'
+  );
   reply = reply.replace(selfGreetRe, (_m, greet) => (userName ? `${greet} ${userName}` : `${greet}`));
-  return reply;
+
+  if (!quickReplies.length) {
+    if (params.triggerKind === 'reminder') {
+      quickReplies = ['All done, thanks', 'Remind me in 1 hour'];
+    } else if (params.triggerKind === 'memory_date') {
+      quickReplies = ['Brainstorm gift ideas', 'Draft a quick note'];
+    } else if (params.triggerKind === 'calendar_soon') {
+      quickReplies = ['When should I leave?', 'Need to reschedule'];
+    } else if (params.triggerKind === 'finance') {
+      quickReplies = ['Show recent transactions', 'Looks fine to me'];
+    } else {
+      quickReplies = ['Tell me more', 'Looks good, thanks'];
+    }
+  }
+
+  return { text: reply, quickReplies };
+}
+
+/**
+ * Crisp, deeply personal daily morning check-in — ONLY called when today actually has real
+ * calendar events, due reminders, important memory dates, or notable recent emails!
+ */
+export async function generateMorningBriefing(
+  config: EngineConfig,
+  params: {
+    todayItemsSummary: string;
+    memoryContext: string;
+    userName?: string;
+    assistantName?: string;
+    recentUserLanguageSample?: string;
+    userTimeZone?: string;
+    locationLabel?: string | null;
+  }
+): Promise<ProactiveMessageResult> {
+  const baseModel = await resolveActiveModel(config);
+  const model = resolveStrongModel(config, baseModel);
+  const assistantName = params.assistantName?.trim() || 'Haven';
+  const userName = params.userName?.trim() || '';
+
+  const langHint = params.recentUserLanguageSample
+    ? `Write in the same language as this recent message from the user: "${params.recentUserLanguageSample.slice(0, 100)}".`
+    : 'Write in warm, simple everyday English.';
+
+  const nameRule = userName
+    ? `The user's name is ${userName}. YOUR name is ${assistantName}. Greet them warmly as "${userName}" — NEVER call them "${assistantName}"!`
+    : `YOUR name is ${assistantName}. Do NOT address the user as "${assistantName}".`;
+
+  const res = await postChatCompletion(
+    config,
+    {
+      model,
+      temperature: 0.35,
+      max_tokens: 460,
+      response_format: { type: 'json_object' },
+      messages: [
+        {
+          role: 'system',
+          content: `You are ${assistantName} sending a crisp, warm morning check-in DM.
+${langHint}
+${nameRule}
+- Start with ONE brief warm greeting line (include today's weekday).
+- List ONLY the top 2–4 real items from TODAY'S HIGHLIGHTS as clean "- **Time/Topic:** short detail" bullets. Never invent anything not listed!
+- End with one natural, short offer to help. Keep the whole message super light and scannable.
+- Include 2–3 crisp 1-tap "quickReplies" tailored to today's actual items (e.g. "Prep for my first meeting", "Check my inbox", "When should I leave?").
+
+Respond ONLY with valid JSON:
+{"text":"...","quickReplies":["...","..."]}`,
+        },
+        {
+          role: 'user',
+          content: `${getCurrentContextLine(params.userTimeZone, params.locationLabel)}
+
+TODAY'S HIGHLIGHTS:
+${params.todayItemsSummary}
+
+WHAT YOU KNOW ABOUT THEM:
+${params.memoryContext}`,
+        },
+      ],
+    },
+    25000
+  );
+
+  if (!res.ok) throw new Error(`Morning brief error (${res.status})`);
+  const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
+  const rawContent = json.choices?.[0]?.message?.content || '';
+  let reply = '';
+  let quickReplies: string[] = [];
+
+  try {
+    const parsed = parseLooseJson<{ text?: string; quickReplies?: unknown }>(rawContent);
+    reply = typeof parsed.text === 'string' ? stripThinkBlocks(parsed.text).trim() : '';
+    quickReplies = sanitizeQuickReplies(parsed.quickReplies);
+  } catch {
+    const plain = stripThinkBlocks(rawContent).trim();
+    // Never deliver raw/truncated JSON fragments as a user-facing DM!
+    if (plain && !/^\s*[\{\[]/.test(plain)) {
+      reply = plain;
+    }
+  }
+
+  if (!reply) {
+    reply = `Good morning${userName ? ` ${userName}` : ''}! Here’s what’s on your radar today:\n\n${params.todayItemsSummary}`;
+  }
+
+  const selfGreetRe = new RegExp(
+    `\\b(good morning|morning|hey(?: there)?|hi|hello),?\\s+${assistantName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`,
+    'gi'
+  );
+  reply = reply.replace(selfGreetRe, (_m, greet) => (userName ? `${greet} ${userName}` : `${greet}`));
+
+  return {
+    text: reply,
+    quickReplies: quickReplies.length ? quickReplies : ['Summarize my emails', 'What’s on my week?'],
+  };
 }
 
 export async function testEngineConnection(

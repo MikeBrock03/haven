@@ -5,13 +5,13 @@ import http from 'node:http';
 import path from 'node:path';
 import cors from 'cors';
 import express from 'express';
-import type { PushSubscription } from 'web-push';
 import { WebSocketServer } from 'ws';
 import { CONNECTOR_META, type ConnectorId } from './connectors.js';
+import { cancelPendingWritesUnder, flushAllPendingFileWritesAsync, recordFileWriteNow } from './cryptoHelper.js';
 import { FeedbackStore, type FeedbackKind } from './feedbackStore.js';
 import { listAvailableModels, testEngineConnection } from './llmProviders.js';
 import { reverseGeocodeLocation } from './locationService.js';
-import type { MemoryCategory } from './memoryStore.js';
+import { isUnsafeSecretMemory, type MemoryCategory } from './memoryStore.js';
 import {
   buildGoogleOAuthUrl,
   clearGoogleOAuthTokens,
@@ -309,8 +309,8 @@ app.post('/api/internal/tick', async (req, res) => {
     res.status(401).json({ ok: false, error: 'Unauthorized' });
     return;
   }
-  const checked = await workspaces.runProactiveTickAll();
-  res.json({ ok: true, checked, ts: new Date().toISOString() });
+  const { checked, triggered } = await workspaces.runProactiveTickAll();
+  res.json({ ok: true, checked, triggered, ts: new Date().toISOString() });
 });
 
 // Public auth status check (never leaks user data or acts as an un-throttled PIN oracle!)
@@ -839,27 +839,62 @@ app.get('/api/push/public-key', (_req, res) => {
   res.json({ publicKey: ws.push.getPublicKey(), subscribers: ws.push.getSubscriptionCount() });
 });
 
-app.post('/api/push/subscribe', (req, res) => {
+app.post('/api/push/subscribe', async (req, res) => {
   const ws = getReqWorkspace(res);
-  const sub = req.body as PushSubscription;
-  if (!sub?.endpoint) {
-    res.status(400).json({ error: 'Invalid push subscription' });
+  const result = ws.push.subscribe(req.body);
+  if (!result.ok) {
+    res.status(400).json({ error: result.error });
     return;
   }
-  ws.push.subscribe(sub);
+  // Ensure this browser endpoint is NEVER left attached to any previously signed-in workspace!
+  workspaces.revokePushEndpointFromOtherWorkspaces(result.endpoint, ws.id);
+  await flushAllPendingFileWritesAsync();
+  res.json({ ok: true, subscribers: ws.push.getSubscriptionCount() });
+});
+
+app.post('/api/push/unsubscribe', async (req, res) => {
+  const ws = getReqWorkspace(res);
+  const endpoint = typeof (req.body as { endpoint?: unknown })?.endpoint === 'string'
+    ? (req.body as { endpoint: string }).endpoint.trim()
+    : '';
+  if (endpoint) {
+    ws.push.unsubscribe(endpoint);
+    await flushAllPendingFileWritesAsync();
+  }
   res.json({ ok: true, subscribers: ws.push.getSubscriptionCount() });
 });
 
 app.post('/api/push/test', async (_req, res) => {
   const ws = getReqWorkspace(res);
+  const assistantName = ws.profile.get().assistantName || 'Haven';
   const payload = {
-    title: 'Haven',
+    title: assistantName,
     body: 'Notifications are on — I’ll tap you quietly when something important comes up.',
     tag: 'haven-test',
   };
   const delivered = await ws.push.sendAll(payload);
   ws.broadcast('notification', { ...payload, kind: 'test' });
-  res.json({ ok: true, delivered });
+  res.json({ ok: true, delivered, subscribers: ws.push.getSubscriptionCount() });
+});
+
+// On-demand proactive scan: refreshes connected Google Calendar / Gmail and checks for anything worth surfacing now
+app.post('/api/proactive/check', async (_req, res) => {
+  const ws = getReqWorkspace(res);
+  try {
+    const result = await ws.agent.checkProactiveNow({ forceSync: true, manualTrigger: true });
+    await flushAllPendingFileWritesAsync();
+    res.json({
+      ok: true,
+      triggered: result.triggered,
+      source: result.source || null,
+      syncedGoogle: Boolean(result.syncedGoogle),
+      summary: result.triggered
+        ? 'Spotted something helpful — check your messages.'
+        : 'Everything looks calm right now — no urgent emails, due reminders, or imminent events.',
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
 });
 
 // Official Google OAuth 2.0 & Plaid Link endpoints
@@ -1059,12 +1094,22 @@ app.get('/api/oauth/google/callback', async (req, res) => {
       calendarOk,
       inboxOk,
       sentOk,
+      markBackgroundSynced: true,
     });
     ws.vault.recordAudit({
       category: 'egress_allow',
       summary: `Connected Google Calendar & Gmail${email ? ` (${email})` : ''}`,
       detail: `Official Google Sign-In · Loaded ${events.length} events and ${emails.length} recent emails`,
     });
+    // Quietly run a proactive check shortly after Google connects (skips if user is actively resuming a chat turn!)
+    const connectedWid = verifiedState.wid;
+    setTimeout(() => {
+      if (!workspaces.hasAccount(connectedWid)) return;
+      void ws.agent
+        .checkProactiveNow({ forceSync: false, ignoreIdleCooldown: false })
+        .then(() => flushAllPendingFileWritesAsync())
+        .catch(() => {});
+    }, 8000);
     res.status(200).send(`<!doctype html><html><body style="font-family:-apple-system,sans-serif;padding:40px;text-align:center;background:#FAF8F4;color:#1C1917;">
       <h2 style="color:#146C4B;">Connected to Google!</h2>
       <p>${email ? `Signed in as ${escapeHtml(email)}` : 'Google Calendar & Gmail are ready.'}</p>
@@ -1287,22 +1332,98 @@ app.get('/api/memory', (_req, res) => {
 
 app.post('/api/memory', (req, res) => {
   const ws = getReqWorkspace(res);
-  const { category, title, detail } = req.body as {
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
     category?: MemoryCategory;
-    title?: string;
-    detail?: string;
+    title?: unknown;
+    detail?: unknown;
+    subject?: unknown;
+    relevantDate?: unknown;
   };
-  if (!title?.trim()) {
+  const cleanTitle = typeof body.title === 'string' ? body.title.trim() : '';
+  const cleanDetail = typeof body.detail === 'string' ? body.detail.trim() : '';
+  const cleanSubject = typeof body.subject === 'string' && body.subject.trim() ? body.subject.trim() : undefined;
+  const cleanDate =
+    typeof body.relevantDate === 'string' && body.relevantDate.trim() ? body.relevantDate.trim() : undefined;
+
+  if (!cleanTitle) {
     res.status(400).json({ error: 'title is required' });
     return;
   }
-  const item = ws.memory.add({
-    category: category || 'idea',
-    title: title.trim(),
-    detail: detail?.trim() || '',
-    source: 'manual',
-  });
-  res.json({ ok: true, item, items: ws.memory.list() });
+  if (isUnsafeSecretMemory(cleanTitle, cleanDetail, cleanSubject || '')) {
+    res.status(400).json({
+      error: 'Please store passwords, card numbers, or sensitive IDs in Saved Logins & Info rather than notes.',
+    });
+    return;
+  }
+  try {
+    const item = ws.memory.add({
+      category: body.category || 'idea',
+      title: cleanTitle,
+      detail: cleanDetail,
+      subject: cleanSubject,
+      relevantDate: cleanDate,
+      source: 'manual',
+    });
+    res.json({ ok: true, item, items: ws.memory.list() });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Could not save memory note.' });
+  }
+});
+
+app.patch('/api/memory/:id', (req, res) => {
+  const ws = getReqWorkspace(res);
+  const existing = ws.memory.getById(req.params.id);
+  if (!existing) {
+    res.status(404).json({ error: 'Memory note not found.' });
+    return;
+  }
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+    category?: MemoryCategory;
+    title?: unknown;
+    detail?: unknown;
+    subject?: unknown;
+    relevantDate?: unknown;
+  };
+  if (body.title !== undefined && (typeof body.title !== 'string' || !body.title.trim())) {
+    res.status(400).json({ error: 'title cannot be empty' });
+    return;
+  }
+  if (body.detail !== undefined && typeof body.detail !== 'string') {
+    res.status(400).json({ error: 'detail must be a string' });
+    return;
+  }
+  const nextTitle = typeof body.title === 'string' ? body.title.trim() : existing.title;
+  const nextDetail = typeof body.detail === 'string' ? body.detail.trim() : existing.detail;
+  const nextSubject =
+    body.subject === null
+      ? ''
+      : typeof body.subject === 'string'
+        ? body.subject.trim()
+        : existing.subject || '';
+  if (isUnsafeSecretMemory(nextTitle, nextDetail, nextSubject)) {
+    res.status(400).json({
+      error: 'Please store passwords, card numbers, or sensitive IDs in Saved Logins & Info rather than notes.',
+    });
+    return;
+  }
+  try {
+    const updated = ws.memory.update(req.params.id, {
+      ...(body.category !== undefined ? { category: body.category } : {}),
+      ...(typeof body.title === 'string' ? { title: body.title } : {}),
+      ...(typeof body.detail === 'string' ? { detail: body.detail } : {}),
+      ...(body.subject === null || typeof body.subject === 'string' ? { subject: body.subject } : {}),
+      ...(body.relevantDate === null || typeof body.relevantDate === 'string'
+        ? { relevantDate: body.relevantDate }
+        : {}),
+    });
+    if (!updated) {
+      res.status(404).json({ error: 'Memory note not found.' });
+      return;
+    }
+    res.json({ ok: true, item: updated, items: ws.memory.list() });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Could not update memory note.' });
+  }
 });
 
 app.delete('/api/memory/:id', (req, res) => {
@@ -1612,7 +1733,7 @@ const BACKUP_FILE_NAMES = [
   '.haven-messages.enc',
 ] as const;
 
-app.post('/api/backup/export', (req, res) => {
+app.post('/api/backup/export', async (req, res) => {
   const ws = getReqWorkspace(res);
   const { passphrase } = req.body as { passphrase?: string };
   const cleanPhrase = (passphrase || '').trim();
@@ -1621,6 +1742,8 @@ app.post('/api/backup/export', (req, res) => {
     return;
   }
   try {
+    ws.agent.flushPendingWrites();
+    await flushAllPendingFileWritesAsync();
     const files: Record<string, string> = {};
     for (const name of BACKUP_FILE_NAMES) {
       const fullPath = path.resolve(ws.dataDir, name);
@@ -1705,10 +1828,16 @@ app.post('/api/backup/restore', (req, res) => {
       return;
     }
 
+    // Cancel any trailing deferred writes BEFORE overwriting restored files so stale pre-restore state NEVER clobbers them!
+    ws.agent.cancelPendingMessageWrites();
+    cancelPendingWritesUnder(ws.dataDir);
+
     const allowed = new Set<string>(BACKUP_FILE_NAMES);
     for (const [name, content] of Object.entries(bundle.files)) {
       if (allowed.has(name) && typeof content === 'string') {
-        fs.writeFileSync(path.resolve(ws.dataDir, name), content, { mode: 0o600 });
+        const dest = path.resolve(ws.dataDir, name);
+        fs.writeFileSync(dest, content, { mode: 0o600 });
+        recordFileWriteNow(dest);
       }
     }
 

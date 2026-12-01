@@ -20,6 +20,10 @@ export interface UserProfile {
   timeZone?: string;
   homeLocation?: string;
   currentLocation?: UserLocation | null;
+  proactiveEnabled?: boolean;
+  morningBriefEnabled?: boolean;
+  quietHoursStart?: number; // 0-23 local hour (default 22 = 10 PM)
+  quietHoursEnd?: number; // 0-23 local hour (default 8 = 8 AM)
 }
 
 export type VMStatus =
@@ -175,6 +179,9 @@ export interface ChatMessage {
     | 'credential_prompt'
     | 'two_factor_prompt';
   isProactive?: boolean;
+  proactiveSource?: 'calendar' | 'gmail' | 'reminder' | 'memory' | 'morning_brief' | 'finance';
+  quickReplies?: string[];
+  memoryUpdates?: Array<{ op: 'added' | 'updated' | 'deleted'; id: string; title: string }>;
   browserSteps?: Array<{
     id: string;
     label: string;

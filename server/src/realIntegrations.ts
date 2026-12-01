@@ -324,6 +324,7 @@ async function fetchGoogleCalendarAndGmailWithToken(
             return (await detailRes.json()) as {
               id: string;
               threadId?: string;
+              internalDate?: string;
               snippet?: string;
               payload?: { headers?: Array<{ name: string; value: string }> };
             };
@@ -342,7 +343,9 @@ async function fetchGoogleCalendarAndGmailWithToken(
         const fromDisplay = rawFrom.replace(/<[^>]+>/g, '').replace(/"/g, '').trim() || fromEmail || 'Unknown sender';
         const rawTo = [hdr('To'), hdr('Cc')].filter(Boolean).join(', ');
         const rawDate = hdr('Date');
-        const parsedMs = rawDate ? Date.parse(rawDate) : Number.NaN;
+        const parsedHeaderMs = rawDate ? Date.parse(rawDate) : Number.NaN;
+        const internalMs = d.internalDate && /^\d+$/.test(d.internalDate) ? Number(d.internalDate) : Number.NaN;
+        const parsedMs = !Number.isNaN(parsedHeaderMs) ? parsedHeaderMs : internalMs;
         const receivedAtIso = !Number.isNaN(parsedMs) ? new Date(parsedMs).toISOString() : undefined;
         const receivedAt = !Number.isNaN(parsedMs)
           ? new Date(parsedMs).toLocaleString('en-US', {

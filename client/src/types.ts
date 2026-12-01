@@ -18,6 +18,10 @@ export interface UserProfile {
   timeZone?: string;
   homeLocation?: string;
   currentLocation?: UserLocation | null;
+  proactiveEnabled?: boolean;
+  morningBriefEnabled?: boolean;
+  quietHoursStart?: number;
+  quietHoursEnd?: number;
 }
 
 export type ConnectorId =
@@ -177,6 +181,9 @@ export interface ChatMessage {
     | 'credential_prompt'
     | 'two_factor_prompt';
   isProactive?: boolean;
+  proactiveSource?: 'calendar' | 'gmail' | 'reminder' | 'memory' | 'morning_brief' | 'finance';
+  quickReplies?: string[];
+  memoryUpdates?: Array<{ op: 'added' | 'updated' | 'deleted'; id: string; title: string }>;
   browserSteps?: Array<{
     id: string;
     label: string;
@@ -210,13 +217,15 @@ export interface VMState {
   silent?: boolean;
 }
 
-export type MemoryCategory = 'goal' | 'plan' | 'idea' | 'lesson' | 'preference';
+export type MemoryCategory = 'person' | 'preference' | 'plan' | 'goal' | 'idea' | 'lesson';
 
 export interface MemoryItem {
   id: string;
   category: MemoryCategory;
   title: string;
   detail: string;
+  subject?: string;
+  relevantDate?: string;
   source: 'learned' | 'manual';
   createdAt: string;
   updatedAt: string;

@@ -1,57 +1,179 @@
 import React, { useState } from 'react';
-import { Lock, Plus, Trash2, Sparkles, ArrowLeft } from 'lucide-react';
+import { Lock, Plus, Trash2, Sparkles, ArrowLeft, Pencil, Calendar, User, Check } from 'lucide-react';
 import type { MemoryCategory, MemoryItem } from '../types';
 
 interface MemoryViewProps {
   items: MemoryItem[];
   assistantName?: string;
   largeText?: boolean;
-  onAdd: (input: { category: MemoryCategory; title: string; detail: string }) => Promise<void>;
+  onAdd: (input: {
+    category: MemoryCategory;
+    title: string;
+    detail: string;
+    subject?: string;
+    relevantDate?: string;
+  }) => Promise<void>;
+  onUpdate: (
+    id: string,
+    patch: {
+      category?: MemoryCategory;
+      title?: string;
+      detail?: string;
+      subject?: string | null;
+      relevantDate?: string | null;
+    }
+  ) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
   onBackToChat?: () => void;
+  onStartChatWithPrompt?: (promptText: string) => void;
 }
 
 const CATEGORIES: Array<{ id: 'all' | MemoryCategory; label: string }> = [
   { id: 'all', label: 'All' },
-  { id: 'plan', label: 'Plans & Dates' },
+  { id: 'person', label: 'People & Pets' },
   { id: 'preference', label: 'Preferences' },
+  { id: 'plan', label: 'Plans & Dates' },
   { id: 'goal', label: 'Goals' },
   { id: 'idea', label: 'Notes' },
-  { id: 'lesson', label: 'Tips' },
+  { id: 'lesson', label: 'How I Like Things' },
 ];
 
 const CATEGORY_LABEL: Record<MemoryCategory, string> = {
-  goal: 'Goal',
-  plan: 'Plan / Date',
-  idea: 'Note',
-  lesson: 'Tip',
+  person: 'People & Pets',
   preference: 'Preference',
+  plan: 'Plan / Date',
+  goal: 'Goal',
+  idea: 'Note',
+  lesson: 'How I Like Things',
 };
+
+const ALL_CATEGORIES: MemoryCategory[] = ['person', 'preference', 'plan', 'goal', 'idea', 'lesson'];
+
+function formatRelevantDateLabel(raw?: string): string | null {
+  if (!raw) return null;
+  const annual = raw.match(/^(\d{2})-(\d{2})$/);
+  if (annual) {
+    const dt = new Date(Date.UTC(2024, Number(annual[1]) - 1, Number(annual[2]), 12));
+    return `${dt.toLocaleDateString('en-US', { timeZone: 'UTC', month: 'short', day: 'numeric' })} · Every year`;
+  }
+  const full = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (full) {
+    const dt = new Date(Date.UTC(Number(full[1]), Number(full[2]) - 1, Number(full[3]), 12));
+    return dt.toLocaleDateString('en-US', { timeZone: 'UTC', month: 'short', day: 'numeric', year: 'numeric' });
+  }
+  return null;
+}
 
 export const MemoryView: React.FC<MemoryViewProps> = ({
   items,
   assistantName = 'Haven',
   largeText = false,
   onAdd,
+  onUpdate,
   onDelete,
   onBackToChat,
+  onStartChatWithPrompt,
 }) => {
   const [filter, setFilter] = useState<'all' | MemoryCategory>('all');
   const [adding, setAdding] = useState(false);
-  const [category, setCategory] = useState<MemoryCategory>('plan');
+  const [category, setCategory] = useState<MemoryCategory>('person');
   const [title, setTitle] = useState('');
   const [detail, setDetail] = useState('');
+  const [subject, setSubject] = useState('');
+  const [relevantDate, setRelevantDate] = useState('');
+  const [annualDate, setAnnualDate] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [savingAdd, setSavingAdd] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  // Inline edit state
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editCategory, setEditCategory] = useState<MemoryCategory>('idea');
+  const [editTitle, setEditTitle] = useState('');
+  const [editDetail, setEditDetail] = useState('');
+  const [editSubject, setEditSubject] = useState('');
+  const [editDate, setEditDate] = useState('');
+  const [editAnnual, setEditAnnual] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+  const [savingEdit, setSavingEdit] = useState(false);
 
   const filtered = filter === 'all' ? items : items.filter((m) => m.category === filter);
 
+  const formatDateForSave = (dateInput: string, isAnnual: boolean): string | undefined => {
+    const clean = dateInput.trim();
+    if (!clean) return undefined;
+    if (isAnnual) {
+      const m = clean.match(/^\d{4}-(\d{2})-(\d{2})$/);
+      if (m) return `${m[1]}-${m[2]}`;
+    }
+    return clean;
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!title.trim()) return;
-    await onAdd({ category, title: title.trim(), detail: detail.trim() });
-    setTitle('');
-    setDetail('');
-    setAdding(false);
+    if (!title.trim() || savingAdd) return;
+    setFormError(null);
+    setSavingAdd(true);
+    try {
+      await onAdd({
+        category,
+        title: title.trim(),
+        detail: detail.trim(),
+        subject: subject.trim() || undefined,
+        relevantDate: formatDateForSave(relevantDate, annualDate),
+      });
+      setTitle('');
+      setDetail('');
+      setSubject('');
+      setRelevantDate('');
+      setAnnualDate(false);
+      setAdding(false);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Could not save that note.');
+    } finally {
+      setSavingAdd(false);
+    }
+  };
+
+  const startEditing = (item: MemoryItem) => {
+    setConfirmDeleteId(null);
+    setEditingId(item.id);
+    setEditCategory(item.category);
+    setEditTitle(item.title);
+    setEditDetail(item.detail || '');
+    setEditSubject(item.subject || '');
+    setEditError(null);
+    if (item.relevantDate && /^\d{2}-\d{2}$/.test(item.relevantDate)) {
+      setEditAnnual(true);
+      // Use a leap year (2024) so Feb 29 annual birthdays are NEVER cleared by <input type="date">!
+      setEditDate(`2024-${item.relevantDate}`);
+    } else {
+      setEditAnnual(false);
+      setEditDate(item.relevantDate || '');
+    }
+  };
+
+  const handleSaveEdit = async (e: React.FormEvent, id: string) => {
+    e.preventDefault();
+    if (!editTitle.trim() || savingEdit) return;
+    setEditError(null);
+    setSavingEdit(true);
+    try {
+      const nextDate = formatDateForSave(editDate, editAnnual);
+      await onUpdate(id, {
+        category: editCategory,
+        title: editTitle.trim(),
+        detail: editDetail.trim(),
+        subject: editSubject.trim() ? editSubject.trim() : null,
+        relevantDate: nextDate || null,
+      });
+      setEditingId(null);
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : 'Could not update that note.');
+    } finally {
+      setSavingEdit(false);
+    }
   };
 
   return (
@@ -76,12 +198,15 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
             Things {assistantName} remembers
           </h2>
           <p className={`text-zinc-600 mt-1 leading-relaxed ${largeText ? 'text-[16px]' : 'text-[14.5px]'}`}>
-            Important dates, family notes, and preferences — stored privately in your encrypted workspace.
+            People you care about, preferences, and key dates — learned naturally from chat or added by you.
           </p>
         </div>
         <button
           type="button"
-          onClick={() => setAdding((v) => !v)}
+          onClick={() => {
+            setAdding((v) => !v);
+            setFormError(null);
+          }}
           className="shrink-0 min-h-[44px] px-4 rounded-full bg-[#18181B] hover:bg-[#1D6F52] text-white text-[14.5px] font-semibold inline-flex items-center gap-1.5 transition"
         >
           <Plus className="w-4 h-4" />
@@ -92,8 +217,14 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
       {/* Reassurance Badge */}
       <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-full bg-[#F5F4F0] text-[13px] font-medium text-zinc-700">
         <Lock className="w-3.5 h-3.5 text-[#1D6F52]" />
-        <span>Encrypted in your private workspace · Never sold</span>
+        <span>Encrypted in your private workspace · Edit or forget anytime</span>
       </div>
+
+      {deleteError && (
+        <p className="text-[13.5px] font-medium text-rose-800 bg-rose-50 border border-rose-200/70 rounded-xl px-3.5 py-2.5">
+          {deleteError}
+        </p>
+      )}
 
       {/* Add Memory Form */}
       {adding && (
@@ -102,12 +233,12 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
           className="animate-msg rounded-[22px] bg-[#FAF9F6] border border-black/[0.1] p-4 space-y-3"
         >
           <div className="flex items-center gap-2 flex-wrap">
-            {(['plan', 'preference', 'goal', 'idea', 'lesson'] as MemoryCategory[]).map((c) => (
+            {ALL_CATEGORIES.map((c) => (
               <button
                 key={c}
                 type="button"
                 onClick={() => setCategory(c)}
-                className={`min-h-[44px] px-4 py-2 rounded-full text-[13.5px] font-semibold transition ${
+                className={`min-h-[44px] px-3.5 py-2 rounded-full text-[13.5px] font-semibold transition ${
                   category === c
                     ? 'bg-[#18181B] text-white'
                     : 'bg-white border border-black/[0.12] text-zinc-700 hover:text-zinc-900'
@@ -122,29 +253,66 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
             autoFocus
             value={title}
             onChange={(e) => setTitle(e.target.value)}
-            placeholder="Short title (e.g. Mom’s birthday on Oct 14)"
+            placeholder="Short title (e.g. Mom’s birthday, Prefers aisle seats)"
             className="w-full px-4 py-3 rounded-xl bg-white border border-black/[0.14] text-[16px] text-[#18181B] placeholder:text-zinc-500 outline-none focus:border-[#1D6F52]"
           />
           <textarea
             rows={2}
             value={detail}
             onChange={(e) => setDetail(e.target.value)}
-            placeholder="Any helpful details to remember…"
+            placeholder="Helpful details to remember…"
             className="w-full px-4 py-3 rounded-xl bg-white border border-black/[0.14] text-[16px] text-[#18181B] placeholder:text-zinc-500 outline-none focus:border-[#1D6F52] resize-none"
           />
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <input
+              type="text"
+              value={subject}
+              onChange={(e) => setSubject(e.target.value)}
+              placeholder="Who is this about? (optional, e.g. Mom, Milo)"
+              maxLength={60}
+              className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-black/[0.14] text-[14.5px] text-[#18181B] placeholder:text-zinc-500 outline-none focus:border-[#1D6F52]"
+            />
+            <div className="flex items-center gap-2">
+              <input
+                type="date"
+                value={relevantDate}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setRelevantDate(v);
+                  if (!v) setAnnualDate(false);
+                }}
+                aria-label="Important date (optional)"
+                className="flex-1 min-w-0 px-3 py-2.5 rounded-xl bg-white border border-black/[0.14] text-[14.5px] text-[#18181B] outline-none focus:border-[#1D6F52]"
+              />
+              {relevantDate && (
+                <label className="min-h-[44px] px-1 inline-flex items-center gap-1.5 text-[13px] font-medium text-zinc-700 whitespace-nowrap cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={annualDate}
+                    onChange={(e) => setAnnualDate(e.target.checked)}
+                    className="h-4 w-4 accent-[#1D6F52]"
+                  />
+                  <span>Yearly</span>
+                </label>
+              )}
+            </div>
+          </div>
+          {formError && <p className="text-[13.5px] font-medium text-rose-700">{formError}</p>}
           <div className="flex justify-end gap-2">
             <button
               type="button"
+              disabled={savingAdd}
               onClick={() => setAdding(false)}
-              className="min-h-[44px] px-4 rounded-full bg-[#ECEAE3] text-[14px] font-medium text-zinc-700 hover:text-zinc-900"
+              className="min-h-[44px] px-4 rounded-full bg-[#ECEAE3] text-[14px] font-medium text-zinc-700 hover:text-zinc-900 disabled:opacity-60"
             >
               Cancel
             </button>
             <button
               type="submit"
-              className="min-h-[44px] px-5 rounded-full bg-[#18181B] hover:bg-[#1D6F52] text-white text-[14.5px] font-semibold"
+              disabled={savingAdd}
+              className="min-h-[44px] px-5 rounded-full bg-[#18181B] hover:bg-[#1D6F52] disabled:opacity-60 text-white text-[14.5px] font-semibold"
             >
-              Save
+              {savingAdd ? 'Saving…' : 'Save'}
             </button>
           </div>
         </form>
@@ -171,12 +339,139 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
       {/* Memory Cards */}
       <div className="space-y-3">
         {filtered.length === 0 ? (
-          <div className="rounded-[22px] bg-[#FAF9F6] border border-black/[0.06] py-10 px-5 text-center text-[14.5px] text-zinc-600">
-            Nothing saved here yet. Just mention your important dates or plans in chat and {assistantName} will remember them naturally.
+          <div className="rounded-[22px] bg-[#FAF9F6] border border-black/[0.06] py-8 px-5 text-center space-y-4">
+            <div className="space-y-1.5">
+              <p className={`font-semibold text-[#18181B] ${largeText ? 'text-[17px]' : 'text-[15.5px]'}`}>
+                {items.length === 0 ? `Your notebook is fresh and clean` : `Nothing saved in this category yet`}
+              </p>
+              <p className={`text-zinc-600 leading-relaxed max-w-[400px] mx-auto ${largeText ? 'text-[15.5px]' : 'text-[14px]'}`}>
+                Just chat naturally — {assistantName} automatically remembers your preferences, people you care about, and important dates, and updates or forgets them whenever you say so.
+              </p>
+            </div>
+            {items.length === 0 && onStartChatWithPrompt && (
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                {[
+                  { label: 'Share a birthday', prompt: 'Remember that my mom’s birthday is ' },
+                  { label: 'Add a preference', prompt: 'Remember that I prefer ' },
+                  { label: 'Tell about family or pets', prompt: 'Just so you know, ' },
+                ].map((ex) => (
+                  <button
+                    key={ex.label}
+                    type="button"
+                    onClick={() => onStartChatWithPrompt(ex.prompt)}
+                    className="min-h-[44px] px-4 py-2 rounded-full bg-white hover:bg-[#EEF6F1] border border-black/[0.1] text-[#174A38] text-[13.5px] font-semibold transition"
+                  >
+                    {ex.label}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         ) : (
           filtered.map((item) => {
             const isConfirming = confirmDeleteId === item.id;
+            const isEditing = editingId === item.id;
+            const dateBadge = formatRelevantDateLabel(item.relevantDate);
+
+            if (isEditing) {
+              return (
+                <form
+                  key={item.id}
+                  onSubmit={(e) => void handleSaveEdit(e, item.id)}
+                  className="animate-msg rounded-[20px] bg-[#FAF9F6] border border-[#146C4B]/40 p-4 space-y-3"
+                >
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {ALL_CATEGORIES.map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        onClick={() => setEditCategory(c)}
+                        className={`min-h-[44px] px-3.5 py-1.5 rounded-full text-[13px] font-semibold transition ${
+                          editCategory === c
+                            ? 'bg-[#18181B] text-white'
+                            : 'bg-white border border-black/[0.12] text-zinc-700'
+                        }`}
+                      >
+                        {CATEGORY_LABEL[c]}
+                      </button>
+                    ))}
+                  </div>
+                  <input
+                    required
+                    value={editTitle}
+                    onChange={(e) => setEditTitle(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-black/[0.14] text-[15.5px] font-medium text-[#18181B] outline-none focus:border-[#1D6F52]"
+                  />
+                  <textarea
+                    rows={2}
+                    value={editDetail}
+                    onChange={(e) => setEditDetail(e.target.value)}
+                    placeholder="Helpful details…"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-black/[0.14] text-[14.5px] text-[#18181B] outline-none focus:border-[#1D6F52] resize-none"
+                  />
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <input
+                      type="text"
+                      value={editSubject}
+                      onChange={(e) => setEditSubject(e.target.value)}
+                      placeholder="Who is this about? (optional)"
+                      maxLength={60}
+                      className="w-full px-3 py-2 rounded-xl bg-white border border-black/[0.14] text-[14px] text-[#18181B] outline-none focus:border-[#1D6F52]"
+                    />
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="date"
+                        value={editDate}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          setEditDate(v);
+                          if (!v) setEditAnnual(false);
+                        }}
+                        className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-white border border-black/[0.14] text-[14px] text-[#18181B] outline-none focus:border-[#1D6F52]"
+                      />
+                      {editDate && (
+                        <label className="min-h-[44px] px-1 inline-flex items-center gap-1.5 text-[12.5px] font-medium text-zinc-700 whitespace-nowrap cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={editAnnual}
+                            onChange={(e) => {
+                              const nextAnnual = e.target.checked;
+                              setEditAnnual(nextAnnual);
+                              // If switching off Yearly on a synthetic 2024 leap-year placeholder (non-Feb-29), update year to current year!
+                              if (!nextAnnual && /^2024-\d{2}-\d{2}$/.test(editDate) && editDate !== '2024-02-29') {
+                                setEditDate(`${new Date().getFullYear()}${editDate.slice(4)}`);
+                              }
+                            }}
+                            className="h-4 w-4 accent-[#1D6F52]"
+                          />
+                          <span>Yearly</span>
+                        </label>
+                      )}
+                    </div>
+                  </div>
+                  {editError && <p className="text-[13px] font-medium text-rose-700">{editError}</p>}
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      disabled={savingEdit}
+                      onClick={() => setEditingId(null)}
+                      className="min-h-[44px] px-4 rounded-full bg-[#ECEAE3] text-[13.5px] font-medium text-zinc-700 disabled:opacity-60"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={savingEdit}
+                      className="min-h-[44px] px-4 rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:opacity-60 text-white text-[13.5px] font-semibold inline-flex items-center gap-1.5"
+                    >
+                      <Check className="w-4 h-4" />
+                      <span>{savingEdit ? 'Saving…' : 'Save'}</span>
+                    </button>
+                  </div>
+                </form>
+              );
+            }
+
             return (
               <div
                 key={item.id}
@@ -186,12 +481,24 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-[12.5px] font-semibold text-[#174A38]">
-                        {CATEGORY_LABEL[item.category]}
+                        {CATEGORY_LABEL[item.category] || 'Note'}
                       </span>
                       {item.source === 'learned' && (
                         <span className="inline-flex items-center gap-1 text-[12px] text-zinc-600">
                           <Sparkles className="w-3 h-3 text-[#1D6F52]" />
                           Learned from chat
+                        </span>
+                      )}
+                      {item.subject && item.subject.toLowerCase() !== 'self' && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white border border-black/[0.07] text-[11.5px] font-medium text-zinc-700">
+                          <User className="w-3 h-3 text-zinc-500" />
+                          {item.subject}
+                        </span>
+                      )}
+                      {dateBadge && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#EEF6F1] text-[11.5px] font-semibold text-[#174A38]">
+                          <Calendar className="w-3 h-3" />
+                          {dateBadge}
                         </span>
                       )}
                     </div>
@@ -206,15 +513,26 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
                   </div>
 
                   {!isConfirming ? (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmDeleteId(item.id)}
-                      className="h-11 w-11 rounded-full text-zinc-600 hover:text-rose-700 hover:bg-rose-50 flex items-center justify-center transition shrink-0"
-                      title="Remove this note"
-                      aria-label={`Remove ${item.title}`}
-                    >
-                      <Trash2 className="w-[18px] h-[18px]" />
-                    </button>
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => startEditing(item)}
+                        className="h-11 w-11 rounded-full text-zinc-600 hover:text-[#146C4B] hover:bg-[#EEF6F1] flex items-center justify-center transition shrink-0"
+                        title="Edit this note"
+                        aria-label={`Edit ${item.title}`}
+                      >
+                        <Pencil className="w-[16px] h-[16px]" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(item.id)}
+                        className="h-11 w-11 rounded-full text-zinc-600 hover:text-rose-700 hover:bg-rose-50 flex items-center justify-center transition shrink-0"
+                        title="Remove this note"
+                        aria-label={`Remove ${item.title}`}
+                      >
+                        <Trash2 className="w-[17px] h-[17px]" />
+                      </button>
+                    </div>
                   ) : (
                     <div className="flex items-center gap-1.5 shrink-0">
                       <button
@@ -228,7 +546,10 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
                         type="button"
                         onClick={() => {
                           setConfirmDeleteId(null);
-                          void onDelete(item.id);
+                          setDeleteError(null);
+                          onDelete(item.id).catch(() => {
+                            setDeleteError('Could not remove that note right now — please try again.');
+                          });
                         }}
                         className="min-h-[44px] px-3.5 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-[13px] font-semibold"
                       >

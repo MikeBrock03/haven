@@ -19,6 +19,7 @@ import {
   ShieldCheck,
   Copy,
   MapPin,
+  Sparkles,
 } from 'lucide-react';
 import type {
   AvatarStyle,
@@ -56,6 +57,9 @@ interface MessageBubbleProps {
   onOpenPrivacy: () => void;
   hasLocation?: boolean;
   onShareLocation?: () => Promise<{ ok: boolean; label?: string; error?: string }>;
+  isLatestMessage?: boolean;
+  onQuickReply?: (text: string) => void;
+  onOpenMemory?: () => void;
 }
 
 const InlineCredentialCard: React.FC<{
@@ -384,6 +388,9 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   onOpenPrivacy,
   hasLocation = false,
   onShareLocation,
+  isLatestMessage = false,
+  onQuickReply,
+  onOpenMemory,
 }) => {
   const [expandedCard, setExpandedCard] = useState(false);
   const [copiedText, setCopiedText] = useState(false);
@@ -464,12 +471,31 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
     (message.kind === 'two_factor_prompt' && Boolean(message.twoFactorPrompt)) ||
     (message.kind === 'receipt' && Boolean(message.receipt));
 
+  const proactiveBadgeLabel = (() => {
+    switch (message.proactiveSource) {
+      case 'calendar':
+        return 'Coming up on your calendar';
+      case 'gmail':
+        return 'Spotted in Gmail';
+      case 'reminder':
+        return 'Reminder';
+      case 'memory':
+        return 'Important date coming up';
+      case 'morning_brief':
+        return 'Morning check-in';
+      case 'finance':
+        return 'Spotted in your accounts';
+      default:
+        return `${assistantName} checked in`;
+    }
+  })();
+
   return (
     <div className={`animate-msg ${isFirstInGroup ? 'mt-4' : 'mt-1'}`}>
       {message.isProactive && (
-        <div className="ml-[40px] mb-1 inline-flex items-center gap-1.5 text-[12px] font-medium text-[#1D6F52]">
+        <div className="ml-[40px] mb-1 inline-flex items-center gap-1.5 text-[12px] font-semibold text-[#174A38]">
           <span className="h-1.5 w-1.5 rounded-full bg-[#1D6F52]" />
-          <span>{assistantName} checked in</span>
+          <span>{proactiveBadgeLabel}</span>
         </div>
       )}
 
@@ -487,6 +513,48 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
               } text-[#18181B] break-words [overflow-wrap:anywhere]`}
             >
               <RichText text={message.text} />
+            </div>
+          )}
+
+          {/* Subtle Tappable Memory Confirmation Pill (shows only when Haven learned, updated, or forgot something personal!) */}
+          {message.memoryUpdates && message.memoryUpdates.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {message.memoryUpdates.map((upd, i) => {
+                const verb =
+                  upd.op === 'deleted' ? 'Forgot' : upd.op === 'updated' ? 'Updated' : 'Remembered';
+                return (
+                  <button
+                    key={`${upd.id}-${i}`}
+                    type="button"
+                    onClick={() => onOpenMemory?.()}
+                    className="min-h-[44px] sm:min-h-[34px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#EEF6F1] hover:bg-[#DFEFE5] text-[#174A38] text-[12.5px] font-medium transition max-w-full"
+                    title="View in Things I Remember"
+                  >
+                    <Sparkles className="w-3 h-3 shrink-0 text-[#1D6F52]" />
+                    <span className="truncate">
+                      <strong className="font-semibold">{verb}:</strong> {upd.title}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* 1-Tap Quick Reply Pills on Active Proactive Messages */}
+          {isLatestMessage && message.quickReplies && message.quickReplies.length > 0 && onQuickReply && (
+            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+              {message.quickReplies.map((replyText) => (
+                <button
+                  key={replyText}
+                  type="button"
+                  onClick={() => onQuickReply(replyText)}
+                  className={`min-h-[44px] sm:min-h-[38px] px-3.5 py-1.5 rounded-full bg-white hover:bg-[#EEF6F1] border border-black/[0.11] hover:border-[#146C4B]/40 text-[#18181B] hover:text-[#174A38] font-semibold transition active:scale-[0.98] shadow-[0_1px_2px_rgba(24,24,27,0.05)] ${
+                    largeText ? 'text-[15px]' : 'text-[13.5px]'
+                  }`}
+                >
+                  {replyText}
+                </button>
+              ))}
             </div>
           )}
 
