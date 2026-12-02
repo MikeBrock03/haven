@@ -2888,7 +2888,7 @@ export class AgentOrchestrator {
         skipReflection = true;
         applyReaction('👍');
         this.vault.clearSiteSession(this.lastLoginAttempt.site.domain);
-        await this.vm.clearContextCookies(this.lastLoginAttempt.site.domain);
+        await this.vm.clearContextCookies();
         await this.executeSiteSignIn({
           ...this.lastLoginAttempt,
           forceFreshCookies: true,
@@ -4096,10 +4096,6 @@ export class AgentOrchestrator {
       });
     };
 
-    if (forceFreshCookies) {
-      await this.vm.ensureBooted();
-      await this.vm.clearContextCookies(site.domain);
-    }
     const restored = forceFreshCookies ? false : await this.vm.restoreSiteSession(site.domain);
     const currentVmUrl = this.vm.isRunning() ? this.vm.getState().currentUrl || '' : '';
     const alreadyOnSite =
@@ -4244,7 +4240,6 @@ export class AgentOrchestrator {
         syncCard(loginResult.frame);
 
         this.vault.clearSiteSession(site.domain);
-        await this.vm.clearContextCookies(site.domain);
         await this.vm.shred(`Refreshing ${site.siteName} session for clean retry`);
         await this.vm.navigate(site.loginUrl, `Reloaded ${site.siteName}`);
         const retryOpenFrame = await this.vm.waitForLoginPageReady(12000);
