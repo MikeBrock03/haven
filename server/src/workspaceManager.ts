@@ -18,6 +18,7 @@ import { PushNotificationService, removePushEndpointFromDisk } from './pushServi
 import { saveEnvVarsLocally } from './realIntegrations.js';
 import type { EngineConfig } from './types.js';
 import { clearGoogleOAuthTokens, removeAllPlaidItems } from './realIntegrations.js';
+import { RemoteBrowserWorkerClient, getRemoteWorkerConfigFromEnv } from './browserDriver.js';
 import { EncryptedVault } from './vault.js';
 import { EphemeralVMManager } from './vmManager.js';
 
@@ -57,7 +58,9 @@ export interface WorkspaceRuntime {
 }
 
 const REGISTRY_SALT = 'haven-workspaces-registry-salt-v1';
-const MAX_CONCURRENT_BROWSERS = 3;
+function getMaxConcurrentBrowsers(): number {
+  return getRemoteWorkerConfigFromEnv() ? 8 : 3;
+}
 
 function encryptJson(data: unknown): string {
   return encryptAesGcmJson(data, REGISTRY_SALT);
@@ -514,10 +517,11 @@ export class WorkspaceManager {
   }
 
   private enforceBrowserConcurrencyLimit(activeWorkspaceId: string) {
+    const maxBrowsers = getMaxConcurrentBrowsers();
     const running = Array.from(this.runtimes.values())
       .filter((rt) => rt.id !== activeWorkspaceId && rt.vm.isRunning())
       .sort((a, b) => a.lastUsedAt - b.lastUsedAt);
-    while (running.length >= MAX_CONCURRENT_BROWSERS) {
+    while (running.length >= maxBrowsers) {
       const oldest = running.shift();
       if (oldest) {
         void oldest.vm.shred('Freed memory for another active private browser').catch(() => {});
@@ -545,7 +549,7 @@ export class WorkspaceManager {
     const profile = new LocalProfileStore(dataDir);
     const connectors = new LocalConnectorsStore(dataDir);
     const push = new PushNotificationService(dataDir);
-    const vm = new EphemeralVMManager(vault);
+    const vm = new EphemeralVMManager(vault, workspaceId);
     vm.setIdleTimeout(this.getConfig().autoShredIdleSec);
 
     const sockets = new Set<WebSocket>();
@@ -570,10 +574,12 @@ export class WorkspaceManager {
     });
 
     agent.subscribe(({ type, payload }) => broadcast(type, payload));
+    let lastVmStatus = vm.getState().status;
     vm.onStateChange((state) => {
-      if (state.status === 'booting' || state.status === 'active' || state.status === 'takeover') {
+      if (state.status === 'booting' && lastVmStatus !== 'booting') {
         this.enforceBrowserConcurrencyLimit(workspaceId);
       }
+      lastVmStatus = state.status;
       broadcast('vm_state', state);
     });
     vm.onFrame((frame) => broadcast('browser_frame', frame));
@@ -633,12 +639,11 @@ export class WorkspaceManager {
     }));
   }
 
-  deleteTesterWorkspace(workspaceId: string): boolean {
+  async deleteTesterWorkspace(workspaceId: string): Promise<boolean> {
     if (workspaceId === 'owner') return false;
     const rt = this.runtimes.get(workspaceId);
     if (rt) {
       rt.agent.shutdown({ discardPendingWrites: true });
-      void rt.vm.shutdown().catch(() => {});
       for (const ws of rt.sockets) {
         try {
           ws.close(4401, 'Workspace removed');
@@ -647,6 +652,13 @@ export class WorkspaceManager {
         }
       }
       this.runtimes.delete(workspaceId);
+      await rt.vm.wipePersistentProfile().catch(() => {});
+      await rt.vm.shutdown().catch(() => {});
+    } else {
+      const workerCfg = getRemoteWorkerConfigFromEnv();
+      if (workerCfg) {
+        await new RemoteBrowserWorkerClient(workerCfg).wipeProfile(workspaceId).catch(() => {});
+      }
     }
     const existed = this.accounts.delete(workspaceId);
     if (existed) {
@@ -659,15 +671,15 @@ export class WorkspaceManager {
       } catch {
         // ignore
       }
-      void removeAllPlaidItems(dir)
-        .catch(() => {})
-        .finally(() => {
-          try {
-            fs.rmSync(dir, { recursive: true, force: true });
-          } catch {
-            // ignore
-          }
-        });
+      try {
+        await removeAllPlaidItems(dir).catch(() => {});
+      } finally {
+        try {
+          fs.rmSync(dir, { recursive: true, force: true });
+        } catch {
+          // ignore
+        }
+      }
     }
     return existed;
   }

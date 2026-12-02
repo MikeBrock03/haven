@@ -1,10 +1,15 @@
 import dns from 'node:dns/promises';
-import fs from 'node:fs';
 import net from 'node:net';
-import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
+import type { Browser, BrowserContext, Page } from 'playwright-core';
 import { v4 as uuid } from 'uuid';
+import {
+  RemoteBrowserWorkerClient,
+  getRemoteWorkerConfigFromEnv,
+  sharedLocalPlaywrightBackend,
+  type AcquiredBrowserSession,
+} from './browserDriver.js';
 import type { BrowserFrame, DOMElementSnapshot, VMState, VMStatus } from './types.js';
-import type { EncryptedVault } from './vault.js';
+import { normalizeBaseDomain, type EncryptedVault } from './vault.js';
 
 const DESKTOP_VIEWPORT = { width: 1200, height: 760 };
 const MOBILE_VIEWPORT = { width: 412, height: 780 };
@@ -78,6 +83,14 @@ async function isBlockedBrowserHost(hostnameRaw: string): Promise<boolean> {
   try {
     const records = await dns.lookup(host, { all: true, verbatim: true });
     const blocked = records.length === 0 || records.some((r) => isPrivateOrReservedIp(r.address));
+    if (hostSafetyCache.size >= 1000) {
+      for (const [k, v] of hostSafetyCache.entries()) {
+        if (v.expiresAt <= now) hostSafetyCache.delete(k);
+      }
+      if (hostSafetyCache.size >= 1000) {
+        hostSafetyCache.clear();
+      }
+    }
     hostSafetyCache.set(host, { blocked, expiresAt: now + 5_000 });
     return blocked;
   } catch {
@@ -102,27 +115,18 @@ async function assertPublicHttpUrl(rawUrl: string): Promise<URL> {
   return parsed;
 }
 
-function findChromeExecutable(): string | undefined {
-  const candidates = [
-    process.env.CHROME_EXECUTABLE_PATH,
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-    '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
-    '/usr/bin/google-chrome',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-  ].filter(Boolean) as string[];
-
-  for (const p of candidates) {
-    if (fs.existsSync(p)) return p;
-  }
-  return undefined;
-}
-
 export class EphemeralVMManager {
   private browser: Browser | null = null;
   private context: BrowserContext | null = null;
   private page: Page | null = null;
+  private activeSession: AcquiredBrowserSession | null = null;
+  private sessionEphemeral = false;
+  private forceEphemeral = false;
+  private lifecycleChain: Promise<unknown> = Promise.resolve();
+  private lifecycleGen = 0;
+  private readonly workspaceId: string;
+  private readonly localBackend = sharedLocalPlaywrightBackend;
+  private readonly remoteWorker: RemoteBrowserWorkerClient | null;
   private vault: EncryptedVault;
   private state: VMState = {
     vmId: null,
@@ -146,6 +150,12 @@ export class EphemeralVMManager {
   private cursorPos = { x: 206, y: 360 };
   private viewportMode: 'desktop' | 'mobile' = 'desktop';
 
+  private withLifecycleLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.lifecycleChain.catch(() => {}).then(fn);
+    this.lifecycleChain = run.catch(() => {});
+    return run;
+  }
+
   private getActiveViewport() {
     return this.viewportMode === 'mobile' ? MOBILE_VIEWPORT : DESKTOP_VIEWPORT;
   }
@@ -160,8 +170,23 @@ export class EphemeralVMManager {
     }
   }
 
-  constructor(vault: EncryptedVault) {
+  constructor(
+    vault: EncryptedVault,
+    workspaceId = 'default',
+    remoteWorkerOverride?: RemoteBrowserWorkerClient | null
+  ) {
     this.vault = vault;
+    this.workspaceId = workspaceId;
+    if (remoteWorkerOverride !== undefined) {
+      this.remoteWorker = remoteWorkerOverride;
+    } else {
+      const envCfg = getRemoteWorkerConfigFromEnv();
+      this.remoteWorker = envCfg ? new RemoteBrowserWorkerClient(envCfg) : null;
+    }
+    if (this.remoteWorker) {
+      this.state.region = 'dedicated-desktop-vm';
+      this.state.isolationType = 'Dedicated private desktop browser · Isolated per account';
+    }
     this.startIdleWatchdog();
   }
 
@@ -184,7 +209,12 @@ export class EphemeralVMManager {
   }
 
   isRunning(): boolean {
-    return Boolean(this.page && !this.page.isClosed() && this.state.status !== 'sleeping');
+    return Boolean(
+      this.page &&
+        !this.page.isClosed() &&
+        this.state.status !== 'sleeping' &&
+        this.state.status !== 'shredding'
+    );
   }
 
   private emitState() {
@@ -243,153 +273,226 @@ export class EphemeralVMManager {
     }
   }
 
+  /**
+   * Forces the next browser session to use a throwaway ephemeral profile even when visible
+   * (e.g., when a user unchecks "Remember session" on a site sign-in card).
+   */
+  setForceEphemeral(ephemeral: boolean) {
+    this.forceEphemeral = ephemeral;
+  }
+
   async ensureBooted(): Promise<Page> {
-    this.touchActivity();
-    if (this.page && !this.page.isClosed()) {
-      return this.page;
-    }
+    const reqGen = this.lifecycleGen;
+    return this.withLifecycleLock(async () => {
+      this.touchActivity();
+      if (reqGen !== this.lifecycleGen) {
+        throw new Error('Browser session was closed while starting.');
+      }
 
-    const vmId = `vm-${uuid().slice(0, 8)}`;
-    this.state.vmId = vmId;
-    this.state.status = 'booting';
-    this.state.bootedAt = new Date().toISOString();
-    this.state.activeDomains = [];
-    this.emitState();
-
-    this.vault.recordAudit({
-      category: 'vm_lifecycle',
-      summary: `Opened fresh private browser (${vmId})`,
-      detail: 'Clean isolated Chrome context · Zero cookies shared with your device',
-    });
-
-    if (!this.browser || !this.browser.isConnected()) {
-      const executablePath = findChromeExecutable();
-      this.browser = await chromium.launch({
-        headless: true,
-        executablePath,
-        args: [
-          '--no-sandbox',
-          '--disable-dev-shm-usage',
-          '--disable-gpu',
-          '--disable-blink-features=AutomationControlled',
-          '--disable-background-networking',
-          '--disable-sync',
-          '--no-first-run',
-        ],
-      });
-    }
-
-    const chromeVer = this.browser.version().replace(/^[^0-9]*/, '') || '158.0.0.0';
-    this.context = await this.browser.newContext({
-      viewport: this.getActiveViewport(),
-      isMobile: this.viewportMode === 'mobile',
-      hasTouch: this.viewportMode === 'mobile',
-      ignoreHTTPSErrors: false,
-      locale: 'en-US',
-      timezoneId: 'America/Los_Angeles',
-      userAgent:
-        this.viewportMode === 'mobile'
-          ? 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1'
-          : `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVer} Safari/537.36`,
-    });
-
-    // Standard browser compatibility (avoids exposing broken automation flag on legitimate login portals)
-    await this.context
-      .addInitScript(() => {
-        try {
-          Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-        } catch {
-          // ignore
+      const wantEphemeral = Boolean(this.state.silent || this.forceEphemeral);
+      // Symmetrically swap between persistent and ephemeral profiles whenever isolation mode changes
+      // (prevents silent untrusted web lookups from EVER running inside a persistent banking profile!).
+      if (this.page && !this.page.isClosed()) {
+        if (this.remoteWorker && this.sessionEphemeral !== wantEphemeral) {
+          const savedSilent = Boolean(this.state.silent);
+          const savedForceEphemeral = this.forceEphemeral;
+          await this.shredUnlocked(
+            wantEphemeral ? 'Switching to disappearing private browser' : 'Switching to dedicated personal browser',
+            { wipeProfile: false, preserveModeFlags: true }
+          );
+          this.state.silent = savedSilent;
+          this.forceEphemeral = savedForceEphemeral;
+        } else {
+          return this.page;
         }
-      })
-      .catch(() => {});
+      }
 
-    // Full SSRF & scheme filter across navigations, redirects, iframes, and subresources
-    await this.context.route('**/*', async (route) => {
-      const req = route.request();
-      const reqUrl = req.url();
-      const resourceType = req.resourceType();
+      const vmId = `vm-${uuid().slice(0, 8)}`;
+      this.state.vmId = vmId;
+      this.state.status = 'booting';
+      this.state.bootedAt = new Date().toISOString();
+      this.state.activeDomains = [];
+      this.emitState();
+
+      const acquireOpts = {
+        workspaceId: this.workspaceId,
+        ephemeral: wantEphemeral,
+        viewport: this.getActiveViewport(),
+        viewportMode: this.viewportMode,
+      };
+
+      let session: AcquiredBrowserSession | null = null;
       try {
-        const parsed = new URL(reqUrl);
-        if (parsed.protocol === 'data:' || parsed.protocol === 'blob:') {
-          // Allow inline data/blob URLs only for non-document subresources (images/fonts/styles)
-          if (resourceType !== 'document') {
+        if (this.remoteWorker) {
+          try {
+            session = await this.remoteWorker.acquireSession(acquireOpts);
+          } catch (remoteErr) {
+            console.warn(
+              `[VM] Remote desktop browser worker failed (${remoteErr instanceof Error ? remoteErr.message : String(remoteErr)}) — falling back to local browser.`
+            );
+            session = await this.localBackend.acquireSession(acquireOpts);
+          }
+        } else {
+          session = await this.localBackend.acquireSession(acquireOpts);
+        }
+
+        // If shred() / wipePersistentProfile() ran concurrently while we were booting, discard immediately!
+        if (reqGen !== this.lifecycleGen) {
+          await session.release({ wipeCookies: false }).catch(() => {});
+          session = null;
+          this.state.vmId = null;
+          this.state.status = 'sleeping';
+          this.state.bootedAt = null;
+          this.state.idleSecondsRemaining = null;
+          this.emitState();
+          throw new Error('Browser session was closed while starting.');
+        }
+
+        this.activeSession = session;
+        this.sessionEphemeral = !session.persistentProfile;
+        this.browser = session.browser;
+        this.context = session.context;
+        this.page = session.page;
+        this.state.region = session.regionLabel;
+        this.state.isolationType = session.isolationLabel;
+
+        this.vault.recordAudit({
+          category: 'vm_lifecycle',
+          summary: `Opened private browser (${vmId})`,
+          detail: session.isolationLabel,
+        });
+
+        // Full SSRF, Service Worker & scheme filter across navigations, redirects, iframes, and subresources
+        await this.context.route('**/*', async (route) => {
+          const req = route.request();
+          const reqUrl = req.url();
+          const resourceType = req.resourceType();
+          try {
+            if (req.headers()['service-worker'] === 'script') {
+              await route.abort('blockedbyclient');
+              return;
+            }
+            const parsed = new URL(reqUrl);
+            if (parsed.protocol === 'data:' || parsed.protocol === 'blob:') {
+              // Allow inline data/blob URLs only for non-document subresources (images/fonts/styles)
+              if (resourceType !== 'document') {
+                await route.continue();
+                return;
+              }
+              await route.abort('blockedbyclient');
+              return;
+            }
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+              this.vault.recordAudit({
+                category: 'egress_block',
+                summary: `Blocked restricted URI: ${reqUrl.slice(0, 48)}`,
+                detail: 'Only public http/https websites are accessible inside the private browser',
+              });
+              await route.abort('blockedbyclient');
+              return;
+            }
+            if (await isBlockedBrowserHost(parsed.hostname)) {
+              this.vault.recordAudit({
+                category: 'egress_block',
+                summary: `Blocked internal/private host: ${parsed.hostname}`,
+                detail: 'Private LAN, loopback, and cloud metadata endpoints are strictly blocked',
+              });
+              await route.abort('blockedbyclient');
+              return;
+            }
             await route.continue();
-            return;
+          } catch {
+            await route.abort('blockedbyclient');
           }
-          await route.abort('blockedbyclient');
-          return;
-        }
-        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-          this.vault.recordAudit({
-            category: 'egress_block',
-            summary: `Blocked restricted URI: ${reqUrl.slice(0, 48)}`,
-            detail: 'Only public http/https websites are accessible inside the private browser',
-          });
-          await route.abort('blockedbyclient');
-          return;
-        }
-        if (await isBlockedBrowserHost(parsed.hostname)) {
-          this.vault.recordAudit({
-            category: 'egress_block',
-            summary: `Blocked internal/private host: ${parsed.hostname}`,
-            detail: 'Private LAN, loopback, and cloud metadata endpoints are strictly blocked',
-          });
-          await route.abort('blockedbyclient');
-          return;
-        }
-        await route.continue();
-      } catch {
-        await route.abort('blockedbyclient');
-      }
-    });
+        });
 
-    const attachPageAudit = (p: Page) => {
-      p.on('framenavigated', (frame) => {
-        if (frame !== p.mainFrame()) return;
-        try {
-          const parsed = new URL(frame.url());
-          if (parsed.hostname && !this.state.activeDomains.includes(parsed.hostname)) {
-            this.state.activeDomains = [...this.state.activeDomains, parsed.hostname].slice(-12);
-            this.vault.recordAudit({
-              category: 'egress_allow',
-              summary: `Visited ${parsed.hostname}`,
-              detail: `Isolated request inside ${vmId}`,
-            });
+        // WebSocket SSRF guard (blocks ws:// / wss:// connections to loopback, LAN, and cloud metadata!)
+        await this.context.routeWebSocket(/.*/, async (wsRoute) => {
+          try {
+            const parsed = new URL(wsRoute.url());
+            if (
+              (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') ||
+              (await isBlockedBrowserHost(parsed.hostname))
+            ) {
+              this.vault.recordAudit({
+                category: 'egress_block',
+                summary: `Blocked private WebSocket: ${parsed.hostname || wsRoute.url().slice(0, 40)}`,
+                detail: 'WebSocket connections to private LAN, loopback, and cloud metadata endpoints are strictly blocked',
+              });
+              await wsRoute.close({ code: 1008, reason: 'Blocked private or internal network address' });
+              return;
+            }
+            wsRoute.connectToServer();
+          } catch {
+            await wsRoute.close({ code: 1008, reason: 'Blocked invalid WebSocket address' }).catch(() => {});
           }
-        } catch {
-          // ignore about:blank
-        }
-      });
-    };
+        });
 
-    // Follow real new tabs seamlessly into the active single view (ignore about:blank helper popups!)
-    this.context.on('page', async (newPage) => {
-      try {
-        await newPage.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
-        const nextUrl = newPage.url();
-        if (!nextUrl.startsWith('http://') && !nextUrl.startsWith('https://')) {
-          return;
-        }
-        const oldPage = this.page;
-        this.page = newPage;
+        const attachPageAudit = (p: Page) => {
+          p.on('framenavigated', (frame) => {
+            if (frame !== p.mainFrame()) return;
+            try {
+              const parsed = new URL(frame.url());
+              if (parsed.hostname && !this.state.activeDomains.includes(parsed.hostname)) {
+                this.state.activeDomains = [...this.state.activeDomains, parsed.hostname].slice(-12);
+                this.vault.recordAudit({
+                  category: 'egress_allow',
+                  summary: `Visited ${parsed.hostname}`,
+                  detail: `Isolated request inside ${vmId}`,
+                });
+              }
+            } catch {
+              // ignore about:blank
+            }
+          });
+        };
+
+        // Follow real new tabs seamlessly into the active single view (ignore about:blank helper popups!)
+        this.context.on('page', async (newPage) => {
+          try {
+            await newPage.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
+            const nextUrl = newPage.url();
+            if (!nextUrl.startsWith('http://') && !nextUrl.startsWith('https://')) {
+              return;
+            }
+            const oldPage = this.page;
+            this.page = newPage;
+            this.page.setDefaultTimeout(15000);
+            await this.page.setViewportSize(this.getActiveViewport()).catch(() => {});
+            attachPageAudit(newPage);
+            if (oldPage && !oldPage.isClosed()) {
+              await oldPage.close().catch(() => {});
+            }
+          } catch {
+            // ignore
+          }
+        });
+
         this.page.setDefaultTimeout(15000);
-        attachPageAudit(newPage);
-        if (oldPage && !oldPage.isClosed()) {
-          await oldPage.close().catch(() => {});
+        attachPageAudit(this.page);
+        this.touchActivity();
+        this.state.status = 'active';
+        this.emitState();
+        return this.page;
+      } catch (bootErr) {
+        if (this.activeSession) {
+          await this.activeSession.release({ wipeCookies: false }).catch(() => {});
+        } else if (session) {
+          await session.release({ wipeCookies: false }).catch(() => {});
         }
-      } catch {
-        // ignore
+        this.activeSession = null;
+        this.sessionEphemeral = false;
+        this.browser = null;
+        this.context = null;
+        this.page = null;
+        this.state.vmId = null;
+        this.state.status = 'sleeping';
+        this.state.bootedAt = null;
+        this.state.idleSecondsRemaining = null;
+        this.emitState();
+        throw bootErr;
       }
     });
-
-    this.page = await this.context.newPage();
-    this.page.setDefaultTimeout(15000);
-    attachPageAudit(this.page);
-    this.touchActivity();
-    this.state.status = 'active';
-    this.emitState();
-    return this.page;
   }
 
   async captureFrame(stepLabel?: string, redactPii = false): Promise<BrowserFrame> {
@@ -868,9 +971,17 @@ export class EphemeralVMManager {
     }
   }
 
-  async clearContextCookies(): Promise<void> {
+  async clearContextCookies(domainOrUrl?: string): Promise<void> {
     if (!this.context) return;
     try {
+      if (domainOrUrl) {
+        const base = normalizeBaseDomain(domainOrUrl);
+        if (base) {
+          const escaped = base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          await this.context.clearCookies({ domain: new RegExp(`(^|\\.)${escaped}$`, 'i') });
+          return;
+        }
+      }
       await this.context.clearCookies();
     } catch {
       // non-fatal
@@ -2241,26 +2352,67 @@ export class EphemeralVMManager {
     throw new Error('Could not read page after repeated reloads');
   }
 
-  async shred(reason = 'Cleared private browser session'): Promise<void> {
+  async wipePersistentProfile(): Promise<boolean> {
+    this.lifecycleGen += 1;
+    return this.withLifecycleLock(async () => {
+      return this.shredUnlocked('Wiped saved desktop browser profile', { wipeProfile: true });
+    });
+  }
+
+  async shred(reason = 'Cleared private browser session', options?: { wipeProfile?: boolean }): Promise<boolean> {
+    this.lifecycleGen += 1;
+    return this.withLifecycleLock(async () => {
+      return this.shredUnlocked(reason, options);
+    });
+  }
+
+  private async shredUnlocked(
+    reason = 'Cleared private browser session',
+    options?: { wipeProfile?: boolean; preserveModeFlags?: boolean }
+  ): Promise<boolean> {
     const oldVmId = this.state.vmId;
-    if (!oldVmId && !this.context) {
+    const wipeProfile = Boolean(options?.wipeProfile);
+    if (!oldVmId && !this.context && !this.activeSession) {
       this.state.status = 'sleeping';
+      if (!options?.preserveModeFlags) {
+        this.state.silent = false;
+        this.forceEphemeral = false;
+      }
       this.emitState();
-      return;
+      if (wipeProfile && this.remoteWorker) {
+        return this.remoteWorker.wipeProfile(this.workspaceId);
+      }
+      return true;
     }
 
+    const session = this.activeSession;
+    const isPersistent = Boolean(session?.persistentProfile);
     this.state.status = 'shredding';
     this.emitState();
 
+    let remoteWipeOk = true;
     try {
-      if (this.page && !this.page.isClosed()) {
-        await this.page.close().catch(() => {});
-      }
       if (this.context) {
-        await this.context.clearCookies().catch(() => {});
-        await this.context.close().catch(() => {});
+        await this.context.unroute('**/*').catch(() => {});
+      }
+      if (session) {
+        await session.release({ wipeCookies: wipeProfile || !isPersistent }).catch(() => {});
+      } else {
+        if (this.page && !this.page.isClosed()) {
+          await this.page.close().catch(() => {});
+        }
+        if (this.context) {
+          await this.context.clearCookies().catch(() => {});
+          await this.context.close().catch(() => {});
+        }
+      }
+      if (wipeProfile && this.remoteWorker) {
+        remoteWipeOk = await this.remoteWorker.wipeProfile(this.workspaceId);
       }
     } finally {
+      this.activeSession = null;
+      this.sessionEphemeral = false;
+      this.browser = null;
       this.page = null;
       this.context = null;
       this.state.vmId = null;
@@ -2271,24 +2423,33 @@ export class EphemeralVMManager {
       this.state.currentTitle = null;
       this.state.activeDomains = [];
       this.state.lastFrame = null;
-      this.state.silent = false;
+      if (!options?.preserveModeFlags) {
+        this.state.silent = false;
+        this.forceEphemeral = false;
+      }
       this.state.memoryWipedCount += 1;
       this.emitState();
 
+      const fullyErased = (wipeProfile && remoteWipeOk) || !isPersistent;
       this.vault.recordAudit({
         category: 'vm_lifecycle',
-        summary: `Erased private browser (${oldVmId || 'session'}) — nothing kept`,
-        detail: `${reason} · Cookies, history, and RAM wiped clean`,
+        summary: fullyErased
+          ? `Erased private browser (${oldVmId || 'session'}) — nothing kept`
+          : wipeProfile && !remoteWipeOk
+            ? `Closed private browser (${oldVmId || 'session'}) — remote profile wipe pending`
+            : `Closed private browser (${oldVmId || 'session'}) — RAM freed`,
+        detail: fullyErased
+          ? `${reason} · Cookies, history, and RAM wiped clean`
+          : wipeProfile && !remoteWipeOk
+            ? `${reason} · Active browser closed, but remote worker could not confirm profile deletion`
+            : `${reason} · Browser stopped cleanly with isolated trusted-device profile preserved`,
       });
     }
+    return remoteWipeOk;
   }
 
   async shutdown() {
     if (this.idleTimer) clearInterval(this.idleTimer);
-    await this.shred('Server shutdown');
-    if (this.browser) {
-      await this.browser.close().catch(() => {});
-      this.browser = null;
-    }
+    await this.shred('Server shutdown', { wipeProfile: false });
   }
 }

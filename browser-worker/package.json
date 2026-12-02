@@ -1,0 +1,13 @@
+{
+  "name": "haven-browser-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Dedicated persistent desktop Chrome VM worker for Haven (isolated per-workspace profiles over authenticated CDP)",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

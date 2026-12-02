@@ -79,7 +79,19 @@ Refactoring `EphemeralVMManager` behind a clean **`BrowserDriver`** interface le
 1. Connected **Haven Chrome Extension** (or future **iOS `WKWebView`**) when present on the user's device, OR
 2. Local/Cloud **Playwright VM** fallback automatically!
 
-## 6. Open Decisions for This Track
-1. Do we want to wire up a **1-command Mac Cloudflare Tunnel dev mode** right now so Michael can test live Vanguard Buy/Sell staging from his iPhone today?
-2. Should we design & build the **Stage 2 `BrowserDriver` bridge + Haven Chrome Extension** next so web-app testers can drive Vanguard/Chase directly from their own Chrome?
-3. What UX should show when a user on mobile web (without the Chrome Extension yet) asks for a Vanguard trade vs. a read-only balance check?
+## 6. Shipped Production Architecture (December 2026 — Hybrid Cloud Run + Dedicated GCE Desktop Chrome VM)
+
+Empirical testing on December 1–2, 2026 proved that the Cloud Run `403 Access Denied` block on Vanguard/banks was caused by Cloud Run's shared serverless egress NAT pool + Playwright headless Chromium shell + OS/UA mismatch — NOT cloud VMs in general.
+
+**Shipped Architecture (`BrowserDriver` + `haven-browser-vm`):**
+- **Dedicated GCE Persistent Desktop Chrome VM (`haven-browser-vm`, `e2-standard-2` 2 dedicated vCPU / 8 GB RAM, `us-central1-a`, reserved static IP `34.134.102.125`, private VPC `10.128.0.3`):**
+  - Connects to Cloud Run (`us-central1`) over **Direct VPC Egress** (`--network=default --subnet=default --vpc-egress=private-ranges-only`) with sub-millisecond RTT and **zero public internet exposure** on port `8787` (VPC firewall + host `iptables INPUT` restricted to RFC1918 + loopback).
+  - **Split OS users (`haven-worker` vs `haven-chrome`)** + `--remote-debugging-pipe` (stdio FDs 3/4, zero loopback CDP TCP ports) + **per-session isolated `Xvfb` with unique `Xauthority`** (zero shared clipboard/screen) + managed Chrome enterprise policy (`/etc/opt/chrome/policies/managed/haven.json`) + fail-closed kernel `iptables`/`ip6tables` SSRF egress firewall on UID `haven-chrome` + `--no-service-account --no-scopes`.
+  - **Scalable Decoupled Compute & Profiles:** Persistent per-workspace isolated Chrome profiles (`/var/lib/haven-browser/profiles/<sha256>`) survive across sessions so Vanguard/Capital One/Fidelity/Schwab remember the user's browser as a trusted device, while idle Chrome processes shut down to free 100% RAM; silent lookups and `rememberSession: false` runs use RAM-backed tmpfs `/run/haven-browser/ephemeral` profiles wiped immediately on close.
+  - **Multi-Worker Ready (`server/src/browserDriver.ts`):** `HAVEN_BROWSER_WORKER_URL` accepts comma-separated worker URLs with deterministic sticky-hashing by `workspaceId` (Phase 2 horizontal pool scaling requires zero code changes) and automatic fallback to a shared `LocalPlaywrightBackend`.
+  - **Verified clean HTTP 200 login loads** on Vanguard, Capital One, Fidelity, Charles Schwab, and United Airlines; passed 3 blind adversarial review rounds (`0 P0 / 0 P1 / 0 P2`).
+
+## 7. Next Track A Milestones
+1. Test full authenticated Vanguard/Capital One 2FA + live Buy/Sell staging end-to-end from Michael's iPhone over the dedicated desktop Chrome VM.
+2. When concurrent banking users exceed ~50–100 on one IP, add a second GCE worker VM to `HAVEN_BROWSER_WORKER_URL` (sticky-routed automatically by `workspaceId`).
+3. Optional Phase 3 consumer scale: on-demand Firecracker MicroVMs or native mobile app when user volume justifies it.

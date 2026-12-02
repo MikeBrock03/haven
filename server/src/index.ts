@@ -6,6 +6,7 @@ import path from 'node:path';
 import cors from 'cors';
 import express from 'express';
 import { WebSocketServer } from 'ws';
+import { RemoteBrowserWorkerClient, getRemoteWorkerConfigFromEnv } from './browserDriver.js';
 import { CONNECTOR_META, type ConnectorId } from './connectors.js';
 import { cancelPendingWritesUnder, flushAllPendingFileWritesAsync, recordFileWriteNow } from './cryptoHelper.js';
 import { FeedbackStore, type FeedbackKind } from './feedbackStore.js';
@@ -288,6 +289,7 @@ app.get('/api/health', (_req, res) => {
     ok: true,
     service: 'haven',
     multiUser: true,
+    browserBackend: getRemoteWorkerConfigFromEnv() ? 'remote_desktop_vm' : 'local',
     ts: new Date().toISOString(),
   });
 });
@@ -558,14 +560,44 @@ app.post('/api/admin/invite-code', (req, res) => {
   res.json({ ok: true, inviteCode: updated });
 });
 
-app.delete('/api/admin/testers/:id', (req, res) => {
+app.delete('/api/admin/testers/:id', async (req, res) => {
   const ws = getReqWorkspace(res);
   if (ws.role !== 'owner') {
     res.status(403).json({ error: 'Owner access required.' });
     return;
   }
-  const deleted = workspaces.deleteTesterWorkspace(req.params.id);
+  const deleted = await workspaces.deleteTesterWorkspace(req.params.id);
   res.json({ ok: deleted, testers: workspaces.listTestersSummary() });
+});
+
+app.get('/api/admin/browser-worker/health', async (_req, res) => {
+  const ws = getReqWorkspace(res);
+  if (ws.role !== 'owner') {
+    res.status(403).json({ error: 'Owner access required.' });
+    return;
+  }
+  const cfg = getRemoteWorkerConfigFromEnv();
+  if (!cfg) {
+    res.json({ ok: true, configured: false, mode: 'local', workers: [] });
+    return;
+  }
+  const client = new RemoteBrowserWorkerClient(cfg);
+  const health = await client.checkHealth(4000);
+  res.json({
+    ok: health.some((h) => h.ok),
+    configured: true,
+    mode: 'remote_desktop_vm',
+    workers: health.map((h, i) => ({
+      index: i + 1,
+      ok: h.ok,
+      activeSessions: h.activeSessions,
+      maxSessions: h.maxSessions,
+      freeMemMb: h.freeMemMb,
+      totalMemMb: h.totalMemMb,
+      headful: h.headful,
+      ...(h.error ? { error: h.error } : {}),
+    })),
+  });
 });
 
 // Tester Feedback & Feature Requests (any signed-in user can submit; owner-only inbox!)
@@ -1604,7 +1636,7 @@ app.post('/api/connect/bank/interactive-open', async (req, res) => {
       await ws.vm.setViewportMode(viewport);
     }
     await ws.vm.ensureBooted();
-    await ws.vm.clearContextCookies();
+    await ws.vm.clearContextCookies(cleanDomain);
     await ws.vm.navigate(targetUrl, `Opening ${siteName.trim()}`);
     ws.vm.setStatus('takeover');
     const frame = await ws.vm.waitForLoginPageReady(10000);
@@ -1810,7 +1842,7 @@ app.post('/api/backup/export', async (req, res) => {
   }
 });
 
-app.post('/api/backup/restore', (req, res) => {
+app.post('/api/backup/restore', async (req, res) => {
   const ws = getReqWorkspace(res);
   const { passphrase, backupJson } = req.body as { passphrase?: string; backupJson?: string };
   const cleanPhrase = (passphrase || '').trim();
@@ -1847,6 +1879,7 @@ app.post('/api/backup/restore', (req, res) => {
     // Cancel any trailing deferred writes BEFORE overwriting restored files so stale pre-restore state NEVER clobbers them!
     ws.agent.cancelPendingMessageWrites();
     cancelPendingWritesUnder(ws.dataDir);
+    await ws.vm.wipePersistentProfile().catch(() => {});
 
     const allowed = new Set<string>(BACKUP_FILE_NAMES);
     for (const [name, content] of Object.entries(bundle.files)) {
@@ -1900,7 +1933,15 @@ app.post('/api/vm/viewport', async (req, res) => {
 app.post('/api/vm/shred', async (_req, res) => {
   const ws = getReqWorkspace(res);
   try {
-    await ws.vm.shred('Erased by user');
+    const wiped = await ws.vm.shred('Erased by user', { wipeProfile: true });
+    if (!wiped) {
+      res.status(502).json({
+        ok: false,
+        vm: ws.vm.getState(),
+        error: 'Closed the active browser, but could not confirm remote profile wipe — please try erasing again.',
+      });
+      return;
+    }
     res.json({ ok: true, vm: ws.vm.getState() });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
@@ -1997,9 +2038,18 @@ app.post('/api/vault', (req, res) => {
   res.json({ ok: true, entry: saved, entries: ws.vault.listMasked() });
 });
 
-app.delete('/api/vault/:id', (req, res) => {
+app.delete('/api/vault/:id', async (req, res) => {
   const ws = getReqWorkspace(res);
+  const existing = ws.vault.listMasked().find((e) => e.id === req.params.id);
   const deleted = ws.vault.deleteEntry(req.params.id);
+  if (deleted && existing && existing.pinnedDomains.length > 0) {
+    for (const d of existing.pinnedDomains) {
+      await ws.vm.clearContextCookies(d).catch(() => {});
+    }
+    // Always wipe the remote desktop profile whenever any saved site login is removed so
+    // cookies/localStorage/IndexedDB for that site can never linger on disk (remaining sites auto-restore from vault).
+    await ws.vm.wipePersistentProfile().catch(() => {});
+  }
   res.json({ ok: deleted, entries: ws.vault.listMasked() });
 });
 

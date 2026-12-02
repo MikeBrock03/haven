@@ -2888,7 +2888,7 @@ export class AgentOrchestrator {
         skipReflection = true;
         applyReaction('👍');
         this.vault.clearSiteSession(this.lastLoginAttempt.site.domain);
-        await this.vm.clearContextCookies();
+        await this.vm.clearContextCookies(this.lastLoginAttempt.site.domain);
         await this.executeSiteSignIn({
           ...this.lastLoginAttempt,
           forceFreshCookies: true,
@@ -4053,6 +4053,7 @@ export class AgentOrchestrator {
         rememberSession: payload.rememberSession,
       });
     } catch (err) {
+      await this.vm.shred('Sign-in failed — private browser closed').catch(() => {});
       this.pushMessage({
         sender: 'haven',
         kind: 'text',
@@ -4074,6 +4075,7 @@ export class AgentOrchestrator {
   }) {
     const { site, vaultRef, originalGoal, rememberSession, forceFreshCookies } = params;
     this.vm.setSilent(false);
+    this.vm.setForceEphemeral(!rememberSession);
     const config = this.getConfig();
     this.lastLoginAttempt = { site, vaultRef, originalGoal, rememberSession };
 
@@ -4096,6 +4098,10 @@ export class AgentOrchestrator {
       });
     };
 
+    if (forceFreshCookies) {
+      await this.vm.ensureBooted();
+      await this.vm.clearContextCookies(site.domain);
+    }
     const restored = forceFreshCookies ? false : await this.vm.restoreSiteSession(site.domain);
     const currentVmUrl = this.vm.isRunning() ? this.vm.getState().currentUrl || '' : '';
     const alreadyOnSite =
@@ -4213,6 +4219,7 @@ export class AgentOrchestrator {
           privacyTag: 'Blocked',
         };
         syncCard();
+        await this.vm.shred('Stopped by domain pinning check').catch(() => {});
         this.pushMessage({
           sender: 'haven',
           kind: 'text',
@@ -4240,7 +4247,9 @@ export class AgentOrchestrator {
         syncCard(loginResult.frame);
 
         this.vault.clearSiteSession(site.domain);
+        await this.vm.clearContextCookies(site.domain);
         await this.vm.shred(`Refreshing ${site.siteName} session for clean retry`);
+        this.vm.setForceEphemeral(!rememberSession);
         await this.vm.navigate(site.loginUrl, `Reloaded ${site.siteName}`);
         const retryOpenFrame = await this.vm.waitForLoginPageReady(12000);
         syncCard(retryOpenFrame);
@@ -4266,6 +4275,7 @@ export class AgentOrchestrator {
       finalAuth = loginResult.authState;
 
       if (!loginResult.ok && loginResult.error) {
+        await this.vm.shred(`Stopped ${site.siteName} sign-in`).catch(() => {});
         this.pushMessage({
           sender: 'haven',
           kind: 'text',
@@ -4639,7 +4649,7 @@ export class AgentOrchestrator {
     }
 
     if (payload.decision === 'cancel' || !payload.code.trim()) {
-      this.vm.setStatus('active');
+      await this.vm.shred(`Cancelled ${pending.site.siteName} sign-in`).catch(() => {});
       this.pushMessage({
         sender: 'haven',
         kind: 'text',
@@ -4751,13 +4761,22 @@ export class AgentOrchestrator {
       return;
     }
 
+    // Redact prompt context before external cloud LLM calls (never expose raw PII/secrets from memory, connectors, or location!)
+    const shouldRedactPrompt = config.redactPiiBeforeModel && config.provider !== 'local_ollama';
+    const safeGoal = shouldRedactPrompt ? this.vault.redactTextForModel(originalGoal).redacted : originalGoal;
+    const rawLocation = this.profile.getLocationSummary();
+    const safeLocation =
+      shouldRedactPrompt && rawLocation ? this.vault.redactTextForModel(rawLocation).redacted : rawLocation;
+
     // If user wanted an action (trade, buy, sell, pay, transfer, update, logout), hand off to the
     // interactive action loop right from the signed-in page — protected by mandatory Yes/No confirmation!
     if (site.isActionIntent) {
+      const rawMemCtx = this.memory.toPromptContext();
+      const rawConnCtx = this.connectors.toPromptContext();
       steps[steps.length - 1] = { id: waitStepId, label: `Loaded ${site.siteName} account`, status: 'done' };
       syncCard();
       await this.runRealBrowserTask({
-        goal: originalGoal,
+        goal: safeGoal,
         taskKind: 'action',
         intro: '',
         startUrl: '',
@@ -4765,8 +4784,8 @@ export class AgentOrchestrator {
         skipInitialNavigation: true,
         existingProgress: { messageId: progressMsgId, steps },
         config,
-        memoryContext: this.memory.toPromptContext(),
-        connectorsContext: this.connectors.toPromptContext(),
+        memoryContext: shouldRedactPrompt ? this.vault.redactTextForModel(rawMemCtx).redacted : rawMemCtx,
+        connectorsContext: shouldRedactPrompt ? this.vault.redactTextForModel(rawConnCtx).redacted : rawConnCtx,
       });
       return;
     }
@@ -4774,10 +4793,10 @@ export class AgentOrchestrator {
     // Pure signed-in check/read (e.g. balance, holdings, secure area): summarize cleanly right in DM!
     this.setActivity('Writing your reply…');
     const answer = await synthesizeWebAnswer(config, {
-      goal: originalGoal,
+      goal: safeGoal,
       pages: [{ url: ctx.url, title: ctx.title || site.siteName, text: safeText }],
       userTimeZone: this.profile.getTimeZone(),
-      locationLabel: this.profile.getLocationSummary(),
+      locationLabel: safeLocation,
     });
 
     const finalFrame = await this.vm.captureFrame(`Signed in · ${site.siteName}`, config.redactPiiBeforeModel);
@@ -6188,7 +6207,7 @@ export class AgentOrchestrator {
             visitedUrls: quickRef.map((p) => p.url),
             isFinalAttempt: true,
             userTimeZone: this.profile.getTimeZone(),
-            locationLabel: this.profile.getLocationSummary(),
+            locationLabel: safeLocationSummary,
           });
           if (check.answered && check.answer) {
             this.pushMessage({ sender: 'haven', kind: 'text', text: check.answer });
@@ -6219,13 +6238,20 @@ export class AgentOrchestrator {
           }
           syncCard(initialFrame);
         } catch (navErr) {
-          steps[0] = { id: 'boot', label: `Searching “${cleanQuery}”`, status: 'running' };
-          syncCard();
-          initialFrame = await this.vm.searchWeb(cleanQuery);
-          steps[0] = { id: 'boot', label: `Searched “${cleanQuery}”`, status: 'done', url: initialFrame.url };
-          stepsHistory.push(`Direct URL failed (${String(navErr).slice(0, 60)}), searched: ${cleanQuery}`);
-          pastQueries.push(cleanQuery);
-          syncCard(initialFrame);
+          try {
+            steps[0] = { id: 'boot', label: `Searching “${cleanQuery}”`, status: 'running' };
+            syncCard();
+            initialFrame = await this.vm.searchWeb(cleanQuery);
+            steps[0] = { id: 'boot', label: `Searched “${cleanQuery}”`, status: 'done', url: initialFrame.url };
+            stepsHistory.push(`Direct URL failed (${String(navErr).slice(0, 60)}), searched: ${cleanQuery}`);
+            pastQueries.push(cleanQuery);
+            syncCard(initialFrame);
+          } catch (searchErr) {
+            if (taskKind === 'action' && this.vm.isRunning()) {
+              await this.vm.shred('Action navigation failed — private browser closed').catch(() => {});
+            }
+            throw searchErr;
+          }
         }
       }
     }
@@ -6661,6 +6687,11 @@ export class AgentOrchestrator {
           .captureFrame(`Reading ${ctx.title || ctx.url}`, config.redactPiiBeforeModel)
           .catch(() => null);
 
+        const rawStepLoc = this.profile.getLocationSummary();
+        const safeStepLoc =
+          config.redactPiiBeforeModel && config.provider !== 'local_ollama' && rawStepLoc
+            ? this.vault.redactTextForModel(rawStepLoc).redacted
+            : rawStepLoc;
         const plan = await planBrowserStep(config, {
           goal,
           taskKind,
@@ -6676,7 +6707,7 @@ export class AgentOrchestrator {
           stepNumber: stepNum,
           maxSteps,
           userTimeZone: this.profile.getTimeZone(),
-          locationLabel: this.profile.getLocationSummary(),
+          locationLabel: safeStepLoc,
         });
 
         const act = plan.action;
@@ -6734,7 +6765,7 @@ export class AgentOrchestrator {
                   goal,
                   pages: gatheredPages,
                   userTimeZone: this.profile.getTimeZone(),
-                  locationLabel: this.profile.getLocationSummary(),
+                  locationLabel: safeLocationSummary,
                 })
               : candidateMsg;
 
@@ -7049,7 +7080,7 @@ export class AgentOrchestrator {
         goal,
         pages: gatheredPages,
         userTimeZone: this.profile.getTimeZone(),
-        locationLabel: this.profile.getLocationSummary(),
+        locationLabel: safeLocationSummary,
       });
 
       this.pushMessage({
