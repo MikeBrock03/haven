@@ -6,12 +6,13 @@ import path from 'node:path';
 import cors from 'cors';
 import express from 'express';
 import { WebSocketServer } from 'ws';
+import { RemoteBrowserWorkerClient, getRemoteWorkerConfigFromEnv } from './browserDriver.js';
 import { CONNECTOR_META, type ConnectorId } from './connectors.js';
 import { cancelPendingWritesUnder, flushAllPendingFileWritesAsync, recordFileWriteNow } from './cryptoHelper.js';
 import { FeedbackStore, type FeedbackKind } from './feedbackStore.js';
 import { listAvailableModels, testEngineConnection } from './llmProviders.js';
 import { reverseGeocodeLocation } from './locationService.js';
-import { isUnsafeSecretMemory, type MemoryCategory } from './memoryStore.js';
+import { isUnsafeSecretMemory, type MemoryCategory, type MemoryStatus } from './memoryStore.js';
 import {
   buildGoogleOAuthUrl,
   clearGoogleOAuthTokens,
@@ -288,6 +289,7 @@ app.get('/api/health', (_req, res) => {
     ok: true,
     service: 'haven',
     multiUser: true,
+    browserBackend: getRemoteWorkerConfigFromEnv() ? 'remote_desktop_vm' : 'local',
     ts: new Date().toISOString(),
   });
 });
@@ -568,6 +570,36 @@ app.delete('/api/admin/testers/:id', (req, res) => {
   res.json({ ok: deleted, testers: workspaces.listTestersSummary() });
 });
 
+app.get('/api/admin/browser-worker/health', async (_req, res) => {
+  const ws = getReqWorkspace(res);
+  if (ws.role !== 'owner') {
+    res.status(403).json({ error: 'Owner access required.' });
+    return;
+  }
+  const cfg = getRemoteWorkerConfigFromEnv();
+  if (!cfg) {
+    res.json({ ok: true, configured: false, mode: 'local', workers: [] });
+    return;
+  }
+  const client = new RemoteBrowserWorkerClient(cfg);
+  const health = await client.checkHealth(4000);
+  res.json({
+    ok: health.some((h) => h.ok),
+    configured: true,
+    mode: 'remote_desktop_vm',
+    workers: health.map((h, i) => ({
+      index: i + 1,
+      ok: h.ok,
+      activeSessions: h.activeSessions,
+      maxSessions: h.maxSessions,
+      freeMemMb: h.freeMemMb,
+      totalMemMb: h.totalMemMb,
+      headful: h.headful,
+      ...(h.error ? { error: h.error } : {}),
+    })),
+  });
+});
+
 // Tester Feedback & Feature Requests (any signed-in user can submit; owner-only inbox!)
 app.post('/api/feedback', (req, res) => {
   const ws = getReqWorkspace(res);
@@ -745,6 +777,8 @@ app.get('/api/bootstrap', async (req, res) => {
           autoShredIdleSec: engineConfig.autoShredIdleSec,
         },
   });
+  // Silently ensure background Calendar, Gmail, Active Tasks & Dates stay fresh when opening Haven (throttled per workspace)
+  ws.agent.triggerGentleBackgroundCheck();
 });
 
 app.post('/api/chat', async (req, res) => {
@@ -875,26 +909,6 @@ app.post('/api/push/test', async (_req, res) => {
   const delivered = await ws.push.sendAll(payload);
   ws.broadcast('notification', { ...payload, kind: 'test' });
   res.json({ ok: true, delivered, subscribers: ws.push.getSubscriptionCount() });
-});
-
-// On-demand proactive scan: refreshes connected Google Calendar / Gmail and checks for anything worth surfacing now
-app.post('/api/proactive/check', async (_req, res) => {
-  const ws = getReqWorkspace(res);
-  try {
-    const result = await ws.agent.checkProactiveNow({ forceSync: true, manualTrigger: true });
-    await flushAllPendingFileWritesAsync();
-    res.json({
-      ok: true,
-      triggered: result.triggered,
-      source: result.source || null,
-      syncedGoogle: Boolean(result.syncedGoogle),
-      summary: result.triggered
-        ? 'Spotted something helpful — check your messages.'
-        : 'Everything looks calm right now — no urgent emails, due reminders, or imminent events.',
-    });
-  } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
-  }
 });
 
 // Official Google OAuth 2.0 & Plaid Link endpoints
@@ -1338,18 +1352,27 @@ app.post('/api/memory', (req, res) => {
     detail?: unknown;
     subject?: unknown;
     relevantDate?: unknown;
+    status?: unknown;
+    followUpAt?: unknown;
+    needsDetail?: unknown;
   };
   const cleanTitle = typeof body.title === 'string' ? body.title.trim() : '';
   const cleanDetail = typeof body.detail === 'string' ? body.detail.trim() : '';
   const cleanSubject = typeof body.subject === 'string' && body.subject.trim() ? body.subject.trim() : undefined;
   const cleanDate =
     typeof body.relevantDate === 'string' && body.relevantDate.trim() ? body.relevantDate.trim() : undefined;
+  const cleanStatus: MemoryStatus | undefined =
+    body.status === 'active' || body.status === 'done' ? body.status : undefined;
+  const cleanFollowUp =
+    typeof body.followUpAt === 'string' && body.followUpAt.trim() ? body.followUpAt.trim() : undefined;
+  const cleanNeedsDetail =
+    typeof body.needsDetail === 'string' && body.needsDetail.trim() ? body.needsDetail.trim() : undefined;
 
   if (!cleanTitle) {
     res.status(400).json({ error: 'title is required' });
     return;
   }
-  if (isUnsafeSecretMemory(cleanTitle, cleanDetail, cleanSubject || '')) {
+  if (isUnsafeSecretMemory(cleanTitle, cleanDetail, cleanSubject || '', cleanNeedsDetail || '')) {
     res.status(400).json({
       error: 'Please store passwords, card numbers, or sensitive IDs in Saved Logins & Info rather than notes.',
     });
@@ -1362,6 +1385,9 @@ app.post('/api/memory', (req, res) => {
       detail: cleanDetail,
       subject: cleanSubject,
       relevantDate: cleanDate,
+      status: cleanStatus,
+      followUpAt: cleanFollowUp,
+      needsDetail: cleanNeedsDetail,
       source: 'manual',
     });
     res.json({ ok: true, item, items: ws.memory.list() });
@@ -1383,6 +1409,9 @@ app.patch('/api/memory/:id', (req, res) => {
     detail?: unknown;
     subject?: unknown;
     relevantDate?: unknown;
+    status?: unknown;
+    followUpAt?: unknown;
+    needsDetail?: unknown;
   };
   if (body.title !== undefined && (typeof body.title !== 'string' || !body.title.trim())) {
     res.status(400).json({ error: 'title cannot be empty' });
@@ -1390,6 +1419,10 @@ app.patch('/api/memory/:id', (req, res) => {
   }
   if (body.detail !== undefined && typeof body.detail !== 'string') {
     res.status(400).json({ error: 'detail must be a string' });
+    return;
+  }
+  if (body.status !== undefined && body.status !== null && body.status !== 'active' && body.status !== 'done') {
+    res.status(400).json({ error: 'status must be active or done' });
     return;
   }
   const nextTitle = typeof body.title === 'string' ? body.title.trim() : existing.title;
@@ -1400,7 +1433,13 @@ app.patch('/api/memory/:id', (req, res) => {
       : typeof body.subject === 'string'
         ? body.subject.trim()
         : existing.subject || '';
-  if (isUnsafeSecretMemory(nextTitle, nextDetail, nextSubject)) {
+  const nextNeedsDetail =
+    body.needsDetail === null || body.needsDetail === ''
+      ? ''
+      : typeof body.needsDetail === 'string'
+        ? body.needsDetail.trim()
+        : existing.needsDetail || '';
+  if (isUnsafeSecretMemory(nextTitle, nextDetail, nextSubject, nextNeedsDetail)) {
     res.status(400).json({
       error: 'Please store passwords, card numbers, or sensitive IDs in Saved Logins & Info rather than notes.',
     });
@@ -1414,6 +1453,15 @@ app.patch('/api/memory/:id', (req, res) => {
       ...(body.subject === null || typeof body.subject === 'string' ? { subject: body.subject } : {}),
       ...(body.relevantDate === null || typeof body.relevantDate === 'string'
         ? { relevantDate: body.relevantDate }
+        : {}),
+      ...(body.status === null || body.status === 'active' || body.status === 'done'
+        ? { status: body.status as MemoryStatus | null }
+        : {}),
+      ...(body.followUpAt === null || typeof body.followUpAt === 'string'
+        ? { followUpAt: body.followUpAt }
+        : {}),
+      ...(body.needsDetail === null || typeof body.needsDetail === 'string'
+        ? { needsDetail: body.needsDetail }
         : {}),
     });
     if (!updated) {
@@ -1588,7 +1636,7 @@ app.post('/api/connect/bank/interactive-open', async (req, res) => {
       await ws.vm.setViewportMode(viewport);
     }
     await ws.vm.ensureBooted();
-    await ws.vm.clearContextCookies();
+    await ws.vm.clearContextCookies(cleanDomain);
     await ws.vm.navigate(targetUrl, `Opening ${siteName.trim()}`);
     ws.vm.setStatus('takeover');
     const frame = await ws.vm.waitForLoginPageReady(10000);
@@ -1884,7 +1932,7 @@ app.post('/api/vm/viewport', async (req, res) => {
 app.post('/api/vm/shred', async (_req, res) => {
   const ws = getReqWorkspace(res);
   try {
-    await ws.vm.shred('Erased by user');
+    await ws.vm.shred('Erased by user', { wipeProfile: true });
     res.json({ ok: true, vm: ws.vm.getState() });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
@@ -1981,9 +2029,18 @@ app.post('/api/vault', (req, res) => {
   res.json({ ok: true, entry: saved, entries: ws.vault.listMasked() });
 });
 
-app.delete('/api/vault/:id', (req, res) => {
+app.delete('/api/vault/:id', async (req, res) => {
   const ws = getReqWorkspace(res);
+  const existing = ws.vault.listMasked().find((e) => e.id === req.params.id);
   const deleted = ws.vault.deleteEntry(req.params.id);
+  if (deleted && existing) {
+    for (const d of existing.pinnedDomains) {
+      await ws.vm.clearContextCookies(d).catch(() => {});
+    }
+    if (existing.hasSavedSession) {
+      await ws.vm.wipePersistentProfile().catch(() => {});
+    }
+  }
   res.json({ ok: deleted, entries: ws.vault.listMasked() });
 });
 

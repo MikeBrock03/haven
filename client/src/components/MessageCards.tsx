@@ -483,6 +483,10 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
         return 'Important date coming up';
       case 'morning_brief':
         return 'Morning check-in';
+      case 'task':
+        return 'Task & goal check-in';
+      case 'correction':
+        return 'Quick follow-up · Double-checked';
       case 'finance':
         return 'Spotted in your accounts';
       default:

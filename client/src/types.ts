@@ -181,7 +181,15 @@ export interface ChatMessage {
     | 'credential_prompt'
     | 'two_factor_prompt';
   isProactive?: boolean;
-  proactiveSource?: 'calendar' | 'gmail' | 'reminder' | 'memory' | 'morning_brief' | 'finance';
+  proactiveSource?:
+    | 'calendar'
+    | 'gmail'
+    | 'reminder'
+    | 'memory'
+    | 'morning_brief'
+    | 'finance'
+    | 'task'
+    | 'correction';
   quickReplies?: string[];
   memoryUpdates?: Array<{ op: 'added' | 'updated' | 'deleted'; id: string; title: string }>;
   browserSteps?: Array<{
@@ -217,7 +225,7 @@ export interface VMState {
   silent?: boolean;
 }
 
-export type MemoryCategory = 'person' | 'preference' | 'plan' | 'goal' | 'idea' | 'lesson';
+export type MemoryCategory = 'task' | 'goal' | 'person' | 'preference' | 'plan' | 'idea' | 'lesson';
 
 export interface MemoryItem {
   id: string;
@@ -226,6 +234,10 @@ export interface MemoryItem {
   detail: string;
   subject?: string;
   relevantDate?: string;
+  status?: 'active' | 'done';
+  followUpAt?: string;
+  lastFollowedUpAt?: string;
+  needsDetail?: string;
   source: 'learned' | 'manual';
   createdAt: string;
   updatedAt: string;

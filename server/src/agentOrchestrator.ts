@@ -14,6 +14,8 @@ import {
 import { decryptAesGcmJson, encryptAesGcmJson, writeFileSafe } from './cryptoHelper.js';
 import {
   assessAndSynthesizeLookup,
+  auditTurnForCorrection,
+  evaluateProactiveTaskOrGoal,
   generateMorningBriefing,
   generateProactiveMessage,
   planBrowserStep,
@@ -22,6 +24,7 @@ import {
   syncMemoriesFromTurn,
   synthesizeWebAnswer,
   triageProactiveGmail,
+  verifyCorrectionWithWebResults,
   type GoogleActionIntent,
   type MemorySyncOp,
 } from './llmProviders.js';
@@ -414,16 +417,46 @@ function isSearchEngineUrl(url: string): boolean {
   return /(google\.com\/search|search\.brave\.com|duckduckgo\.com|mojeek\.com)/i.test(url);
 }
 
-export function shouldSyncMemoryForMessage(rawText: string, prevAssistantText?: string): boolean {
+export function shouldSyncMemoryForMessage(
+  rawText: string,
+  prevAssistantText?: string,
+  hasIncompleteOrActiveTasks = false
+): boolean {
   const normalized = (rawText || '')
     .replace(/[’‘]/g, "'")
     .replace(/\s+/g, ' ')
     .trim();
-  if (normalized.length < 4) return false;
+  if (normalized.length < 2) return false;
   const lower = normalized.toLowerCase();
 
+  // Before skipping short "yes/yep/done" acks: allow them if Haven just asked about completing an active task/goal!
+  if (
+    hasIncompleteOrActiveTasks &&
+    prevAssistantText &&
+    /^(?:yes|yeah|yep|yup|done|finished|did it|all done|completed)[!., ]*$/i.test(lower) &&
+    /\b(done|finish|finished|complete|completed|did you|chance to|check[- ]?in|still need|pull up)\b/i.test(
+      prevAssistantText
+    )
+  ) {
+    return true;
+  }
+
+  // Allow Haven's own proactive snooze / reschedule quick replies ("Check back tomorrow", "Remind me Friday") when tasks are active!
+  if (
+    hasIncompleteOrActiveTasks &&
+    /\b(?:check\s+back|follow\s+up|remind\s+me|ping\s+me|nudge\s+me)\s+(?:tomorrow|tonight|later|next\s+week|(?:on\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|on\s+\w+|in\s+\d+)\b/i.test(
+      lower
+    )
+  ) {
+    return true;
+  }
+
   // Skip tiny non-substantive acknowledgements
-  if (/^(hi|hey|hello|ok|okay|k|yes|yeah|yep|no|nope|nah|thanks|thank you|thx|ty|cool|great|awesome|got it|sounds good|lol|haha|nice|sure)[!?. ]*$/i.test(lower)) {
+  if (
+    /^(hi|hey|hello|ok|okay|k|yes|yeah|yep|no|nope|nah|thanks|thank you|thx|ty|cool|great|awesome|got it|sounds good|lol|haha|nice|sure)[!?. ]*$/i.test(
+      lower
+    )
+  ) {
     return false;
   }
 
@@ -437,14 +470,32 @@ export function shouldSyncMemoryForMessage(rawText: string, prevAssistantText?: 
     return true;
   }
 
+  // If Haven just asked a clarifying question (e.g. "Which friend is it?"), even a 1-word answer like "Jake" or "Friday" MUST sync!
+  if (prevAssistantText && prevAssistantText.includes('?') && normalized.length >= 2 && normalized.length <= 160) {
+    if (
+      /\b(who|which|name|friend|birthday|when|where|what|prefer|favorite|allergy|diet|city|live|neighborhood|detail|remember|done|finish|task|goal|deadline|subscription)\b/i.test(
+        prevAssistantText
+      )
+    ) {
+      return true;
+    }
+  }
+
+  // Active tasks, errands, commitments, goals, waiting-on loops, and task completions!
+  const taskAndGoalRe =
+    /\b(?:i\s+(?:need\s+to|have\s+to|gotta|must|should|want\s+to|plan\s+to|am\s+trying\s+to|am\s+working\s+on|am\s+waiting\s+(?:on|for|to\s+hear)|finished|completed|done\s+with|crossed\s+off|already\s+(?:did|sent|paid|returned|booked|renewed|cancelled|canceled))|i'?m\s+(?:trying\s+to|working\s+on|waiting\s+(?:on|for|to\s+hear)|hoping\s+to|aiming\s+to|done\s+with)|need\s+to\s+(?:renew|return|cancel|call|email|pay|schedule|book|fix|submit|send|pick\s+up|drop\s+off|follow\s+up)|all\s+done\b|got\s+it\s+done\b|mark\s+(?:it|that)\s+done|still\s+need\s+to|my\s+goal\s+is|waiting\s+to\s+hear\s+back)\b/i;
+  if (taskAndGoalRe.test(lower)) {
+    return true;
+  }
+
   // Focused personal-fact patterns (avoids burning 120B calls on everyday lookups like "Tell me the score" or "Check my calendar"!)
   const personalStatementRe =
-    /\b(?:i'?m\s+(?:a\b|an\b|not\b|allergic|vegetarian|vegan|pescatarian|gluten|dairy|kosher|halal|moving|living|flying|going|planning|working|studying|trying|saving|training|into|from|based|taking|getting|pregnant|married|engaged|single)|i\s+(?:am|live|lived|moved|work|worked|prefer|love|hate|dislike|enjoy|usually|always|never|take|have\s+a|got\s+a|own\s+a|drink|eat|fly|stay|wake|sleep|speak|was\s+born)\b|i'?ve\s+(?:been|lived|worked|got|always|never)\b|we\s+(?:are|live|moved|prefer|love|hate|have\s+a|plan|are\s+planning|are\s+going|are\s+flying)\b|we'?re\s+(?:moving|going|planning|flying|getting)\b|our\s+(?:anniversary|wedding|dog|cat|pet|baby|son|daughter|kid|kids|family|trip|flight|house|apartment|home|doctor|dentist|vet)\b|my\s+(?:name|nickname|mom|mother|dad|father|parents?|wife|husband|spouse|partner|girlfriend|boyfriend|fianc[eé]e?|sister|brother|sibling|son|daughter|kid|kids|child|children|baby|family|dog|cat|pet|puppy|kitten|doctor|dentist|vet|therapist|birthday|anniversary|allergy|allergies|diet|favorite|favourite|goal|goals|job|work|company|school|college|home|address|neighborhood|city|airline|seat|coffee|tea|meds|medication|prescription|car|hobby|hobbies)\b)/i;
+    /\b(?:i'?m\s+(?:a\b|an\b|not\b|allergic|vegetarian|vegan|pescatarian|gluten|dairy|kosher|halal|moving|living|flying|going|planning|working|studying|trying|saving|training|into|from|based|taking|getting|pregnant|married|engaged|single)|i\s+(?:am|live|lived|moved|work|worked|prefer|love|hate|dislike|enjoy|usually|always|never|take|have\s+a|got\s+a|own\s+a|drink|eat|fly|stay|wake|sleep|speak|was\s+born)\b|i'?ve\s+(?:been|lived|worked|got|always|never)\b|we\s+(?:are|live|moved|prefer|love|hate|have\s+a|plan|are\s+planning|are\s+going|are\s+flying)\b|we'?re\s+(?:moving|going|planning|flying|getting)\b|our\s+(?:anniversary|wedding|dog|cat|pet|baby|son|daughter|kid|kids|family|trip|flight|house|apartment|home|doctor|dentist|vet)\b|my\s+(?:name|nickname|mom|mother|dad|father|parents?|wife|husband|spouse|partner|girlfriend|boyfriend|fianc[eé]e?|sister|brother|sibling|friend|best\s+friend|coworker|boss|neighbor|son|daughter|kid|kids|child|children|baby|family|dog|cat|pet|puppy|kitten|doctor|dentist|vet|therapist|birthday|anniversary|allergy|allergies|diet|favorite|favourite|goal|goals|task|tasks|job|work|company|school|college|home|address|neighborhood|city|airline|seat|coffee|tea|meds|medication|prescription|car|hobby|hobbies)\b)/i;
   if (personalStatementRe.test(lower)) {
     return true;
   }
 
-  // Direct mentions of family, pets, allergies, diet, birthdays/anniversaries, or travel/food preferences
+  // Direct mentions of family, friends, pets, allergies, diet, birthdays/anniversaries, or travel/food preferences
   const durableTopicRe =
     /\b(?:mom|mother|dad|father|wife|husband|spouse|partner|girlfriend|boyfriend|fianc[eé]e?|sister|brother|daughter|son|puppy|kitten|birthday|anniversary|allergic|allergy|allergies|vegetarian|vegan|pescatarian|gluten[- ]?free|dairy[- ]?free|kosher|halal|aisle seat|window seat|favorite|favourite|prefer\b)\b/i;
   if (durableTopicRe.test(lower) && !/^(?:what|who|when|where|how|why|can you|could you)\s+(?:is|are|was|were|did|does|do)\s+(?:the|a|an)\b/i.test(lower)) {
@@ -452,18 +503,60 @@ export function shouldSyncMemoryForMessage(rawText: string, prevAssistantText?: 
   }
 
   // Non-English personal sharing (Spanish, Chinese, French, etc.)
-  if (/(mi |mis |soy |vivo |prefiero |favorit|cumpleaños|aniversario|alérgic|perro|gato|mamá|papá|espos|novi|我|我的|喜欢|生日|过敏|je suis|j'habite|je préfère|mon anniversaire)/i.test(normalized)) {
+  if (/(mi |mis |soy |vivo |prefiero |favorit|cumpleaños|aniversario|alérgic|perro|gato|mamá|papá|espos|novi|amigo|amiga|necesito |tengo que |terminé|我|我的|喜欢|生日|过敏|需要|完成了|je suis|j'habite|je préfère|mon anniversaire|je dois)/i.test(normalized)) {
     return true;
   }
 
-  // If Haven just asked a direct personal question and user replied with a substantive answer (e.g. "Sarah, May 4")
-  if (prevAssistantText && prevAssistantText.trim().endsWith('?') && normalized.length >= 6) {
-    if (/\b(name|who|birthday|when|where|prefer|favorite|allergy|diet|city|live|neighborhood|detail|remember)\b/i.test(prevAssistantText)) {
-      return true;
-    }
+  // If there's an active incomplete-detail memory or open task and the user gave a short direct answer/update
+  if (hasIncompleteOrActiveTasks && /^(?:his|her|their|its)\s+name\s+is\b|^it'?s\s+[A-Z]|^done\b|^finished\b/i.test(normalized)) {
+    return true;
   }
 
   return false;
+}
+
+/**
+ * Strictly sanitizes a background reflection web-verification query before sending to external search:
+ * redacts all PII (including emails!) and blocks any query containing redaction tokens, emails, URLs, or secrets.
+ */
+export function sanitizePublicVerifyQuery(
+  rawQuery: string,
+  redactNoEmails?: (s: string) => string
+): string | null {
+  const scrubbed = (redactNoEmails ? redactNoEmails(rawQuery) : rawQuery).replace(/\s+/g, ' ').trim();
+  if (scrubbed.length < 4 || scrubbed.length > 180) return null;
+  if (/\[SEALED::[^\]]*\]|\[REDACTED_[A-Z_]+\]/i.test(scrubbed)) return null;
+  if (/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i.test(scrubbed)) return null;
+  if (/(?:https?:\/\/|www\.)\S+/i.test(scrubbed)) return null;
+  if (isUnsafeSecretMemory(scrubbed, '')) return null;
+  return scrubbed;
+}
+
+/**
+ * Determines whether a completed Haven reply warrants a silent, high-effort post-turn reflection pass
+ * to catch wrong assumptions, calendar/memory/email contradictions, or unverified factual mistakes.
+ */
+export function shouldReflectOnTurn(userText: string, assistantReply: string): boolean {
+  const u = (userText || '').trim();
+  const a = (assistantReply || '').trim();
+  if (u.length < 8 || a.length < 35) return false;
+  // Skip trivial greetings, acknowledgements, and Haven's own courtesy/snooze quick replies
+  if (
+    /^(hi|hey|hello|ok|okay|yes|yeah|no|thanks|thank you|thanks for catching that|thanks for double-checking|looks good(?:, thanks)?|looks fine(?: to me)?|all done(?:, thanks)?|check back tomorrow|remind me tomorrow|cool|great|got it|sounds good|bye|goodnight)[!?. ]*$/i.test(
+      u
+    )
+  ) {
+    return false;
+  }
+  // Skip system/error fallback replies
+  if (/\b(couldn['’]t reach|temporarily unavailable|timed out|please try again)\b/i.test(a)) {
+    return false;
+  }
+  // Skip simple pure memory-confirmation replies that end by asking a clarifying question (e.g. "Got Dec 12! Which friend is it?")
+  if (isExplicitMemoryCommand(u) && a.endsWith('?') && a.length < 180) {
+    return false;
+  }
+  return true;
 }
 
 export function isExplicitMemoryCommand(rawText: string): boolean {
@@ -1792,6 +1885,11 @@ export class AgentOrchestrator {
     syncedGoogle?: boolean;
   }> | null = null;
   private proactiveRunIsManual = false;
+  private turnSeq = 0;
+  private isShutDown = false;
+  private reflectedMsgIds = new Set<string>();
+  private pendingReflection: Promise<void> | null = null;
+  private lastGentleBootstrapCheckAt = 0;
   private readonly dataDir: string;
   private readonly messagesFile: string;
   private vault: EncryptedVault;
@@ -2026,7 +2124,9 @@ export class AgentOrchestrator {
     quickReplies?: string[];
     evaluatedEmailIds?: string[];
     awaitPush?: boolean;
+    skipCooldown?: boolean;
   }): Promise<boolean> {
+    if (this.isShutDown) return false;
     // Synchronous atomic idempotency guard: never double-deliver the same nudge key!
     if (this.connectors.hasNudged(params.key)) {
       return false;
@@ -2041,8 +2141,12 @@ export class AgentOrchestrator {
       quickReplies: params.quickReplies?.length ? params.quickReplies : undefined,
       text: params.text,
     });
-    // Transactional single-write commit: ONLY mark nudged & update cooldown AFTER the message is generated and saved!
-    this.connectors.markProactiveDelivered(params.key, params.evaluatedEmailIds || []);
+    // Transactional single-write commit: ONLY mark nudged AFTER the message is generated and saved!
+    if (params.skipCooldown) {
+      this.connectors.markNudged(params.key);
+    } else {
+      this.connectors.markProactiveDelivered(params.key, params.evaluatedEmailIds || []);
+    }
 
     this.broadcast('notification', {
       title: assistantName,
@@ -2095,7 +2199,8 @@ export class AgentOrchestrator {
 
     const p = this.profile.get();
     if (!p.onboardingCompleted && !opts?.manualTrigger) return { triggered: false };
-    if (p.proactiveEnabled === false && !opts?.manualTrigger) return { triggered: false };
+    if (this.isShutDown) return { triggered: false };
+    // Proactive check-ins & alerts are ALWAYS ON as part of Haven's core experience (Quiet Hours protects sleep time!)
     if (!opts?.ignoreIdleCooldown && !opts?.manualTrigger && Date.now() - this.lastActivityAt < 9000) {
       return { triggered: false };
     }
@@ -2367,19 +2472,86 @@ export class AgentOrchestrator {
         return sent ? { triggered: true, source: 'memory', message: res.text, syncedGoogle } : { triggered: false, syncedGoogle };
       }
 
-      // 6. PRIORITY 6 — Smart Daily Morning Check-In (between 7–10 AM or quietHoursEnd and 11:30 AM local time — NEVER midnight!)
+      // 6. PRIORITY 6 — Proactive Follow-Ups on Active Tasks & Goals (cross-checks Calendar & Gmail!)
       const localZ = getZonedParts(now, userTz);
+      const todayKey = `${localZ.year}-${String(localZ.month).padStart(2, '0')}-${String(localZ.day).padStart(2, '0')}`;
+      const rawTaskCandidates = this.memory.findProactiveTaskOrGoalCandidates(userTz, now);
+      const taskSlotFor = (c: (typeof rawTaskCandidates)[number]) =>
+        c.reason === 'scheduled_followup' && c.item.followUpAt
+          ? c.item.followUpAt.slice(0, 16)
+          : todayKey;
+      const unEvaluatedTaskCandidates = rawTaskCandidates.filter((c) => {
+        const slot = taskSlotFor(c);
+        return (
+          !this.connectors.hasNudged(`real-task-eval-${c.item.id}-${slot}`) &&
+          !this.connectors.hasNudged(`real-task-checkin-${c.item.id}-${slot}`)
+        );
+      });
+      if (unEvaluatedTaskCandidates.length > 0) {
+        const calBrief = this.connectors.getUpcomingCalendarBrief(userTz, 8);
+        const inboxBrief = this.connectors.getRecentInboxBrief(8, redact);
+        const decision = await evaluateProactiveTaskOrGoal(cfg, {
+          candidates: unEvaluatedTaskCandidates.map((c) => ({
+            id: c.item.id,
+            category: c.item.category === 'goal' ? 'goal' : 'task',
+            title: redact(c.item.title),
+            detail: redact(c.item.detail),
+            reason: c.reason,
+            relevantDate: c.item.relevantDate,
+            needsDetail: c.item.needsDetail ? redact(c.item.needsDetail) : undefined,
+          })),
+          calendarSummary: redact(calBrief),
+          recentInboxSummary: inboxBrief,
+          memoryContext: buildMemCtx(unEvaluatedTaskCandidates.map((c) => c.item.title).join(' ')),
+          userName: p.userName,
+          assistantName: p.assistantName,
+          recentUserLanguageSample: safeLangSample,
+          userTimeZone: userTz,
+          locationLabel: userLocLabel,
+        });
+
+        if (this.isBusy && !opts?.manualTrigger) return { triggered: false, syncedGoogle };
+        if (decision.shouldReachOut && decision.itemId && decision.message) {
+          const matched = unEvaluatedTaskCandidates.find((c) => c.item.id === decision.itemId);
+          const slot = matched ? taskSlotFor(matched) : todayKey;
+          const checkinKey = `real-task-checkin-${decision.itemId}-${slot}`;
+          const sent = await this.deliverProactiveMessage({
+            key: checkinKey,
+            source: 'task',
+            text: decision.message,
+            quickReplies: decision.quickReplies,
+            awaitPush: opts?.awaitPush,
+          });
+          if (sent) {
+            this.memory.markFollowedUp(decision.itemId, undefined, now);
+            return { triggered: true, source: 'task', message: decision.message, syncedGoogle };
+          }
+          // Defensive: prevent any infinite retry loop if key was already nudged concurrently
+          this.connectors.markNudgedBatch([`real-task-eval-${decision.itemId}-${slot}`]);
+          return { triggered: false, syncedGoogle };
+        }
+        // None warranted reaching out in this slot -> batch-mark evaluated in ONE write so we don't re-spend tokens every 5 minutes!
+        this.connectors.markNudgedBatch(
+          unEvaluatedTaskCandidates.map((c) => `real-task-eval-${c.item.id}-${taskSlotFor(c)}`)
+        );
+      }
+
+      // 7. PRIORITY 7 — Smart Daily Morning Check-In (between 7–10 AM or quietHoursEnd and 11:30 AM local time — NEVER midnight!)
       const inMorningWindow = isInMorningBriefingWindow(
         localZ.hour,
         localZ.minute,
         p.quietHoursStart,
         p.quietHoursEnd
       );
-      if (p.morningBriefEnabled !== false && (inMorningWindow || (opts?.manualTrigger && localZ.hour >= 6 && localZ.hour < 13))) {
+      if (inMorningWindow || (opts?.manualTrigger && localZ.hour >= 6 && localZ.hour < 13)) {
         const todayMemLines = upcomingMemDates
           .filter((m) => m.daysUntil === 0)
           .map((m) => `${m.item.title} (${m.targetDateLabel})`);
-        const morning = this.connectors.buildMorningBriefingTrigger(userTz, todayMemLines, now);
+        const activeTaskLines = this.memory
+          .findMorningRelevantTasks(userTz, now)
+          .slice(0, 2)
+          .map((m) => `${m.title}${m.relevantDate ? ` (${m.relevantDate})` : ''}`);
+        const morning = this.connectors.buildMorningBriefingTrigger(userTz, todayMemLines, now, activeTaskLines);
         if (morning) {
           const res = await generateMorningBriefing(cfg, {
             todayItemsSummary: redact(morning.todayItemsSummary),
@@ -2402,7 +2574,7 @@ export class AgentOrchestrator {
         }
       }
 
-      // 7. PRIORITY 7 — Real Plaid Financial Watch (duplicate or flagged charges)
+      // 8. PRIORITY 8 — Real Plaid Financial Watch (duplicate or flagged charges)
       const finTrigger = this.connectors.findProactiveFinanceTrigger(now);
       if (finTrigger) {
         const res = await generateProactiveMessage(cfg, {
@@ -2448,7 +2620,29 @@ export class AgentOrchestrator {
     return result;
   }
 
+  /**
+   * Non-blocking, throttled background proactive scan triggered automatically when the user opens Haven
+   * so Calendar, Gmail, Active Tasks, and Dates stay seamlessly alive without any manual button!
+   */
+  triggerGentleBackgroundCheck(): void {
+    if (this.isShutDown || this.isBusy) return;
+    const now = Date.now();
+    if (now - this.lastGentleBootstrapCheckAt < 3 * 60_000) return;
+    this.lastGentleBootstrapCheckAt = now;
+    void this.maybeSendAutonomousProactiveMessage({ ignoreIdleCooldown: true });
+  }
+
+  /**
+   * Awaits any in-flight post-turn reflection / self-correction pass (used for deterministic tests & clean flushes).
+   */
+  async waitForPendingReflection(): Promise<void> {
+    if (this.pendingReflection) {
+      await this.pendingReflection.catch(() => {});
+    }
+  }
+
   shutdown(options?: { discardPendingWrites?: boolean }) {
+    this.isShutDown = true;
     if (this.proactiveTimer) clearInterval(this.proactiveTimer);
     if (!options?.discardPendingWrites) {
       this.flushPendingWrites();
@@ -2476,6 +2670,9 @@ export class AgentOrchestrator {
   }
 
   reloadMessagesFromDisk(): ChatMessage[] {
+    // Invalidate any in-flight reflection from pre-restore history!
+    this.turnSeq++;
+    this.reflectedMsgIds.clear();
     this.loadPersistedMessages();
     return this.messages;
   }
@@ -2650,10 +2847,13 @@ export class AgentOrchestrator {
     }
 
     const config = this.getConfig();
+    const currentTurnSeq = ++this.turnSeq;
     this.isBusy = true;
     this.setActivity(buildFriendlyStatus(text, undefined, true));
     const anchorMsgId = this.messages.at(-1)?.id || null;
     let skipMemorySync = false;
+    let skipReflection = false;
+    let turnUsedWebSearch = false;
     const prevAssistantMsg = [...this.messages]
       .reverse()
       .find((m) => m.sender === 'haven' && !m.id.startsWith('welcome-'))?.text;
@@ -2685,9 +2885,10 @@ export class AgentOrchestrator {
         this.lastLoginAttempt &&
         /^(retry|try again|try that again|do it again|please retry|can you retry|try signing in again)\b/i.test(text)
       ) {
+        skipReflection = true;
         applyReaction('👍');
         this.vault.clearSiteSession(this.lastLoginAttempt.site.domain);
-        await this.vm.clearContextCookies();
+        await this.vm.clearContextCookies(this.lastLoginAttempt.site.domain);
         await this.executeSiteSignIn({
           ...this.lastLoginAttempt,
           forceFreshCookies: true,
@@ -2704,6 +2905,7 @@ export class AgentOrchestrator {
           text
         )
       ) {
+        skipReflection = true;
         applyReaction('👍');
         const resumed = await this.resumeAfterManualSignIn();
         if (!resumed.ok && resumed.error) {
@@ -2714,55 +2916,6 @@ export class AgentOrchestrator {
           });
         }
         return;
-      }
-
-      // 0.35 Natural-language proactive check-in & morning briefing controls right inside chat
-      if (!options?.internalPrompt) {
-        const cleanPrefText = text.replace(/[’‘]/g, "'").trim();
-        if (/^(?:please\s+)?(?:turn off|disable|pause|stop)\s+(?:my\s+)?morning\s+(?:briefings?|check[- ]?ins?|summaries?)\b/i.test(cleanPrefText)) {
-          skipMemorySync = true;
-          this.profile.update({ morningBriefEnabled: false });
-          applyReaction('👍');
-          this.pushMessage({
-            sender: 'haven',
-            kind: 'text',
-            text: 'Got it — I’ve turned off morning check-ins. You can turn them back on anytime here or in Personalize.',
-          });
-          return;
-        }
-        if (/^(?:please\s+)?(?:turn on|enable|resume|start)\s+(?:my\s+)?morning\s+(?:briefings?|check[- ]?ins?|summaries?)\b/i.test(cleanPrefText)) {
-          skipMemorySync = true;
-          this.profile.update({ morningBriefEnabled: true, proactiveEnabled: true });
-          applyReaction('👍');
-          this.pushMessage({
-            sender: 'haven',
-            kind: 'text',
-            text: 'All set — I’ll send a short morning check-in on days when you have plans, reminders, or key emails.',
-          });
-          return;
-        }
-        if (/^(?:please\s+)?(?:turn off|disable|pause|stop)\s+(?:my\s+)?proactive\s+(?:check[- ]?ins?|messages?|alerts?|nudges?|outreach)\b/i.test(cleanPrefText)) {
-          skipMemorySync = true;
-          this.profile.update({ proactiveEnabled: false });
-          applyReaction('👍');
-          this.pushMessage({
-            sender: 'haven',
-            kind: 'text',
-            text: 'Done — I’ve paused proactive check-ins. I’ll wait for you to text first until you turn them back on.',
-          });
-          return;
-        }
-        if (/^(?:please\s+)?(?:turn on|enable|resume|start)\s+(?:my\s+)?proactive\s+(?:check[- ]?ins?|messages?|alerts?|nudges?|outreach)\b/i.test(cleanPrefText)) {
-          skipMemorySync = true;
-          this.profile.update({ proactiveEnabled: true });
-          applyReaction('👍');
-          this.pushMessage({
-            sender: 'haven',
-            kind: 'text',
-            text: 'Proactive check-ins are on — I’ll quietly reach out when an important email, upcoming appointment, reminder, or key date comes up.',
-          });
-          return;
-        }
       }
 
       // 0.5 REAL MULTI-SIGNAL LINK SAFETY & PHISHING ANALYZER (zero false positives, SSRF-safe, zero web-scrape hallucination!)
@@ -2776,6 +2929,7 @@ export class AgentOrchestrator {
           linkAnalysis.reply
         ) {
           skipMemorySync = true;
+          skipReflection = true;
           this.pushMessage({
             sender: 'haven',
             kind: 'text',
@@ -2787,6 +2941,8 @@ export class AgentOrchestrator {
         // NEVER falsely flag as a scam AND NEVER dump into random Wikipedia/web disambiguation!
         // Safely check public DNS + HTTPS metadata only (SSRF-protected) and give a clear, grounded answer.
         if (linkAnalysis.verdict === 'needs_review' && linkAnalysis.domains.length > 0) {
+          skipMemorySync = true;
+          skipReflection = true;
           this.setActivity('🛡️ Checking domain safety…');
           const primaryDomain = linkAnalysis.domains[0];
           const meta = await probeDomainMetadataSafely(primaryDomain);
@@ -2832,6 +2988,8 @@ export class AgentOrchestrator {
       if (!options?.internalPrompt) {
         const directNews = await fetchCleanNewsFeedFastPath(text);
         if (directNews && directNews.length > 0) {
+          turnUsedWebSearch = true;
+          skipReflection = true;
           applyReaction('👍');
           const feed = directNews[0];
           const sourceName = feed.title.replace(/\s+Top Headlines$/i, '').trim() || 'News';
@@ -3253,6 +3411,7 @@ export class AgentOrchestrator {
       }
 
       if (decision.googleAction) {
+        skipReflection = true;
         applyReaction('👍');
         await this.handleGoogleAction(decision.googleAction, text, safeReply);
         return;
@@ -3323,6 +3482,10 @@ export class AgentOrchestrator {
         /^(checking|looking up|let me check|on it|sure[,!— -]+(i'll|let me|checking))/i.test(safeReply) &&
         safeReply.length < 120;
       const isScamCheck = isScamVerificationQuestion(text) || isScamVerificationQuestion(effectiveGoal);
+      if (isScamCheck) {
+        skipMemorySync = true;
+        skipReflection = true;
+      }
       const mustVerifyLiveFact =
         !isScamCheck &&
         /\b(how many\b.*\b(are there|in |locations|stores|restaurants|branches|exist)|how old is\b)/i.test(
@@ -3389,6 +3552,7 @@ export class AgentOrchestrator {
           ? safeReply
           : 'On it — opening that up for you now.';
 
+      turnUsedWebSearch = true;
       await this.runRealBrowserTask({
         goal: redactIfExternal(effectiveGoal),
         taskKind: decision.taskKind || 'lookup',
@@ -3402,6 +3566,7 @@ export class AgentOrchestrator {
         offerLocationPrompt: shouldOfferLocationPrompt,
       });
     } catch (err) {
+      skipReflection = true;
       this.pushMessage({
         sender: 'haven',
         kind: 'text',
@@ -3415,7 +3580,15 @@ export class AgentOrchestrator {
         .reverse()
         .find((m) => m.sender === 'haven' && m.kind === 'text');
 
-      if (!skipMemorySync && !options?.internalPrompt && shouldSyncMemoryForMessage(text, prevAssistantMsg)) {
+      const hasOpenMemoryContext =
+        this.memory.hasIncompleteDetailMemories() || this.memory.listActiveTasksAndGoals().length > 0;
+      const isClarifyingAnswer = Boolean(prevAssistantMsg && prevAssistantMsg.includes('?') && text.trim().length <= 160);
+
+      if (
+        !skipMemorySync &&
+        !options?.internalPrompt &&
+        shouldSyncMemoryForMessage(text, prevAssistantMsg, hasOpenMemoryContext)
+      ) {
         const syncTask = this.runConversationalMemorySync({
           config,
           userMessage: text,
@@ -3427,14 +3600,14 @@ export class AgentOrchestrator {
           }
         });
         this.pendingMemorySync = syncTask;
-        // For explicit "remember/forget" requests, settle briefly BEFORE releasing isBusy so queued follow-ups stay ordered!
-        if (isExplicitMemoryCommand(text)) {
+        // For explicit "remember/forget" requests or clarifying follow-up answers, settle BEFORE releasing isBusy so chips & follow-ups stay ordered!
+        if (isExplicitMemoryCommand(text) || isClarifyingAnswer) {
           let memTimeout: NodeJS.Timeout | undefined;
           try {
             await Promise.race([
               syncTask,
               new Promise<void>((r) => {
-                memTimeout = setTimeout(r, 4500);
+                memTimeout = setTimeout(r, 6500);
               }),
             ]);
           } finally {
@@ -3442,13 +3615,166 @@ export class AgentOrchestrator {
           }
         }
       }
+
       this.isBusy = false;
+
+      // High-effort background post-turn reflection & self-correction (runs silently after substantive replies!)
+      if (
+        !this.isShutDown &&
+        !skipReflection &&
+        !options?.internalPrompt &&
+        this.messageQueue.length === 0 &&
+        replyForTurn &&
+        shouldReflectOnTurn(text, replyForTurn.text)
+      ) {
+        const reflTask = this.runPostTurnReflection({
+          turnSeq: currentTurnSeq,
+          replyMsgId: replyForTurn.id,
+          userMessage: text,
+          assistantReply: replyForTurn.text,
+          alreadySearchedWeb: turnUsedWebSearch,
+          config,
+        }).finally(() => {
+          if (this.pendingReflection === reflTask) {
+            this.pendingReflection = null;
+          }
+        });
+        this.pendingReflection = reflTask;
+      }
+
       const nextQueued = this.messageQueue.shift();
       if (nextQueued) {
         setTimeout(() => {
           void this.handleUserMessage(nextQueued.text, nextQueued.options);
         }, 50);
       }
+    }
+  }
+
+  /**
+   * High-effort post-turn reflection & self-correction (inspired by Meta Muse):
+   * Silently audits Haven's own reply against the user's Calendar, Gmail, Memories, active Tasks/Goals,
+   * and (when a factual claim went unverified) runs a live web double-check.
+   * Sends a humble, crisp follow-up DM ONLY when a genuine error, wrong assumption, or critical caveat is caught!
+   */
+  private async runPostTurnReflection(params: {
+    turnSeq: number;
+    replyMsgId: string;
+    userMessage: string;
+    assistantReply: string;
+    alreadySearchedWeb: boolean;
+    config: EngineConfig;
+  }): Promise<void> {
+    try {
+      if (this.isShutDown || this.turnSeq !== params.turnSeq) return;
+      if (this.reflectedMsgIds.has(params.replyMsgId)) return;
+      this.reflectedMsgIds.add(params.replyMsgId);
+      if (this.reflectedMsgIds.size > 60) {
+        const oldest = this.reflectedMsgIds.values().next().value;
+        if (oldest) this.reflectedMsgIds.delete(oldest);
+      }
+
+      // Let any background memory sync settle briefly so reflection sees updated personal facts
+      if (this.pendingMemorySync) {
+        let waitT: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([
+            this.pendingMemorySync.catch(() => {}),
+            new Promise<void>((r) => {
+              waitT = setTimeout(r, 3000);
+            }),
+          ]);
+        } finally {
+          if (waitT) clearTimeout(waitT);
+        }
+      }
+
+      if (this.isShutDown || this.isBusy || this.turnSeq !== params.turnSeq) return;
+
+      const p = this.profile.get();
+      const userTz = this.profile.getTimeZone();
+      const rawLocLabel = this.profile.getLocationSummary();
+      const shouldRedact = Boolean(params.config.redactPiiBeforeModel && params.config.provider !== 'local_ollama');
+      const redact = (val: string) =>
+        shouldRedact ? this.vault.redactTextForModel(val, { preserveEmails: true }).redacted : val;
+      const redactNoEmails = (val: string) =>
+        shouldRedact ? this.vault.redactTextForModel(val, { preserveEmails: false }).redacted : val;
+      const safeLocLabel = rawLocLabel ? redactNoEmails(rawLocLabel) : null;
+
+      // Exclude BOTH the current turn's user message and Haven's reply (passed separately below)
+      const recentHistory = this.messages
+        .filter((m) => (m.sender === 'user' || m.sender === 'haven') && m.text.trim() && !m.id.startsWith('welcome-'))
+        .slice(-7, -2)
+        .map((m) => ({
+          role: (m.sender === 'user' ? 'user' : 'assistant') as 'user' | 'assistant',
+          content: redact(m.text).slice(0, 220),
+        }));
+
+      const savedBankNames = this.getSavedBankNames();
+      const memoryContext = redact(`${this.profile.toPromptContext()}\n${this.memory.toPromptContext(params.userMessage)}`);
+      const connectorsContext = redact(this.connectors.toPromptContext(savedBankNames, userTz));
+
+      const audit = await auditTurnForCorrection(params.config, {
+        userMessage: redact(params.userMessage),
+        assistantReply: redact(params.assistantReply),
+        recentHistory,
+        memoryContext,
+        connectorsContext,
+        alreadySearchedWeb: params.alreadySearchedWeb,
+        userName: p.userName,
+        assistantName: p.assistantName,
+        userTimeZone: userTz,
+        locationLabel: safeLocLabel,
+      });
+
+      if (this.isShutDown || this.isBusy || this.turnSeq !== params.turnSeq) return;
+
+      if (audit.action === 'correct' && audit.message) {
+        await this.deliverProactiveMessage({
+          key: `reflect-corr-${params.replyMsgId}`,
+          source: 'correction',
+          text: audit.message,
+          quickReplies: audit.quickReplies,
+          skipCooldown: true,
+        });
+        return;
+      }
+
+      if (audit.action === 'verify_web' && audit.verifyQuery && !params.alreadySearchedWeb) {
+        // Strictly scrub & validate verifyQuery before sending to third-party web search (zero PII/emails/URLs/tokens!)
+        const safeVerifyQuery = sanitizePublicVerifyQuery(audit.verifyQuery, shouldRedact ? redactNoEmails : undefined);
+        if (!safeVerifyQuery) return;
+
+        const searchRes = await runGroqBrowserSearch(params.config, {
+          goal: safeVerifyQuery,
+          userTimeZone: userTz,
+          locationLabel: safeLocLabel,
+        });
+        if (this.isShutDown || this.isBusy || this.turnSeq !== params.turnSeq) return;
+        if (!searchRes?.answer) return;
+
+        const verified = await verifyCorrectionWithWebResults(params.config, {
+          userMessage: redact(params.userMessage),
+          assistantReply: redact(params.assistantReply),
+          claimToCheck: audit.claimToCheck || audit.verifyQuery,
+          liveVerifiedFindings: searchRes.answer,
+          userName: p.userName,
+          assistantName: p.assistantName,
+          userTimeZone: userTz,
+        });
+        if (this.isShutDown || this.isBusy || this.turnSeq !== params.turnSeq) return;
+        if (verified.shouldFollowUp && verified.message) {
+          await this.deliverProactiveMessage({
+            key: `reflect-corr-${params.replyMsgId}`,
+            source: 'correction',
+            text: verified.message,
+            quickReplies: verified.quickReplies,
+            skipCooldown: true,
+          });
+        }
+      }
+    } catch {
+      // Reflection is best-effort — never disturb chat on transient background failures
     }
   }
 
@@ -3459,6 +3785,7 @@ export class AgentOrchestrator {
     targetReplyMsgId?: string;
   }): Promise<void> {
     try {
+      if (this.isShutDown) return;
       const shouldRedact = Boolean(params.config.redactPiiBeforeModel && params.config.provider !== 'local_ollama');
       const redact = (val: string) =>
         shouldRedact ? this.vault.redactTextForModel(val, { preserveEmails: true }).redacted : val;
@@ -3472,16 +3799,23 @@ export class AgentOrchestrator {
           content: redact(m.text).slice(0, 260),
         }));
 
+      const contactsSummary = this.connectors
+        .getLearnedContacts()
+        .slice(0, 12)
+        .map((c) => `- ${c.name} <${c.email}>`)
+        .join('\n');
+
       const ops = await syncMemoriesFromTurn(params.config, {
         userMessage: redact(params.userMessage),
         assistantReply: redact(params.assistantReply),
         recentHistory,
         existingCatalog: redact(this.memory.toEditableCatalog()),
+        contactsSummary: contactsSummary ? redact(contactsSummary) : undefined,
         userTimeZone: this.profile.getTimeZone(),
         userName: this.profile.get().userName,
       });
 
-      if (!ops.length) return;
+      if (this.isShutDown || !ops.length) return;
       const applied = this.applyMemorySyncOps(ops);
       if (applied.length > 0 && params.targetReplyMsgId) {
         const target = this.messages.find((m) => m.id === params.targetReplyMsgId);
@@ -3511,19 +3845,24 @@ export class AgentOrchestrator {
           const mergedTitle = op.title || existing.title;
           const mergedDetail = op.detail !== undefined ? op.detail : existing.detail;
           const mergedSubject = op.subject === null ? '' : op.subject !== undefined ? op.subject : existing.subject || '';
-          if (isUnsafeSecretMemory(mergedTitle, mergedDetail, mergedSubject)) continue;
+          const mergedNeedsDetail =
+            op.needsDetail === null ? '' : op.needsDetail !== undefined ? op.needsDetail : existing.needsDetail || '';
+          if (isUnsafeSecretMemory(mergedTitle, mergedDetail, mergedSubject, mergedNeedsDetail)) continue;
           const updated = this.memory.update(op.id, {
             category: op.category,
             title: op.title,
             detail: op.detail,
             subject: op.subject,
             relevantDate: op.relevantDate,
+            status: op.status,
+            followUpAt: op.followUpAt,
+            needsDetail: op.needsDetail,
           });
           if (updated) {
             applied.push({ op: 'updated', id: updated.id, title: updated.title });
           }
         } else if (op.op === 'add') {
-          if (isUnsafeSecretMemory(op.title, op.detail, op.subject || '')) continue;
+          if (isUnsafeSecretMemory(op.title, op.detail, op.subject || '', op.needsDetail || '')) continue;
           const beforeIds = new Set(this.memory.list().map((m) => m.id));
           const saved = this.memory.add({
             category: op.category,
@@ -3531,6 +3870,9 @@ export class AgentOrchestrator {
             detail: op.detail,
             subject: op.subject,
             relevantDate: op.relevantDate,
+            status: op.status,
+            followUpAt: op.followUpAt,
+            needsDetail: op.needsDetail,
             source: 'learned',
           });
           applied.push({
@@ -3754,6 +4096,10 @@ export class AgentOrchestrator {
       });
     };
 
+    if (forceFreshCookies) {
+      await this.vm.ensureBooted();
+      await this.vm.clearContextCookies(site.domain);
+    }
     const restored = forceFreshCookies ? false : await this.vm.restoreSiteSession(site.domain);
     const currentVmUrl = this.vm.isRunning() ? this.vm.getState().currentUrl || '' : '';
     const alreadyOnSite =
@@ -3898,6 +4244,7 @@ export class AgentOrchestrator {
         syncCard(loginResult.frame);
 
         this.vault.clearSiteSession(site.domain);
+        await this.vm.clearContextCookies(site.domain);
         await this.vm.shred(`Refreshing ${site.siteName} session for clean retry`);
         await this.vm.navigate(site.loginUrl, `Reloaded ${site.siteName}`);
         const retryOpenFrame = await this.vm.waitForLoginPageReady(12000);
@@ -4212,6 +4559,7 @@ export class AgentOrchestrator {
   }
 
   async resumeAfterManualSignIn(): Promise<{ ok: boolean; error?: string }> {
+    this.turnSeq++;
     const pending = this.pendingManualSignIn;
     if (!pending) {
       return { ok: false, error: 'No pending website sign-in to resume.' };
@@ -4280,6 +4628,7 @@ export class AgentOrchestrator {
     promptId: string,
     payload: { decision: 'submit' | 'cancel'; code: string; trustDevice: boolean }
   ): Promise<boolean> {
+    this.turnSeq++;
     const pending = this.pendingTwoFactors.get(promptId);
     if (!pending) return false;
     this.pendingTwoFactors.delete(promptId);
@@ -5577,6 +5926,7 @@ export class AgentOrchestrator {
     if (!this.pendingApproval || this.pendingApproval.approvalId !== approvalId) {
       return false;
     }
+    this.turnSeq++;
 
     const pending = this.pendingApproval;
     this.pendingApproval = null;

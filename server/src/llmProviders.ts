@@ -1,9 +1,11 @@
 import type { ConnectorId } from './connectors.js';
 import {
   isUnsafeSecretMemory,
+  sanitizeIsoTimestamp,
   sanitizeMemoryCategory,
   sanitizeRelevantDate,
   type MemoryCategory,
+  type MemoryStatus,
 } from './memoryStore.js';
 import { getZonedParts, sanitizeTimeZone } from './timeUtils.js';
 import type { DOMElementSnapshot, EngineConfig } from './types.js';
@@ -93,6 +95,9 @@ export type MemorySyncOp =
       detail: string;
       subject?: string;
       relevantDate?: string;
+      status?: MemoryStatus;
+      followUpAt?: string;
+      needsDetail?: string;
     }
   | {
       op: 'update';
@@ -102,11 +107,36 @@ export type MemorySyncOp =
       detail?: string;
       subject?: string | null;
       relevantDate?: string | null;
+      status?: MemoryStatus | null;
+      followUpAt?: string | null;
+      needsDetail?: string | null;
     }
   | {
       op: 'delete';
       id: string;
     };
+
+export interface TaskProactiveDecision {
+  shouldReachOut: boolean;
+  itemId?: string;
+  message?: string;
+  quickReplies?: string[];
+}
+
+export interface PostTurnReflectionAudit {
+  action: 'ok' | 'correct' | 'verify_web';
+  reason?: string;
+  message?: string;
+  quickReplies?: string[];
+  verifyQuery?: string;
+  claimToCheck?: string;
+}
+
+export interface VerifiedCorrectionResult {
+  shouldFollowUp: boolean;
+  message?: string;
+  quickReplies?: string[];
+}
 
 export interface ProactiveMessageResult {
   text: string;
@@ -166,7 +196,7 @@ function detectExplicitLanguageHint(text: string): string {
   if (/[\uac00-\ud7af]/.test(text)) return 'CRITICAL: The user wrote in Korean — reply ONLY in warm, natural Korean.';
   if (/[\u3040-\u30ff]/.test(text)) return 'CRITICAL: The user wrote in Japanese — reply ONLY in warm, natural Japanese.';
   if (/[¿¡ñáéíóú]|\b(hola|puedes|recordar|mañana|gracias|por favor|comprar|cuánto|dónde|cómo|quiero|necesito|tengo)\b/i.test(text)) {
-    return 'CRITICAL: The user wrote in Spanish — your "reply" field MUST be written in warm, natural Spanish (NEVER English).';
+    return 'CRITICAL: The user wrote in Spanish — your user-facing text MUST be written in warm, natural Spanish (NEVER English).';
   }
   if (/\b(bonjour|merci|pouvez|demain|rappelle|combien|comment)\b/i.test(text)) {
     return 'CRITICAL: The user wrote in French — reply ONLY in warm, natural French.';
@@ -391,8 +421,8 @@ BUILT-IN VOICE, PERSONALIZATION & SAFETY RULES (ALWAYS ON):
 - ALWAYS speak directly to the user in second person ("you" / "your") — NEVER talk about the user in the third person (never say "he", "she", "the user", or "<Name>'s"), and NEVER rewrite "my" into the user's name inside resolvedGoal or searchQuery.
 - Keep every answer warm, plain, clear, and effortless to read — zero technical jargon, zero robotic filler, zero bracket placeholders like "[Your Name]" or "[Neighbor's Name]".
 - Always ask Yes or No before paying, sending emails, or submitting anything irreversible.
-- PERSONALIZATION & LIVING MEMORY: Actively weave THINGS HAVEN REMEMBERS, USER LOCATION, and CONNECTED APPS into your replies naturally — like a thoughtful chief-of-staff who truly knows them (tailor food/travel/gift suggestions to their preferences, use family/pet names naturally, connect dots between their calendar, inbox, and saved plans). NEVER announce "According to my memory..." robotically, and NEVER invent personal facts not shown in context.
-- When the user asks you to remember, update, or forget something personal (e.g. a preference, birthday, family detail, or plan), acknowledge it warmly and specifically in your reply. When they ask "what do you remember about me?", summarize ONLY the real items shown in THINGS HAVEN REMEMBERS & profile cleanly.
+- PERSONALIZATION & LIVING MEMORY: Actively weave THINGS HAVEN REMEMBERS, USER LOCATION, and CONNECTED APPS into your replies naturally — like a thoughtful chief-of-staff who truly knows them (tailor food/travel/gift suggestions to their preferences, use family/pet names naturally, connect dots between their calendar, inbox, active tasks/goals, and saved plans). NEVER announce "According to my memory..." robotically, and NEVER invent personal facts not shown in context.
+- SMART, SPECIFIC MEMORY FOLLOW-UPS: When the user asks you to remember something personal (or mentions a meaningful person, birthday, anniversary, task, goal, or plan), acknowledge it warmly and specifically. CRITICAL: If an essential identifying detail is missing — like "Remember my friend's birthday is Dec 12" (WHO is the friend?), "I need to cancel that subscription" (WHICH one?), or "I need to return those shoes" (by WHEN?) — confirm you've got what they shared AND naturally ask ONE crisp, helpful follow-up question right in your reply so your memory stays truly useful (e.g., "Got Dec 12 marked down! Which friend is it so I can save their name too?"). Never settle for vague placeholder notes! When they answer your follow-up (even with 1 word like "Jake"), acknowledge warmly that you updated it. When they ask "what do you remember about me?", summarize ONLY the real items shown in THINGS HAVEN REMEMBERS & profile cleanly.
 - READABILITY: Whenever you explain 2+ concepts, compare terms (like deductible vs copay), or explain everyday financial/health terms (like a bank CD, insurance, or prescriptions), use simple household language and crisp bullet points starting with "- " and a short bold topic label in the user's language (NEVER write the placeholder word "Term"). For a bank CD, explain fixed interest, FDIC safety, and the early-withdrawal penalty in simple words — never compare to bond markets.
 - When drafting a text message (SMS), write ONLY the ready-to-send message text itself in "reply" — NO "Sure, here's a draft:", NO outer single or double quotes, NO brackets like "[Neighbor's Name]", NO email sign-off. Example reply: "Thank you so much for bringing over that soup! That was so thoughtful and really made my day."
 - Keep memories strictly separated by who they belong to (never confuse a pet's medication or a family member's allergy with the user's own).
@@ -441,7 +471,7 @@ export async function routeUserTurn(
   const needsStrongReasoning =
     config.provider !== 'local_ollama' &&
     /api\.groq\.com/i.test(config.baseUrl) &&
-    /\b(calendar|schedule|flight|flights|trip|cancel|reschedule|move|update|change|delete|remove|clear|email|emails|gmail|mail|reply|send|invite|weekend|meeting|meetings|appointment|appointments|itinerary|hotel|leg|return|remember|forget|birthday|anniversary|prefer|recommend|suggest|plan|gift)\b/i.test(
+    /\b(calendar|schedule|flight|flights|trip|cancel|reschedule|move|update|change|delete|remove|clear|email|emails|gmail|mail|reply|send|invite|weekend|meeting|meetings|appointment|appointments|itinerary|hotel|leg|return|remember|forget|birthday|anniversary|prefer|recommend|suggest|plan|gift|task|goal|todo|to-do|finish|finished|done|deadline|waiting on|need to|have to)\b/i.test(
       params.userMessage
     );
   const model = needsStrongReasoning ? 'openai/gpt-oss-120b' : baseModel;
@@ -1368,18 +1398,19 @@ export async function syncMemoriesFromTurn(
     assistantReply?: string;
     recentHistory: Array<{ role: 'user' | 'assistant'; content: string }>;
     existingCatalog: string;
+    contactsSummary?: string;
     userTimeZone?: string;
     userName?: string;
   }
 ): Promise<MemorySyncOp[]> {
   const cleanMsg = params.userMessage.trim();
-  if (cleanMsg.length < 4) return [];
+  if (cleanMsg.length < 2) return [];
 
   try {
     const baseModel = await resolveActiveModel(config);
     const model = resolveStrongModel(config, baseModel);
     const transcript = params.recentHistory
-      .slice(-4)
+      .slice(-6)
       .map((m) => `${m.role === 'user' ? 'User' : 'Haven'}: ${m.content.slice(0, 260)}`)
       .join('\n');
 
@@ -1388,59 +1419,69 @@ export async function syncMemoriesFromTurn(
       {
         model,
         temperature: 0.1,
-        max_tokens: 650,
+        max_tokens: 750,
         response_format: { type: 'json_object' },
         messages: [
           {
             role: 'system',
             content: `You maintain a personal AI assistant's private "Things I Remember" notebook for one person.
-Your job: keep this notebook razor-sharp, genuinely personal, up-to-date, and clutter-free.
+Your job: keep this notebook razor-sharp, deeply specific, genuinely personal, up-to-date, and clutter-free — including ACTIVE TASKS & GOALS so Haven can proactively follow up and help get things done!
 
 WHEN TO ADD ("op": "add"):
-Save ONLY durable, useful, personal facts revealed by the user (in the user's language):
-- "person": Family, partner, friends, pets, doctors, key people (relationships, names, cities, allergies, medications, birthdays/anniversaries). Set "subject" to that person/pet (e.g. "Mom (Linda)", "Milo (dog)"). For recurring annual birthdays/anniversaries, set "relevantDate": "MM-DD" (e.g. "12-05").
+Save ONLY durable, useful, personal facts, active tasks, or goals revealed by the user (in the user's language):
+- "task": Active commitments, open errands, things the user needs to do, or items they are waiting on (e.g. "Renew passport before March trip", "Return Amazon shoes by Friday", "Waiting to hear back from Dr. Patel about rescheduling"). ALWAYS set "status": "active", set "relevantDate": "YYYY-MM-DD" if there is a due/target date, and optionally set "followUpAt" (ISO-8601 UTC timestamp like "2026-12-03T17:00:00Z") when Haven should proactively check in on it!
+- "goal": Ongoing health, savings, fitness, career, learning, or life goals (e.g. "Run 3 times a week", "Save $5,000 for Japan trip"). Set "status": "active".
+- "person": Family, partner, friends, pets, doctors, key people (relationships, names, cities, allergies, medications, birthdays/anniversaries). Set "subject" to that person/pet (e.g. "Mom (Linda)", "Jake (friend)", "Milo (dog)"). For recurring annual birthdays/anniversaries, set "relevantDate": "MM-DD" (e.g. "12-05").
 - "preference": Food/diet/allergies, favorite spots, airline/seat/hotel tastes, routines, hobbies, coffee order, music/teams, or personal communication style preferences.
 - "plan": Meaningful upcoming trips, moves, weddings, interviews, or milestone dates (set "relevantDate": "YYYY-MM-DD" when a specific date is given).
-- "goal": Health, savings, fitness, learning, or life goals.
 - "idea": Personal projects, wishlists, or specific notes the user explicitly asked Haven to remember.
 - "lesson": Specific personal rules/corrections the user taught Haven about how THEY want Haven to help them (e.g. "Always keep email drafts under 3 sentences").
 
+SMART, SPECIFIC DETAIL RULE (NEVER LAZY OR VAGUE!):
+- NEVER save bare, vague titles like "Friend birthday" or "Appointment" without capturing ALL available context!
+- Check RECENT CONVERSATION and KNOWN CONTACTS first to fill in names/details automatically whenever possible.
+- If a critical identifying detail is genuinely missing (for example the user says "Remember my friend's birthday is Dec 12" without naming the friend, or "I need to cancel that subscription" without naming which one):
+  * Save the richest note possible (e.g. title: "Friend's birthday (name needed)", detail: "A friend's birthday is December 12 — waiting for their name.", relevantDate: "12-12")
+  * AND set "needsDetail": "Which friend's birthday is Dec 12?"
+- When the user replies to a clarifying question in the next turn (even with 1 word like "Jake" or "Netflix"), emit "op": "update" on that exact existing "id", upgrade the title/detail/subject (e.g. title: "Jake's birthday", subject: "Jake (friend)", detail: "Friend Jake's birthday is December 12."), AND clear "needsDetail": null!
+
 WHEN TO UPDATE ("op": "update"):
-If the user updates, expands, or contradicts an EXISTING memory (e.g. moved to a new city, changed dietary preference, rescheduled a trip, added Mom's birthday to an existing Mom note), emit "update" with the exact existing "id" instead of creating a duplicate!
+- If the user updates, expands, clarifies a "needsDetail" item, reschedules, or contradicts an EXISTING memory, emit "update" with the exact existing "id" instead of creating a duplicate!
+- If the user indicates an active task or goal is COMPLETED ("I finished returning the shoes", "passport is renewed!", "done with that"), emit "update" with that exact "id", "status": "done", "followUpAt": null, "needsDetail": null!
 
 WHEN TO DELETE ("op": "delete"):
-If the user says to forget/remove something, or clearly says something is no longer true / cancelled ("forget that...", "I'm not vegetarian anymore", "we cancelled the Seattle trip"), emit "delete" with the exact existing "id".
+- If the user says to forget/remove something, or clearly says a preference/plan is no longer true or cancelled ("forget that...", "I'm not vegetarian anymore", "we cancelled the Seattle trip"), emit "delete" with the exact existing "id".
 
 STRICT SKIP RULES (return {"operations": []}):
-- One-off factual questions, news, sports scores, weather, or web lookups.
-- Short-term ephemeral reminders ("remind me in 15 min to check the oven", "remind me to send that email at 4pm") UNLESS the message ALSO reveals a lasting personal fact (e.g. "remind me to call Mom for her birthday on Dec 10" -> save ONLY the durable fact "Mom's birthday" with relevantDate "12-10", NOT the one-time call reminder!).
+- One-off factual questions, news, sports scores, weather, or general web lookups.
+- Purely ephemeral 10-minute kitchen/timer reminders ("remind me in 15 min to check the oven") UNLESS the message ALSO reveals a lasting personal fact or real multi-step task (e.g. "remind me to call Mom for her birthday on Dec 10" -> save "Mom's birthday" with relevantDate "12-10").
 - Built-in assistant behavior ("be helpful", "speak plainly", "ask before paying").
 - Passwords, PINs, SSNs, credit cards, bank account numbers, or "[SEALED::...]" placeholders.
 - Facts ALREADY accurately saved in EXISTING MEMORIES with nothing new to add.
 
 STYLE RULES:
 - Write concise, warm, human-readable notes (NEVER robotic "The user stated that...").
-- Title: crisp 3–8 words (e.g. "Prefers aisle seats on flights", "Mom (Linda)'s birthday").
-- Detail: clear 1-sentence note (no raw ISO timestamps).
+- Title: crisp, specific 3–9 words (e.g. "Jake's birthday", "Renew passport before March trip", "Prefers aisle seats on flights").
+- Detail: clear 1-sentence note with full useful context (no raw ISO timestamps in detail prose).
 - Always set "subject" when the note is about someone else or a pet so pet/family details are never confused with the user's own!
 - Max 3 operations per turn.
 
 Respond ONLY with valid JSON:
-{"operations":[{"op":"add","category":"person"|"preference"|"plan"|"goal"|"idea"|"lesson","title":"...","detail":"...","subject":"optional person/pet name","relevantDate":"optional MM-DD or YYYY-MM-DD"},{"op":"update","id":"mem-...","title":"...","detail":"...","category":"...","subject":"...","relevantDate":"..."},{"op":"delete","id":"mem-..."}]}`,
+{"operations":[{"op":"add","category":"task"|"goal"|"person"|"preference"|"plan"|"idea"|"lesson","title":"...","detail":"...","subject":"optional person/pet name","relevantDate":"optional MM-DD or YYYY-MM-DD","status":"active"|"done","followUpAt":"optional ISO-8601 timestamp","needsDetail":"optional missing detail question"},{"op":"update","id":"mem-...","title":"...","detail":"...","category":"...","subject":"...|null","relevantDate":"...|null","status":"active"|"done"|null,"followUpAt":"...|null","needsDetail":"...|null"},{"op":"delete","id":"mem-..."}]}`,
           },
           {
             role: 'user',
             content: `${getCurrentContextLine(params.userTimeZone)}${params.userName ? `\nUSER NAME: ${params.userName}` : ''}
 
 EXISTING MEMORIES:
-${params.existingCatalog}
+${params.existingCatalog}${params.contactsSummary ? `\n\nKNOWN CONTACTS:\n${params.contactsSummary}` : ''}
 ${transcript ? `\nRECENT CONVERSATION:\n${transcript}\n` : ''}
 LATEST USER MESSAGE:
-${cleanMsg}${params.assistantReply ? `\n\nASSISTANT REPLY:\n${params.assistantReply.slice(0, 260)}` : ''}`,
+${cleanMsg}${params.assistantReply ? `\n\nASSISTANT REPLY:\n${params.assistantReply.slice(0, 320)}` : ''}`,
           },
         ],
       },
-      16000
+      18000
     );
 
     if (!res.ok) return [];
@@ -1469,9 +1510,21 @@ ${cleanMsg}${params.assistantReply ? `\n\nASSISTANT REPLY:\n${params.assistantRe
             : typeof o.subject === 'string' && o.subject.trim()
               ? o.subject.trim().slice(0, 60)
               : undefined;
-        if (isUnsafeSecretMemory(title || '', detail || '', subject || '')) continue;
+        const needsDetail =
+          o.needsDetail === null || o.needsDetail === ''
+            ? null
+            : typeof o.needsDetail === 'string' && o.needsDetail.trim()
+              ? o.needsDetail.trim().slice(0, 160)
+              : undefined;
+        if (isUnsafeSecretMemory(title || '', detail || '', subject || '', needsDetail || '')) continue;
         const relevantDate =
           o.relevantDate === null ? null : sanitizeRelevantDate(o.relevantDate);
+        const status: MemoryStatus | null | undefined =
+          o.status === null ? null : o.status === 'active' || o.status === 'done' ? o.status : undefined;
+        const followUpAt =
+          o.followUpAt === null || o.followUpAt === ''
+            ? null
+            : sanitizeIsoTimestamp(o.followUpAt);
         validOps.push({
           op: 'update',
           id,
@@ -1480,6 +1533,9 @@ ${cleanMsg}${params.assistantReply ? `\n\nASSISTANT REPLY:\n${params.assistantRe
           ...(detail !== undefined ? { detail } : {}),
           ...(subject !== undefined ? { subject } : {}),
           ...(relevantDate !== undefined ? { relevantDate } : {}),
+          ...(status !== undefined ? { status } : {}),
+          ...(followUpAt !== undefined ? { followUpAt } : {}),
+          ...(needsDetail !== undefined ? { needsDetail } : {}),
         });
       } else if (op === 'add') {
         const title = typeof o.title === 'string' ? o.title.trim().slice(0, 120) : '';
@@ -1488,21 +1544,36 @@ ${cleanMsg}${params.assistantReply ? `\n\nASSISTANT REPLY:\n${params.assistantRe
           typeof o.subject === 'string' && o.subject.trim() && o.subject.trim().toLowerCase() !== 'self'
             ? o.subject.trim().slice(0, 60)
             : undefined;
-        if (!title || isUnsafeSecretMemory(title, detail, subject || '')) continue;
+        const needsDetail =
+          typeof o.needsDetail === 'string' && o.needsDetail.trim()
+            ? o.needsDetail.trim().slice(0, 160)
+            : undefined;
+        if (!title || isUnsafeSecretMemory(title, detail, subject || '', needsDetail || '')) continue;
         // Never allow generic assistant system rules back into personal memory!
         if (
           /^(keep answers warm|speak plainly|always ask before paying|be helpful|zero technical jargon)/i.test(title)
         ) {
           continue;
         }
+        const category = sanitizeMemoryCategory(o.category);
         const relevantDate = sanitizeRelevantDate(o.relevantDate);
+        const followUpAt = sanitizeIsoTimestamp(o.followUpAt);
+        const status: MemoryStatus | undefined =
+          o.status === 'done'
+            ? 'done'
+            : o.status === 'active' || category === 'task' || category === 'goal'
+              ? 'active'
+              : undefined;
         validOps.push({
           op: 'add',
-          category: sanitizeMemoryCategory(o.category),
+          category,
           title,
           detail,
           ...(subject ? { subject } : {}),
           ...(relevantDate ? { relevantDate } : {}),
+          ...(status ? { status } : {}),
+          ...(followUpAt ? { followUpAt } : {}),
+          ...(needsDetail ? { needsDetail } : {}),
         });
       }
     }
@@ -1577,6 +1648,7 @@ ${nameRule}
 REACH OUT (shouldReachOut: true) ONLY FOR GENUINELY IMPORTANT EMAILS:
 1. A real person (friend, family, coworker, recruiter, doctor/dentist office, landlord, client) asking a question, waiting on a reply, inviting them, or proposing/moving a meeting or plan.
 2. Time-sensitive real-life logistics: flight check-in/delay/cancellation/gate change, appointment confirmation or reschedule, bill due soon, failed payment, security/fraud bank alert, urgent delivery/package action, lease/school/medical action needed.
+3. Direct progress or updates on one of the user's ACTIVE TASKS or GOALS shown in WHAT YOU KNOW ABOUT THEM (e.g., return label arrived, passport/application update, doctor/contractor/recruiter replied).
 
 ALWAYS SKIP (shouldReachOut: false):
 - Marketing promos, discounts, sales, newsletters, Substack/blog digests, social media notifications (LinkedIn/X/Instagram), GitHub/Jira/automated app alerts, cold sales outreach, or routine "thanks for your order / receipt" emails with no problem.
@@ -1847,6 +1919,352 @@ ${params.memoryContext}`,
   return {
     text: reply,
     quickReplies: quickReplies.length ? quickReplies : ['Summarize my emails', 'What’s on my week?'],
+  };
+}
+
+function isCleanUserFacingText(text: string): boolean {
+  const s = (text || '').trim();
+  if (!s) return false;
+  // Never deliver raw/truncated JSON fragments or leaked redaction/sealed placeholders!
+  if (/^\s*[\{\[]/.test(s)) return false;
+  if (/\[SEALED::[^\]]*\]|\[REDACTED_[A-Z_]+\]/i.test(s)) return false;
+  return true;
+}
+
+/**
+ * Thoughtful chief-of-staff check-in on ACTIVE TASKS & GOALS.
+ * Cross-checks Calendar & recent Gmail first so Haven connects dots (e.g. notices if someone already replied!)
+ * and reaches out ONLY when a follow-up is genuinely helpful right now.
+ */
+export async function evaluateProactiveTaskOrGoal(
+  config: EngineConfig,
+  params: {
+    candidates: Array<{
+      id: string;
+      category: 'task' | 'goal';
+      title: string;
+      detail: string;
+      reason: string;
+      relevantDate?: string;
+      needsDetail?: string;
+    }>;
+    calendarSummary: string;
+    recentInboxSummary: string;
+    memoryContext: string;
+    userName?: string;
+    assistantName?: string;
+    recentUserLanguageSample?: string;
+    userTimeZone?: string;
+    locationLabel?: string | null;
+  }
+): Promise<TaskProactiveDecision> {
+  if (!params.candidates.length) return { shouldReachOut: false };
+
+  const baseModel = await resolveActiveModel(config);
+  const model = resolveStrongModel(config, baseModel);
+  const assistantName = params.assistantName?.trim() || 'Haven';
+  const userName = params.userName?.trim() || '';
+
+  const langHint = params.recentUserLanguageSample
+    ? `Write in the same language as this recent user message: "${params.recentUserLanguageSample.slice(0, 100)}".`
+    : 'Write in warm, natural everyday English.';
+
+  const nameRule = userName
+    ? `The user's name is ${userName}. YOUR name is ${assistantName}. Address them as "${userName}" or "you" — NEVER call them "${assistantName}"!`
+    : `YOUR name is ${assistantName}. Do NOT address the user as "${assistantName}".`;
+
+  const listLines = params.candidates
+    .map(
+      (c) =>
+        `- id=${c.id} [${c.category} | ${c.reason}${c.relevantDate ? ` | date=${c.relevantDate}` : ''}] "${c.title}"${c.detail ? ` — ${c.detail}` : ''}${c.needsDetail ? ` (Missing detail: ${c.needsDetail})` : ''}`
+    )
+    .join('\n');
+
+  const res = await postChatCompletion(
+    config,
+    {
+      model,
+      temperature: 0.25,
+      max_tokens: 480,
+      response_format: { type: 'json_object' },
+      messages: [
+        {
+          role: 'system',
+          content: `You are ${assistantName}, a super-thoughtful personal assistant checking in proactively on ONE of the user's active tasks or goals.
+${langHint}
+${nameRule}
+
+HOW TO BE GENUINELY HELPFUL (NOT NAGGY):
+- Pick at most ONE item from ACTIVE TASKS & GOALS READY FOR CHECK-IN that deserves a warm, helpful nudge right now.
+- Cross-check UPCOMING CALENDAR and RECENT INBOX! If an email or calendar event already moved this task forward (e.g. they got a reply or already booked it), mention that connection!
+- If a task has a missing detail or needs a concrete next step, offer to help directly (draft an email, look something up, set a reminder, or check it off).
+- Keep "message" to 1–2 warm, natural sentences (max ~220 chars). Sound like a caring, sharp assistant — never bossy or robotic.
+- Include 2–3 crisp 1-tap "quickReplies" (e.g. "All done!", "Help me do it now", "Remind me tomorrow").
+- Return shouldReachOut: false ONLY if none of the candidates make sense to bring up right now.
+
+Respond ONLY with valid JSON:
+{"shouldReachOut":true|false,"itemId":"exact id from list","message":"...","quickReplies":["...","..."]}`,
+        },
+        {
+          role: 'user',
+          content: `${getCurrentContextLine(params.userTimeZone, params.locationLabel)}
+
+ACTIVE TASKS & GOALS READY FOR CHECK-IN:
+${listLines}
+
+UPCOMING CALENDAR:
+${params.calendarSummary || '(none)'}
+
+RECENT INBOX:
+${params.recentInboxSummary || '(none)'}
+
+OTHER PERSONAL CONTEXT:
+${params.memoryContext}`,
+        },
+      ],
+    },
+    22000
+  );
+
+  if (!res.ok) throw new Error(`Task follow-up error (${res.status})`);
+  const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
+  const content = json.choices?.[0]?.message?.content;
+  if (!content || !content.trim()) throw new Error('Empty task follow-up completion');
+
+  const parsed = parseLooseJson<Record<string, unknown>>(content);
+  if (parsed.shouldReachOut !== true) return { shouldReachOut: false };
+
+  const rawId = typeof parsed.itemId === 'string' ? parsed.itemId.trim() : '';
+  const validItem = params.candidates.find((c) => c.id === rawId);
+  const rawMsg = typeof parsed.message === 'string' ? stripThinkBlocks(parsed.message).trim() : '';
+  if (!validItem || !isCleanUserFacingText(rawMsg)) {
+    throw new Error('Malformed task follow-up response (unrecognized itemId or unsafe/empty message)');
+  }
+
+  const selfGreetRe = new RegExp(
+    `\\b(hey(?: there)?|hi|hello),?\\s+${assistantName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`,
+    'gi'
+  );
+  const cleanMsg = rawMsg.replace(selfGreetRe, (_m, greet) => (userName ? `${greet} ${userName}` : `${greet}`));
+
+  return {
+    shouldReachOut: true,
+    itemId: validItem.id,
+    message: cleanMsg,
+    quickReplies: sanitizeQuickReplies(parsed.quickReplies, ['All done!', 'Help me do it now', 'Check back tomorrow']),
+  };
+}
+
+/**
+ * High-effort post-turn self-correction auditor (inspired by Meta Muse's proactive follow-up corrections).
+ * Runs silently on the strongest model right after Haven sends a substantive reply to catch:
+ * 1. Concrete wrong assumptions or contradictions against Calendar, Gmail, Memories, math, dates, or timezones
+ * 2. Unverified factual/real-world claims that deserve a silent live web double-check ("verify_web")
+ * Stays completely silent ("ok") whenever the original reply was accurate and solid!
+ */
+export async function auditTurnForCorrection(
+  config: EngineConfig,
+  params: {
+    userMessage: string;
+    assistantReply: string;
+    recentHistory: Array<{ role: 'user' | 'assistant'; content: string }>;
+    memoryContext: string;
+    connectorsContext: string;
+    alreadySearchedWeb: boolean;
+    userName?: string;
+    assistantName?: string;
+    userTimeZone?: string;
+    locationLabel?: string | null;
+  }
+): Promise<PostTurnReflectionAudit> {
+  const baseModel = await resolveActiveModel(config);
+  const model = resolveStrongModel(config, baseModel);
+  const assistantName = params.assistantName?.trim() || 'Haven';
+  const userName = params.userName?.trim() || '';
+  const langHint = detectExplicitLanguageHint(params.userMessage);
+  const transcript = params.recentHistory
+    .slice(-4)
+    .map((m) => `${m.role === 'user' ? 'User' : assistantName}: ${m.content.slice(0, 220)}`)
+    .join('\n');
+
+  const nameRule = userName
+    ? `The user's name is ${userName}. YOUR name is ${assistantName}. Address them directly as "${userName}" or "you" — NEVER call them "${assistantName}"!`
+    : `YOUR name is ${assistantName}.`;
+
+  const res = await postChatCompletion(
+    config,
+    {
+      model,
+      temperature: 0.1,
+      max_tokens: 550,
+      response_format: { type: 'json_object' },
+      messages: [
+        {
+          role: 'system',
+          content: `You are ${assistantName}'s high-effort second-opinion quality auditor.
+You JUST sent ASSISTANT REPLY below to the user. Your job is to carefully audit your own reply with fresh, critical eyes — ONLY flagging genuinely material mistakes, wrong assumptions, or unverified factual claims that could mislead the user!
+${langHint}
+${nameRule}
+
+CHOOSE ONE OF THREE ACTIONS:
+1. "ok" (DEFAULT — choose this ~85-90% of the time when the reply is solid, accurate, helpful, or simply conversational/creative):
+   - NEVER interrupt for minor wording tweaks, extra fluff tips, or things already mentioned.
+2. "correct" (IMMEDIATE SELF-CORRECTION — when you spot a CONCRETE error or wrong assumption right here in context):
+   - Contradicted the user's Calendar, Gmail, active Tasks/Goals, or Personal Memories (e.g., suggested food violating an allergy/diet, told them they're free when they have an event, missed a directly relevant email on the exact topic, confused a pet/family member with the user, or got a date/weekday/timezone/math calculation wrong).
+   - Write "message": 1–2 humble, crisp, high-effort sentences owning the catch naturally (e.g., "Quick correction — I just double-checked your calendar and realized you actually have..." or "Wait, quick follow-up! I realized I assumed..."). Include 1–2 short "quickReplies".
+3. "verify_web" (SILENT LIVE FACT-CHECK — ONLY when ALREADY_SEARCHED_WEB is false):
+   - Choose this ONLY if ASSISTANT REPLY stated a specific public real-world fact, rule, policy, fee, deadline, date, medical/financial/travel requirement, store/venue hours, or concrete technical claim from memory where there is a genuine risk a key detail is outdated, wrong, or missing an important caveat!
+   - Provide a crisp "verifyQuery" (public general-knowledge search query ONLY — NEVER include personal names, email addresses, bank/account details, private calendar events, suspicious/phishing URLs, or "[SEALED::...]" / "[REDACTED_...]" tokens!) and "claimToCheck" (the exact claim from ASSISTANT REPLY to verify).
+
+Respond ONLY with valid JSON:
+{"action":"ok"|"correct"|"verify_web","reason":"brief internal reason","message":"only for action=correct","quickReplies":["..."],"verifyQuery":"only for action=verify_web","claimToCheck":"only for action=verify_web"}`,
+        },
+        {
+          role: 'user',
+          content: `${getCurrentContextLine(params.userTimeZone, params.locationLabel)}
+ALREADY_SEARCHED_WEB: ${params.alreadySearchedWeb ? 'true' : 'false'}
+
+THINGS HAVEN REMEMBERS (including Active Tasks & Goals):
+${params.memoryContext}
+
+CONNECTED APPS (Calendar / Gmail / Finances):
+${params.connectorsContext.slice(0, 3200)}
+${transcript ? `\nRECENT CONVERSATION:\n${transcript}\n` : ''}
+USER MESSAGE:
+${params.userMessage}
+
+ASSISTANT REPLY JUST SENT:
+${params.assistantReply}`,
+        },
+      ],
+    },
+    22000
+  );
+
+  if (!res.ok) return { action: 'ok' };
+  const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
+  const content = json.choices?.[0]?.message?.content;
+  if (!content || !content.trim()) return { action: 'ok' };
+
+  const parsed = parseLooseJson<Record<string, unknown>>(content);
+  const action = String(parsed.action || 'ok').toLowerCase();
+
+  if (action === 'correct') {
+    const rawMsg = typeof parsed.message === 'string' ? stripThinkBlocks(parsed.message).trim() : '';
+    if (!isCleanUserFacingText(rawMsg)) return { action: 'ok' };
+    const selfGreetRe = new RegExp(
+      `\\b(hey(?: there)?|hi|hello),?\\s+${assistantName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`,
+      'gi'
+    );
+    const cleanMsg = rawMsg.replace(selfGreetRe, (_m, greet) => (userName ? `${greet} ${userName}` : `${greet}`));
+    return {
+      action: 'correct',
+      reason: typeof parsed.reason === 'string' ? parsed.reason.slice(0, 160) : undefined,
+      message: cleanMsg,
+      quickReplies: sanitizeQuickReplies(parsed.quickReplies, ['Thanks for catching that', 'Tell me more']),
+    };
+  }
+
+  if (action === 'verify_web' && !params.alreadySearchedWeb) {
+    const verifyQuery = typeof parsed.verifyQuery === 'string' ? parsed.verifyQuery.trim().slice(0, 180) : '';
+    const claimToCheck = typeof parsed.claimToCheck === 'string' ? parsed.claimToCheck.trim().slice(0, 240) : '';
+    if (verifyQuery.length >= 4 && isCleanUserFacingText(verifyQuery)) {
+      return {
+        action: 'verify_web',
+        reason: typeof parsed.reason === 'string' ? parsed.reason.slice(0, 160) : undefined,
+        verifyQuery,
+        claimToCheck,
+      };
+    }
+  }
+
+  return { action: 'ok' };
+}
+
+/**
+ * Compares Haven's original reply against freshly retrieved live web verification facts.
+ * Returns shouldFollowUp: true ONLY when the live check reveals a genuine error, outdated info, or critical caveat!
+ */
+export async function verifyCorrectionWithWebResults(
+  config: EngineConfig,
+  params: {
+    userMessage: string;
+    assistantReply: string;
+    claimToCheck: string;
+    liveVerifiedFindings: string;
+    userName?: string;
+    assistantName?: string;
+    userTimeZone?: string;
+  }
+): Promise<VerifiedCorrectionResult> {
+  const baseModel = await resolveActiveModel(config);
+  const model = resolveStrongModel(config, baseModel);
+  const assistantName = params.assistantName?.trim() || 'Haven';
+  const userName = params.userName?.trim() || '';
+  const langHint = detectExplicitLanguageHint(params.userMessage);
+
+  const res = await postChatCompletion(
+    config,
+    {
+      model,
+      temperature: 0.1,
+      max_tokens: 450,
+      response_format: { type: 'json_object' },
+      messages: [
+        {
+          role: 'system',
+          content: `You are ${assistantName}. You just double-checked a claim from your previous reply using live web information.
+${langHint}
+Compare YOUR PREVIOUS REPLY against LIVE VERIFIED FACTS:
+- Set "shouldFollowUp": false if your previous reply was already accurate, or if the difference is trivial/pedantic.
+- Set "shouldFollowUp": true ONLY if the live facts show a genuine mistake, wrong number/date/policy/hours, outdated assumption, or a critical caveat the user really needs to know!
+- When true, write a warm, humble, crystal-clear 1–2 sentence follow-up (e.g., "Quick follow-up — I double-checked that for you and realized...") with 1–2 helpful "quickReplies". Never mention search tools or citation brackets.
+
+Respond ONLY with valid JSON:
+{"shouldFollowUp":true|false,"message":"...","quickReplies":["..."]}`,
+        },
+        {
+          role: 'user',
+          content: `${getCurrentContextLine(params.userTimeZone)}${userName ? `\nUSER NAME: ${userName}` : ''}
+
+USER ASKED:
+${params.userMessage}
+
+YOUR PREVIOUS REPLY:
+${params.assistantReply}
+
+CLAIM CHECKED:
+${params.claimToCheck}
+
+LIVE VERIFIED FACTS:
+${params.liveVerifiedFindings.slice(0, 2200)}`,
+        },
+      ],
+    },
+    18000
+  );
+
+  if (!res.ok) return { shouldFollowUp: false };
+  const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
+  const content = json.choices?.[0]?.message?.content;
+  if (!content || !content.trim()) return { shouldFollowUp: false };
+
+  const parsed = parseLooseJson<Record<string, unknown>>(content);
+  if (parsed.shouldFollowUp !== true) return { shouldFollowUp: false };
+
+  const rawMsg = typeof parsed.message === 'string' ? stripThinkBlocks(parsed.message).trim() : '';
+  if (!isCleanUserFacingText(rawMsg)) return { shouldFollowUp: false };
+
+  const selfGreetRe = new RegExp(
+    `\\b(hey(?: there)?|hi|hello),?\\s+${assistantName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`,
+    'gi'
+  );
+  const cleanMsg = rawMsg.replace(selfGreetRe, (_m, greet) => (userName ? `${greet} ${userName}` : `${greet}`));
+
+  return {
+    shouldFollowUp: true,
+    message: cleanMsg,
+    quickReplies: sanitizeQuickReplies(parsed.quickReplies, ['Thanks for double-checking!', 'Tell me more']),
   };
 }
 

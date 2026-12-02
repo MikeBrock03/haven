@@ -7,6 +7,8 @@ import {
   AgentOrchestrator,
   isExplicitMemoryCommand,
   isInMorningBriefingWindow,
+  sanitizePublicVerifyQuery,
+  shouldReflectOnTurn,
   shouldSyncMemoryForMessage,
 } from '../src/agentOrchestrator.js';
 import {
@@ -223,12 +225,13 @@ describe('LocalProfileStore — proactive settings & quiet hours', () => {
     // 2:00 PM PST on Nov 30, 2026 = Nov 30 22:00 UTC -> daytime!
     assert.equal(profile.isInQuietHours(new Date('2026-11-30T22:00:00Z')), false);
 
-    // Turning quiet hours off (0..0)
-    profile.update({ quietHoursStart: 0, quietHoursEnd: 0, morningBriefEnabled: false });
+    // Turning quiet hours off (0..0) — proactive & morning check-ins stay ALWAYS ON even if legacy patch passes false!
+    profile.update({ quietHoursStart: 0, quietHoursEnd: 0, proactiveEnabled: false, morningBriefEnabled: false });
     assert.equal(profile.isInQuietHours(new Date('2026-12-01T07:30:00Z')), false);
 
     const reloaded = new LocalProfileStore(dir);
-    assert.equal(reloaded.get().morningBriefEnabled, false);
+    assert.equal(reloaded.get().proactiveEnabled, true);
+    assert.equal(reloaded.get().morningBriefEnabled, true);
     assert.equal(reloaded.get().quietHoursStart, 0);
   });
 });
@@ -637,10 +640,8 @@ describe('AgentOrchestrator — end-to-end proactive delivery, transactional saf
       assert.equal(appliedDel[0].op, 'deleted');
       assert.equal(memory.list().length, 0);
 
-      // 5. Natural-language proactive setting toggle inside chat
-      await agent.handleUserMessage('Turn off morning briefings');
-      assert.equal(profile.get().morningBriefEnabled, false);
-      await agent.handleUserMessage('Turn on morning briefings');
+      // 5. Proactive intelligence stays ALWAYS ON (never silently disabled)
+      assert.equal(profile.get().proactiveEnabled, true);
       assert.equal(profile.get().morningBriefEnabled, true);
     } finally {
       globalThis.fetch = realFetch;
@@ -1583,6 +1584,739 @@ describe('Blind-review P0 & P1 security, reliability & edge-case regressions', (
       globalThis.fetch = realFetch;
       agent.shutdown({ discardPendingWrites: true });
       await vm.shutdown().catch(() => {});
+    }
+  });
+});
+
+describe('Active tasks, smart clarifying memory, and high-effort post-turn self-correction', () => {
+  it('persists active tasks/goals with followUpAt & needsDetail, guards secrets in needsDetail, and finds proactive follow-up candidates', () => {
+    const dir = makeTmpDir();
+    const store = new EncryptedMemoryStore(dir);
+
+    // Secret hidden inside needsDetail MUST be blocked!
+    assert.equal(isUnsafeSecretMemory('Note', 'Regular text', '', 'password: MySecret123'), true);
+    assert.throws(() =>
+      store.add({
+        category: 'task',
+        title: 'Reset login',
+        detail: 'Need to update account',
+        needsDetail: 'pin: 9921',
+        source: 'manual',
+      })
+    );
+
+    const now = new Date('2026-12-01T18:00:00Z');
+    const dueTask = store.add({
+      category: 'task',
+      title: 'Return Amazon running shoes',
+      detail: 'Drop off at UPS store before Friday return window closes.',
+      relevantDate: '2026-12-04',
+      followUpAt: '2026-12-01T17:00:00Z', // 1h ago -> due now!
+      source: 'learned',
+    });
+    const doneTask = store.add({
+      category: 'task',
+      title: 'Pay electric bill',
+      detail: 'Paid PG&E online.',
+      status: 'done',
+      followUpAt: '2026-12-01T12:00:00Z',
+      source: 'learned',
+    });
+    const vagueBirthday = store.add({
+      category: 'person',
+      title: "Friend's birthday (name needed)",
+      detail: "A friend's birthday is December 12 — waiting for their name.",
+      relevantDate: '12-12',
+      needsDetail: "Which friend's birthday is Dec 12?",
+      source: 'learned',
+    });
+
+    assert.equal(dueTask.status, 'active');
+    assert.equal(doneTask.status, 'done');
+    assert.equal(store.hasIncompleteDetailMemories(), true);
+    assert.equal(store.listActiveTasksAndGoals().length, 1);
+
+    // Reload from encrypted disk preserves status, followUpAt, and needsDetail cleanly!
+    const reloaded = new EncryptedMemoryStore(dir);
+    assert.equal(reloaded.getById(dueTask.id)?.status, 'active');
+    assert.equal(reloaded.getById(dueTask.id)?.followUpAt, '2026-12-01T17:00:00.000Z');
+    assert.equal(reloaded.getById(vagueBirthday.id)?.needsDetail, "Which friend's birthday is Dec 12?");
+    assert.match(reloaded.toEditableCatalog(), /needsDetail="Which friend's birthday is Dec 12\?"/);
+
+    // Only the active due task is returned as a proactive candidate (done task is skipped!)
+    const cands = reloaded.findProactiveTaskOrGoalCandidates('America/Los_Angeles', now);
+    assert.equal(cands.length, 1);
+    assert.equal(cands[0].item.id, dueTask.id);
+    assert.equal(cands[0].reason, 'scheduled_followup');
+
+    // markFollowedUp records lastFollowedUpAt, clears past-due followUpAt, and suppresses immediate repeat!
+    reloaded.markFollowedUp(dueTask.id, undefined, now);
+    assert.equal(reloaded.findProactiveTaskOrGoalCandidates('America/Los_Angeles', now).length, 0);
+
+    // Filling in the missing friend name clears needsDetail cleanly
+    const clarified = reloaded.update(vagueBirthday.id, {
+      title: "Jake's birthday",
+      subject: 'Jake (friend)',
+      detail: "Friend Jake's birthday is December 12.",
+      needsDetail: null,
+    });
+    assert.equal(clarified?.title, "Jake's birthday");
+    assert.equal(clarified?.subject, 'Jake (friend)');
+    assert.equal(clarified?.needsDetail, undefined);
+    assert.equal(reloaded.hasIncompleteDetailMemories(), false);
+  });
+
+  it('triggers conversational memory sync for 1-word clarifying replies (like "Jake") and active task phrases', () => {
+    assert.equal(
+      shouldSyncMemoryForMessage('Jake', 'Got Dec 12 marked down! Which friend is it so I can save their name too?'),
+      true
+    );
+    assert.equal(shouldSyncMemoryForMessage('I need to renew my passport before our March trip'), true);
+    assert.equal(shouldSyncMemoryForMessage('I finished returning those Amazon shoes!'), true);
+    assert.equal(shouldSyncMemoryForMessage('All done with the dentist call'), true);
+    assert.equal(shouldSyncMemoryForMessage('thanks!'), false);
+
+    // shouldReflectOnTurn skips tiny/clarifying replies and runs on substantive answers
+    assert.equal(shouldReflectOnTurn('thanks!', 'You are very welcome, let me know anytime!'), false);
+    assert.equal(
+      shouldReflectOnTurn(
+        "Remember my friend's birthday is Dec 12",
+        'Got Dec 12 noted! Which friend is it so I can save their name too?'
+      ),
+      false
+    );
+    assert.equal(
+      shouldReflectOnTurn(
+        'Can I bring a full-size shampoo bottle in my carry-on bag?',
+        'Yes, domestic flights allow standard bottles in carry-on bags as long as they are sealed tightly.'
+      ),
+      true
+    );
+  });
+
+  it('delivers proactive active-task check-ins and completes 2-turn smart clarifying birthday flow end-to-end', async () => {
+    const dir = makeTmpDir();
+    const realFetch = globalThis.fetch;
+    let turnNum = 0;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const body = typeof init?.body === 'string' ? init.body : '';
+      if (url.endsWith('/models')) {
+        return new Response(JSON.stringify({ data: [{ id: 'mock-model' }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (body.includes('ACTIVE TASKS & GOALS READY FOR CHECK-IN')) {
+        const idMatch = body.match(/id=(mem-[a-z0-9]+)/);
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    shouldReachOut: true,
+                    itemId: idMatch?.[1] || '',
+                    message:
+                      'Hey Michael — quick check-in on returning those Amazon shoes before Friday. Want me to pull up the return label?',
+                    quickReplies: ['All done!', 'Pull up the label', 'Remind me tomorrow'],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (body.includes('EXISTING MEMORIES:')) {
+        const existingIdMatch = body.match(/id=(mem-[a-z0-9]+) \[person[^\]]*needsDetail/);
+        if (existingIdMatch && body.includes('LATEST USER MESSAGE:\\nJake')) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      operations: [
+                        {
+                          op: 'update',
+                          id: existingIdMatch[1],
+                          title: "Jake's birthday",
+                          subject: 'Jake (friend)',
+                          detail: "Friend Jake's birthday is December 12.",
+                          relevantDate: '12-12',
+                          needsDetail: null,
+                        },
+                      ],
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    operations: [
+                      {
+                        op: 'add',
+                        category: 'person',
+                        title: "Friend's birthday (name needed)",
+                        detail: "A friend's birthday is December 12 — waiting for their name.",
+                        relevantDate: '12-12',
+                        needsDetail: "Which friend's birthday is Dec 12?",
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (body.includes('second-opinion quality auditor')) {
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: JSON.stringify({ action: 'ok' }) } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      turnNum++;
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  mode: 'chat',
+                  reply:
+                    turnNum === 1
+                      ? 'Got Dec 12 marked down! Which friend is it so I can save their name too?'
+                      : "Perfect — I've updated that to Jake's birthday on Dec 12!",
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const vault = new EncryptedVault(dir);
+    const memory = new EncryptedMemoryStore(dir);
+    const profile = new LocalProfileStore(dir);
+    profile.update({
+      userName: 'Michael',
+      onboardingCompleted: true,
+      timeZone: 'America/Los_Angeles',
+      quietHoursStart: 0,
+      quietHoursEnd: 0,
+    });
+    const connectors = new LocalConnectorsStore(dir);
+    const push = new PushNotificationService(dir);
+    const vm = new EphemeralVMManager(vault);
+    const cfg: EngineConfig = {
+      provider: 'local_ollama',
+      baseUrl: 'http://mock-haven-llm.local/v1',
+      model: 'mock-model',
+      apiKey: '',
+      requireApprovalForPayments: true,
+      redactPiiBeforeModel: true,
+      strictDomainPinning: true,
+      autoShredIdleSec: 300,
+    };
+    const agent = new AgentOrchestrator({
+      vault,
+      vm,
+      memory,
+      profile,
+      connectors,
+      push,
+      dataDir: dir,
+      getConfig: () => cfg,
+    });
+
+    try {
+      // 1. 2-turn smart birthday clarification ("Remember my friend's birthday is Dec 12" -> "Jake")
+      await agent.handleUserMessage("Remember my friend's birthday is Dec 12");
+      assert.equal(memory.list().length, 1);
+      assert.equal(memory.list()[0].needsDetail, "Which friend's birthday is Dec 12?");
+      const bdayId = memory.list()[0].id;
+
+      await agent.handleUserMessage('Jake');
+      assert.equal(memory.list().length, 1);
+      assert.equal(memory.getById(bdayId)?.title, "Jake's birthday");
+      assert.equal(memory.getById(bdayId)?.subject, 'Jake (friend)');
+      assert.equal(memory.getById(bdayId)?.relevantDate, '12-12');
+      assert.equal(memory.getById(bdayId)?.needsDetail, undefined);
+
+      // 2. Proactive check-in on an active task due for follow-up!
+      const task = memory.add({
+        category: 'task',
+        title: 'Return Amazon running shoes',
+        detail: 'Drop off at UPS before Friday.',
+        followUpAt: new Date(Date.now() - 60_000).toISOString(),
+        source: 'learned',
+      });
+      const res1 = await agent.checkProactiveNow();
+      assert.equal(res1.triggered, true);
+      assert.equal(res1.source, 'task');
+      assert.match(res1.message || '', /Amazon shoes/);
+      assert.ok(memory.getById(task.id)?.lastFollowedUpAt);
+
+      // Second immediate scan does NOT re-nag the same task!
+      const res2 = await agent.checkProactiveNow();
+      assert.equal(res2.triggered, false);
+    } finally {
+      globalThis.fetch = realFetch;
+      agent.shutdown({ discardPendingWrites: true });
+      await vm.shutdown().catch(() => {});
+    }
+  });
+
+  it('runs high-effort post-turn self-correction: silent when right, corrects contradictions, verifies via live web search, and cancels on new user turn', async () => {
+    let scenario: 'ok' | 'direct_correct' | 'web_verify_catches_error' | 'web_verify_confirms_ok' | 'stale_cancelled' =
+      'ok';
+    let releaseSlowAudit!: () => void;
+    let slowAuditStarted = false;
+    const realFetch = globalThis.fetch;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const body = typeof init?.body === 'string' ? init.body : '';
+      if (url.endsWith('/models')) {
+        return new Response(JSON.stringify({ data: [{ id: 'mock-model' }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      // Live Groq browser_search verification call
+      if (body.includes('"browser_search"')) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content:
+                    'TSA liquid rule limits carry-on liquids to 3.4 oz (100 ml) containers inside a single quart-sized bag. Full-size shampoo bottles must be placed in checked baggage.',
+                  executed_tools: [{ type: 'browser_search' }],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      // Second-pass comparison against live web facts
+      if (body.includes('LIVE VERIFIED FACTS:')) {
+        const shouldFollowUp = scenario === 'web_verify_catches_error';
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify(
+                    shouldFollowUp
+                      ? {
+                          shouldFollowUp: true,
+                          message:
+                            'Quick follow-up — I double-checked TSA rules and caught my mistake: carry-on liquids are still capped at 3.4 oz (100 ml), so a full-size shampoo bottle needs to go in a checked bag.',
+                          quickReplies: ['Thanks for catching that!', 'Check other TSA rules'],
+                        }
+                      : { shouldFollowUp: false }
+                  ),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      // First-pass post-turn reflection auditor
+      if (body.includes('second-opinion quality auditor')) {
+        if (scenario === 'stale_cancelled') {
+          slowAuditStarted = true;
+          await new Promise<void>((r) => {
+            releaseSlowAudit = r;
+          });
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      action: 'correct',
+                      message: 'Stale correction that MUST be aborted because user already moved on.',
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (scenario === 'direct_correct') {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      action: 'correct',
+                      reason: 'Missed user calendar conflict on Thursday at 6 PM',
+                      message:
+                        'Quick correction — I just double-checked your calendar and noticed you have Dentist at 6 PM Thursday, so 7:30 PM would work better for dinner.',
+                      quickReplies: ['Move dinner to 7:30 PM', 'Keep it as is'],
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (scenario === 'web_verify_catches_error' || scenario === 'web_verify_confirms_ok') {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      action: 'verify_web',
+                      verifyQuery: 'TSA carry-on shampoo bottle size limit 3.4 oz rule',
+                      claimToCheck: 'Carry-on bags allow full-size shampoo bottles',
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: JSON.stringify({ action: 'ok' }) } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      // Normal router chat reply
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  mode: 'chat',
+                  reply:
+                    'Sure thing — Thursday evening at 6 PM looks wide open, and full-size shampoo bottles are totally fine in a carry-on bag!',
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const dir = makeTmpDir();
+    const vault = new EncryptedVault(dir);
+    const memory = new EncryptedMemoryStore(dir);
+    const profile = new LocalProfileStore(dir);
+    profile.update({ userName: 'Michael', onboardingCompleted: true, timeZone: 'America/Los_Angeles' });
+    const connectors = new LocalConnectorsStore(dir);
+    const push = new PushNotificationService(dir);
+    const vm = new EphemeralVMManager(vault);
+    // Use private_vpc Groq URL so runGroqBrowserSearch executes cleanly against our fetch mock
+    const cfg: EngineConfig = {
+      provider: 'private_vpc',
+      baseUrl: 'https://api.groq.com/openai/v1',
+      model: 'openai/gpt-oss-120b',
+      apiKey: 'mock-key',
+      requireApprovalForPayments: true,
+      redactPiiBeforeModel: true,
+      strictDomainPinning: true,
+      autoShredIdleSec: 300,
+    };
+    const agent = new AgentOrchestrator({
+      vault,
+      vm,
+      memory,
+      profile,
+      connectors,
+      push,
+      dataDir: dir,
+      getConfig: () => cfg,
+    });
+
+    try {
+      // Case A: Solid reply -> stays silent (zero extra follow-up messages!)
+      scenario = 'ok';
+      const countA = agent.getMessages().length;
+      await agent.handleUserMessage('What is a good easy pasta recipe for dinner?');
+      await agent.waitForPendingReflection();
+      assert.equal(agent.getMessages().length, countA + 2); // user + 1 reply only!
+
+      // Case B: Direct self-correction catching calendar/memory contradiction -> sends proactive correction without setting cooldown!
+      scenario = 'direct_correct';
+      const countB = agent.getMessages().length;
+      await agent.handleUserMessage('Is Thursday evening free for dinner?');
+      await agent.waitForPendingReflection();
+      assert.equal(agent.getMessages().length, countB + 3);
+      const corrB = agent.getMessages().at(-1)!;
+      assert.equal(corrB.isProactive, true);
+      assert.equal(corrB.proactiveSource, 'correction');
+      assert.match(corrB.text, /Dentist at 6 PM/);
+      assert.equal(connectors.getLastProactiveSentMs(), 0); // did NOT put Calendar/Gmail in 25-min cooldown!
+
+      // Case C: Live web verification catches factual mistake -> sends verified follow-up correction!
+      scenario = 'web_verify_catches_error';
+      const countC = agent.getMessages().length;
+      await agent.handleUserMessage('Can I pack a full-size shampoo bottle in my carry-on bag?');
+      await agent.waitForPendingReflection();
+      assert.equal(agent.getMessages().length, countC + 3);
+      const corrC = agent.getMessages().at(-1)!;
+      assert.equal(corrC.proactiveSource, 'correction');
+      assert.match(corrC.text, /3\.4 oz/);
+
+      // Case D: Live web verification confirms original reply was right -> stays silent!
+      scenario = 'web_verify_confirms_ok';
+      const countD = agent.getMessages().length;
+      await agent.handleUserMessage('What is the standard carry-on liquid rule for TSA?');
+      await agent.waitForPendingReflection();
+      assert.equal(agent.getMessages().length, countD + 2);
+
+      // Case E: User starts a new message while reflection is in flight -> stale correction aborts cleanly!
+      scenario = 'stale_cancelled';
+      await agent.handleUserMessage('Tell me about Thursday evening availability please');
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(slowAuditStarted, true);
+      scenario = 'ok';
+      const nextTurnPromise = agent.handleUserMessage('Actually never mind, tell me a quick joke instead');
+      releaseSlowAudit();
+      await nextTurnPromise;
+      await agent.waitForPendingReflection();
+      assert.equal(
+        agent.getMessages().some((m) => m.text.includes('MUST be aborted')),
+        false
+      );
+    } finally {
+      globalThis.fetch = realFetch;
+      agent.shutdown({ discardPendingWrites: true });
+      await vm.shutdown().catch(() => {});
+    }
+  });
+
+  it('Round-3 P0 & P1 regressions: verifyQuery PII scrubbing, future followUpAt respect, task/date separation, category-change status cleanup, restore turnSeq cancel, and Yes/snooze memory sync', async () => {
+    // P0-1: sanitizePublicVerifyQuery strictly blocks emails, URLs, redaction placeholders, and secrets
+    assert.equal(sanitizePublicVerifyQuery('TSA carry-on liquid limit 3.4 oz'), 'TSA carry-on liquid limit 3.4 oz');
+    assert.equal(sanitizePublicVerifyQuery('Check michael@gmail.com account status'), null);
+    assert.equal(sanitizePublicVerifyQuery('Is https://usps-track-fee.xyz safe?'), null);
+    assert.equal(sanitizePublicVerifyQuery('Verify [REDACTED_NAME] flight policy'), null);
+    assert.equal(sanitizePublicVerifyQuery('Check [SEALED::TOKEN_1] hours'), null);
+    assert.equal(sanitizePublicVerifyQuery('password: SuperSecret123'), null);
+
+    // P1-5: Yes/Yep task completion replies & snooze quick replies trigger memory sync when tasks are active
+    assert.equal(
+      shouldSyncMemoryForMessage('Yes!', 'Did you finish returning those Amazon shoes?', true),
+      true
+    );
+    assert.equal(
+      shouldSyncMemoryForMessage('Check back tomorrow', 'Hey Michael — quick check-in on returning those shoes.', true),
+      true
+    );
+    assert.equal(
+      shouldSyncMemoryForMessage('Remind me Friday', 'Quick check-in on passport renewal.', true),
+      true
+    );
+    assert.equal(shouldReflectOnTurn('Thanks for catching that!', 'Anytime — happy I caught it for you!'), false);
+
+    // P0-2, P1-1, P1-2, P2-2: MemoryStore future followUpAt, task/date separation, category switch cleanup, morning relevance
+    const dir = makeTmpDir();
+    const store = new EncryptedMemoryStore(dir);
+    const now = new Date('2026-12-01T18:00:00Z'); // Dec 1 10 AM PST
+
+    // Future followUpAt (Dec 5) MUST NOT fall through to generic 24h check-in even if created 3 days ago!
+    const scheduledFuture = store.add({
+      category: 'task',
+      title: 'Follow up with contractor',
+      detail: 'Wait until Friday before checking in.',
+      followUpAt: '2026-12-05T17:00:00Z',
+      source: 'learned',
+    });
+    // Backdate createdAt/updatedAt on disk by 3 days to prove future followUpAt still suppresses early nagging!
+    const rawItems = store.list();
+    rawItems[0].createdAt = '2026-11-28T10:00:00.000Z';
+    rawItems[0].updatedAt = '2026-11-28T10:00:00.000Z';
+    fs.writeFileSync(
+      path.join(dir, '.haven-memory.enc'),
+      encryptAesGcmJson(rawItems, 'haven-local-memory-salt-v1'),
+      { mode: 0o600 }
+    );
+    store.reloadFromDisk();
+    assert.equal(store.findProactiveTaskOrGoalCandidates('America/Los_Angeles', now).length, 0);
+
+    // Distant task (60 days away) is excluded from findMorningRelevantTasks; due-soon task is included!
+    const distantTask = store.add({
+      category: 'task',
+      title: 'Renew passport before March trip',
+      detail: 'Submit renewal form.',
+      relevantDate: '2027-02-15',
+      source: 'learned',
+    });
+    const dueSoonTask = store.add({
+      category: 'task',
+      title: 'Return Amazon shoes',
+      detail: 'Drop off at UPS by Dec 3.',
+      relevantDate: '2026-12-03',
+      source: 'learned',
+    });
+    const completedTask = store.add({
+      category: 'task',
+      title: 'Pay electric bill',
+      detail: 'Paid.',
+      relevantDate: '2026-12-02',
+      status: 'done',
+      source: 'learned',
+    });
+    const realBirthday = store.add({
+      category: 'person',
+      title: "Sarah's birthday",
+      detail: 'Dec 2',
+      subject: 'Sarah',
+      relevantDate: '12-02',
+      source: 'learned',
+    });
+
+    // P1-1: findUpcomingDateMemories returns ONLY realBirthday (excludes active & done tasks -> zero double-firing!)
+    const upcomingDates = store.findUpcomingDateMemories('America/Los_Angeles', now, 3);
+    assert.deepEqual(
+      upcomingDates.map((u) => u.item.id),
+      [realBirthday.id]
+    );
+
+    // P2-2: findMorningRelevantTasks includes dueSoonTask, skips distantTask and completedTask!
+    const morningTasks = store.findMorningRelevantTasks('America/Los_Angeles', now);
+    assert.deepEqual(
+      morningTasks.map((m) => m.id),
+      [dueSoonTask.id]
+    );
+
+    // P1-2: Switching a completed task to category 'idea' strips status & followUpAt cleanly!
+    const converted = store.update(completedTask.id, { category: 'idea' });
+    assert.equal(converted?.category, 'idea');
+    assert.equal(converted?.status, undefined);
+    assert.equal(converted?.followUpAt, undefined);
+    assert.ok(scheduledFuture.id && distantTask.id);
+
+    // P0-1 & P1-4: Anti-phishing scam check skips reflection completely, and reloadMessagesFromDisk() cancels in-flight reflection!
+    let reflectionCalls = 0;
+    let releaseRestoreAudit!: () => void;
+    let restoreAuditStarted = false;
+    const realFetch = globalThis.fetch;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const body = typeof init?.body === 'string' ? init.body : '';
+      if (url.endsWith('/models')) {
+        return new Response(JSON.stringify({ data: [{ id: 'mock-model' }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (body.includes('second-opinion quality auditor')) {
+        reflectionCalls++;
+        restoreAuditStarted = true;
+        await new Promise<void>((r) => {
+          releaseRestoreAudit = r;
+        });
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    action: 'correct',
+                    message: 'Pre-restore stale correction MUST NOT appear!',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  mode: 'chat',
+                  reply: 'That sounds like a standard household rule — let me know if you want to check more details.',
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const dir2 = makeTmpDir();
+    const vault2 = new EncryptedVault(dir2);
+    const memory2 = new EncryptedMemoryStore(dir2);
+    const profile2 = new LocalProfileStore(dir2);
+    profile2.update({ userName: 'Michael', onboardingCompleted: true });
+    const connectors2 = new LocalConnectorsStore(dir2);
+    const push2 = new PushNotificationService(dir2);
+    const vm2 = new EphemeralVMManager(vault2);
+    const cfg2: EngineConfig = {
+      provider: 'local_ollama',
+      baseUrl: 'http://mock-haven-llm.local/v1',
+      model: 'mock-model',
+      apiKey: '',
+      requireApprovalForPayments: true,
+      redactPiiBeforeModel: true,
+      strictDomainPinning: true,
+      autoShredIdleSec: 300,
+    };
+    const agent2 = new AgentOrchestrator({
+      vault: vault2,
+      vm: vm2,
+      memory: memory2,
+      profile: profile2,
+      connectors: connectors2,
+      push: push2,
+      dataDir: dir2,
+      getConfig: () => cfg2,
+    });
+
+    try {
+      // Scam link turn MUST NOT invoke reflection auditor!
+      await agent2.handleUserMessage('Is this USPS link real? http://usps-parcel-fee.xyz/pay');
+      await agent2.waitForPendingReflection();
+      assert.equal(reflectionCalls, 0);
+
+      // Backup restore (`reloadMessagesFromDisk()`) mid-flight MUST cancel in-flight reflection!
+      await agent2.handleUserMessage('Tell me how much carry-on luggage weight is allowed internationally');
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(restoreAuditStarted, true);
+      agent2.reloadMessagesFromDisk();
+      releaseRestoreAudit();
+      await agent2.waitForPendingReflection();
+      assert.equal(
+        agent2.getMessages().some((m) => m.text.includes('Pre-restore stale correction')),
+        false
+      );
+    } finally {
+      globalThis.fetch = realFetch;
+      agent2.shutdown({ discardPendingWrites: true });
+      await vm2.shutdown().catch(() => {});
     }
   });
 });

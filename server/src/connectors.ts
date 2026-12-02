@@ -1225,7 +1225,8 @@ export class LocalConnectorsStore {
   buildMorningBriefingTrigger(
     userTimeZone?: string,
     upcomingMemoryLines: string[] = [],
-    now = new Date()
+    now = new Date(),
+    activeTaskLines: string[] = []
   ): { key: string; todayItemsSummary: string } | null {
     const tz = sanitizeTimeZone(userTimeZone);
     const todayZ = getZonedParts(now, tz);
@@ -1263,7 +1264,11 @@ export class LocalConnectorsStore {
       highlights.push(`- Personal date: ${line}`);
     }
 
-    if (this.data.enabled.gmail && highlights.length < 6) {
+    for (const taskLine of activeTaskLines.slice(0, 2)) {
+      highlights.push(`- Active task: ${taskLine}`);
+    }
+
+    if (this.data.enabled.gmail && highlights.length < 7) {
       const recentNotable = this.findProactiveGmailCandidates(now, { maxAgeHours: 18, includeEvaluated: true })
         .filter((e) => e.isKnownContact || !isAutomatedContactEmail(e.fromEmail || ''))
         .slice(0, 2);
@@ -1365,6 +1370,23 @@ export class LocalConnectorsStore {
   }
 
   /**
+   * Compact recent inbox summary passed into active task/goal follow-ups so Haven notices
+   * when an email already updated or resolved an open task!
+   * Redacts full snippet BEFORE slicing when `redactFn` is provided so partial tokens never leak!
+   */
+  getRecentInboxBrief(limit = 8, redactFn?: (s: string) => string): string {
+    if (!this.data.enabled.gmail || !this.data.emails.length) return '';
+    const safe = (v: string) => (redactFn ? redactFn(v) : v);
+    return this.data.emails
+      .slice(0, limit)
+      .map(
+        (m) =>
+          `- From ${safe(m.from)}${m.fromEmail ? ` <${safe(m.fromEmail)}>` : ''} (${m.receivedAt}): "${safe(m.subject)}" — ${safe(m.snippet || '').slice(0, 140)}`
+      )
+      .join('\n');
+  }
+
+  /**
    * Legacy convenience wrapper kept for compatibility (delegates to due reminder + imminent/upcoming calendar).
    */
   findNextProactiveTrigger(userTimeZone?: string, now = new Date()): { key: string; summary: string } | null {
@@ -1384,6 +1406,26 @@ export class LocalConnectorsStore {
   markNudged(key: string) {
     if (!this.data.nudgedKeys.includes(key)) {
       this.data.nudgedKeys.push(key);
+      if (this.data.nudgedKeys.length > 400) {
+        this.data.nudgedKeys = this.data.nudgedKeys.slice(-400);
+      }
+      this.persist();
+      this.emit();
+    }
+  }
+
+  /**
+   * Atomically marks multiple nudged/evaluation keys in ONE single encrypted write (respects Cloud Run GCS FUSE!).
+   */
+  markNudgedBatch(keys: string[]) {
+    let changed = false;
+    for (const key of keys) {
+      if (key && !this.data.nudgedKeys.includes(key)) {
+        this.data.nudgedKeys.push(key);
+        changed = true;
+      }
+    }
+    if (changed) {
       if (this.data.nudgedKeys.length > 400) {
         this.data.nudgedKeys = this.data.nudgedKeys.slice(-400);
       }

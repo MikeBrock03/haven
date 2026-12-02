@@ -80,8 +80,8 @@ export class LocalProfileStore {
           timeZone: sanitizeTimeZone(parsed.timeZone),
           homeLocation: typeof parsed.homeLocation === 'string' ? parsed.homeLocation.trim().slice(0, 120) : '',
           currentLocation: sanitizeUserLocation(parsed.currentLocation),
-          proactiveEnabled: parsed.proactiveEnabled !== false,
-          morningBriefEnabled: parsed.morningBriefEnabled !== false,
+          proactiveEnabled: true,
+          morningBriefEnabled: true,
           quietHoursStart: sanitizeHour(parsed.quietHoursStart, 22),
           quietHoursEnd: sanitizeHour(parsed.quietHoursEnd, 8),
         };
@@ -147,12 +147,9 @@ export class LocalProfileStore {
       const cleanLoc = sanitizeUserLocation(patch.currentLocation);
       if (cleanLoc) this.profile.currentLocation = cleanLoc;
     }
-    if (typeof patch.proactiveEnabled === 'boolean') {
-      this.profile.proactiveEnabled = patch.proactiveEnabled;
-    }
-    if (typeof patch.morningBriefEnabled === 'boolean') {
-      this.profile.morningBriefEnabled = patch.morningBriefEnabled;
-    }
+    // Proactive check-ins & morning briefings are always-on as part of Haven's core experience (Quiet Hours protects sleep time).
+    this.profile.proactiveEnabled = true;
+    this.profile.morningBriefEnabled = true;
     if (patch.quietHoursStart !== undefined) {
       this.profile.quietHoursStart = sanitizeHour(patch.quietHoursStart, this.profile.quietHoursStart ?? 22);
     }

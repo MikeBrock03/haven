@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Bell, Check, Loader2, MapPin, RefreshCw, Type } from 'lucide-react';
+import { Bell, Check, Loader2, MapPin, Type } from 'lucide-react';
 import type { AvatarStyle, UserProfile } from '../types';
 import { AVATAR_OPTIONS, HavenAvatar } from './HavenAvatar';
 
@@ -11,7 +11,6 @@ interface PersonalizeViewProps {
   notificationsEnabled?: boolean;
   onEnableNotifications?: () => Promise<void>;
   onSendTestNotification?: () => Promise<void>;
-  onCheckProactiveNow?: () => Promise<{ ok: boolean; triggered: boolean; summary?: string }>;
   onBackToChat: () => void;
 }
 
@@ -30,7 +29,6 @@ export const PersonalizeView: React.FC<PersonalizeViewProps> = ({
   notificationsEnabled = false,
   onEnableNotifications,
   onSendTestNotification,
-  onCheckProactiveNow,
   onBackToChat,
 }) => {
   const [userName, setUserName] = useState(profile.userName);
@@ -38,13 +36,10 @@ export const PersonalizeView: React.FC<PersonalizeViewProps> = ({
   const [avatarStyle, setAvatarStyle] = useState<AvatarStyle>(profile.avatarStyle || 'doorway');
   const [textSize, setTextSize] = useState<'normal' | 'large'>(profile.textSize || 'normal');
   const [homeLocation, setHomeLocation] = useState(profile.homeLocation || '');
-  const [proactiveEnabled, setProactiveEnabled] = useState(profile.proactiveEnabled !== false);
-  const [morningBriefEnabled, setMorningBriefEnabled] = useState(profile.morningBriefEnabled !== false);
   const [quietHoursStart, setQuietHoursStart] = useState(profile.quietHoursStart ?? 22);
   const [quietHoursEnd, setQuietHoursEnd] = useState(profile.quietHoursEnd ?? 8);
   const [locBusy, setLocBusy] = useState(false);
-  const [proactiveBusy, setProactiveBusy] = useState(false);
-  const [proactiveStatus, setProactiveStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const [pushBusy, setPushBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
   const prevProfileRef = useRef<UserProfile>(profile);
@@ -68,8 +63,6 @@ export const PersonalizeView: React.FC<PersonalizeViewProps> = ({
     );
     setAvatarStyle(profile.avatarStyle || 'doorway');
     setTextSize(profile.textSize || 'normal');
-    setProactiveEnabled(profile.proactiveEnabled !== false);
-    setMorningBriefEnabled(profile.morningBriefEnabled !== false);
     setQuietHoursStart(profile.quietHoursStart ?? 22);
     setQuietHoursEnd(profile.quietHoursEnd ?? 8);
     prevProfileRef.current = profile;
@@ -122,8 +115,6 @@ export const PersonalizeView: React.FC<PersonalizeViewProps> = ({
         avatarStyle,
         textSize,
         homeLocation: homeLocation.trim(),
-        proactiveEnabled,
-        morningBriefEnabled,
         quietHoursStart,
         quietHoursEnd,
       });
@@ -387,180 +378,101 @@ export const PersonalizeView: React.FC<PersonalizeViewProps> = ({
           </div>
         </section>
 
-        {/* Proactive Check-Ins & Phone Alerts */}
+        {/* Quiet Hours & Phone Push Alerts (proactive intelligence is always-on automatically!) */}
         <section className="rounded-[24px] bg-[#F7F5F0] border border-black/[0.06] p-5 space-y-3.5">
           <div className="flex items-center gap-2">
             <Bell className="w-5 h-5 text-[#146C4B]" />
             <h3 className={`font-semibold text-[#17171A] ${isLarge ? 'text-[18px]' : 'text-[16px]'}`}>
-              Proactive Check-Ins &amp; Alerts
+              Quiet Hours &amp; Phone Alerts
             </h3>
           </div>
           <p className={`text-zinc-600 leading-snug ${isLarge ? 'text-[15px]' : 'text-[13.5px]'}`}>
-            {displayAssistant} quietly watches your connected calendar, important Gmail messages, reminders, and saved dates — and reaches out first only when something actually matters.
+            {displayAssistant} automatically watches your calendar, important emails, active tasks, and saved dates — and follows up if it double-checks and catches something important.
           </p>
 
-          <div className="rounded-2xl bg-white border border-black/[0.07] divide-y divide-black/[0.06]">
-            <label className="flex items-center justify-between gap-3 p-3.5 cursor-pointer min-h-[56px]">
-              <div>
-                <div className="text-[14.5px] font-semibold text-[#17171A]">Proactive check-ins</div>
-                <div className="text-[12.5px] text-zinc-600">Reach out for key emails, events, and dates</div>
-              </div>
-              <input
-                type="checkbox"
-                checked={proactiveEnabled}
-                onChange={async (e) => {
-                  const prev = proactiveEnabled;
-                  const next = e.target.checked;
-                  setProactiveEnabled(next);
-                  try {
-                    await onSave({ proactiveEnabled: next });
-                    flashSaved();
-                  } catch {
-                    setProactiveEnabled(prev);
-                  }
-                }}
-                className="h-5 w-5 accent-[#146C4B] shrink-0"
-              />
-            </label>
+          <div className="rounded-2xl bg-white border border-black/[0.07] p-3.5 space-y-2">
+            <div className="flex items-center justify-between gap-2 text-[13.5px]">
+              <span className="font-semibold text-[#17171A]">Quiet hours</span>
+              <span className="text-zinc-600 text-[12.5px]">Reminders &amp; imminent flights still come through</span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {QUIET_HOUR_PRESETS.map((preset) => {
+                const active = quietHoursStart === preset.start && quietHoursEnd === preset.end;
+                return (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={async () => {
+                      const prevStart = quietHoursStart;
+                      const prevEnd = quietHoursEnd;
+                      setQuietHoursStart(preset.start);
+                      setQuietHoursEnd(preset.end);
+                      try {
+                        await onSave({ quietHoursStart: preset.start, quietHoursEnd: preset.end });
+                        flashSaved();
+                      } catch {
+                        setQuietHoursStart(prevStart);
+                        setQuietHoursEnd(prevEnd);
+                      }
+                    }}
+                    className={`min-h-[44px] px-3.5 rounded-full text-[13px] font-semibold transition ${
+                      active
+                        ? 'bg-[#17171A] text-white'
+                        : 'bg-[#F5F4F0] text-zinc-700 hover:bg-[#EAE8E0]'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
 
-            {proactiveEnabled && (
-              <label className="flex items-center justify-between gap-3 p-3.5 cursor-pointer min-h-[56px]">
-                <div>
-                  <div className="text-[14.5px] font-semibold text-[#17171A]">Morning check-in</div>
-                  <div className="text-[12.5px] text-zinc-600">Short rundown on days with plans or key emails</div>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={morningBriefEnabled}
-                  onChange={async (e) => {
-                    const prev = morningBriefEnabled;
-                    const next = e.target.checked;
-                    setMorningBriefEnabled(next);
+          {onEnableNotifications && (
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              {notificationsEnabled ? (
+                <>
+                  <span className="min-h-[44px] px-4 rounded-full bg-[#EEF6F1] text-[#174A38] text-[13.5px] font-semibold inline-flex items-center gap-1.5">
+                    <Check className="w-4 h-4 stroke-[2.5]" />
+                    <span>Phone alerts are on</span>
+                  </span>
+                  {onSendTestNotification && (
+                    <button
+                      type="button"
+                      disabled={pushBusy}
+                      onClick={async () => {
+                        setPushBusy(true);
+                        try {
+                          await onSendTestNotification();
+                        } finally {
+                          setPushBusy(false);
+                        }
+                      }}
+                      className="min-h-[44px] px-4 rounded-full bg-white hover:bg-[#EEF6F1] border border-black/[0.12] text-[#17171A] text-[13.5px] font-semibold transition disabled:opacity-60"
+                    >
+                      {pushBusy ? 'Sending…' : 'Send test alert'}
+                    </button>
+                  )}
+                </>
+              ) : (
+                <button
+                  type="button"
+                  disabled={pushBusy}
+                  onClick={async () => {
+                    setPushBusy(true);
                     try {
-                      await onSave({ morningBriefEnabled: next });
-                      flashSaved();
-                    } catch {
-                      setMorningBriefEnabled(prev);
+                      await onEnableNotifications();
+                    } finally {
+                      setPushBusy(false);
                     }
                   }}
-                  className="h-5 w-5 accent-[#146C4B] shrink-0"
-                />
-              </label>
-            )}
-
-            {proactiveEnabled && (
-              <div className="p-3.5 space-y-2">
-                <div className="flex items-center justify-between gap-2 text-[13.5px]">
-                  <span className="font-semibold text-[#17171A]">Quiet hours</span>
-                  <span className="text-zinc-600 text-[12.5px]">Reminders &amp; imminent flights still come through</span>
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {QUIET_HOUR_PRESETS.map((preset) => {
-                    const active = quietHoursStart === preset.start && quietHoursEnd === preset.end;
-                    return (
-                      <button
-                        key={preset.label}
-                        type="button"
-                        onClick={async () => {
-                          const prevStart = quietHoursStart;
-                          const prevEnd = quietHoursEnd;
-                          setQuietHoursStart(preset.start);
-                          setQuietHoursEnd(preset.end);
-                          try {
-                            await onSave({ quietHoursStart: preset.start, quietHoursEnd: preset.end });
-                            flashSaved();
-                          } catch {
-                            setQuietHoursStart(prevStart);
-                            setQuietHoursEnd(prevEnd);
-                          }
-                        }}
-                        className={`min-h-[44px] px-3.5 rounded-full text-[13px] font-semibold transition ${
-                          active
-                            ? 'bg-[#17171A] text-white'
-                            : 'bg-[#F5F4F0] text-zinc-700 hover:bg-[#EAE8E0]'
-                        }`}
-                      >
-                        {preset.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2 pt-0.5">
-            {onEnableNotifications && (
-              <button
-                type="button"
-                onClick={() =>
-                  notificationsEnabled && onSendTestNotification
-                    ? void onSendTestNotification()
-                    : void onEnableNotifications()
-                }
-                className={`min-h-[44px] px-4 rounded-full text-[13.5px] font-semibold inline-flex items-center gap-1.5 transition ${
-                  notificationsEnabled
-                    ? 'bg-[#EEF6F1] text-[#174A38] hover:bg-[#DFEFE5]'
-                    : 'bg-[#17171A] text-white hover:bg-[#146C4B]'
-                }`}
-              >
-                <Bell className="w-4 h-4 shrink-0" />
-                <span>{notificationsEnabled ? 'Send test push alert' : 'Turn on push alerts'}</span>
-              </button>
-            )}
-
-            {onCheckProactiveNow && (
-              <button
-                type="button"
-                disabled={proactiveBusy}
-                onClick={async () => {
-                  setProactiveBusy(true);
-                  setProactiveStatus(null);
-                  try {
-                    const res = await onCheckProactiveNow();
-                    if (res.triggered) {
-                      onBackToChat();
-                    } else {
-                      setProactiveStatus({
-                        ok: res.ok,
-                        text:
-                          res.summary ||
-                          (res.ok
-                            ? 'Everything looks calm right now — no urgent emails or imminent events.'
-                            : 'Could not check your calendar and inbox right now.'),
-                      });
-                    }
-                  } finally {
-                    setProactiveBusy(false);
-                  }
-                }}
-                className="min-h-[44px] px-4 rounded-full bg-white hover:bg-[#EEF6F1] border border-black/[0.12] text-[#17171A] text-[13.5px] font-semibold inline-flex items-center gap-1.5 transition disabled:opacity-60"
-              >
-                {proactiveBusy ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin text-[#146C4B]" />
-                    <span>Checking calendar &amp; inbox…</span>
-                  </>
-                ) : (
-                  <>
-                    <RefreshCw className="w-4 h-4 text-[#146C4B]" />
-                    <span>Check calendar &amp; inbox now</span>
-                  </>
-                )}
-              </button>
-            )}
-          </div>
-
-          {proactiveStatus && (
-            <p
-              className={`text-[13px] font-medium rounded-xl px-3.5 py-2.5 ${
-                proactiveStatus.ok
-                  ? 'text-[#174A38] bg-[#EEF6F1]'
-                  : 'text-rose-800 bg-rose-50 border border-rose-200/70'
-              }`}
-            >
-              {proactiveStatus.text}
-            </p>
+                  className="min-h-[44px] px-4 rounded-full bg-[#17171A] hover:bg-[#146C4B] text-white text-[13.5px] font-semibold inline-flex items-center gap-1.5 transition disabled:opacity-60"
+                >
+                  <Bell className="w-4 h-4 shrink-0" />
+                  <span>{pushBusy ? 'Turning on…' : 'Turn on phone alerts'}</span>
+                </button>
+              )}
+            </div>
           )}
         </section>
       </div>

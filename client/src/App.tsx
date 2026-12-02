@@ -934,7 +934,7 @@ export default function App() {
         setNotificationsEnabled(false);
         showBanner(
           assistantNameRef.current,
-          'Could not register push alerts with Haven right now — please tap Turn on push alerts again.'
+          'Could not register phone alerts with Haven right now — please tap Turn on phone alerts again.'
         );
         return;
       }
@@ -963,37 +963,8 @@ export default function App() {
       setNotificationsEnabled(false);
       showBanner(
         assistantNameRef.current,
-        'Could not send a test push alert right now — tap Turn on push alerts to reconnect.'
+        'Could not send a test push alert right now — tap Turn on phone alerts to reconnect.'
       );
-    }
-  };
-
-  const handleCheckProactiveNow = async (): Promise<{
-    ok: boolean;
-    triggered: boolean;
-    summary?: string;
-  }> => {
-    try {
-      const res = await apiFetch('/api/proactive/check', { method: 'POST' });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        return {
-          ok: false,
-          triggered: false,
-          summary: data.error || 'Could not check your calendar and inbox right now.',
-        };
-      }
-      return {
-        ok: true,
-        triggered: Boolean(data.triggered),
-        summary: data.summary,
-      };
-    } catch {
-      return {
-        ok: false,
-        triggered: false,
-        summary: 'Could not reach Haven right now — please try again.',
-      };
     }
   };
 
@@ -1440,6 +1411,8 @@ export default function App() {
       detail?: string;
       subject?: string | null;
       relevantDate?: string | null;
+      status?: 'active' | 'done' | null;
+      needsDetail?: string | null;
     }
   ) => {
     const res = await apiFetch(`/api/memory/${encodeURIComponent(id)}`, {
@@ -2067,7 +2040,6 @@ export default function App() {
             notificationsEnabled={notificationsEnabled}
             onEnableNotifications={handleEnableNotifications}
             onSendTestNotification={handleSendTestNotification}
-            onCheckProactiveNow={handleCheckProactiveNow}
             onBackToChat={() => setActiveView('chat')}
           />
         ) : (

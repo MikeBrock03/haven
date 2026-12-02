@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Lock, Plus, Trash2, Sparkles, ArrowLeft, Pencil, Calendar, User, Check } from 'lucide-react';
+import { Lock, Plus, Trash2, Sparkles, ArrowLeft, Pencil, Calendar, User, Check, CheckCircle2, Circle, HelpCircle } from 'lucide-react';
 import type { MemoryCategory, MemoryItem } from '../types';
 
 interface MemoryViewProps {
@@ -21,6 +21,8 @@ interface MemoryViewProps {
       detail?: string;
       subject?: string | null;
       relevantDate?: string | null;
+      status?: 'active' | 'done' | null;
+      needsDetail?: string | null;
     }
   ) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
@@ -30,24 +32,26 @@ interface MemoryViewProps {
 
 const CATEGORIES: Array<{ id: 'all' | MemoryCategory; label: string }> = [
   { id: 'all', label: 'All' },
+  { id: 'task', label: 'Active Tasks' },
+  { id: 'goal', label: 'Goals' },
   { id: 'person', label: 'People & Pets' },
   { id: 'preference', label: 'Preferences' },
   { id: 'plan', label: 'Plans & Dates' },
-  { id: 'goal', label: 'Goals' },
   { id: 'idea', label: 'Notes' },
   { id: 'lesson', label: 'How I Like Things' },
 ];
 
 const CATEGORY_LABEL: Record<MemoryCategory, string> = {
+  task: 'Active Task',
+  goal: 'Goal',
   person: 'People & Pets',
   preference: 'Preference',
   plan: 'Plan / Date',
-  goal: 'Goal',
   idea: 'Note',
   lesson: 'How I Like Things',
 };
 
-const ALL_CATEGORIES: MemoryCategory[] = ['person', 'preference', 'plan', 'goal', 'idea', 'lesson'];
+const ALL_CATEGORIES: MemoryCategory[] = ['task', 'goal', 'person', 'preference', 'plan', 'idea', 'lesson'];
 
 function formatRelevantDateLabel(raw?: string): string | null {
   if (!raw) return null;
@@ -85,6 +89,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
   const [formError, setFormError] = useState<string | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [savingAdd, setSavingAdd] = useState(false);
+  const [togglingId, setTogglingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   // Inline edit state
@@ -154,19 +159,28 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
     }
   };
 
-  const handleSaveEdit = async (e: React.FormEvent, id: string) => {
+  const handleSaveEdit = async (e: React.FormEvent, item: MemoryItem) => {
     e.preventDefault();
     if (!editTitle.trim() || savingEdit) return;
     setEditError(null);
     setSavingEdit(true);
     try {
       const nextDate = formatDateForSave(editDate, editAnnual);
-      await onUpdate(id, {
+      const nextTitle = editTitle.trim();
+      const nextDetail = editDetail.trim();
+      const nextSubject = editSubject.trim() ? editSubject.trim() : null;
+      const suppliedNewInfo =
+        nextTitle !== item.title ||
+        nextDetail !== (item.detail || '') ||
+        (nextSubject || '') !== (item.subject || '') ||
+        (nextDate || '') !== (item.relevantDate || '');
+      await onUpdate(item.id, {
         category: editCategory,
-        title: editTitle.trim(),
-        detail: editDetail.trim(),
-        subject: editSubject.trim() ? editSubject.trim() : null,
+        title: nextTitle,
+        detail: nextDetail,
+        subject: nextSubject,
         relevantDate: nextDate || null,
+        ...(suppliedNewInfo ? { needsDetail: null } : {}),
       });
       setEditingId(null);
     } catch (err) {
@@ -198,13 +212,17 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
             Things {assistantName} remembers
           </h2>
           <p className={`text-zinc-600 mt-1 leading-relaxed ${largeText ? 'text-[16px]' : 'text-[14.5px]'}`}>
-            People you care about, preferences, and key dates — learned naturally from chat or added by you.
+            Active tasks, goals, people you care about, preferences, and key dates — learned naturally from chat or added by you.
           </p>
         </div>
         <button
           type="button"
           onClick={() => {
-            setAdding((v) => !v);
+            setAdding((v) => {
+              const next = !v;
+              if (next && filter !== 'all') setCategory(filter);
+              return next;
+            });
             setFormError(null);
           }}
           className="shrink-0 min-h-[44px] px-4 rounded-full bg-[#18181B] hover:bg-[#1D6F52] text-white text-[14.5px] font-semibold inline-flex items-center gap-1.5 transition"
@@ -345,15 +363,16 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
                 {items.length === 0 ? `Your notebook is fresh and clean` : `Nothing saved in this category yet`}
               </p>
               <p className={`text-zinc-600 leading-relaxed max-w-[400px] mx-auto ${largeText ? 'text-[15.5px]' : 'text-[14px]'}`}>
-                Just chat naturally — {assistantName} automatically remembers your preferences, people you care about, and important dates, and updates or forgets them whenever you say so.
+                Just chat naturally — {assistantName} automatically tracks your active tasks, goals, preferences, people you care about, and important dates, and updates or forgets them whenever you say so.
               </p>
             </div>
             {items.length === 0 && onStartChatWithPrompt && (
               <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                 {[
+                  { label: 'Track an active task', prompt: 'I need to ' },
                   { label: 'Share a birthday', prompt: 'Remember that my mom’s birthday is ' },
                   { label: 'Add a preference', prompt: 'Remember that I prefer ' },
-                  { label: 'Tell about family or pets', prompt: 'Just so you know, ' },
+                  { label: 'Set a goal', prompt: 'My goal is to ' },
                 ].map((ex) => (
                   <button
                     key={ex.label}
@@ -377,9 +396,15 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
               return (
                 <form
                   key={item.id}
-                  onSubmit={(e) => void handleSaveEdit(e, item.id)}
+                  onSubmit={(e) => void handleSaveEdit(e, item)}
                   className="animate-msg rounded-[20px] bg-[#FAF9F6] border border-[#146C4B]/40 p-4 space-y-3"
                 >
+                  {item.needsDetail && (
+                    <div className="flex items-start gap-2 rounded-xl bg-amber-50 border border-amber-200/80 px-3.5 py-2.5 text-[13px] font-medium text-amber-950">
+                      <HelpCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                      <span>{item.needsDetail}</span>
+                    </div>
+                  )}
                   <div className="flex items-center gap-1.5 flex-wrap">
                     {ALL_CATEGORIES.map((c) => (
                       <button
@@ -472,44 +497,94 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
               );
             }
 
+            const isTaskOrGoal = item.category === 'task' || item.category === 'goal';
+            const isDone = isTaskOrGoal && item.status === 'done';
+
             return (
               <div
                 key={item.id}
-                className="rounded-[20px] bg-[#FAF9F6] border border-black/[0.07] p-4 transition"
+                className={`rounded-[20px] border p-4 transition ${
+                  isDone
+                    ? 'bg-[#F8F8F6] border-black/[0.05] opacity-75'
+                    : 'bg-[#FAF9F6] border-black/[0.07]'
+                }`}
               >
                 <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="text-[12.5px] font-semibold text-[#174A38]">
-                        {CATEGORY_LABEL[item.category] || 'Note'}
-                      </span>
-                      {item.source === 'learned' && (
-                        <span className="inline-flex items-center gap-1 text-[12px] text-zinc-600">
-                          <Sparkles className="w-3 h-3 text-[#1D6F52]" />
-                          Learned from chat
+                  <div className="min-w-0 flex-1 flex items-start gap-2.5">
+                    {isTaskOrGoal && (
+                      <button
+                        type="button"
+                        disabled={togglingId === item.id}
+                        onClick={() => {
+                          if (togglingId === item.id) return;
+                          setDeleteError(null);
+                          setTogglingId(item.id);
+                          onUpdate(item.id, { status: isDone ? 'active' : 'done' })
+                            .catch(() => {
+                              setDeleteError('Could not update that task right now — please try again.');
+                            })
+                            .finally(() => {
+                              setTogglingId((cur) => (cur === item.id ? null : cur));
+                            });
+                        }}
+                        className="h-11 w-11 -ml-2 -mt-1.5 rounded-full flex items-center justify-center text-[#146C4B] hover:bg-[#EEF6F1] disabled:opacity-50 transition shrink-0"
+                        title={isDone ? 'Mark active again' : 'Mark as done'}
+                        aria-label={isDone ? `Mark ${item.title} active` : `Mark ${item.title} done`}
+                      >
+                        {isDone ? (
+                          <CheckCircle2 className="w-5 h-5 text-[#146C4B]" />
+                        ) : (
+                          <Circle className="w-5 h-5 text-zinc-400" />
+                        )}
+                      </button>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-[12.5px] font-semibold text-[#174A38]">
+                          {isTaskOrGoal && isDone ? 'Completed' : CATEGORY_LABEL[item.category] || 'Note'}
                         </span>
+                        {item.source === 'learned' && (
+                          <span className="inline-flex items-center gap-1 text-[12px] text-zinc-600">
+                            <Sparkles className="w-3 h-3 text-[#1D6F52]" />
+                            Learned from chat
+                          </span>
+                        )}
+                        {item.subject && item.subject.toLowerCase() !== 'self' && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white border border-black/[0.07] text-[11.5px] font-medium text-zinc-700">
+                            <User className="w-3 h-3 text-zinc-500" />
+                            {item.subject}
+                          </span>
+                        )}
+                        {dateBadge && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#EEF6F1] text-[11.5px] font-semibold text-[#174A38]">
+                            <Calendar className="w-3 h-3" />
+                            {dateBadge}
+                          </span>
+                        )}
+                      </div>
+                      <h3
+                        className={`font-semibold tracking-[-0.01em] mt-1 ${
+                          isDone ? 'line-through text-zinc-500' : 'text-[#18181B]'
+                        } ${largeText ? 'text-[17.5px]' : 'text-[15.5px]'}`}
+                      >
+                        {item.title}
+                      </h3>
+                      {item.detail && (
+                        <p className={`text-zinc-600 mt-1 leading-relaxed ${largeText ? 'text-[15.5px]' : 'text-[14px]'}`}>
+                          {item.detail}
+                        </p>
                       )}
-                      {item.subject && item.subject.toLowerCase() !== 'self' && (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white border border-black/[0.07] text-[11.5px] font-medium text-zinc-700">
-                          <User className="w-3 h-3 text-zinc-500" />
-                          {item.subject}
-                        </span>
-                      )}
-                      {dateBadge && (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#EEF6F1] text-[11.5px] font-semibold text-[#174A38]">
-                          <Calendar className="w-3 h-3" />
-                          {dateBadge}
-                        </span>
+                      {item.needsDetail && !isDone && (
+                        <button
+                          type="button"
+                          onClick={() => startEditing(item)}
+                          className="mt-2 min-h-[44px] inline-flex items-center gap-2 px-3.5 py-2 rounded-2xl bg-amber-50 hover:bg-amber-100/80 border border-amber-200/80 text-amber-900 text-left text-[13px] font-semibold transition"
+                        >
+                          <HelpCircle className="w-4 h-4 shrink-0 text-amber-700" />
+                          <span>{item.needsDetail}</span>
+                        </button>
                       )}
                     </div>
-                    <h3 className={`font-semibold tracking-[-0.01em] text-[#18181B] mt-1 ${largeText ? 'text-[17.5px]' : 'text-[15.5px]'}`}>
-                      {item.title}
-                    </h3>
-                    {item.detail && (
-                      <p className={`text-zinc-600 mt-1 leading-relaxed ${largeText ? 'text-[15.5px]' : 'text-[14px]'}`}>
-                        {item.detail}
-                      </p>
-                    )}
                   </div>
 
                   {!isConfirming ? (

@@ -179,7 +179,15 @@ export interface ChatMessage {
     | 'credential_prompt'
     | 'two_factor_prompt';
   isProactive?: boolean;
-  proactiveSource?: 'calendar' | 'gmail' | 'reminder' | 'memory' | 'morning_brief' | 'finance';
+  proactiveSource?:
+    | 'calendar'
+    | 'gmail'
+    | 'reminder'
+    | 'memory'
+    | 'morning_brief'
+    | 'finance'
+    | 'task'
+    | 'correction';
   quickReplies?: string[];
   memoryUpdates?: Array<{ op: 'added' | 'updated' | 'deleted'; id: string; title: string }>;
   browserSteps?: Array<{
