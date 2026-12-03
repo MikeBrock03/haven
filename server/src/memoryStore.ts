@@ -19,9 +19,115 @@ export interface MemoryItem {
   followUpAt?: string; // ISO-8601 timestamp when Haven should proactively check in on an active task/goal
   lastFollowedUpAt?: string; // ISO-8601 timestamp of last proactive check-in (prevents nagging)
   needsDetail?: string; // e.g. "Which friend's birthday is Dec 12?" when critical context is missing
+  slug?: string; // stable brain note path without .md, e.g. 'tasks/renew-passport' or 'people/jake'
+  links?: string[]; // canonical linked .md note paths, e.g. ['plans/tokyo-march-2027.md', 'people/jake.md']
   source: 'learned' | 'manual';
   createdAt: string;
   updatedAt: string;
+}
+
+const FOLDER_BY_CATEGORY: Record<MemoryCategory, string> = {
+  task: 'tasks',
+  goal: 'goals',
+  person: 'people',
+  preference: 'preferences',
+  plan: 'plans',
+  lesson: 'lessons',
+  idea: 'notes',
+};
+
+const CANONICAL_ROOT_NOTES = new Map<string, string>([
+  ['soul', 'SOUL.md'],
+  ['soul.md', 'SOUL.md'],
+  ['proactive', 'PROACTIVE.md'],
+  ['proactive.md', 'PROACTIVE.md'],
+  ['reflection', 'REFLECTION.md'],
+  ['reflection.md', 'REFLECTION.md'],
+  ['memory', 'MEMORY.md'],
+  ['memory.md', 'MEMORY.md'],
+  ['user', 'USER.md'],
+  ['user.md', 'USER.md'],
+]);
+
+const SAFE_USER_NOTE_PATH_RE = /^[a-z0-9][a-z0-9_-]{0,24}(?:\/[a-z0-9][a-z0-9_-]{0,60})?\.md$/;
+const SAFE_MEMORY_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,24}\/[a-z0-9][a-z0-9_-]{0,60}$/;
+
+export function folderForMemoryCategory(cat: MemoryCategory): string {
+  return FOLDER_BY_CATEGORY[cat] || 'notes';
+}
+
+export function slugifyBrainSegment(raw: string): string {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[’']/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48)
+    .replace(/-+$/g, '');
+  return cleaned || 'note';
+}
+
+export function normalizeBrainLinkTarget(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  let s = raw.trim();
+  if (!s || s.length > 240) return undefined;
+  if (s.startsWith('[[') && s.endsWith(']]')) {
+    s = s.slice(2, -2).trim();
+  }
+  const pipeIdx = s.indexOf('|');
+  if (pipeIdx >= 0) s = s.slice(0, pipeIdx).trim();
+  if (!s || s.length > 100 || s.includes('..') || s.includes('\\') || s.startsWith('/') || /[\x00-\x1f]/.test(s)) {
+    return undefined;
+  }
+  const canonicalRoot = CANONICAL_ROOT_NOTES.get(s.toLowerCase());
+  if (canonicalRoot) return canonicalRoot;
+
+  const lower = s.toLowerCase();
+  const withExt = lower.endsWith('.md') ? lower : `${lower}.md`;
+  if (!SAFE_USER_NOTE_PATH_RE.test(withExt)) return undefined;
+  return withExt;
+}
+
+export function sanitizeMemoryLinks(raw: unknown, selfNotePath?: string): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const selfLower = selfNotePath?.toLowerCase();
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of raw) {
+    const normalized = normalizeBrainLinkTarget(entry);
+    if (!normalized) continue;
+    const key = normalized.toLowerCase();
+    if (selfLower && key === selfLower) continue;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(normalized);
+    if (out.length >= 16) break;
+  }
+  return out.length ? out : undefined;
+}
+
+export function buildMemorySlug(
+  category: MemoryCategory,
+  title: string,
+  subject: string | undefined,
+  usedSlugs: Set<string>
+): string {
+  const folder = folderForMemoryCategory(category);
+  const rawBase =
+    category === 'person' && subject && subject.toLowerCase() !== 'self' && title.trim().length < 3
+      ? subject
+      : title;
+  const baseSeg = slugifyBrainSegment(rawBase);
+  let candidate = `${folder}/${baseSeg}`;
+  let suffix = 2;
+  while (usedSlugs.has(candidate.toLowerCase())) {
+    const suffixStr = `-${suffix}`;
+    const trimmedBase = baseSeg.slice(0, Math.max(1, 56 - suffixStr.length));
+    candidate = `${folder}/${trimmedBase}${suffixStr}`;
+    suffix++;
+  }
+  usedSlugs.add(candidate.toLowerCase());
+  return candidate;
 }
 
 const VALID_CATEGORIES = new Set<MemoryCategory>([
@@ -108,12 +214,20 @@ export function isUnsafeSecretMemory(
   const blob = `${title} ${detail} ${subject} ${needsDetail}`;
   if (/\[SEALED::[^\]]+\]/i.test(blob)) return true;
   if (/\[REDACTED_[A-Z_]+\]/i.test(blob)) return true;
-  if (/\b\d{3}-\d{2}-\d{4}\b/.test(blob)) return true; // SSN
-  if (/\b(?:\d[ -]*?){13,19}\b/.test(blob)) return true; // payment card / long account number
-  if (/\b(?:sk-[a-zA-Z0-9]{16,}|gsk_[a-zA-Z0-9]{16,}|ghp_[a-zA-Z0-9]{20,}|AIza[0-9A-Za-z_-]{20,})\b/.test(blob)) {
+  if (/(?:^|[^0-9])\d{3}[-.\s]\d{2}[-.\s]\d{4}(?=$|[^0-9])/.test(blob)) return true; // SSN (dashed, dotted, or spaced)
+  if (/(?:^|[^0-9])\d(?:[ -]?\d){12,18}(?=$|[^0-9])/.test(blob)) return true; // payment card / long account number
+  if (
+    /(?:^|[^a-zA-Z0-9])(?:sk-(?:proj-|ant-)?[a-zA-Z0-9_-]{16,}|gsk_[a-zA-Z0-9_-]{16,}|ghp_[a-zA-Z0-9]{20,}|AIza[0-9A-Za-z_-]{20,})(?=$|[^a-zA-Z0-9])/i.test(
+      blob
+    )
+  ) {
     return true;
   }
-  if (/\b(password|passcode|pin(?:\s+code)?|cvv|security code|social security|routing number|api[_ -]?key|secret[_ -]?key)\s*(?:is|:|=)/i.test(blob)) {
+  if (
+    /(?:^|[^a-zA-Z0-9])(password|passcode|pin(?:\s+code)?|cvv|security code|social security|ssn|routing number|api[_ -]?key|secret[_ -]?key)[*_`"'\]\s]*(?:is(?=$|[^a-zA-Z0-9])|:|=)/i.test(
+      blob
+    )
+  ) {
     return true;
   }
   return false;
@@ -140,7 +254,7 @@ function isLegacyStarterRuleMemory(m: Partial<MemoryItem>): boolean {
   return false;
 }
 
-function normalizeTokens(text: string): Set<string> {
+export function normalizeTokens(text: string): Set<string> {
   const STOP = new Set([
     'the', 'and', 'for', 'with', 'that', 'this', 'from', 'have', 'are', 'was', 'were',
     'user', 'their', 'they', 'your', 'you', 'prefers', 'likes', 'wants', 'about',
@@ -161,7 +275,7 @@ function tokenOverlapRatio(a: Set<string>, b: Set<string>): number {
   return shared / Math.min(a.size, b.size);
 }
 
-function formatRelevantDateHuman(relevantDate: string): string {
+export function formatRelevantDateHuman(relevantDate: string): string {
   const annual = relevantDate.match(/^(\d{2})-(\d{2})$/);
   if (annual) {
     const dt = new Date(Date.UTC(2024, Number(annual[1]) - 1, Number(annual[2]), 12));
@@ -193,6 +307,7 @@ export class EncryptedMemoryStore {
   private readonly memoryFile: string;
   private items: MemoryItem[] = [];
   private listeners = new Set<(items: MemoryItem[]) => void>();
+  private reservedSlugsProvider?: () => Iterable<string>;
 
   constructor(dataDir: string = process.cwd()) {
     fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
@@ -200,11 +315,39 @@ export class EncryptedMemoryStore {
     this.load();
   }
 
+  /**
+   * Registers an optional callback providing lowercase brain slugs (without `.md`) currently
+   * occupied by custom notes so new/moved memories NEVER collide with or shadow user custom notes.
+   */
+  setReservedSlugsProvider(fn: () => Iterable<string>): void {
+    this.reservedSlugsProvider = fn;
+  }
+
+  private collectUsedSlugs(excludeId?: string): Set<string> {
+    const used = new Set<string>();
+    for (const m of this.items) {
+      if (m.id !== excludeId && m.slug) used.add(m.slug.toLowerCase());
+    }
+    if (this.reservedSlugsProvider) {
+      for (const s of this.reservedSlugsProvider()) {
+        if (s) used.add(s.toLowerCase().replace(/\.md$/, ''));
+      }
+    }
+    return used;
+  }
+
   private load() {
     try {
       if (fs.existsSync(this.memoryFile)) {
         const loaded = decryptJson<MemoryItem[]>(fs.readFileSync(this.memoryFile, 'utf8'));
         const list = Array.isArray(loaded) ? loaded : [];
+        const usedSlugs = new Set<string>();
+        if (this.reservedSlugsProvider) {
+          for (const s of this.reservedSlugsProvider()) {
+            if (s) usedSlugs.add(s.toLowerCase().replace(/\.md$/, ''));
+          }
+        }
+        let needsPersist = false;
         const cleaned = list
           .filter((m) => m && typeof m.title === 'string' && m.title.trim() && !isLegacyStarterRuleMemory(m))
           .map((m) => {
@@ -223,10 +366,21 @@ export class EncryptedMemoryStore {
                 ? 'done'
                 : 'active'
               : undefined;
+            const cleanTitle = m.title.trim().slice(0, 120);
+            let slug: string;
+            const existingSlug = typeof m.slug === 'string' ? m.slug.trim().toLowerCase().replace(/\.md$/, '') : '';
+            if (existingSlug && SAFE_MEMORY_SLUG_RE.test(existingSlug) && !usedSlugs.has(existingSlug)) {
+              slug = existingSlug;
+              usedSlugs.add(slug);
+            } else {
+              slug = buildMemorySlug(category, cleanTitle, subj, usedSlugs);
+              needsPersist = true;
+            }
+            const links = sanitizeMemoryLinks(m.links, `${slug}.md`);
             return {
               id: typeof m.id === 'string' && m.id ? m.id : `mem-${uuid().slice(0, 8)}`,
               category,
-              title: m.title.trim().slice(0, 120),
+              title: cleanTitle,
               detail: typeof m.detail === 'string' ? m.detail.trim().slice(0, 400) : '',
               ...(subj ? { subject: subj } : {}),
               ...(relDate ? { relevantDate: relDate } : {}),
@@ -234,13 +388,15 @@ export class EncryptedMemoryStore {
               ...(followUpAt ? { followUpAt } : {}),
               ...(lastFollowedUpAt ? { lastFollowedUpAt } : {}),
               ...(needsDetail ? { needsDetail } : {}),
+              slug,
+              ...(links ? { links } : {}),
               source: (m.source === 'learned' ? 'learned' : 'manual') as 'learned' | 'manual',
               createdAt: typeof m.createdAt === 'string' && m.createdAt ? m.createdAt : new Date().toISOString(),
               updatedAt: typeof m.updatedAt === 'string' && m.updatedAt ? m.updatedAt : new Date().toISOString(),
             };
           });
         this.items = cleaned;
-        if (cleaned.length !== list.length) {
+        if (cleaned.length !== list.length || needsPersist) {
           this.persist();
         }
         return;
@@ -249,6 +405,13 @@ export class EncryptedMemoryStore {
       // Fresh empty memory store — never pre-populate fake system rules!
     }
     this.items = [];
+  }
+
+  private cloneItem(m: MemoryItem): MemoryItem {
+    return {
+      ...m,
+      ...(m.links ? { links: [...m.links] } : {}),
+    };
   }
 
   private persist() {
@@ -270,18 +433,45 @@ export class EncryptedMemoryStore {
   }
 
   list(): MemoryItem[] {
-    return this.items.map((m) => ({ ...m }));
+    return this.items.map((m) => this.cloneItem(m));
   }
 
   getById(id: string): MemoryItem | undefined {
     const found = this.items.find((m) => m.id === id);
-    return found ? { ...found } : undefined;
+    return found ? this.cloneItem(found) : undefined;
+  }
+
+  getBySlug(slugOrPath: string): MemoryItem | undefined {
+    const clean = slugOrPath.trim().toLowerCase().replace(/\.md$/, '');
+    if (!clean) return undefined;
+    const found = this.items.find((m) => (m.slug || '').toLowerCase() === clean);
+    return found ? this.cloneItem(found) : undefined;
   }
 
   reloadFromDisk(): MemoryItem[] {
     this.load();
     this.emit();
     return this.list();
+  }
+
+  private rewriteLinksAcrossMemories(oldNotePath: string, newNotePath: string) {
+    const oldLower = oldNotePath.toLowerCase();
+    for (const item of this.items) {
+      if (!item.links?.length) continue;
+      let changed = false;
+      const updated = item.links.map((l) => {
+        if (l.toLowerCase() === oldLower) {
+          changed = true;
+          return newNotePath;
+        }
+        return l;
+      });
+      if (changed) {
+        const cleaned = sanitizeMemoryLinks(updated, item.slug ? `${item.slug}.md` : undefined);
+        if (cleaned) item.links = cleaned;
+        else delete item.links;
+      }
+    }
   }
 
   add(input: {
@@ -293,6 +483,7 @@ export class EncryptedMemoryStore {
     status?: MemoryStatus;
     followUpAt?: string;
     needsDetail?: string;
+    links?: string[];
     source?: 'learned' | 'manual';
   }): MemoryItem {
     const cleanTitle = input.title.trim().slice(0, 120);
@@ -313,8 +504,16 @@ export class EncryptedMemoryStore {
         ? 'done'
         : 'active'
       : undefined;
+    const rawLinksText = Array.isArray(input.links) ? input.links.join(' ') : '';
 
-    if (isUnsafeSecretMemory(cleanTitle, cleanDetail, cleanSubject || '', cleanNeedsDetail || '')) {
+    if (
+      isUnsafeSecretMemory(
+        cleanTitle,
+        `${cleanDetail} ${rawLinksText}`.trim(),
+        cleanSubject || '',
+        cleanNeedsDetail || ''
+      )
+    ) {
       throw new Error('Sensitive secrets cannot be saved in personal memory.');
     }
 
@@ -341,12 +540,29 @@ export class EncryptedMemoryStore {
       const mergedDetail = cleanDetail || existing.detail;
       const mergedSubject = cleanSubject !== undefined ? cleanSubject : existing.subject;
       const mergedNeedsDetail = cleanNeedsDetail !== undefined ? cleanNeedsDetail : existing.needsDetail;
-      if (isUnsafeSecretMemory(mergedTitle, mergedDetail, mergedSubject || '', mergedNeedsDetail || '')) {
+      if (
+        isUnsafeSecretMemory(
+          mergedTitle,
+          `${mergedDetail} ${rawLinksText}`.trim(),
+          mergedSubject || '',
+          mergedNeedsDetail || ''
+        )
+      ) {
         throw new Error('Sensitive secrets cannot be saved in personal memory.');
       }
+      const prevCategory = existing.category;
+      const prevSlug = existing.slug;
       existing.category = cleanCat;
       existing.title = mergedTitle;
       existing.detail = mergedDetail;
+      if (!existing.slug || prevCategory !== cleanCat) {
+        const usedSlugs = this.collectUsedSlugs(existing.id);
+        const nextSlug = buildMemorySlug(cleanCat, mergedTitle, mergedSubject, usedSlugs);
+        existing.slug = nextSlug;
+        if (prevSlug && prevSlug !== nextSlug) {
+          this.rewriteLinksAcrossMemories(`${prevSlug}.md`, `${nextSlug}.md`);
+        }
+      }
       if (cleanSubject !== undefined) existing.subject = cleanSubject;
       if (cleanDate !== undefined) existing.relevantDate = cleanDate;
       if (isTaskOrGoal) {
@@ -358,11 +574,22 @@ export class EncryptedMemoryStore {
         delete existing.lastFollowedUpAt;
       }
       if (cleanNeedsDetail !== undefined) existing.needsDetail = cleanNeedsDetail;
+      if (Array.isArray(input.links)) {
+        const mergedLinks = sanitizeMemoryLinks(
+          [...(existing.links || []), ...input.links],
+          existing.slug ? `${existing.slug}.md` : undefined
+        );
+        if (mergedLinks) existing.links = mergedLinks;
+      }
       existing.updatedAt = new Date().toISOString();
       this.persist();
       this.emit();
-      return { ...existing };
+      return this.cloneItem(existing);
     }
+
+    const usedSlugs = this.collectUsedSlugs();
+    const slug = buildMemorySlug(cleanCat, cleanTitle, cleanSubject, usedSlugs);
+    const cleanLinks = sanitizeMemoryLinks(input.links, `${slug}.md`);
 
     const item: MemoryItem = {
       id: `mem-${uuid().slice(0, 8)}`,
@@ -374,12 +601,15 @@ export class EncryptedMemoryStore {
       ...(cleanStatus ? { status: cleanStatus } : {}),
       ...(cleanFollowUp ? { followUpAt: cleanFollowUp } : {}),
       ...(cleanNeedsDetail ? { needsDetail: cleanNeedsDetail } : {}),
+      slug,
+      ...(cleanLinks ? { links: cleanLinks } : {}),
       source: input.source || 'manual',
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
     this.items.unshift(item);
     // Keep personal memory clean and bounded (120 items) — evict oldest learned notes (preferring completed tasks) before manual entries!
+    const evictedNotePaths = new Set<string>();
     while (this.items.length > 120) {
       let evictIdx = -1;
       for (let i = this.items.length - 1; i >= 0; i--) {
@@ -396,12 +626,22 @@ export class EncryptedMemoryStore {
           }
         }
       }
-      if (evictIdx >= 0) this.items.splice(evictIdx, 1);
-      else this.items.pop();
+      const evicted = evictIdx >= 0 ? this.items.splice(evictIdx, 1)[0] : this.items.pop();
+      if (evicted?.slug) evictedNotePaths.add(`${evicted.slug}.md`.toLowerCase());
+    }
+    if (evictedNotePaths.size > 0) {
+      for (const m of this.items) {
+        if (!m.links?.length) continue;
+        const filtered = m.links.filter((l) => !evictedNotePaths.has(l.toLowerCase()));
+        if (filtered.length !== m.links.length) {
+          if (filtered.length) m.links = filtered;
+          else delete m.links;
+        }
+      }
     }
     this.persist();
     this.emit();
-    return { ...item };
+    return this.cloneItem(item);
   }
 
   update(
@@ -415,6 +655,7 @@ export class EncryptedMemoryStore {
       status?: MemoryStatus | null;
       followUpAt?: string | null;
       needsDetail?: string | null;
+      links?: string[] | null;
     }
   ): MemoryItem | null {
     const existing = this.items.find((m) => m.id === id);
@@ -436,11 +677,21 @@ export class EncryptedMemoryStore {
         : typeof patch.needsDetail === 'string'
           ? patch.needsDetail.trim().slice(0, 160) || undefined
           : existing.needsDetail;
+    const rawLinksText = Array.isArray(patch.links) ? patch.links.join(' ') : '';
 
-    if (isUnsafeSecretMemory(nextTitle, nextDetail, nextSubject || '', nextNeedsDetail || '')) {
+    if (
+      isUnsafeSecretMemory(
+        nextTitle,
+        `${nextDetail} ${rawLinksText}`.trim(),
+        nextSubject || '',
+        nextNeedsDetail || ''
+      )
+    ) {
       throw new Error('Sensitive secrets cannot be saved in personal memory.');
     }
 
+    const prevCategory = existing.category;
+    const prevSlug = existing.slug;
     if (patch.category !== undefined) {
       existing.category = sanitizeMemoryCategory(patch.category);
     }
@@ -449,8 +700,28 @@ export class EncryptedMemoryStore {
     if (nextSubject) existing.subject = nextSubject;
     else delete existing.subject;
 
+    if (!existing.slug || prevCategory !== existing.category) {
+      const usedSlugs = this.collectUsedSlugs(existing.id);
+      const nextSlug = buildMemorySlug(existing.category, nextTitle, nextSubject, usedSlugs);
+      existing.slug = nextSlug;
+      if (prevSlug && prevSlug !== nextSlug) {
+        this.rewriteLinksAcrossMemories(`${prevSlug}.md`, `${nextSlug}.md`);
+      }
+    }
+
     if (nextNeedsDetail) existing.needsDetail = nextNeedsDetail;
     else delete existing.needsDetail;
+
+    if (patch.links === null) {
+      delete existing.links;
+    } else if (Array.isArray(patch.links)) {
+      const cleaned = sanitizeMemoryLinks(
+        patch.links,
+        existing.slug ? `${existing.slug}.md` : undefined
+      );
+      if (cleaned) existing.links = cleaned;
+      else delete existing.links;
+    }
 
     if (patch.relevantDate === null || patch.relevantDate === '') {
       delete existing.relevantDate;
@@ -490,7 +761,7 @@ export class EncryptedMemoryStore {
     existing.updatedAt = new Date().toISOString();
     this.persist();
     this.emit();
-    return { ...existing };
+    return this.cloneItem(existing);
   }
 
   /**
@@ -512,13 +783,13 @@ export class EncryptedMemoryStore {
     existing.updatedAt = now.toISOString();
     this.persist();
     this.emit();
-    return { ...existing };
+    return this.cloneItem(existing);
   }
 
   listActiveTasksAndGoals(): MemoryItem[] {
     return this.items
       .filter((m) => (m.category === 'task' || m.category === 'goal') && m.status !== 'done')
-      .map((m) => ({ ...m }));
+      .map((m) => this.cloneItem(m));
   }
 
   hasIncompleteDetailMemories(): boolean {
@@ -526,14 +797,23 @@ export class EncryptedMemoryStore {
   }
 
   delete(id: string): boolean {
-    const before = this.items.length;
+    const target = this.items.find((m) => m.id === id);
+    if (!target) return false;
+    const deletedNotePath = target.slug ? `${target.slug}.md`.toLowerCase() : null;
     this.items = this.items.filter((m) => m.id !== id);
-    if (this.items.length !== before) {
-      this.persist();
-      this.emit();
-      return true;
+    if (deletedNotePath) {
+      for (const item of this.items) {
+        if (!item.links?.length) continue;
+        const filtered = item.links.filter((l) => l.toLowerCase() !== deletedNotePath);
+        if (filtered.length !== item.links.length) {
+          if (filtered.length) item.links = filtered;
+          else delete item.links;
+        }
+      }
     }
-    return false;
+    this.persist();
+    this.emit();
+    return true;
   }
 
   /**
@@ -595,7 +875,7 @@ export class EncryptedMemoryStore {
           month: 'short',
           day: 'numeric',
         });
-        matches.push({ item: { ...item }, daysUntil, targetDateIso, targetDateLabel });
+        matches.push({ item: this.cloneItem(item), daysUntil, targetDateIso, targetDateLabel });
       }
     }
 
@@ -636,7 +916,7 @@ export class EncryptedMemoryStore {
           }
           if (msSinceFollow >= 20 * 3_600_000) {
             out.push({
-              item: { ...item },
+              item: this.cloneItem(item),
               reason: 'scheduled_followup',
               score: 100,
               summary: `Scheduled follow-up for active ${item.category}: "${item.title}"${item.detail ? ` — ${item.detail}` : ''}.`,
@@ -655,7 +935,7 @@ export class EncryptedMemoryStore {
           if (daysUntil >= 0 && daysUntil <= 2) {
             const whenLabel = daysUntil === 0 ? 'today' : daysUntil === 1 ? 'tomorrow' : `in ${daysUntil} days`;
             out.push({
-              item: { ...item },
+              item: this.cloneItem(item),
               reason: 'deadline_approaching',
               score: 90 - daysUntil * 5,
               summary: `Active ${item.category} deadline ${whenLabel} (${item.relevantDate}): "${item.title}"${item.detail ? ` — ${item.detail}` : ''}.`,
@@ -673,7 +953,7 @@ export class EncryptedMemoryStore {
       ) {
         const daysOpen = Math.max(1, Math.round((nowMs - createdMs) / 86_400_000));
         out.push({
-          item: { ...item },
+          item: this.cloneItem(item),
           reason: 'active_task_checkin',
           score: 65 + Math.min(15, daysOpen),
           summary: `Active task open for ${daysOpen} ${daysOpen === 1 ? 'day' : 'days'}: "${item.title}"${item.detail ? ` — ${item.detail}` : ''}.`,
@@ -688,7 +968,7 @@ export class EncryptedMemoryStore {
         msSinceFollow >= 7 * 86_400_000
       ) {
         out.push({
-          item: { ...item },
+          item: this.cloneItem(item),
           reason: 'active_goal_checkin',
           score: 45,
           summary: `Active personal goal check-in: "${item.title}"${item.detail ? ` — ${item.detail}` : ''}.`,
@@ -730,7 +1010,7 @@ export class EncryptedMemoryStore {
           if (daysUntil >= 0 && daysUntil <= 2) relevantToday = true;
         }
       }
-      if (relevantToday) results.push({ ...item });
+      if (relevantToday) results.push(this.cloneItem(item));
     }
     return results;
   }
@@ -789,12 +1069,14 @@ export class EncryptedMemoryStore {
     return this.items
       .slice(0, 50)
       .map((m) => {
+        const notePath = m.slug ? ` | path=${m.slug}.md` : '';
         const st = m.status ? ` | status=${m.status}` : '';
         const subj = m.subject ? ` | subject=${m.subject}` : '';
         const dt = m.relevantDate ? ` | date=${m.relevantDate}` : '';
         const fu = m.followUpAt ? ` | followUp=${m.followUpAt.slice(0, 16)}` : '';
         const nd = m.needsDetail ? ` | needsDetail="${m.needsDetail}"` : '';
-        return `- id=${m.id} [${m.category}${st}${subj}${dt}${fu}${nd}] ${m.title}${m.detail ? ` — ${m.detail}` : ''}`;
+        const ln = m.links?.length ? ` | links=[${m.links.join(', ')}]` : '';
+        return `- id=${m.id} [${m.category}${notePath}${st}${subj}${dt}${fu}${nd}${ln}] ${m.title}${m.detail ? ` — ${m.detail}` : ''}`;
       })
       .join('\n');
   }

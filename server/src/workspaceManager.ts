@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { WebSocket } from 'ws';
 import { AgentOrchestrator } from './agentOrchestrator.js';
+import { EncryptedBrainStore } from './brainStore.js';
 import { LocalConnectorsStore } from './connectors.js';
 import {
   cancelPendingWritesUnder,
@@ -47,6 +48,7 @@ export interface WorkspaceRuntime {
   dataDir: string;
   vault: EncryptedVault;
   memory: EncryptedMemoryStore;
+  brain: EncryptedBrainStore;
   profile: LocalProfileStore;
   connectors: LocalConnectorsStore;
   push: PushNotificationService;
@@ -546,6 +548,7 @@ export class WorkspaceManager {
 
     const vault = new EncryptedVault(dataDir);
     const memory = new EncryptedMemoryStore(dataDir);
+    const brain = new EncryptedBrainStore(dataDir, memory);
     const profile = new LocalProfileStore(dataDir);
     const connectors = new LocalConnectorsStore(dataDir);
     const push = new PushNotificationService(dataDir);
@@ -566,6 +569,7 @@ export class WorkspaceManager {
       vault,
       vm,
       memory,
+      brain,
       profile,
       connectors,
       push,
@@ -586,6 +590,7 @@ export class WorkspaceManager {
     vault.onAudit((entry) => broadcast('audit_entry', entry));
     vault.onChange((entries) => broadcast('vault_update', entries));
     memory.onChange((items) => broadcast('memory_update', items));
+    brain.onChange((snap) => broadcast('brain_update', snap));
     profile.onChange((p) => broadcast('profile_update', p));
     connectors.onChange((snap) => broadcast('connectors_update', snap));
 
@@ -597,6 +602,7 @@ export class WorkspaceManager {
       dataDir,
       vault,
       memory,
+      brain,
       profile,
       connectors,
       push,

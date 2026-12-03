@@ -24,8 +24,10 @@ import {
   Bug,
   Sparkles,
   MessageSquare,
+  BookOpen,
 } from 'lucide-react';
 import type {
+  BrainSnapshot,
   ChatMessage,
   ConnectorId,
   ConnectorsSnapshot,
@@ -76,6 +78,7 @@ interface PrivacyDrawerProps {
   onBackupRestored: (data: {
     profile: UserProfile;
     memory: MemoryItem[];
+    brain?: BrainSnapshot;
     vault: VaultEntryMeta[];
     connectors: ConnectorsSnapshot;
     messages?: ChatMessage[];
@@ -95,6 +98,7 @@ interface PrivacyDrawerProps {
   onDeleteVaultEntry: (id: string) => Promise<void>;
   onShredVm: () => Promise<void>;
   onReplayOnboarding?: () => void;
+  onOpenBrainInspector?: (initialPath?: string) => void;
 }
 
 function formatFieldLabel(key: string): string {
@@ -147,6 +151,7 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
   onDeleteVaultEntry,
   onShredVm,
   onReplayOnboarding,
+  onOpenBrainInspector,
 }) => {
   const [tab, setTab] = useState<PrivacyDrawerTab>(initialTab);
   const [showPhoneSteps, setShowPhoneSteps] = useState(false);
@@ -306,6 +311,7 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
       onBackupRestored({
         profile: data.profile,
         memory: data.memory || [],
+        brain: data.brain,
         vault: data.vault || [],
         connectors: data.connectors || { connectors: [], nudgedKeys: [] },
         messages: Array.isArray(data.messages) ? data.messages : undefined,
@@ -1195,6 +1201,24 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
                     className="min-h-[44px] px-4 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 text-[13px] font-semibold transition shrink-0"
                   >
                     Close &amp; erase
+                  </button>
+                </div>
+              )}
+
+              {/* Buried entry to Linked Brain Notes (.md) for power users */}
+              {onOpenBrainInspector && (
+                <div className="pt-1 text-center">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenBrainInspector('MEMORY.md');
+                    }}
+                    className="min-h-[44px] px-4 inline-flex items-center gap-1.5 text-[13px] font-medium text-zinc-600 hover:text-zinc-900 transition"
+                  >
+                    <BookOpen className="w-3.5 h-3.5" />
+                    <span>Inspect &amp; edit {assistantName}’s linked notes</span>
+                    <ChevronRight className="w-4 h-4" />
                   </button>
                 </div>
               )}

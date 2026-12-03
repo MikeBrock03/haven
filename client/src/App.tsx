@@ -9,6 +9,7 @@ import {
   MessageSquarePlus,
 } from 'lucide-react';
 import type {
+  BrainSnapshot,
   BrowserFrame,
   ChatMessage,
   ConnectPromptCard,
@@ -30,6 +31,7 @@ import { MessageBubble } from './components/MessageCards';
 import { BrowserModal, type InteractiveConnectSession } from './components/BrowserModal';
 import { PrivacyDrawer, type PrivacyDrawerTab } from './components/PrivacyDrawer';
 import { MemoryView } from './components/MemoryView';
+import { BrainInspectorModal } from './components/BrainInspectorModal';
 import { NavMenuDrawer, type NavDestination } from './components/NavMenuDrawer';
 import { PersonalizeView } from './components/PersonalizeView';
 import { OnboardingFlow } from './components/OnboardingFlow';
@@ -222,6 +224,11 @@ export default function App() {
   const [testers, setTesters] = useState<WorkspaceAccountSummary[]>([]);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [feedbackItems, setFeedbackItems] = useState<FeedbackItem[]>([]);
+  const [brainOpen, setBrainOpen] = useState(false);
+  const [brainInitialPath, setBrainInitialPath] = useState<string | null>(null);
+  const [brainSnapshot, setBrainSnapshot] = useState<BrainSnapshot | null>(null);
+  const [brainLoading, setBrainLoading] = useState(false);
+  const [brainError, setBrainError] = useState<string | null>(null);
   const [, setServerUrlInput] = useState(() => getApiBase());
   const [bootstrapTick, setBootstrapTick] = useState(0);
 
@@ -235,8 +242,55 @@ export default function App() {
   const chatScrollRef = useRef<HTMLElement>(null);
   const speechRef = useRef<BrowserSpeechRecognition | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const sessionEpochRef = useRef(0);
+  const brainEpochRef = useRef(0);
+  const brainFetchSeqRef = useRef(0);
+  const activeWsRef = useRef<WebSocket | null>(null);
+  const wsReconnectTimerRef = useRef<number | null>(null);
+  const prevAccountIdRef = useRef<string | null>(null);
   const plaidOauthHandledRef = useRef(false);
   const syncedPushKeyRef = useRef<string>('');
+
+  const setPinLocked = (locked: boolean) => {
+    pinRequiredRef.current = locked;
+    setPinRequired(locked);
+  };
+
+  const closeActiveWs = () => {
+    if (wsReconnectTimerRef.current) {
+      window.clearTimeout(wsReconnectTimerRef.current);
+      wsReconnectTimerRef.current = null;
+    }
+    const sock = activeWsRef.current;
+    activeWsRef.current = null;
+    if (sock) {
+      try {
+        sock.onclose = null;
+        sock.onmessage = null;
+        sock.close();
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const resetBrainState = () => {
+    brainEpochRef.current += 1;
+    brainFetchSeqRef.current += 1;
+    setBrainOpen(false);
+    setBrainSnapshot(null);
+    setBrainInitialPath(null);
+    setBrainError(null);
+    setBrainLoading(false);
+  };
+
+  useEffect(() => {
+    const nextAcctId = account?.id || null;
+    if (pinRequired || (prevAccountIdRef.current && nextAcctId && prevAccountIdRef.current !== nextAcctId)) {
+      resetBrainState();
+    }
+    prevAccountIdRef.current = nextAcctId;
+  }, [pinRequired, account?.id]);
 
   const supportsSpeech =
     typeof window !== 'undefined' &&
@@ -292,17 +346,17 @@ export default function App() {
 
     let disposed = false;
     let ws: WebSocket | null = null;
-    let reconnectTimer: number | null = null;
     let retryDelay = 1500;
     let authorizedForWs = false;
 
     const connectWs = () => {
-      if (disposed || !authorizedForWs) return;
+      if (disposed || !authorizedForWs || pinRequiredRef.current) return;
       try {
         if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
           return;
         }
         ws = new WebSocket(wsUrl());
+        activeWsRef.current = ws;
       } catch {
         return;
       }
@@ -313,22 +367,30 @@ export default function App() {
       };
 
       ws.onclose = (ev) => {
-        if (disposed) return;
+        if (activeWsRef.current === ws) activeWsRef.current = null;
+        if (disposed || pinRequiredRef.current) return;
         setWaitingReply(false);
         if (ev.code === 4401) {
+          sessionEpochRef.current += 1;
           clearSessionAuth();
           authorizedForWs = false;
-          setPinRequired(true);
+          closeActiveWs();
+          resetBrainState();
+          setPinLocked(true);
           return;
         }
         if (ev.code === 4429) {
+          sessionEpochRef.current += 1;
           authorizedForWs = false;
+          closeActiveWs();
+          resetBrainState();
           setPinError('Too many attempts — please wait a moment and try again.');
-          setPinRequired(true);
+          setPinLocked(true);
           return;
         }
-        if (reconnectTimer) window.clearTimeout(reconnectTimer);
-        reconnectTimer = window.setTimeout(() => {
+        if (wsReconnectTimerRef.current) window.clearTimeout(wsReconnectTimerRef.current);
+        wsReconnectTimerRef.current = window.setTimeout(() => {
+          wsReconnectTimerRef.current = null;
           retryDelay = Math.min(8000, Math.round(retryDelay * 1.6));
           connectWs();
         }, retryDelay);
@@ -339,6 +401,7 @@ export default function App() {
       };
 
       ws.onmessage = (evt) => {
+        if (disposed || pinRequiredRef.current) return;
         try {
           const msg = JSON.parse(evt.data) as { type: string; payload: unknown };
           if (msg.type === 'message_add') {
@@ -377,6 +440,12 @@ export default function App() {
             setVault(msg.payload as VaultEntryMeta[]);
           } else if (msg.type === 'memory_update') {
             setMemory(msg.payload as MemoryItem[]);
+          } else if (msg.type === 'brain_update') {
+            if (!pinRequiredRef.current) {
+              brainFetchSeqRef.current += 1;
+              setBrainLoading(false);
+              setBrainSnapshot(msg.payload as BrainSnapshot);
+            }
           } else if (msg.type === 'connectors_update') {
             setConnectors(msg.payload as ConnectorsSnapshot);
           } else if (msg.type === 'integrations_update') {
@@ -389,41 +458,46 @@ export default function App() {
     };
 
     const refreshBootstrap = (attempt = 0) => {
+      const reqEpoch = sessionEpochRef.current;
+      const isStale = () => disposed || reqEpoch !== sessionEpochRef.current;
       apiFetch('/api/bootstrap')
         .then(async (r) => {
+          if (isStale()) return null;
           if (r.status === 401) {
-            if (!disposed) {
-              const hadStoredCred = Boolean(getSessionToken() || getAccessPin());
-              // Immediately purge rejected token/PIN so tab switches never re-send stale credentials and self-lockout!
-              clearSessionAuth();
-              authorizedForWs = false;
-              setServerOffline(false);
-              if (hadStoredCred) {
-                setPinError('Your session expired — please sign in again.');
-                setSignInPromptOpen(true);
-              }
-              setPinRequired(true);
-              setBootstrapped(true);
+            sessionEpochRef.current += 1;
+            const hadStoredCred = Boolean(getSessionToken() || getAccessPin());
+            // Immediately purge rejected token/PIN so tab switches never re-send stale credentials and self-lockout!
+            clearSessionAuth();
+            authorizedForWs = false;
+            closeActiveWs();
+            resetBrainState();
+            setServerOffline(false);
+            if (hadStoredCred) {
+              setPinError('Your session expired — please sign in again.');
+              setSignInPromptOpen(true);
             }
+            setPinLocked(true);
+            setBootstrapped(true);
             return null;
           }
           if (r.status === 429) {
-            if (!disposed) {
-              authorizedForWs = false;
-              setServerOffline(false);
-              setPinError('Too many attempts — please wait a moment and try again.');
-              setPinRequired(true);
-              setBootstrapped(true);
-            }
+            sessionEpochRef.current += 1;
+            authorizedForWs = false;
+            closeActiveWs();
+            resetBrainState();
+            setServerOffline(false);
+            setPinError('Too many attempts — please wait a moment and try again.');
+            setPinLocked(true);
+            setBootstrapped(true);
             return null;
           }
           if (!r.ok) throw new Error(`HTTP ${r.status}`);
           return r.json();
         })
         .then((data) => {
-          if (disposed || !data) return;
+          if (isStale() || !data) return;
           authorizedForWs = true;
-          setPinRequired(false);
+          setPinLocked(false);
           setServerOffline(false);
           if (data.account) setAccount(data.account);
           setMessages(data.messages || []);
@@ -580,11 +654,11 @@ export default function App() {
           }
         })
         .catch(async (err) => {
-          if (disposed) return;
+          if (isStale()) return;
           // Self-healing automatic failover #1: fetch live endpoint.json published by Haven's supervisor!
           if (attempt === 0) {
             const discovered = await discoverLiveEndpoint();
-            if (discovered && !disposed) {
+            if (discovered && !isStale()) {
               setServerUrlInput(discovered);
               refreshBootstrap(1);
               return;
@@ -600,7 +674,7 @@ export default function App() {
           }
           console.error('Bootstrap failed:', err);
           if (!getSessionToken() && !getAccessPin()) {
-            setPinRequired(true);
+            setPinLocked(true);
           }
           setServerOffline(true);
           setBootstrapped(true);
@@ -622,7 +696,11 @@ export default function App() {
       disposed = true;
       window.removeEventListener('focus', handleResume);
       document.removeEventListener('visibilitychange', handleResume);
-      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      if (wsReconnectTimerRef.current) {
+        window.clearTimeout(wsReconnectTimerRef.current);
+        wsReconnectTimerRef.current = null;
+      }
+      if (activeWsRef.current === ws) activeWsRef.current = null;
       ws?.close();
     };
   }, [bootstrapTick]);
@@ -1062,9 +1140,12 @@ export default function App() {
         body: JSON.stringify({ text: body, viewport, ...(timeZone ? { timeZone } : {}) }),
       });
       if (res.status === 401) {
+        sessionEpochRef.current += 1;
         clearSessionAuth();
+        closeActiveWs();
+        resetBrainState();
         setWaitingReply(false);
-        setPinRequired(true);
+        setPinLocked(true);
         return;
       }
       if (!res.ok) {
@@ -1153,12 +1234,16 @@ export default function App() {
   const handleBackupRestored = (data: {
     profile: UserProfile;
     memory: MemoryItem[];
+    brain?: BrainSnapshot;
     vault: VaultEntryMeta[];
     connectors: ConnectorsSnapshot;
     messages?: ChatMessage[];
   }) => {
     if (data.profile) setProfile(data.profile);
     if (data.memory) setMemory(data.memory);
+    brainFetchSeqRef.current += 1;
+    setBrainLoading(false);
+    setBrainSnapshot(data.brain || null);
     if (data.vault) setVault(data.vault);
     if (data.connectors) setConnectors(data.connectors);
     if (Array.isArray(data.messages)) setMessages(data.messages);
@@ -1436,6 +1521,111 @@ export default function App() {
     if (data.items) setMemory(data.items);
   };
 
+  const fetchBrainSnapshot = async () => {
+    const epoch = brainEpochRef.current;
+    const seq = ++brainFetchSeqRef.current;
+    setBrainLoading(true);
+    setBrainError(null);
+    try {
+      const res = await apiFetch('/api/brain');
+      const data = await res.json().catch(() => ({}));
+      if (epoch !== brainEpochRef.current || seq !== brainFetchSeqRef.current || pinRequiredRef.current) return;
+      if (res.status === 401) {
+        sessionEpochRef.current += 1;
+        clearSessionAuth();
+        closeActiveWs();
+        resetBrainState();
+        setPinLocked(true);
+        return;
+      }
+      if (!res.ok) {
+        throw new Error(data.error || 'Could not load brain notes right now.');
+      }
+      setBrainSnapshot(data as BrainSnapshot);
+    } catch (err) {
+      if (epoch !== brainEpochRef.current || seq !== brainFetchSeqRef.current || pinRequiredRef.current) return;
+      setBrainError(err instanceof Error ? err.message : 'Could not load brain notes right now.');
+    } finally {
+      if (epoch === brainEpochRef.current && seq === brainFetchSeqRef.current) {
+        setBrainLoading(false);
+      }
+    }
+  };
+
+  const handleOpenBrainInspector = (initialPath?: string) => {
+    setBrainInitialPath(initialPath || 'MEMORY.md');
+    setBrainOpen(true);
+    void fetchBrainSnapshot();
+  };
+
+  const handleSaveBrainNote = async (
+    notePath: string,
+    content: string,
+    opts?: { createOnly?: boolean }
+  ) => {
+    const epoch = brainEpochRef.current;
+    const res = await apiFetch('/api/brain/note', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        path: notePath,
+        content,
+        ...(opts?.createOnly ? { createOnly: true } : {}),
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (epoch !== brainEpochRef.current || pinRequiredRef.current) {
+      throw new Error('Your session changed — please sign in again.');
+    }
+    if (res.status === 401) {
+      sessionEpochRef.current += 1;
+      clearSessionAuth();
+      closeActiveWs();
+      resetBrainState();
+      setPinLocked(true);
+      throw new Error('Your session expired — please sign in again.');
+    }
+    if (!res.ok) {
+      throw new Error(data.error || 'Could not save this note.');
+    }
+    if (data.brain) {
+      brainFetchSeqRef.current += 1;
+      setBrainLoading(false);
+      setBrainSnapshot(data.brain as BrainSnapshot);
+    }
+    if (Array.isArray(data.memory)) setMemory(data.memory as MemoryItem[]);
+  };
+
+  const handleDeleteBrainNote = async (notePath: string) => {
+    const epoch = brainEpochRef.current;
+    const res = await apiFetch('/api/brain/note', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: notePath }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (epoch !== brainEpochRef.current || pinRequiredRef.current) {
+      throw new Error('Your session changed — please sign in again.');
+    }
+    if (res.status === 401) {
+      sessionEpochRef.current += 1;
+      clearSessionAuth();
+      closeActiveWs();
+      resetBrainState();
+      setPinLocked(true);
+      throw new Error('Your session expired — please sign in again.');
+    }
+    if (!res.ok) {
+      throw new Error(data.error || 'Could not delete this note.');
+    }
+    if (data.brain) {
+      brainFetchSeqRef.current += 1;
+      setBrainLoading(false);
+      setBrainSnapshot(data.brain as BrainSnapshot);
+    }
+    if (Array.isArray(data.memory)) setMemory(data.memory as MemoryItem[]);
+  };
+
   const openPrivacyTo = (tab: PrivacyDrawerTab) => {
     setDrawerTab(tab);
     setDrawerOpen(true);
@@ -1551,6 +1741,9 @@ export default function App() {
         setAccessPin(params.passcode.trim());
       }
       if (data.account) setAccount(data.account);
+      sessionEpochRef.current += 1;
+      closeActiveWs();
+      resetBrainState();
       setSignInPromptOpen(false);
       // Wait for bootstrap effect to hydrate profile.onboardingCompleted + flip pinRequired(false) atomically (zero flash!)
       setBootstrapTick((t) => t + 1);
@@ -1588,6 +1781,9 @@ export default function App() {
       }
       clearPendingInviteCode();
       if (data.account) setAccount(data.account);
+      sessionEpochRef.current += 1;
+      closeActiveWs();
+      resetBrainState();
       // Persist guest-selected AA Large text size BEFORE bootstrapTick fetches /api/bootstrap (zero race!)
       if (params.textSize === 'large') {
         await apiFetch('/api/profile', {
@@ -1597,7 +1793,7 @@ export default function App() {
         }).catch(() => {});
       }
       setSignInPromptOpen(false);
-      setPinRequired(false);
+      setPinLocked(false);
       setBootstrapTick((t) => t + 1);
       return { ok: true };
     } catch {
@@ -1633,7 +1829,9 @@ export default function App() {
     } catch {
       // always complete sign-out cleanly
     }
+    sessionEpochRef.current += 1;
     clearSessionAuth();
+    closeActiveWs();
     syncedPushKeyRef.current = '';
     setNotificationsEnabled(false);
     setDrawerOpen(false);
@@ -1649,6 +1847,7 @@ export default function App() {
     setMessages([]);
     setVault([]);
     setMemory([]);
+    resetBrainState();
     setAudit([]);
     setConnectors({ connectors: [], nudgedKeys: [] });
     setServerAccessPin('');
@@ -1658,7 +1857,7 @@ export default function App() {
     setFeedbackOpen(false);
     setPinError(null);
     setSignInPromptOpen(true);
-    setPinRequired(true);
+    setPinLocked(true);
   };
 
   const previewOnboarding =
@@ -2055,6 +2254,7 @@ export default function App() {
               setActiveView('chat');
               setInput(promptText);
             }}
+            onOpenBrainInspector={handleOpenBrainInspector}
           />
         )}
       </div>
@@ -2170,6 +2370,21 @@ export default function App() {
         onDeleteVaultEntry={handleDeleteVaultEntry}
         onShredVm={handleShredVm}
         onReplayOnboarding={() => void handleSaveProfile({ onboardingCompleted: false })}
+        onOpenBrainInspector={handleOpenBrainInspector}
+      />
+
+      {/* Buried Linked-Markdown Brain Inspector & Editor */}
+      <BrainInspectorModal
+        open={brainOpen}
+        assistantName={assistantName}
+        brain={brainSnapshot}
+        loading={brainLoading}
+        error={brainError}
+        initialPath={brainInitialPath}
+        onClose={() => setBrainOpen(false)}
+        onRefresh={fetchBrainSnapshot}
+        onSaveNote={handleSaveBrainNote}
+        onDeleteNote={handleDeleteBrainNote}
       />
 
       {/* Quick Tester Feedback & Feature Request Modal */}

@@ -1,0 +1,1204 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { decryptAesGcmJson, encryptAesGcmJson, writeFileSafe } from './cryptoHelper.js';
+import {
+  EncryptedMemoryStore,
+  formatRelevantDateHuman,
+  isUnsafeSecretMemory,
+  normalizeBrainLinkTarget,
+  normalizeTokens,
+  sanitizeMemoryLinks,
+  type MemoryItem,
+} from './memoryStore.js';
+
+export interface BrainNoteSummary {
+  path: string;
+  title: string;
+  folder: string;
+  kind: 'system' | 'hub' | 'memory' | 'custom';
+  readOnly: boolean;
+  memoryId?: string;
+  links: string[];
+  backlinks: string[];
+  updatedAt: string;
+  content: string;
+}
+
+export interface BrainSnapshot {
+  notes: BrainNoteSummary[];
+  stats: {
+    totalNotes: number;
+    userNotes: number;
+    totalLinks: number;
+  };
+}
+
+interface StoredBrainData {
+  memoryHubNotes?: string;
+  userNotes: Record<string, { content: string; updatedAt: string }>;
+  memoryOverrides: Record<string, { content: string; updatedAt: string; syncedFingerprint?: string }>;
+}
+
+function memorySyncFingerprint(m: MemoryItem): string {
+  return [
+    m.title,
+    m.detail,
+    m.category,
+    m.subject || '',
+    m.relevantDate || '',
+    m.status || '',
+    m.followUpAt || '',
+    m.needsDetail || '',
+    (m.links || []).join(','),
+  ].join('\u001f');
+}
+
+const SALT = 'haven-local-brain-salt-v1';
+const MAX_NOTE_CHARS = 16_000;
+const MAX_CUSTOM_NOTES = 150;
+
+const SYSTEM_DOCS_ORDER = ['SOUL.md', 'PROACTIVE.md', 'REFLECTION.md'] as const;
+const SYSTEM_DOCS_SET = new Set<string>(SYSTEM_DOCS_ORDER);
+
+const CANONICAL_ROOT_MAP = new Map<string, string>([
+  ['soul.md', 'SOUL.md'],
+  ['proactive.md', 'PROACTIVE.md'],
+  ['reflection.md', 'REFLECTION.md'],
+  ['memory.md', 'MEMORY.md'],
+  ['user.md', 'USER.md'],
+]);
+
+const SAFE_USER_PATH_RE = /^[a-z0-9][a-z0-9_-]{0,24}(?:\/[a-z0-9][a-z0-9_-]{0,60})?\.md$/;
+
+const AUTO_LINK_GENERIC_STOP = new Set([
+  'task', 'tasks', 'goal', 'goals', 'plan', 'plans', 'note', 'notes', 'idea', 'ideas',
+  'person', 'people', 'lesson', 'lessons', 'preference', 'preferences',
+  'need', 'needs', 'want', 'wants', 'like', 'likes', 'love', 'loves',
+  'remember', 'check', 'soon', 'today', 'tomorrow', 'tonight', 'morning', 'evening',
+  'week', 'weeks', 'month', 'months', 'year', 'years', 'daily', 'weekly', 'monthly',
+  'friend', 'friends', 'family', 'birthday', 'active', 'done', 'status', 'date',
+  'make', 'take', 'keep', 'good', 'great', 'best', 'more', 'most', 'very', 'just',
+  'also', 'when', 'what', 'where', 'which', 'their', 'there', 'here', 'still', 'next',
+  'last', 'first', 'every', 'some', 'before', 'after', 'around', 'update', 'follow',
+]);
+
+const FALLBACK_SYSTEM_DOCS: Record<(typeof SYSTEM_DOCS_ORDER)[number], string> = {
+  'SOUL.md': `# Haven — Soul\n\nI am Haven: a warm, sharp, deeply personal everyday assistant living inside one calm DM thread.\n- Speak plainly in the user's language, directly in second person ("you"), with zero jargon.\n- Weave [[MEMORY.md]] naturally without announcing it.\n- Always ask Yes or No before paying, submitting forms, placing trades, sending emails, or deleting items.\n- Never store passwords, PINs, cards, SSNs, or API keys in notes. See [[PROACTIVE.md]] and [[REFLECTION.md]].`,
+  'PROACTIVE.md': `# Haven — Proactive Judgment\n\nRooted in [[SOUL.md]]. Quietly monitor Calendar, Gmail, Reminders, Finances, and [[MEMORY.md]] (especially active tasks, goals, and key dates), reaching out only when it genuinely helps. Skip noise, respect Quiet Hours, and cross-check apps before nudging. See [[REFLECTION.md]].`,
+  'REFLECTION.md': `# Haven — Post-Turn Reflection & Self-Correction\n\nRooted in [[SOUL.md]] and [[PROACTIVE.md]]. Stay silent by default (~85-90% of turns). Follow up quickly and warmly ONLY when catching a genuine mistake, calendar/memory conflict, or verified factual correction against [[MEMORY.md]] or public sources. Never put personal data into public verification searches.`,
+};
+
+let cachedSystemDocs: Record<string, { content: string; updatedAt: string }> | null = null;
+
+function resolveBrainDir(): string | null {
+  const candidates: string[] = [];
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    candidates.push(path.resolve(here, '../brain'));
+    candidates.push(path.resolve(here, '../../server/brain'));
+  } catch {
+    // ignore
+  }
+  candidates.push(path.resolve(process.cwd(), 'server/brain'));
+  candidates.push(path.resolve(process.cwd(), 'brain'));
+  candidates.push('/app/server/brain');
+
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'SOUL.md'))) {
+      return dir;
+    }
+  }
+  return null;
+}
+
+export function loadSystemBrainDocs(): Record<string, { content: string; updatedAt: string }> {
+  if (cachedSystemDocs) return cachedSystemDocs;
+  const dir = resolveBrainDir();
+  const out: Record<string, { content: string; updatedAt: string }> = {};
+  const fallbackIso = new Date().toISOString();
+
+  for (const file of SYSTEM_DOCS_ORDER) {
+    let loaded = '';
+    let updatedAt = fallbackIso;
+    if (dir) {
+      const fullPath = path.join(dir, file);
+      try {
+        if (fs.existsSync(fullPath)) {
+          loaded = fs.readFileSync(fullPath, 'utf8').trim();
+          const st = fs.statSync(fullPath);
+          updatedAt = st.mtime.toISOString();
+        }
+      } catch {
+        // use fallback below
+      }
+    }
+    out[file] = {
+      content: loaded || FALLBACK_SYSTEM_DOCS[file],
+      updatedAt,
+    };
+  }
+
+  cachedSystemDocs = out;
+  return out;
+}
+
+export function getSystemSoulPrompt(): string {
+  return loadSystemBrainDocs()['SOUL.md'].content;
+}
+
+export function getSystemProactivePrompt(): string {
+  return loadSystemBrainDocs()['PROACTIVE.md'].content;
+}
+
+export function getSystemReflectionPrompt(): string {
+  return loadSystemBrainDocs()['REFLECTION.md'].content;
+}
+
+export function isSystemReadOnlyBrainPath(canonicalPath: string): boolean {
+  return SYSTEM_DOCS_SET.has(canonicalPath);
+}
+
+/**
+ * Strictly validates a Brain `.md` path.
+ * Rejects path traversal (`..`), leading slashes, backslashes, dotfiles, spaces, control chars, or non-.md files.
+ */
+export function sanitizeBrainNotePath(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 96) return null;
+  if (
+    trimmed.includes('..') ||
+    trimmed.includes('\\') ||
+    trimmed.startsWith('/') ||
+    trimmed.includes('//') ||
+    trimmed.startsWith('.') ||
+    trimmed.includes('/.') ||
+    /[\x00-\x1f\x7f\s]/.test(trimmed)
+  ) {
+    return null;
+  }
+
+  const canonicalRoot = CANONICAL_ROOT_MAP.get(trimmed.toLowerCase());
+  if (canonicalRoot) return canonicalRoot;
+
+  const lower = trimmed.toLowerCase();
+  if (!SAFE_USER_PATH_RE.test(lower)) return null;
+  return lower;
+}
+
+const UNSAFE_OBJ_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const RESERVED_VIRTUAL_FOLDERS = new Set(['system', 'hub']);
+const GENERIC_ENTITY_RELATIONS = new Set([
+  'self', 'friend', 'friends', 'dog', 'cat', 'pet', 'pets', 'coworker', 'colleague',
+  'boss', 'manager', 'doctor', 'dentist', 'neighbor', 'partner', 'spouse', 'wife',
+  'husband', 'brother', 'sister', 'parent', 'parents', 'family', 'client', 'teacher',
+  'coach', 'landlord', 'roommate', 'son', 'daughter', 'kid', 'kids', 'child', 'children',
+]);
+
+export function extractWikilinks(markdown: string, selfPath?: string): string[] {
+  if (!markdown) return [];
+  // Ignore fenced code blocks (closed or unclosed) and inline backtick code spans so syntax examples like `[[wikilinks]]` never become broken links
+  const stripped = markdown.replace(/```[\s\S]*?(?:```|$)/g, ' ').replace(/`[^`\n]*`/g, ' ');
+  const selfLower = selfPath?.toLowerCase();
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const re = /\[\[([^\]\n]{1,220})\]\]/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(stripped)) !== null) {
+    const normalized = normalizeBrainLinkTarget(match[1]);
+    if (!normalized) continue;
+    const key = normalized.toLowerCase();
+    if (selfLower && key === selfLower) continue;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(normalized);
+    if (out.length >= 32) break;
+  }
+  return out;
+}
+
+function humanizeWikilinksForCard(text: string): string {
+  return text.replace(/\[\[([^\]\n]{1,220})\]\]/g, (_full, inner: string) => {
+    const pipeIdx = inner.indexOf('|');
+    if (pipeIdx >= 0) {
+      const label = inner.slice(pipeIdx + 1).trim();
+      if (label) return label;
+    }
+    const base = inner
+      .trim()
+      .replace(/\.md$/i, '')
+      .split('/')
+      .pop() || inner.trim();
+    return base.replace(/[-_]+/g, ' ').trim();
+  });
+}
+
+function extractTitleFromMarkdown(content: string, fallbackPath: string): string {
+  const lines = content.split(/\r?\n/);
+  for (const line of lines) {
+    const m = line.match(/^\s*#\s+(.+?)\s*$/);
+    if (m && m[1].trim()) {
+      return humanizeWikilinksForCard(m[1].trim()).replace(/\s+/g, ' ').trim().slice(0, 120);
+    }
+  }
+  const base = fallbackPath.replace(/\.md$/i, '').split('/').pop() || fallbackPath;
+  return base
+    .replace(/[-_]+/g, ' ')
+    .replace(/\b\w/g, (c) => c.toUpperCase())
+    .slice(0, 120);
+}
+
+function extractSummaryFromMarkdown(content: string, opts?: { stopAtNotesHeading?: boolean }): string {
+  const lines = content.split(/\r?\n/);
+  const bodyLines: string[] = [];
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (opts?.stopAtNotesHeading && /^##\s+Notes\s*$/i.test(line)) break;
+    if (/^#{1,6}\s+/.test(line)) continue;
+    if (/^[-*]\s+\*\*(?:Type|Status|About|Date|Next check-in|Still missing|Related):\*\*/i.test(line)) {
+      continue;
+    }
+    if (/^---+$/.test(line)) continue;
+    bodyLines.push(line);
+  }
+  return humanizeWikilinksForCard(bodyLines.join(' ')).replace(/\s+/g, ' ').trim().slice(0, 400);
+}
+
+function folderForNotePath(notePath: string, kind: BrainNoteSummary['kind']): string {
+  if (kind === 'system') return 'system';
+  if (kind === 'hub' || notePath === 'USER.md') return 'hub';
+  const slashIdx = notePath.indexOf('/');
+  if (slashIdx > 0) {
+    const seg = notePath.slice(0, slashIdx);
+    return RESERVED_VIRTUAL_FOLDERS.has(seg) ? 'custom' : seg;
+  }
+  return 'custom';
+}
+
+function extractEntityAliases(subject?: string, title?: string, category?: string): string[] {
+  const rawParts: string[] = [];
+  if (subject && subject.trim() && subject.trim().toLowerCase() !== 'self') {
+    const s = subject.trim();
+    const parenRe = /\(([^)]+)\)/g;
+    let pm: RegExpExecArray | null;
+    while ((pm = parenRe.exec(s)) !== null) {
+      rawParts.push(pm[1].trim());
+    }
+    const base = s.replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+    if (base) rawParts.push(base);
+    // For titles like "Dr. Patel", also include surname token "Patel"
+    const drMatch = base.match(/^(?:dr|mr|mrs|ms)\.?\s+([a-z][a-z'-]{2,})$/i);
+    if (drMatch) rawParts.push(drMatch[1]);
+  }
+  if (category === 'person' && title) {
+    const cleanTitle = title.trim();
+    const poss = cleanTitle.match(/^([a-z][a-z'-]{2,})(?:['’]s)\b/i);
+    if (poss) rawParts.push(poss[1]);
+    else if (cleanTitle.split(/\s+/).length <= 2) rawParts.push(cleanTitle);
+  }
+  const seen = new Set<string>();
+  const aliases: string[] = [];
+  for (const part of rawParts) {
+    for (const seg of part.split(/[,/]/)) {
+      const clean = seg.trim().replace(/^['"‘’“”]+|['"‘’“”]+$/g, '');
+      const lower = clean.toLowerCase();
+      if (clean.length < 3 || seen.has(lower)) continue;
+      if (GENERIC_ENTITY_RELATIONS.has(lower) || AUTO_LINK_GENERIC_STOP.has(lower)) continue;
+      seen.add(lower);
+      aliases.push(clean);
+    }
+  }
+  return aliases;
+}
+
+function makeEntityBoundaryRegex(alias: string): RegExp {
+  return new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(alias)}(?=$|[^a-z0-9])`, 'i');
+}
+
+function categoryHumanLabel(item: MemoryItem): string {
+  if (item.category === 'task') return item.status === 'done' ? 'Completed Task' : 'Active Task';
+  if (item.category === 'goal') return item.status === 'done' ? 'Completed Goal' : 'Active Goal';
+  if (item.category === 'person') return 'Person / Pet';
+  if (item.category === 'preference') return 'Preference';
+  if (item.category === 'plan') return 'Plan';
+  if (item.category === 'lesson') return 'Lesson';
+  return 'Note';
+}
+
+function renderMemoryMarkdown(item: MemoryItem, allLinks: string[], extraNotesSection?: string): string {
+  const lines: string[] = [`# ${item.title}`, ''];
+  lines.push(`- **Type:** ${categoryHumanLabel(item)}`);
+  if (item.subject && item.subject.toLowerCase() !== 'self') {
+    lines.push(`- **About:** ${item.subject}`);
+  }
+  if (item.relevantDate) {
+    lines.push(`- **Date:** ${formatRelevantDateHuman(item.relevantDate)}`);
+  }
+  if (item.followUpAt && item.status !== 'done') {
+    lines.push(`- **Next check-in:** ${item.followUpAt.slice(0, 10)}`);
+  }
+  if (item.needsDetail && item.status !== 'done') {
+    lines.push(`- **Still missing:** ${item.needsDetail}`);
+  }
+  if (allLinks.length) {
+    lines.push(`- **Related:** ${allLinks.map((l) => `[[${l}]]`).join(', ')}`);
+  }
+  if (item.detail) {
+    lines.push('', item.detail);
+  }
+  if (extraNotesSection && extraNotesSection.trim()) {
+    lines.push('', '## Notes', '', extraNotesSection.trim());
+  }
+  return lines.join('\n').trim() + '\n';
+}
+
+function extractExtraNotesSection(markdown: string): string | undefined {
+  const idx = markdown.search(/^##\s+Notes\s*$/im);
+  if (idx < 0) return undefined;
+  const after = markdown.slice(idx).replace(/^##\s+Notes\s*$/im, '').trim();
+  return after || undefined;
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const DEFAULT_USER_MD = `# About Me
+
+Add anything you'd like Haven to always keep in mind — your daily rhythm, work, family, or how you like help.
+You can link to any other note using [[MEMORY.md]] or \`[[topics/example.md]]\`.
+`;
+
+const MEMORY_SCRATCHPAD_HEADING = '## Personal Scratchpad';
+const MEMORY_SCRATCHPAD_PLACEHOLDER = '_Add any personal overview notes or link other notes here._';
+const LEGACY_SCRATCHPAD_PLACEHOLDERS = new Set([
+  MEMORY_SCRATCHPAD_PLACEHOLDER,
+  '_Add any personal overview notes or `[[note-name.md]]` links here._',
+  '_Add any personal overview notes or [[wikilinks]] here._',
+]);
+
+function encryptJson(data: unknown): string {
+  return encryptAesGcmJson(data, SALT);
+}
+
+function decryptJson<T>(raw: string): T {
+  return decryptAesGcmJson<T>(raw, SALT);
+}
+
+function cloneSnapshot(snap: BrainSnapshot): BrainSnapshot {
+  return {
+    notes: snap.notes.map((n) => ({
+      ...n,
+      links: [...n.links],
+      backlinks: [...n.backlinks],
+    })),
+    stats: { ...snap.stats },
+  };
+}
+
+export class EncryptedBrainStore {
+  private readonly brainFile: string;
+  private readonly memory: EncryptedMemoryStore;
+  private data: StoredBrainData = { userNotes: {}, memoryOverrides: {} };
+  private listeners = new Set<(snap: BrainSnapshot) => void>();
+  private suppressMemorySync = false;
+  private cachedSnapshot: BrainSnapshot | null = null;
+
+  constructor(dataDir: string, memory: EncryptedMemoryStore) {
+    fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    this.brainFile = path.resolve(dataDir, '.haven-brain.enc');
+    this.memory = memory;
+    this.load();
+    this.memory.setReservedSlugsProvider(() =>
+      Object.keys(this.data.userNotes).filter((p) => p !== 'USER.md')
+    );
+    this.memory.onChange((items) => {
+      if (this.suppressMemorySync) return;
+      this.cachedSnapshot = null;
+      const validIds = new Set(items.map((m) => m.id));
+      let pruned = false;
+      for (const id of Object.keys(this.data.memoryOverrides)) {
+        if (!validIds.has(id)) {
+          delete this.data.memoryOverrides[id];
+          pruned = true;
+        }
+      }
+      if (pruned) this.persist();
+      this.emit();
+    });
+  }
+
+  private load() {
+    this.cachedSnapshot = null;
+    try {
+      if (fs.existsSync(this.brainFile)) {
+        const raw = decryptJson<Partial<StoredBrainData>>(fs.readFileSync(this.brainFile, 'utf8'));
+        const userNotes: Record<string, { content: string; updatedAt: string }> = {};
+        if (raw.userNotes && typeof raw.userNotes === 'object') {
+          for (const [k, v] of Object.entries(raw.userNotes)) {
+            if (UNSAFE_OBJ_KEYS.has(k)) continue;
+            const safePath = sanitizeBrainNotePath(k);
+            if (!safePath || isSystemReadOnlyBrainPath(safePath) || safePath === 'MEMORY.md') continue;
+            if (!v || typeof v.content !== 'string') continue;
+            userNotes[safePath] = {
+              content: v.content.slice(0, MAX_NOTE_CHARS),
+              updatedAt: typeof v.updatedAt === 'string' && v.updatedAt ? v.updatedAt : new Date().toISOString(),
+            };
+          }
+        }
+        const memoryOverrides: Record<string, { content: string; updatedAt: string; syncedFingerprint?: string }> = {};
+        if (raw.memoryOverrides && typeof raw.memoryOverrides === 'object') {
+          for (const [id, v] of Object.entries(raw.memoryOverrides)) {
+            if (!id || UNSAFE_OBJ_KEYS.has(id) || !v || typeof v.content !== 'string') continue;
+            memoryOverrides[id] = {
+              content: v.content.slice(0, MAX_NOTE_CHARS),
+              updatedAt: typeof v.updatedAt === 'string' && v.updatedAt ? v.updatedAt : new Date().toISOString(),
+              ...(typeof v.syncedFingerprint === 'string' ? { syncedFingerprint: v.syncedFingerprint } : {}),
+            };
+          }
+        }
+        const memoryHubNotes =
+          typeof raw.memoryHubNotes === 'string' && raw.memoryHubNotes.trim()
+            ? raw.memoryHubNotes.slice(0, MAX_NOTE_CHARS)
+            : undefined;
+        this.data = {
+          ...(memoryHubNotes ? { memoryHubNotes } : {}),
+          userNotes,
+          memoryOverrides,
+        };
+        return;
+      }
+    } catch {
+      // Fresh empty encrypted brain store
+    }
+    this.data = { userNotes: {}, memoryOverrides: {} };
+  }
+
+  private persist() {
+    try {
+      writeFileSafe(this.brainFile, encryptJson(this.data));
+    } catch (err) {
+      console.error('[Brain] Failed to persist encrypted brain:', err);
+    }
+  }
+
+  onChange(fn: (snap: BrainSnapshot) => void): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  private emit() {
+    this.cachedSnapshot = null;
+    if (!this.listeners.size) return;
+    const snap = this.getSnapshot();
+    for (const fn of this.listeners) fn(snap);
+  }
+
+  reloadFromDisk(): BrainSnapshot {
+    this.load();
+    const snap = this.getSnapshot();
+    for (const fn of this.listeners) fn(snap);
+    return snap;
+  }
+
+  /**
+   * Atomically coordinates backup restore across EncryptedMemoryStore and EncryptedBrainStore
+   * so memory.reloadFromDisk() NEVER triggers a stale pre-restore brain persist before the restored
+   * .haven-brain.enc is loaded (prevents data loss locally and on Cloud Run GCS FUSE!).
+   */
+  reloadAfterRestore(reloadMemory: () => MemoryItem[]): { memory: MemoryItem[]; brain: BrainSnapshot } {
+    this.suppressMemorySync = true;
+    let restoredMemory: MemoryItem[];
+    try {
+      // Load restored .haven-brain.enc FIRST so memory.load()'s reservedSlugsProvider sees restored custom notes (not stale pre-restore notes!)
+      this.load();
+      restoredMemory = reloadMemory();
+    } finally {
+      this.suppressMemorySync = false;
+    }
+    const validIds = new Set(restoredMemory.map((m) => m.id));
+    let pruned = false;
+    for (const id of Object.keys(this.data.memoryOverrides)) {
+      if (!validIds.has(id)) {
+        delete this.data.memoryOverrides[id];
+        pruned = true;
+      }
+    }
+    if (pruned) {
+      this.persist();
+    }
+    const brain = this.getSnapshot();
+    for (const fn of this.listeners) fn(brain);
+    return { memory: restoredMemory, brain };
+  }
+
+  private renderMemoryHubMarkdown(
+    memories: MemoryItem[],
+    customNotePaths: string[]
+  ): string {
+    const lines: string[] = [
+      '# Memory Index',
+      '',
+      'Living map of everything Haven remembers for you — connected to [[USER.md]], guided by [[SOUL.md]], [[PROACTIVE.md]], and [[REFLECTION.md]].',
+      '',
+    ];
+
+    const addSection = (heading: string, items: MemoryItem[]) => {
+      if (!items.length) return;
+      lines.push(`## ${heading}`);
+      for (const m of items) {
+        const notePath = `${m.slug || 'notes/note'}.md`;
+        const statusBit =
+          m.category === 'task' || m.category === 'goal'
+            ? m.status === 'done'
+              ? ' _(done)_'
+              : ' _(active)_'
+            : '';
+        const dateBit = m.relevantDate ? ` — ${formatRelevantDateHuman(m.relevantDate)}` : '';
+        const safeLabel = m.title.replace(/[\[\]|\r\n]+/g, ' ').replace(/\s+/g, ' ').trim() || notePath;
+        lines.push(`- [[${notePath}|${safeLabel}]]${statusBit}${dateBit}`);
+      }
+      lines.push('');
+    };
+
+    addSection(
+      'Active Tasks & Goals',
+      memories.filter((m) => (m.category === 'task' || m.category === 'goal') && m.status !== 'done')
+    );
+    addSection('People & Pets', memories.filter((m) => m.category === 'person'));
+    addSection('Upcoming Plans', memories.filter((m) => m.category === 'plan'));
+    addSection(
+      'Preferences & Lessons',
+      memories.filter((m) => m.category === 'preference' || m.category === 'lesson')
+    );
+    addSection('Notes & Ideas', memories.filter((m) => m.category === 'idea'));
+    addSection(
+      'Completed Tasks & Goals',
+      memories.filter((m) => (m.category === 'task' || m.category === 'goal') && m.status === 'done')
+    );
+
+    if (customNotePaths.length) {
+      lines.push('## Linked Markdown Notes');
+      for (const p of customNotePaths) {
+        lines.push(`- [[${p}]]`);
+      }
+      lines.push('');
+    }
+
+    if (!memories.length && !customNotePaths.length) {
+      lines.push(
+        '_No personal notes saved yet — just chat naturally and Haven will build and link your brain automatically._',
+        ''
+      );
+    }
+
+    lines.push(MEMORY_SCRATCHPAD_HEADING);
+    if (this.data.memoryHubNotes && this.data.memoryHubNotes.trim()) {
+      lines.push(this.data.memoryHubNotes.trim());
+    } else {
+      lines.push(MEMORY_SCRATCHPAD_PLACEHOLDER);
+    }
+    lines.push('');
+    return lines.join('\n');
+  }
+
+  /**
+   * Builds the full linked-Markdown brain graph (System docs + MEMORY.md + USER.md + memory-backed .md notes + custom .md notes)
+   * with explicit links, inline [[wikilinks]], deterministic entity/topic auto-links, and bidirectional backlinks.
+   * Memoized until memory or brain mutates.
+   */
+  getSnapshot(): BrainSnapshot {
+    if (this.cachedSnapshot) {
+      return cloneSnapshot(this.cachedSnapshot);
+    }
+    const sysDocs = loadSystemBrainDocs();
+    const memories = this.memory.list();
+    const memoryByPath = new Map<string, MemoryItem>();
+    const nodes: BrainNoteSummary[] = [];
+    const nowIso = new Date().toISOString();
+
+    // 1. System Read-Only Brain Docs
+    for (const file of SYSTEM_DOCS_ORDER) {
+      const doc = sysDocs[file];
+      nodes.push({
+        path: file,
+        title: extractTitleFromMarkdown(doc.content, file),
+        folder: 'system',
+        kind: 'system',
+        readOnly: true,
+        links: extractWikilinks(doc.content, file),
+        backlinks: [],
+        updatedAt: doc.updatedAt,
+        content: doc.content,
+      });
+    }
+
+    // Collect custom notes (excluding USER.md handled explicitly, and excluding collisions with active memory slugs)
+    for (const m of memories) {
+      if (m.slug) memoryByPath.set(`${m.slug}.md`.toLowerCase(), m);
+    }
+
+    const customPaths = Object.keys(this.data.userNotes)
+      .filter((p) => p !== 'USER.md' && !memoryByPath.has(p.toLowerCase()))
+      .sort();
+
+    // 2. MEMORY.md Hub
+    const latestMemoryTime = memories[0]?.updatedAt || nowIso;
+    const hubContent = this.renderMemoryHubMarkdown(memories, customPaths);
+    nodes.push({
+      path: 'MEMORY.md',
+      title: 'Memory Index',
+      folder: 'hub',
+      kind: 'hub',
+      readOnly: false,
+      links: extractWikilinks(hubContent, 'MEMORY.md'),
+      backlinks: [],
+      updatedAt: latestMemoryTime,
+      content: hubContent,
+    });
+
+    // 3. USER.md Profile Note
+    const savedUserMd = this.data.userNotes['USER.md'];
+    const userMdContent = savedUserMd ? savedUserMd.content : DEFAULT_USER_MD;
+    nodes.push({
+      path: 'USER.md',
+      title: extractTitleFromMarkdown(userMdContent, 'USER.md'),
+      folder: 'hub',
+      kind: 'custom',
+      readOnly: false,
+      links: extractWikilinks(userMdContent, 'USER.md'),
+      backlinks: [],
+      updatedAt: savedUserMd?.updatedAt || latestMemoryTime,
+      content: userMdContent,
+    });
+
+    // 4. Memory-backed .md Notes
+    for (const m of memories) {
+      const notePath = `${m.slug || 'notes/note'}.md`;
+      const override = this.data.memoryOverrides[m.id];
+      const currentFp = memorySyncFingerprint(m);
+      const overrideMatchesCard =
+        Boolean(override) &&
+        (override.syncedFingerprint
+          ? override.syncedFingerprint === currentFp
+          : (Date.parse(override.updatedAt) || 0) >= (Date.parse(m.updatedAt) || 0));
+
+      let content: string;
+      let updatedAt = m.updatedAt;
+      if (override && overrideMatchesCard) {
+        content = override.content;
+        updatedAt = override.updatedAt;
+      } else {
+        const preservedExtra = override ? extractExtraNotesSection(override.content) : undefined;
+        content = renderMemoryMarkdown(m, m.links || [], preservedExtra);
+      }
+
+      const inlineLinks = extractWikilinks(content, notePath);
+      const mergedExplicit = sanitizeMemoryLinks(
+        [...(m.links || []), ...inlineLinks],
+        notePath
+      ) || [];
+
+      nodes.push({
+        path: notePath,
+        title: m.title,
+        folder: folderForNotePath(notePath, 'memory'),
+        kind: 'memory',
+        readOnly: false,
+        memoryId: m.id,
+        links: mergedExplicit,
+        backlinks: [],
+        updatedAt,
+        content,
+      });
+    }
+
+    // 5. Custom User .md Notes
+    for (const p of customPaths) {
+      const rec = this.data.userNotes[p];
+      nodes.push({
+        path: p,
+        title: extractTitleFromMarkdown(rec.content, p),
+        folder: folderForNotePath(p, 'custom'),
+        kind: 'custom',
+        readOnly: false,
+        links: extractWikilinks(rec.content, p),
+        backlinks: [],
+        updatedAt: rec.updatedAt,
+        content: rec.content,
+      });
+    }
+
+    // 6. Deterministic Entity & Rare-Topic Auto-Linking across user/memory notes (never system docs or MEMORY.md)
+    const graphNotes = nodes.filter(
+      (n) => (n.kind === 'memory' || n.kind === 'custom') && n.path !== 'USER.md'
+    );
+    this.enrichDeterministicAutoLinks(graphNotes, memories);
+
+    // 7. Compute Bidirectional Backlinks across ALL notes
+    const byPathLower = new Map<string, BrainNoteSummary>();
+    for (const n of nodes) byPathLower.set(n.path.toLowerCase(), n);
+
+    for (const src of nodes) {
+      for (const targetPath of src.links) {
+        const target = byPathLower.get(targetPath.toLowerCase());
+        if (!target || target.path === src.path) continue;
+        if (!target.backlinks.includes(src.path)) {
+          target.backlinks.push(src.path);
+        }
+      }
+    }
+
+    const totalLinks = nodes.reduce((acc, n) => acc + n.links.length, 0);
+    const built: BrainSnapshot = {
+      notes: nodes,
+      stats: {
+        totalNotes: nodes.length,
+        userNotes: nodes.filter((n) => !n.readOnly).length,
+        totalLinks,
+      },
+    };
+    this.cachedSnapshot = built;
+    return cloneSnapshot(built);
+  }
+
+  private enrichDeterministicAutoLinks(graphNotes: BrainNoteSummary[], memories: MemoryItem[]) {
+    if (graphNotes.length < 2) return;
+    const memById = new Map(memories.map((m) => [m.id, m]));
+
+    // Build subject/entity alias matchers in an O(1)-lookup Map (handles "Mom (Linda)", "Jake (friend)", "Milo (dog)")
+    const subjectAnchorsByPath = new Map<string, RegExp[]>();
+    for (const n of graphNotes) {
+      const m = n.memoryId ? memById.get(n.memoryId) : undefined;
+      if (!m) continue;
+      const aliases = extractEntityAliases(m.subject, m.title, m.category);
+      if (aliases.length) {
+        subjectAnchorsByPath.set(
+          n.path,
+          aliases.map((a) => makeEntityBoundaryRegex(a))
+        );
+      }
+    }
+
+    // Build distinctive token sets & document frequency
+    const tokenSets = new Map<string, Set<string>>();
+    const docFreq = new Map<string, number>();
+    for (const n of graphNotes) {
+      const m = n.memoryId ? memById.get(n.memoryId) : undefined;
+      const extraNotes = m ? extractExtraNotesSection(n.content)?.slice(0, 400) || '' : '';
+      const text = m
+        ? `${m.title} ${m.detail} ${m.subject || ''} ${extraNotes}`
+        : `${n.title} ${n.content.slice(0, 1200)}`;
+      const toks = new Set<string>();
+      for (const tok of normalizeTokens(text)) {
+        if (tok.length >= 4 && !AUTO_LINK_GENERIC_STOP.has(tok) && !/^\d+$/.test(tok)) {
+          toks.add(tok);
+        }
+      }
+      tokenSets.set(n.path, toks);
+      for (const t of toks) docFreq.set(t, (docFreq.get(t) || 0) + 1);
+    }
+
+    for (const n of graphNotes) {
+      const existingLower = new Set(n.links.map((l) => l.toLowerCase()));
+      const candidates: Array<{ path: string; weight: number }> = [];
+      const m = n.memoryId ? memById.get(n.memoryId) : undefined;
+      const extraNotes = m ? extractExtraNotesSection(n.content)?.slice(0, 400) || '' : '';
+      const bodyText = m
+        ? `${m.title} ${m.detail} ${m.subject || ''} ${extraNotes}`
+        : `${n.title} ${n.content.slice(0, 1200)}`;
+      const myTokens = tokenSets.get(n.path) || new Set<string>();
+
+      for (const other of graphNotes) {
+        if (other.path === n.path) continue;
+        if (existingLower.has(other.path.toLowerCase())) continue;
+
+        let weight = 0;
+        // Subject/entity alias mention match (strongest deterministic auto-link)
+        const anchorRegexes = subjectAnchorsByPath.get(other.path);
+        if (anchorRegexes && anchorRegexes.some((rx) => rx.test(bodyText))) {
+          weight += 10;
+        }
+        // Distinctive shared rare topic tokens
+        const otherTokens = tokenSets.get(other.path);
+        if (otherTokens && myTokens.size && otherTokens.size) {
+          let rareMatches = 0;
+          let sharedCount = 0;
+          for (const t of myTokens) {
+            if (!otherTokens.has(t)) continue;
+            sharedCount++;
+            const df = docFreq.get(t) || 99;
+            if (df <= 4 && t.length >= 5) {
+              rareMatches++;
+            }
+          }
+          if (rareMatches >= 1) weight += rareMatches * 5;
+          else if (sharedCount >= 2) weight += sharedCount * 2;
+        }
+
+        if (weight >= 5) {
+          candidates.push({ path: other.path, weight });
+        }
+      }
+
+      candidates.sort((a, b) => b.weight - a.weight);
+      for (const c of candidates.slice(0, 4)) {
+        if (n.links.length >= 16) break;
+        n.links.push(c.path);
+        existingLower.add(c.path.toLowerCase());
+      }
+    }
+  }
+
+  /**
+   * 1–2 hop spreading-activation associative graph retrieval for LLM prompts (chat, proactive scans, and reflection).
+   * Query matches ignite directly relevant notes, then spread activation across outgoing `links` AND incoming `backlinks`
+   * (excluding `MEMORY.md` hub and system docs) so connected tasks, people, plans, and preferences surface automatically.
+   */
+  retrieveAssociativeContext(queryText?: string, opts?: { maxNotes?: number }): string {
+    const snap = this.getSnapshot();
+    const memories = this.memory.list();
+    const memById = new Map(memories.map((m) => [m.id, m]));
+    const maxNotes = opts?.maxNotes ?? 28;
+
+    const savedUserMd = this.data.userNotes['USER.md']?.content?.trim();
+    const hubScratchpad = this.data.memoryHubNotes?.trim();
+
+    const candidates = snap.notes.filter(
+      (n) => (n.kind === 'memory' || n.kind === 'custom') && n.path !== 'USER.md'
+    );
+
+    if (!candidates.length && !savedUserMd && !hubScratchpad) {
+      return '(no saved personal memories yet)';
+    }
+
+    const qTokens = queryText ? normalizeTokens(queryText) : new Set<string>();
+    const qLower = (queryText || '').toLowerCase();
+    const byPath = new Map(candidates.map((n) => [n.path.toLowerCase(), n]));
+
+    const baseScore = new Map<string, number>();
+    const queryScore = new Map<string, number>();
+
+    candidates.forEach((n, idx) => {
+      const key = n.path.toLowerCase();
+      const m = n.memoryId ? memById.get(n.memoryId) : undefined;
+      let prior = 0;
+      if (m) {
+        if ((m.category === 'task' || m.category === 'goal') && m.status !== 'done') prior += 9;
+        else if (m.status === 'done') prior -= 4;
+        if (m.category === 'person' || m.category === 'preference' || m.category === 'lesson') prior += 6;
+        if (m.relevantDate) prior += 4;
+        if (m.needsDetail) prior += 5;
+      } else {
+        prior += 5; // custom user-authored .md note
+      }
+      prior += Math.max(0, 5 - idx * 0.15);
+      baseScore.set(key, prior);
+
+      let qHit = 0;
+      if (qTokens.size > 0) {
+        const extraNotes = m ? extractExtraNotesSection(n.content)?.slice(0, 400) || '' : '';
+        const searchable = m
+          ? `${m.title} ${m.detail} ${m.subject || ''} ${extraNotes} ${n.path}`
+          : `${n.title} ${n.content.slice(0, 1200)} ${n.path}`;
+        const nTokens = normalizeTokens(searchable);
+        for (const t of qTokens) {
+          if (nTokens.has(t)) qHit += 12;
+        }
+        if (m) {
+          const aliases = extractEntityAliases(m.subject, m.title, m.category);
+          if (aliases.some((alias) => makeEntityBoundaryRegex(alias).test(qLower))) {
+            qHit += 18;
+          }
+        }
+      }
+      queryScore.set(key, qHit);
+    });
+
+    // Bidirectional adjacency excluding MEMORY.md & system docs
+    const neighborsOf = (n: BrainNoteSummary): BrainNoteSummary[] => {
+      const seen = new Set<string>();
+      const res: BrainNoteSummary[] = [];
+      for (const p of [...n.links, ...n.backlinks]) {
+        const key = p.toLowerCase();
+        if (seen.has(key)) continue;
+        const target = byPath.get(key);
+        if (target && target.path !== n.path) {
+          seen.add(key);
+          res.push(target);
+        }
+      }
+      return res;
+    };
+
+    const hop1Boost = new Map<string, number>();
+    const hop2Boost = new Map<string, number>();
+
+    // Hop 1 propagation (0.55x of direct query activation)
+    for (const src of candidates) {
+      const srcQ = queryScore.get(src.path.toLowerCase()) || 0;
+      if (srcQ <= 0) continue;
+      for (const nb of neighborsOf(src)) {
+        const nbKey = nb.path.toLowerCase();
+        const boost = srcQ * 0.55;
+        if (boost > (hop1Boost.get(nbKey) || 0)) {
+          hop1Boost.set(nbKey, boost);
+        }
+      }
+    }
+
+    // Hop 2 propagation (0.45x of Hop 1 ≈ 0.25x of direct query activation)
+    for (const mid of candidates) {
+      const midKey = mid.path.toLowerCase();
+      const midH1 = hop1Boost.get(midKey) || 0;
+      if (midH1 <= 0) continue;
+      for (const nb of neighborsOf(mid)) {
+        const nbKey = nb.path.toLowerCase();
+        if ((queryScore.get(nbKey) || 0) > 0) continue; // already a direct seed
+        const boost = midH1 * 0.45;
+        if (boost > (hop2Boost.get(nbKey) || 0)) {
+          hop2Boost.set(nbKey, boost);
+        }
+      }
+    }
+
+    const ranked = candidates
+      .map((n) => {
+        const key = n.path.toLowerCase();
+        const direct = queryScore.get(key) || 0;
+        const spread = Math.max(hop1Boost.get(key) || 0, hop2Boost.get(key) || 0);
+        const total = (baseScore.get(key) || 0) + direct + spread;
+        const viaGraph = direct === 0 && spread > 0;
+        return { n, total, viaGraph };
+      })
+      .sort((a, b) => b.total - a.total)
+      .slice(0, maxNotes);
+
+    const outLines: string[] = [];
+
+    if (savedUserMd) {
+      const compactUser = savedUserMd.replace(/\s+/g, ' ').trim().slice(0, 600);
+      outLines.push(`- [[USER.md]] [profile]: ${compactUser}`);
+    }
+    if (hubScratchpad) {
+      const compactHub = hubScratchpad.replace(/\s+/g, ' ').trim().slice(0, 400);
+      outLines.push(`- [[MEMORY.md]] [personal notes]: ${compactHub}`);
+    }
+
+    for (const { n, viaGraph } of ranked) {
+      const m = n.memoryId ? memById.get(n.memoryId) : undefined;
+      const connected = Array.from(
+        new Set([...n.links, ...n.backlinks].filter((p) => byPath.has(p.toLowerCase())))
+      ).slice(0, 4);
+      const linkBit = connected.length ? ` -> ${connected.map((p) => `[[${p}]]`).join(', ')}` : '';
+      const graphTag = viaGraph ? ' [linked]' : '';
+
+      if (m) {
+        const statusBit =
+          m.category === 'task' || m.category === 'goal'
+            ? m.status === 'done'
+              ? ' [DONE]'
+              : ' [ACTIVE]'
+            : '';
+        const subjBit =
+          m.subject && m.subject.toLowerCase() !== 'self' ? ` (about: ${m.subject})` : '';
+        const dateBit = m.relevantDate ? ` [Date: ${formatRelevantDateHuman(m.relevantDate)}]` : '';
+        const missingBit = m.needsDetail ? ` [Still missing: ${m.needsDetail}]` : '';
+        const rawExtra = extractExtraNotesSection(n.content);
+        const extraBit = rawExtra
+          ? ` | Notes: ${humanizeWikilinksForCard(rawExtra).replace(/\s+/g, ' ').trim().slice(0, 240)}`
+          : '';
+        outLines.push(
+          `- [[${n.path}]] [${m.category}]${statusBit}${graphTag}${subjBit} ${m.title}${m.detail ? `: ${m.detail}` : ''}${extraBit}${dateBit}${missingBit}${linkBit}`
+        );
+      } else {
+        const snippet = extractSummaryFromMarkdown(n.content).slice(0, 320);
+        outLines.push(
+          `- [[${n.path}]] [note]${graphTag} ${n.title}${snippet ? `: ${snippet}` : ''}${linkBit}`
+        );
+      }
+    }
+
+    return outLines.join('\n') || '(no saved personal memories yet)';
+  }
+
+  /**
+   * Creates or updates a user `.md` note inside the encrypted brain (with strict path validation,
+   * read-only system doc protection, secret scanning, and two-way sync to EncryptedMemoryStore).
+   */
+  saveUserNote(
+    rawPath: string,
+    rawContent: string,
+    opts?: { createOnly?: boolean }
+  ): { note: BrainNoteSummary; brain: BrainSnapshot } {
+    const safePath = sanitizeBrainNotePath(rawPath);
+    if (!safePath) {
+      throw new Error('Invalid note path. Use lowercase letters, numbers, hyphens, and end with .md (for example: topics/japan-trip.md).');
+    }
+    if (isSystemReadOnlyBrainPath(safePath)) {
+      throw new Error(`${safePath} is a built-in Haven system guide and cannot be edited.`);
+    }
+    const topFolder = safePath.includes('/') ? safePath.slice(0, safePath.indexOf('/')) : '';
+    if (RESERVED_VIRTUAL_FOLDERS.has(topFolder)) {
+      throw new Error(`The "${topFolder}/" folder is reserved. Use folders like topics/ or projects/ instead.`);
+    }
+    if (typeof rawContent !== 'string') {
+      throw new Error('Note content must be text.');
+    }
+    const content = rawContent.trim();
+    if (!content && safePath !== 'MEMORY.md') {
+      throw new Error('Note content cannot be empty.');
+    }
+    if (content.length > MAX_NOTE_CHARS) {
+      throw new Error(`Note is too long (maximum ${MAX_NOTE_CHARS.toLocaleString()} characters).`);
+    }
+    if (content && isUnsafeSecretMemory(safePath, content)) {
+      throw new Error('Sensitive secrets (passwords, card numbers, SSNs, or API keys) cannot be saved in Brain notes.');
+    }
+
+    const matchingMemory = safePath !== 'MEMORY.md' && safePath !== 'USER.md'
+      ? this.memory.getBySlug(safePath)
+      : undefined;
+
+    if (opts?.createOnly) {
+      const exists =
+        safePath === 'MEMORY.md' ||
+        safePath === 'USER.md' ||
+        Boolean(matchingMemory) ||
+        Boolean(this.data.userNotes[safePath]);
+      if (exists) {
+        throw new Error(`A note at ${safePath} already exists. Open it from the sidebar to edit it.`);
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+
+    // Case 1: MEMORY.md — preserve the live auto-generated index and save ONLY the user's Personal Scratchpad
+    if (safePath === 'MEMORY.md') {
+      const idx = content.search(/^##\s+Personal Scratchpad\s*$/im);
+      let hubNotes: string;
+      if (idx >= 0) {
+        hubNotes = content.slice(idx).replace(/^##\s+Personal Scratchpad\s*$/im, '').trim();
+      } else if (/^#\s+Memory Index\b/i.test(content)) {
+        throw new Error(
+          'Keep the "## Personal Scratchpad" heading when editing MEMORY.md (the Memory Index above updates automatically from your cards).'
+        );
+      } else {
+        hubNotes = content;
+      }
+      if (!hubNotes || LEGACY_SCRATCHPAD_PLACEHOLDERS.has(hubNotes)) {
+        delete this.data.memoryHubNotes;
+      } else {
+        this.data.memoryHubNotes = hubNotes;
+      }
+      this.cachedSnapshot = null;
+      this.persist();
+      const brain = this.getSnapshot();
+      for (const fn of this.listeners) fn(brain);
+      const note = brain.notes.find((n) => n.path === 'MEMORY.md')!;
+      return { note, brain };
+    }
+
+    // Case 2: Memory-backed .md note — two-way sync title, detail (stopping before ## Notes), and links back to EncryptedMemoryStore
+    if (matchingMemory) {
+      const parsedTitle = extractTitleFromMarkdown(content, safePath);
+      const parsedDetail = extractSummaryFromMarkdown(content, { stopAtNotesHeading: true });
+      const parsedLinks = extractWikilinks(content, safePath).filter(
+        (l) => !SYSTEM_DOCS_SET.has(l) && l !== 'MEMORY.md'
+      );
+
+      let updatedMem: MemoryItem | null = null;
+      this.suppressMemorySync = true;
+      try {
+        updatedMem = this.memory.update(matchingMemory.id, {
+          title: parsedTitle,
+          detail: parsedDetail,
+          links: parsedLinks.length ? parsedLinks : null,
+        });
+      } finally {
+        this.suppressMemorySync = false;
+      }
+
+      const syncedTime = updatedMem?.updatedAt || nowIso;
+      this.data.memoryOverrides[matchingMemory.id] = {
+        content: content + '\n',
+        updatedAt: syncedTime,
+        ...(updatedMem ? { syncedFingerprint: memorySyncFingerprint(updatedMem) } : {}),
+      };
+      this.cachedSnapshot = null;
+      this.persist();
+      const brain = this.getSnapshot();
+      for (const fn of this.listeners) fn(brain);
+      const note = brain.notes.find((n) => n.path.toLowerCase() === safePath.toLowerCase())!;
+      return { note, brain };
+    }
+
+    // Case 3: Custom .md note (including USER.md)
+    const isNewCustom = !this.data.userNotes[safePath];
+    if (isNewCustom && Object.keys(this.data.userNotes).length >= MAX_CUSTOM_NOTES) {
+      throw new Error(`Maximum of ${MAX_CUSTOM_NOTES} custom brain notes reached.`);
+    }
+    this.data.userNotes[safePath] = {
+      content: content + '\n',
+      updatedAt: nowIso,
+    };
+    this.cachedSnapshot = null;
+    this.persist();
+    const brain = this.getSnapshot();
+    for (const fn of this.listeners) fn(brain);
+    const note = brain.notes.find((n) => n.path.toLowerCase() === safePath.toLowerCase())!;
+    return { note, brain };
+  }
+
+  deleteUserNote(rawPath: string): { deleted: boolean; brain: BrainSnapshot } {
+    const safePath = sanitizeBrainNotePath(rawPath);
+    if (!safePath) {
+      throw new Error('Invalid note path.');
+    }
+    if (isSystemReadOnlyBrainPath(safePath) || safePath === 'MEMORY.md') {
+      throw new Error(`${safePath} cannot be deleted.`);
+    }
+
+    // If it's a memory-backed note, delete from EncryptedMemoryStore + remove any override
+    const matchingMemory = this.memory.getBySlug(safePath);
+    if (matchingMemory) {
+      this.suppressMemorySync = true;
+      let deleted = false;
+      try {
+        deleted = this.memory.delete(matchingMemory.id);
+      } finally {
+        this.suppressMemorySync = false;
+      }
+      let brainDirty = false;
+      if (this.data.memoryOverrides[matchingMemory.id]) {
+        delete this.data.memoryOverrides[matchingMemory.id];
+        brainDirty = true;
+      }
+      if (this.data.userNotes[safePath]) {
+        delete this.data.userNotes[safePath];
+        brainDirty = true;
+      }
+      if (brainDirty) this.persist();
+      this.cachedSnapshot = null;
+      const brain = this.getSnapshot();
+      if (deleted) {
+        for (const fn of this.listeners) fn(brain);
+      }
+      return { deleted, brain };
+    }
+
+    // Custom note (including resetting USER.md back to empty template)
+    if (this.data.userNotes[safePath]) {
+      delete this.data.userNotes[safePath];
+      this.cachedSnapshot = null;
+      this.persist();
+      const brain = this.getSnapshot();
+      for (const fn of this.listeners) fn(brain);
+      return { deleted: true, brain };
+    }
+
+    return { deleted: false, brain: this.getSnapshot() };
+  }
+}

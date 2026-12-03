@@ -116,9 +116,10 @@
 ## 6. Live Auto-Synced State
 
 <!-- AUTO-SYNC:START -->
-> Auto-synced from git on `main` (`dacf877`, 2026-12-01) via `scripts/sync-brain.mjs`.
+> Auto-synced from git on `main` (`943a2bd`, 2026-12-02) via `scripts/sync-brain.mjs`.
 
 ### Recent Shipped Commits (All Tracks)
+- `943a2bd` (2026-12-02) — Add automatic cross-conversation sync hooks and auto-updating BRAIN.md _[sync-hooks, docs, root, scripts]_
 - `dacf877` (2026-12-01) — Add dedicated persistent desktop Chrome VM worker and BrowserDriver layer _[browser-worker, docs, scripts, server]_
 - `56a1a81` (2026-12-01) — Restore standalone server build compatibility on main _[server]_
 - `11fea01` (2026-12-01) — Make proactivity always-on, add active tasks and post-turn self-correction _[client, server, tests]_
@@ -133,11 +134,11 @@
 - `bbe47e6` (2026-11-29) — Harden ESPN fast-path guards, lookup VM cleanup, multi-bank Plaid routing, and error handling _[client, server]_
 - `bb15e66` (2026-11-29) — Upgrade live lookups (Groq 120B browser_search, ESPN API, 3-round persistent Playwright) and Plaid-first routing _[client, server]_
 - `a1ad053` (2026-11-29) — Harden instant calendar/email matching, sign-in legacy handles, and feedback polish _[client, server]_
-- `47942ec` (2026-11-29) — Instant low-risk actions, tester feedback inbox, and email-first auth UI _[client, server]_
 
 ### Live Codebase Inventory (Tracked / Staged)
-- **Server (`server/src/`, 18):** `agentOrchestrator.ts`, `browserDriver.ts`, `connectors.ts`, `cryptoHelper.ts`, `feedbackStore.ts`, `index.ts`, `linkSafety.ts`, `llmProviders.ts`, `locationService.ts`, `memoryStore.ts`, `profileStore.ts`, `pushService.ts`, `realIntegrations.ts`, `timeUtils.ts`, `types.ts`, `vault.ts`, `vmManager.ts`, `workspaceManager.ts`
-- **Client UI (`client/src/components/`, 12):** `BrowserModal.tsx`, `EditorialBackdrop.tsx`, `FeedbackModal.tsx`, `HavenAvatar.tsx`, `MemoryView.tsx`, `MessageCards.tsx`, `NavMenuDrawer.tsx`, `OnboardingFlow.tsx`, `PersonalizeView.tsx`, `PrivacyDrawer.tsx`, `RealConnectModal.tsx`, `RichText.tsx`
+- **Server (`server/src/`, 19):** `agentOrchestrator.ts`, `brainStore.ts`, `browserDriver.ts`, `connectors.ts`, `cryptoHelper.ts`, `feedbackStore.ts`, `index.ts`, `linkSafety.ts`, `llmProviders.ts`, `locationService.ts`, `memoryStore.ts`, `profileStore.ts`, `pushService.ts`, `realIntegrations.ts`, `timeUtils.ts`, `types.ts`, `vault.ts`, `vmManager.ts`, `workspaceManager.ts`
+- **Server (`server/brain/`, 3):** `PROACTIVE.md`, `REFLECTION.md`, `SOUL.md`
+- **Client UI (`client/src/components/`, 13):** `BrainInspectorModal.tsx`, `BrowserModal.tsx`, `EditorialBackdrop.tsx`, `FeedbackModal.tsx`, `HavenAvatar.tsx`, `MemoryView.tsx`, `MessageCards.tsx`, `NavMenuDrawer.tsx`, `OnboardingFlow.tsx`, `PersonalizeView.tsx`, `PrivacyDrawer.tsx`, `RealConnectModal.tsx`, `RichText.tsx`
 - **Desktop Chrome VM Worker (`browser-worker/`):** `package.json`, `provision-vm.sh`, `server.mjs`
 - **Automated Tests (`server/tests/`):** `browserDriver.test.ts`, `memoryAndProactive.test.ts`
 - **Scripts (`scripts/`):** `deploy-browser-worker.sh`, `deploy-cloud-run.sh`, `dev.mjs`, `haven-supervisor.mjs`, `setup-permanent-tunnel.sh`, `sync-brain.mjs`

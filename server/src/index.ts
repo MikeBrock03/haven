@@ -1355,6 +1355,7 @@ app.post('/api/memory', (req, res) => {
     status?: unknown;
     followUpAt?: unknown;
     needsDetail?: unknown;
+    links?: unknown;
   };
   const cleanTitle = typeof body.title === 'string' ? body.title.trim() : '';
   const cleanDetail = typeof body.detail === 'string' ? body.detail.trim() : '';
@@ -1367,12 +1368,22 @@ app.post('/api/memory', (req, res) => {
     typeof body.followUpAt === 'string' && body.followUpAt.trim() ? body.followUpAt.trim() : undefined;
   const cleanNeedsDetail =
     typeof body.needsDetail === 'string' && body.needsDetail.trim() ? body.needsDetail.trim() : undefined;
+  const cleanLinks = Array.isArray(body.links)
+    ? body.links.filter((x): x is string => typeof x === 'string')
+    : undefined;
 
   if (!cleanTitle) {
     res.status(400).json({ error: 'title is required' });
     return;
   }
-  if (isUnsafeSecretMemory(cleanTitle, cleanDetail, cleanSubject || '', cleanNeedsDetail || '')) {
+  if (
+    isUnsafeSecretMemory(
+      cleanTitle,
+      `${cleanDetail} ${(cleanLinks || []).join(' ')}`.trim(),
+      cleanSubject || '',
+      cleanNeedsDetail || ''
+    )
+  ) {
     res.status(400).json({
       error: 'Please store passwords, card numbers, or sensitive IDs in Saved Logins & Info rather than notes.',
     });
@@ -1388,6 +1399,7 @@ app.post('/api/memory', (req, res) => {
       status: cleanStatus,
       followUpAt: cleanFollowUp,
       needsDetail: cleanNeedsDetail,
+      links: cleanLinks,
       source: 'manual',
     });
     res.json({ ok: true, item, items: ws.memory.list() });
@@ -1412,6 +1424,7 @@ app.patch('/api/memory/:id', (req, res) => {
     status?: unknown;
     followUpAt?: unknown;
     needsDetail?: unknown;
+    links?: unknown;
   };
   if (body.title !== undefined && (typeof body.title !== 'string' || !body.title.trim())) {
     res.status(400).json({ error: 'title cannot be empty' });
@@ -1423,6 +1436,10 @@ app.patch('/api/memory/:id', (req, res) => {
   }
   if (body.status !== undefined && body.status !== null && body.status !== 'active' && body.status !== 'done') {
     res.status(400).json({ error: 'status must be active or done' });
+    return;
+  }
+  if (body.links !== undefined && body.links !== null && !Array.isArray(body.links)) {
+    res.status(400).json({ error: 'links must be an array of note paths or null' });
     return;
   }
   const nextTitle = typeof body.title === 'string' ? body.title.trim() : existing.title;
@@ -1439,7 +1456,10 @@ app.patch('/api/memory/:id', (req, res) => {
       : typeof body.needsDetail === 'string'
         ? body.needsDetail.trim()
         : existing.needsDetail || '';
-  if (isUnsafeSecretMemory(nextTitle, nextDetail, nextSubject, nextNeedsDetail)) {
+  const nextLinksText = Array.isArray(body.links)
+    ? body.links.filter((x): x is string => typeof x === 'string').join(' ')
+    : '';
+  if (isUnsafeSecretMemory(nextTitle, `${nextDetail} ${nextLinksText}`.trim(), nextSubject, nextNeedsDetail)) {
     res.status(400).json({
       error: 'Please store passwords, card numbers, or sensitive IDs in Saved Logins & Info rather than notes.',
     });
@@ -1463,6 +1483,11 @@ app.patch('/api/memory/:id', (req, res) => {
       ...(body.needsDetail === null || typeof body.needsDetail === 'string'
         ? { needsDetail: body.needsDetail }
         : {}),
+      ...(body.links === null
+        ? { links: null }
+        : Array.isArray(body.links)
+          ? { links: body.links.filter((x): x is string => typeof x === 'string') }
+          : {}),
     });
     if (!updated) {
       res.status(404).json({ error: 'Memory note not found.' });
@@ -1478,6 +1503,64 @@ app.delete('/api/memory/:id', (req, res) => {
   const ws = getReqWorkspace(res);
   const deleted = ws.memory.delete(req.params.id);
   res.json({ ok: deleted, items: ws.memory.list() });
+});
+
+// Encrypted Linked-Markdown Brain API (SOUL.md, PROACTIVE.md, REFLECTION.md + per-user MEMORY.md, USER.md & linked notes)
+app.get('/api/brain', (_req, res) => {
+  const ws = getReqWorkspace(res);
+  res.json(ws.brain.getSnapshot());
+});
+
+app.put('/api/brain/note', async (req, res) => {
+  const ws = getReqWorkspace(res);
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+    path?: unknown;
+    content?: unknown;
+    createOnly?: unknown;
+  };
+  if (typeof body.path !== 'string' || typeof body.content !== 'string') {
+    res.status(400).json({ error: 'Both path and content are required.' });
+    return;
+  }
+  try {
+    const result = ws.brain.saveUserNote(body.path, body.content, {
+      createOnly: body.createOnly === true,
+    });
+    res.json({
+      ok: true,
+      note: result.note,
+      brain: result.brain,
+      memory: ws.memory.list(),
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Could not save brain note.' });
+  }
+});
+
+app.delete('/api/brain/note', (req, res) => {
+  const ws = getReqWorkspace(res);
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { path?: unknown };
+  const rawPath =
+    typeof body.path === 'string'
+      ? body.path
+      : typeof req.query.path === 'string'
+        ? req.query.path
+        : '';
+  if (!rawPath) {
+    res.status(400).json({ error: 'Note path is required.' });
+    return;
+  }
+  try {
+    const result = ws.brain.deleteUserNote(rawPath);
+    res.json({
+      ok: true,
+      deleted: result.deleted,
+      brain: result.brain,
+      memory: ws.memory.list(),
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Could not delete brain note.' });
+  }
 });
 
 // Real Calendar (.ics iCal feed), Real Email (strictly read-only TLS IMAP), Real Bank Vault & Disconnect APIs
@@ -1774,6 +1857,7 @@ app.post('/api/connectors/:id', (req, res) => {
 const BACKUP_FILE_NAMES = [
   '.haven-profile.enc',
   '.haven-memory.enc',
+  '.haven-brain.enc',
   '.haven-vault.enc',
   '.haven-sessions.enc',
   '.haven-connectors-v2.enc',
@@ -1876,10 +1960,11 @@ app.post('/api/backup/restore', async (req, res) => {
       return;
     }
 
-    // Cancel any trailing deferred writes BEFORE overwriting restored files so stale pre-restore state NEVER clobbers them!
+    await ws.vm.wipePersistentProfile().catch(() => {});
+
+    // Cancel any trailing deferred writes AFTER awaiting VM wipe (zero async yield before writing/unlinking files!)
     ws.agent.cancelPendingMessageWrites();
     cancelPendingWritesUnder(ws.dataDir);
-    await ws.vm.wipePersistentProfile().catch(() => {});
 
     const allowed = new Set<string>(BACKUP_FILE_NAMES);
     for (const [name, content] of Object.entries(bundle.files)) {
@@ -1889,22 +1974,36 @@ app.post('/api/backup/restore', async (req, res) => {
         recordFileWriteNow(dest);
       }
     }
+    if (typeof bundle.files['.haven-brain.enc'] !== 'string') {
+      const staleBrain = path.resolve(ws.dataDir, '.haven-brain.enc');
+      if (fs.existsSync(staleBrain)) {
+        try {
+          fs.unlinkSync(staleBrain);
+        } catch {
+          // ignore
+        }
+      }
+      recordFileWriteNow(staleBrain);
+    }
 
     const restoredProfile = ws.profile.reloadFromDisk();
-    const restoredMemory = ws.memory.reloadFromDisk();
+    const { memory: restoredMemory, brain: restoredBrain } = ws.brain.reloadAfterRestore(() =>
+      ws.memory.reloadFromDisk()
+    );
     const restoredVault = ws.vault.reloadFromDisk();
     const restoredConnectors = ws.connectors.reloadFromDisk();
     const restoredMessages = ws.agent.reloadMessagesFromDisk();
     ws.vault.recordAudit({
       category: 'vault_inject',
       summary: 'Restored Haven from Recovery Backup',
-      detail: 'Profile, memories, saved logins, and connected feeds restored on this device',
+      detail: 'Profile, memories, linked brain notes, saved logins, and connected feeds restored on this device',
     });
 
     res.json({
       ok: true,
       profile: restoredProfile,
       memory: restoredMemory,
+      brain: restoredBrain,
       vault: restoredVault,
       connectors: restoredConnectors,
       messages: restoredMessages,

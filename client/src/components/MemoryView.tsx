@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Lock, Plus, Trash2, Sparkles, ArrowLeft, Pencil, Calendar, User, Check, CheckCircle2, Circle, HelpCircle } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Lock, Plus, Trash2, Sparkles, ArrowLeft, Pencil, Calendar, User, Check, CheckCircle2, Circle, HelpCircle, Link2, BookOpen, ChevronRight } from 'lucide-react';
 import type { MemoryCategory, MemoryItem } from '../types';
 
 interface MemoryViewProps {
@@ -28,6 +28,7 @@ interface MemoryViewProps {
   onDelete: (id: string) => Promise<void>;
   onBackToChat?: () => void;
   onStartChatWithPrompt?: (promptText: string) => void;
+  onOpenBrainInspector?: (initialPath?: string) => void;
 }
 
 const CATEGORIES: Array<{ id: 'all' | MemoryCategory; label: string }> = [
@@ -77,8 +78,20 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
   onDelete,
   onBackToChat,
   onStartChatWithPrompt,
+  onOpenBrainInspector,
 }) => {
   const [filter, setFilter] = useState<'all' | MemoryCategory>('all');
+  const [highlightedId, setHighlightedId] = useState<string | null>(null);
+  const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const scrollTimerRef = useRef<number | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (scrollTimerRef.current) window.clearTimeout(scrollTimerRef.current);
+      if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
+    };
+  }, []);
   const [adding, setAdding] = useState(false);
   const [category, setCategory] = useState<MemoryCategory>('person');
   const [title, setTitle] = useState('');
@@ -104,6 +117,48 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
   const [savingEdit, setSavingEdit] = useState(false);
 
   const filtered = filter === 'all' ? items : items.filter((m) => m.category === filter);
+
+  const relatedCardsById = useMemo(() => {
+    const byPath = new Map<string, MemoryItem>();
+    for (const m of items) {
+      if (m.slug) byPath.set(`${m.slug}.md`.toLowerCase(), m);
+    }
+    const map = new Map<string, MemoryItem[]>();
+    const addEdge = (a: MemoryItem, b: MemoryItem) => {
+      if (a.id === b.id) return;
+      const list = map.get(a.id) || [];
+      if (!list.some((x) => x.id === b.id)) {
+        list.push(b);
+        map.set(a.id, list);
+      }
+    };
+    for (const m of items) {
+      for (const l of m.links || []) {
+        const target = byPath.get(l.toLowerCase());
+        if (target) {
+          addEdge(m, target);
+          addEdge(target, m);
+        }
+      }
+    }
+    return map;
+  }, [items]);
+
+  const jumpToCard = (targetId: string) => {
+    if (filter !== 'all') setFilter('all');
+    if (scrollTimerRef.current) window.clearTimeout(scrollTimerRef.current);
+    if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
+    setHighlightedId(targetId);
+    scrollTimerRef.current = window.setTimeout(() => {
+      const el = cardRefs.current.get(targetId);
+      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      scrollTimerRef.current = null;
+    }, 60);
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedId((cur) => (cur === targetId ? null : cur));
+      highlightTimerRef.current = null;
+    }, 1800);
+  };
 
   const formatDateForSave = (dateInput: string, isAnnual: boolean): string | undefined => {
     const clean = dateInput.trim();
@@ -499,14 +554,22 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
 
             const isTaskOrGoal = item.category === 'task' || item.category === 'goal';
             const isDone = isTaskOrGoal && item.status === 'done';
+            const relatedCards = (relatedCardsById.get(item.id) || []).slice(0, 3);
+            const isHighlighted = highlightedId === item.id;
 
             return (
               <div
                 key={item.id}
+                ref={(el) => {
+                  if (el) cardRefs.current.set(item.id, el);
+                  else cardRefs.current.delete(item.id);
+                }}
                 className={`rounded-[20px] border p-4 transition ${
-                  isDone
-                    ? 'bg-[#F8F8F6] border-black/[0.05] opacity-75'
-                    : 'bg-[#FAF9F6] border-black/[0.07]'
+                  isHighlighted
+                    ? 'bg-[#EEF6F1] border-[#146C4B]/50 ring-2 ring-[#146C4B]/20'
+                    : isDone
+                      ? 'bg-[#F8F8F6] border-black/[0.05] opacity-75'
+                      : 'bg-[#FAF9F6] border-black/[0.07]'
                 }`}
               >
                 <div className="flex items-start justify-between gap-3">
@@ -584,6 +647,22 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
                           <span>{item.needsDetail}</span>
                         </button>
                       )}
+                      {relatedCards.length > 0 && (
+                        <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                          {relatedCards.map((rel) => (
+                            <button
+                              key={rel.id}
+                              type="button"
+                              onClick={() => jumpToCard(rel.id)}
+                              className="min-h-[44px] sm:min-h-[32px] px-3 sm:px-2.5 py-1 rounded-full bg-white hover:bg-[#EEF6F1] border border-black/[0.08] text-[12px] font-medium text-[#174A38] inline-flex items-center gap-1 transition"
+                              title={`Jump to ${rel.title}`}
+                            >
+                              <Link2 className="w-3 h-3 text-[#146C4B] shrink-0" />
+                              <span className="truncate max-w-[180px]">{rel.title}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -638,6 +717,21 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
           })
         )}
       </div>
+
+      {/* Discreet buried entry to the full linked Markdown brain inspector/editor */}
+      {onOpenBrainInspector && (
+        <div className="pt-4 border-t border-black/[0.05] text-center">
+          <button
+            type="button"
+            onClick={() => onOpenBrainInspector('MEMORY.md')}
+            className="min-h-[44px] px-4 inline-flex items-center gap-1.5 text-[12.5px] font-medium text-zinc-500 hover:text-zinc-800 transition"
+          >
+            <BookOpen className="w-3.5 h-3.5" />
+            <span>Advanced: Inspect &amp; edit linked brain notes</span>
+            <ChevronRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
     </div>
   );
 };

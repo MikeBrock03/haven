@@ -12,6 +12,15 @@ import {
   shouldSyncMemoryForMessage,
 } from '../src/agentOrchestrator.js';
 import {
+  EncryptedBrainStore,
+  extractWikilinks,
+  getSystemProactivePrompt,
+  getSystemReflectionPrompt,
+  getSystemSoulPrompt,
+  loadSystemBrainDocs,
+  sanitizeBrainNotePath,
+} from '../src/brainStore.js';
+import {
   classifyProactiveGmailCandidate,
   isPhysicalLocation,
   LocalConnectorsStore,
@@ -21,6 +30,7 @@ import {
   cancelPendingWritesUnder,
   encryptAesGcmJson,
   flushAllPendingFileWritesAsync,
+  recordFileWriteNow,
   writeFileSafe,
 } from '../src/cryptoHelper.js';
 import {
@@ -2317,6 +2327,537 @@ describe('Active tasks, smart clarifying memory, and high-effort post-turn self-
       globalThis.fetch = realFetch;
       agent2.shutdown({ discardPendingWrites: true });
       await vm2.shutdown().catch(() => {});
+    }
+  });
+});
+
+describe('Linked-Markdown Brain (SOUL.md, PROACTIVE.md, REFLECTION.md, MEMORY.md & Associative Graph)', () => {
+  it('loads real interlinked system brain docs (SOUL, PROACTIVE, REFLECTION) and enforces strict read-only & path security', () => {
+    const docs = loadSystemBrainDocs();
+    assert.ok(docs['SOUL.md']?.content.includes('[[PROACTIVE.md]]'));
+    assert.ok(docs['SOUL.md']?.content.includes('[[REFLECTION.md]]'));
+    assert.ok(docs['SOUL.md']?.content.includes('[[MEMORY.md]]'));
+    assert.ok(getSystemSoulPrompt().includes('Haven'));
+    assert.ok(getSystemProactivePrompt().includes('[[SOUL.md]]'));
+    assert.ok(getSystemReflectionPrompt().includes('[[MEMORY.md]]'));
+
+    // Path traversal, dotfiles, spaces, control chars, non-.md files MUST be rejected
+    assert.equal(sanitizeBrainNotePath('../etc/passwd'), null);
+    assert.equal(sanitizeBrainNotePath('../../secret.md'), null);
+    assert.equal(sanitizeBrainNotePath('/etc/passwd.md'), null);
+    assert.equal(sanitizeBrainNotePath('topics\\secret.md'), null);
+    assert.equal(sanitizeBrainNotePath('.env'), null);
+    assert.equal(sanitizeBrainNotePath('topics/.hidden.md'), null);
+    assert.equal(sanitizeBrainNotePath('topics/bad name.md'), null);
+    assert.equal(sanitizeBrainNotePath('topics/file\0.md'), null);
+    assert.equal(sanitizeBrainNotePath('topics/file.txt'), null);
+    assert.equal(sanitizeBrainNotePath('a/b/c.md'), null);
+
+    // Canonical valid paths accepted
+    assert.equal(sanitizeBrainNotePath('soul.md'), 'SOUL.md');
+    assert.equal(sanitizeBrainNotePath('memory.md'), 'MEMORY.md');
+    assert.equal(sanitizeBrainNotePath('user.md'), 'USER.md');
+    assert.equal(sanitizeBrainNotePath('people/jake.md'), 'people/jake.md');
+    assert.equal(sanitizeBrainNotePath('topics/japan-trip.md'), 'topics/japan-trip.md');
+
+    const dir = makeTmpDir();
+    const memory = new EncryptedMemoryStore(dir);
+    const brain = new EncryptedBrainStore(dir, memory);
+
+    // System docs are strictly read-only and undeletable
+    assert.throws(() => brain.saveUserNote('SOUL.md', '# Hacked soul'), /cannot be edited/i);
+    assert.throws(() => brain.saveUserNote('PROACTIVE.md', '# Hacked'), /cannot be edited/i);
+    assert.throws(() => brain.saveUserNote('REFLECTION.md', '# Hacked'), /cannot be edited/i);
+    assert.throws(() => brain.deleteUserNote('SOUL.md'), /cannot be deleted/i);
+    assert.throws(() => brain.deleteUserNote('MEMORY.md'), /cannot be deleted/i);
+    assert.throws(() => brain.saveUserNote('../escape.md', '# Bad'), /invalid note path/i);
+
+    // Secrets are strictly blocked across USER.md, MEMORY.md, and custom notes
+    assert.throws(
+      () => brain.saveUserNote('USER.md', '# Me\nMy password is supersecret123'),
+      /secrets/i
+    );
+    assert.throws(
+      () => brain.saveUserNote('topics/bank.md', '# Card\n4111-2222-3333-4444'),
+      /secrets/i
+    );
+    assert.throws(
+      () => brain.saveUserNote('MEMORY.md', '## Personal Scratchpad\nMy SSN is 123-45-6789'),
+      /secrets/i
+    );
+    assert.throws(
+      () => brain.saveUserNote('topics/keys.md', '# Key\nToken sk-1234567890abcdefghij'),
+      /secrets/i
+    );
+  });
+
+  it('performs 1-hop and 2-hop spreading-activation associative recall without MEMORY.md hub flattening', () => {
+    const dir = makeTmpDir();
+    const memory = new EncryptedMemoryStore(dir);
+    const brain = new EncryptedBrainStore(dir, memory);
+
+    // Create 3-node associative chain with ZERO lexical overlap between Tokyo -> Passport -> Jake!
+    const jake = memory.add({
+      category: 'person',
+      title: 'Jake',
+      subject: 'Jake',
+      detail: 'College buddy who loves ramen',
+      source: 'learned',
+    });
+    const passport = memory.add({
+      category: 'task',
+      title: 'Renew passport',
+      detail: 'Check expiration date before booking flights',
+      status: 'active',
+      links: [`${jake.slug}.md`],
+      source: 'learned',
+    });
+    const tokyo = memory.add({
+      category: 'plan',
+      title: 'Tokyo March 2027',
+      detail: 'Spring cherry blossom vacation',
+      relevantDate: '2027-03-18',
+      links: [`${passport.slug}.md`],
+      source: 'learned',
+    });
+
+    // Add 20 unrelated distractors (all linked from MEMORY.md hub!) to verify hub does NOT flatten recall
+    for (let i = 1; i <= 20; i++) {
+      memory.add({
+        category: 'idea',
+        title: `Unrelated household chore ${i}`,
+        detail: `Routine garage maintenance item number ${i}`,
+        source: 'manual',
+      });
+    }
+
+    const snap = brain.getSnapshot();
+    const passportNode = snap.notes.find((n) => n.path === `${passport.slug}.md`);
+    const jakeNode = snap.notes.find((n) => n.path === `${jake.slug}.md`);
+    const memHub = snap.notes.find((n) => n.path === 'MEMORY.md');
+
+    assert.ok(memHub && memHub.links.length >= 23, 'MEMORY.md hub should link to all notes');
+    assert.ok(passportNode?.backlinks.includes(`${tokyo.slug}.md`), '1-hop backlink populated');
+    assert.ok(jakeNode?.backlinks.includes(`${passport.slug}.md`), '2-hop backlink populated');
+
+    // Query ONLY "Tokyo" with tight maxNotes=5 -> MUST pull direct seed + 1-hop passport + 2-hop Jake!
+    const ctx = brain.retrieveAssociativeContext('Any updates on Tokyo?', { maxNotes: 5 });
+    assert.match(ctx, /Tokyo March 2027/);
+    assert.match(ctx, /Renew passport/);
+    assert.match(ctx, /Jake/);
+    assert.match(ctx, /\[linked\]/);
+  });
+
+  it('auto-links mentions, syncs two-way between everyday cards and .md notes without clock races, and encrypts on disk', () => {
+    const dir = makeTmpDir();
+    const memory = new EncryptedMemoryStore(dir);
+    const brain = new EncryptedBrainStore(dir, memory);
+
+    const mom = memory.add({
+      category: 'person',
+      title: "Mom's birthday",
+      subject: 'Linda',
+      detail: 'Mom Linda loves gardening',
+      relevantDate: '05-14',
+      source: 'learned',
+    });
+    const dinner = memory.add({
+      category: 'plan',
+      title: 'Thanksgiving dinner',
+      detail: 'Hosting Linda at our place in November',
+      source: 'learned',
+    });
+
+    // Auto-linking detects mention of subject "Linda" across notes
+    const snap1 = brain.getSnapshot();
+    const dinnerNode = snap1.notes.find((n) => n.path === `${dinner.slug}.md`);
+    const momNode = snap1.notes.find((n) => n.path === `${mom.slug}.md`);
+    assert.ok(dinnerNode?.links.includes(`${mom.slug}.md`), 'auto-link from mention to person note');
+    assert.ok(momNode?.backlinks.includes(`${dinner.slug}.md`), 'reverse backlink on person note');
+
+    // Two-way edit via Markdown updates MemoryItem title, humanizes [[wikilinks]] on card detail, and keeps ## Notes
+    const editRes = brain.saveUserNote(
+      `${mom.slug}.md`,
+      `# Mom Linda's Birthday\n\n- **Type:** Person / Pet\n\nLoves orchids and coming to [[${dinner.slug}.md|Thanksgiving dinner]].\n\n## Notes\n\nPrefers afternoon phone calls.`
+    );
+    assert.equal(editRes.note.title, "Mom Linda's Birthday");
+    const updatedCard = memory.getById(mom.id)!;
+    assert.equal(updatedCard.title, "Mom Linda's Birthday");
+    assert.equal(updatedCard.detail.includes('[['), false, 'everyday card detail must not show raw [[wikilink]] brackets');
+    assert.match(updatedCard.detail, /Thanksgiving dinner/);
+    assert.ok(updatedCard.links?.includes(`${dinner.slug}.md`));
+
+    // Immediate (0ms) external card edit MUST reflect in Markdown while preserving custom ## Notes!
+    memory.update(mom.id, { detail: 'Loves orchids, tea, and gardening' });
+    const afterCardEdit = brain.getSnapshot().notes.find((n) => n.path === `${mom.slug}.md`)!;
+    assert.match(afterCardEdit.content, /Loves orchids, tea, and gardening/);
+    assert.match(afterCardEdit.content, /Prefers afternoon phone calls/);
+
+    // Save USER.md, MEMORY.md personal scratchpad, and custom note
+    brain.saveUserNote('USER.md', '# About Me\n\nSoftware engineer in San Francisco.');
+    brain.saveUserNote('MEMORY.md', '## Personal Scratchpad\nAlways keep [[topics/japan.md]] handy.');
+    brain.saveUserNote('topics/japan.md', '# Japan Packing\n\nBring universal adapter and [[USER.md]].');
+
+    // Verify encrypted on disk (zero plaintext!) and survives reload
+    const rawEnc = fs.readFileSync(path.join(dir, '.haven-brain.enc'), 'utf8');
+    assert.equal(rawEnc.includes('San Francisco'), false, 'brain file on disk must be encrypted');
+    assert.equal(rawEnc.includes('universal adapter'), false, 'custom notes on disk must be encrypted');
+
+    const reloadedMemory = new EncryptedMemoryStore(dir);
+    const reloadedBrain = new EncryptedBrainStore(dir, reloadedMemory);
+    const reloadedSnap = reloadedBrain.getSnapshot();
+    assert.match(reloadedSnap.notes.find((n) => n.path === 'USER.md')!.content, /San Francisco/);
+    assert.match(reloadedSnap.notes.find((n) => n.path === 'MEMORY.md')!.content, /Always keep \[\[topics\/japan\.md\]\] handy/);
+    assert.match(reloadedSnap.notes.find((n) => n.path === 'topics/japan.md')!.content, /universal adapter/);
+
+    const extracted = extractWikilinks('Check [[people/jake|Jake]] and [[MEMORY.md]] and [[topics/japan.md]]');
+    assert.deepEqual(extracted, ['people/jake.md', 'MEMORY.md', 'topics/japan.md']);
+
+    // Deleting a memory prunes its link from other memories cleanly
+    assert.equal(reloadedMemory.delete(dinner.id), true);
+    assert.equal(reloadedMemory.getById(mom.id)?.links?.includes(`${dinner.slug}.md`) || false, false);
+  });
+
+  it('wires SOUL.md, associative graph recall, and linked memory ops into AgentOrchestrator', async () => {
+    const dir = makeTmpDir();
+    const vault = new EncryptedVault(dir);
+    const memory = new EncryptedMemoryStore(dir);
+    const brain = new EncryptedBrainStore(dir, memory);
+    const profile = new LocalProfileStore(dir);
+    profile.update({ userName: 'Michael', onboardingCompleted: true });
+    const connectors = new LocalConnectorsStore(dir);
+    const push = new PushNotificationService(dir);
+    const vm = new EphemeralVMManager(vault);
+    const cfg: EngineConfig = {
+      provider: 'local_ollama',
+      baseUrl: 'http://mock-haven-llm.local/v1',
+      model: 'mock-model',
+      apiKey: '',
+      requireApprovalForPayments: true,
+      redactPiiBeforeModel: true,
+      strictDomainPinning: true,
+      autoShredIdleSec: 300,
+    };
+
+    const agent = new AgentOrchestrator({
+      vault,
+      vm,
+      memory,
+      brain,
+      profile,
+      connectors,
+      push,
+      dataDir: dir,
+      getConfig: () => cfg,
+    });
+
+    // Apply linked memory sync ops and verify links persist
+    const applied = agent.applyMemorySyncOps([
+      {
+        op: 'add',
+        category: 'plan',
+        title: 'Kyoto autumn trip',
+        detail: 'Visiting temples in November',
+      },
+    ]);
+    assert.equal(applied.length, 1);
+    const kyotoSlug = memory.getById(applied[0].id)!.slug!;
+    const applied2 = agent.applyMemorySyncOps([
+      {
+        op: 'add',
+        category: 'task',
+        title: 'Reserve bullet train pass',
+        detail: 'Book JR rail pass two weeks ahead',
+        status: 'active',
+        links: [`${kyotoSlug}.md`],
+      },
+    ]);
+    assert.equal(applied2.length, 1);
+    assert.deepEqual(memory.getById(applied2[0].id)?.links, [`${kyotoSlug}.md`]);
+
+    let capturedRouterBody = '';
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const body = typeof init?.body === 'string' ? init.body : '';
+      if (url.endsWith('/models')) {
+        return new Response(JSON.stringify({ data: [{ id: 'mock-model' }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (body.includes('SOUL.md (CORE IDENTITY)')) {
+        capturedRouterBody = body;
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    mode: 'chat',
+                    reply: 'For your Kyoto trip, remember you still need to reserve the bullet train pass!',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: JSON.stringify({ operations: [], action: 'ok' }) } }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    try {
+      await agent.handleUserMessage('Anything I still need to book for Kyoto?');
+      await agent.waitForPendingReflection();
+      assert.ok(capturedRouterBody.includes('SOUL.md (CORE IDENTITY)'), 'router system prompt includes SOUL.md');
+      assert.ok(capturedRouterBody.includes('Kyoto autumn trip'), 'direct memory recalled');
+      assert.ok(capturedRouterBody.includes('Reserve bullet train pass'), '1-hop linked task recalled automatically');
+    } finally {
+      globalThis.fetch = realFetch;
+      agent.shutdown({ discardPendingWrites: true });
+      await vm.shutdown().catch(() => {});
+    }
+  });
+
+  it('Round-4 P0-1 & P1-1..P1-8 regressions: atomic restore without stale clobber, Markdown secret guard, parenthetical subjects, MEMORY.md safety, ## Notes non-duplication, slug collisions, and zero phantom links', async () => {
+    // 1. P1-8: Fresh workspace has ZERO phantom broken links (no wikilinks.md, no tasks/example.md)
+    const dir = makeTmpDir();
+    const memory = new EncryptedMemoryStore(dir);
+    const brain = new EncryptedBrainStore(dir, memory);
+    const freshSnap = brain.getSnapshot();
+    const proactiveDoc = freshSnap.notes.find((n) => n.path === 'PROACTIVE.md')!;
+    const memHub = freshSnap.notes.find((n) => n.path === 'MEMORY.md')!;
+    const userDoc = freshSnap.notes.find((n) => n.path === 'USER.md')!;
+    assert.equal(proactiveDoc.links.includes('wikilinks.md'), false);
+    assert.equal(memHub.links.includes('wikilinks.md'), false);
+    assert.equal(userDoc.links.includes('tasks/example.md'), false);
+    assert.deepEqual(
+      extractWikilinks('Use `[[wikilinks]]` or ```\n[[ignored.md]]\n``` to link [[MEMORY.md]]'),
+      ['MEMORY.md']
+    );
+
+    // 2. P1-1 & Round-5 P1-2: Markdown-formatted secrets (**Password**, __Password__, _Password_), SSN variants, and underscore-prefixed/case-variant API keys are blocked without false positives
+    assert.equal(isUnsafeSecretMemory('Home', '- **Password**: MyRealPass123!'), true);
+    assert.equal(isUnsafeSecretMemory('Home', '- __Password__: MyRealPass123!'), true);
+    assert.equal(isUnsafeSecretMemory('Home', '_Password_: MyRealPass123!'), true);
+    assert.equal(isUnsafeSecretMemory('Gate', '- **PIN**: 4829'), true);
+    assert.equal(isUnsafeSecretMemory('Key', '`api_key`: sk-proj-abcdefghij1234567890'), true);
+    assert.equal(isUnsafeSecretMemory('topics/my_sk-proj-abcdefghij1234567890.md', '# Note'), true);
+    assert.equal(isUnsafeSecretMemory('topics/my_aizasyd1234567890abcdefghij.md', '# Note'), true);
+    assert.equal(isUnsafeSecretMemory('Google', 'topics/aizasyd1234567890abcdefghij.md'), true);
+    assert.equal(isUnsafeSecretMemory('Tax', '- **SSN**: 123456789'), true);
+    assert.equal(isUnsafeSecretMemory('Tax', 'My SSN is 123456789'), true);
+    assert.equal(isUnsafeSecretMemory('Tax', 'SSN: 123 45 6789'), true);
+    assert.equal(isUnsafeSecretMemory('Card', '_4111-2222-3333-4444_'), true);
+    assert.equal(isUnsafeSecretMemory('Card', '__4111222233334444__'), true);
+    assert.equal(isUnsafeSecretMemory('topics/visa_4111222233334444.md', '# Visa'), true);
+    assert.equal(isUnsafeSecretMemory('Lesson', 'Keep answers concise and warm'), false);
+    assert.equal(isUnsafeSecretMemory('Fix password issue on Mac', 'Check keychain sync'), false);
+    assert.equal(isUnsafeSecretMemory('Pin island on map', 'Vacation planning'), false);
+    assert.deepEqual(extractWikilinks('Check [[MEMORY.md]]\n```\n[[unclosed.md]]'), ['MEMORY.md']);
+    assert.throws(
+      () => brain.saveUserNote('topics/wifi.md', '# Home\n\n- __Password__: MyRealPass123!'),
+      /secrets/i
+    );
+    assert.throws(
+      () => brain.saveUserNote('topics/tax.md', '# Tax\n\n- **SSN**: 123456789'),
+      /secrets/i
+    );
+
+    // 3. P1-3: Canonical parenthetical subjects ("Mom (Linda)", "Jake (friend)") auto-link and boost associative recall
+    const jake = memory.add({
+      category: 'person',
+      title: "Jake's birthday",
+      subject: 'Jake (friend)',
+      detail: 'December 12',
+      relevantDate: '12-12',
+      source: 'learned',
+    });
+    const trip = memory.add({
+      category: 'plan',
+      title: 'Ski weekend',
+      detail: 'Driving up to Tahoe with Jake',
+      source: 'learned',
+    });
+    const afterParen = brain.getSnapshot();
+    const tripNode = afterParen.notes.find((n) => n.path === `${trip.slug}.md`)!;
+    assert.ok(tripNode.links.includes(`${jake.slug}.md`), 'parenthetical subject Jake (friend) auto-links cleanly');
+    const recallJake = brain.retrieveAssociativeContext('What gift should I get for Jake?', { maxNotes: 3 });
+    assert.match(recallJake, /Jake's birthday/);
+
+    // 4. P1-4: MEMORY.md rejects missing ## Personal Scratchpad when full # Memory Index is sent (never duplicates index!)
+    assert.throws(
+      () => brain.saveUserNote('MEMORY.md', '# Memory Index\n\nSome edited index without scratchpad heading'),
+      /Personal Scratchpad/i
+    );
+    // Clearing scratchpad works cleanly
+    brain.saveUserNote('MEMORY.md', '## Personal Scratchpad\nKeep passport notes handy');
+    assert.match(brain.getSnapshot().notes.find((n) => n.path === 'MEMORY.md')!.content, /Keep passport notes handy/);
+    brain.saveUserNote('MEMORY.md', '## Personal Scratchpad\n');
+    assert.equal(
+      brain.getSnapshot().notes.find((n) => n.path === 'MEMORY.md')!.content.includes('Keep passport notes handy'),
+      false
+    );
+
+    // 5. P1-5 & P2-3: Editing memory-backed note with ## Notes does NOT duplicate ## Notes into detail or leak [[...]] in title, AND ## Notes is searchable in associative recall!
+    const task = memory.add({
+      category: 'task',
+      title: 'Renew passport',
+      detail: 'Check expiration date',
+      status: 'active',
+      source: 'learned',
+    });
+    brain.saveUserNote(
+      `${task.slug}.md`,
+      `# Renew passport for [[${trip.slug}.md|Ski weekend]]\n\n- **Type:** Active Task\n\nCheck expiration date.\n\n## Notes\n\nBring two 2x2 photos and old passport booklet.`
+    );
+    const updatedTask = memory.getById(task.id)!;
+    assert.equal(updatedTask.title, 'Renew passport for Ski weekend');
+    assert.equal(updatedTask.detail.includes('2x2 photos'), false, '## Notes must NOT duplicate into card detail');
+    // Toggle task done -> re-render preserves ## Notes ONCE (no duplicate!)
+    memory.update(task.id, { status: 'done' });
+    const toggledContent = brain.getSnapshot().notes.find((n) => n.path === `${task.slug}.md`)!.content;
+    assert.equal((toggledContent.match(/2x2 photos/g) || []).length, 1, '## Notes appears exactly once after card toggle');
+    // P2-3: ## Notes text participates in associative recall!
+    const notesRecall = brain.retrieveAssociativeContext('Where did I write about 2x2 photos?');
+    assert.match(notesRecall, /Renew passport/);
+    assert.match(notesRecall, /2x2 photos/);
+
+    // 6. P1-6 & P2-4: createOnly blocks overwriting existing notes/memories, virtual folders reserved, and custom notes never shadowed by new memories!
+    assert.throws(
+      () => brain.saveUserNote(`${jake.slug}.md`, '# Overwrite attempt', { createOnly: true }),
+      /already exists/i
+    );
+    assert.throws(
+      () => brain.saveUserNote('system/fake.md', '# Fake system note'),
+      /reserved/i
+    );
+    assert.throws(
+      () => brain.saveUserNote('hub/fake.md', '# Fake hub note'),
+      /reserved/i
+    );
+    brain.saveUserNote('tasks/japan.md', '# Custom Japan Checklist\n\nPack umbrella.', { createOnly: true });
+    const newJapanTask = memory.add({
+      category: 'task',
+      title: 'Japan',
+      detail: 'Book airport transfer',
+      source: 'manual',
+    });
+    assert.notEqual(`${newJapanTask.slug}.md`, 'tasks/japan.md', 'new memory must disambiguate slug instead of shadowing custom note');
+    const afterCollision = brain.getSnapshot();
+    assert.ok(afterCollision.notes.some((n) => n.path === 'tasks/japan.md' && n.content.includes('Pack umbrella')));
+    assert.ok(afterCollision.notes.some((n) => n.path === `${newJapanTask.slug}.md`));
+
+    // 7. P0-1: Atomic backup restore (local + simulated Cloud Run K_SERVICE=1 + legacy backup without .haven-brain.enc) NEVER clobbers restored .haven-brain.enc with stale pre-restore state!
+    const prevKService = process.env.K_SERVICE;
+    const prevPass = process.env.HAVEN_VAULT_PASSPHRASE;
+    process.env.K_SERVICE = 'haven-test';
+    process.env.HAVEN_VAULT_PASSPHRASE = 'test-cloud-run-vault-passphrase-1234';
+    try {
+      const backupDir = makeTmpDir();
+      const bMem = new EncryptedMemoryStore(backupDir);
+      const bBrain = new EncryptedBrainStore(backupDir, bMem);
+      bMem.add({ category: 'person', title: 'Restored Alice', detail: 'Lives in Boston', source: 'manual' });
+      bBrain.saveUserNote('topics/restored-note.md', '# Restored Note\n\nRestored content from backup.');
+      await flushAllPendingFileWritesAsync();
+      const savedMemFile = fs.readFileSync(path.join(backupDir, '.haven-memory.enc'), 'utf8');
+      const savedBrainFile = fs.readFileSync(path.join(backupDir, '.haven-brain.enc'), 'utf8');
+
+      // Live workspace has pre-restore memoryOverride + pre-restore custom note (exact P0-1 trigger!)
+      const liveDir = makeTmpDir();
+      const liveMem = new EncryptedMemoryStore(liveDir);
+      const liveBrain = new EncryptedBrainStore(liveDir, liveMem);
+      const preMem = liveMem.add({ category: 'task', title: 'Pre-restore task', detail: 'Old', source: 'manual' });
+      liveBrain.saveUserNote(`${preMem.slug}.md`, '# Pre-restore task\n\nOld override.');
+      liveBrain.saveUserNote('topics/stale-pre-restore.md', '# Stale\n\nShould disappear on restore.');
+      await flushAllPendingFileWritesAsync();
+
+      // Simulate /api/backup/restore writing files + recordFileWriteNow + atomic reloadAfterRestore
+      cancelPendingWritesUnder(liveDir);
+      const memDest = path.join(liveDir, '.haven-memory.enc');
+      const brainDest = path.join(liveDir, '.haven-brain.enc');
+      fs.writeFileSync(memDest, savedMemFile, { mode: 0o600 });
+      recordFileWriteNow(memDest);
+      fs.writeFileSync(brainDest, savedBrainFile, { mode: 0o600 });
+      recordFileWriteNow(brainDest);
+      const { memory: rMem, brain: rBrain } = liveBrain.reloadAfterRestore(() => liveMem.reloadFromDisk());
+      await flushAllPendingFileWritesAsync();
+
+      assert.equal(rMem.length, 1);
+      assert.equal(rMem[0].title, 'Restored Alice');
+      assert.ok(rBrain.notes.some((n) => n.path === 'topics/restored-note.md'));
+      assert.equal(rBrain.notes.some((n) => n.path === 'topics/stale-pre-restore.md'), false);
+
+      // Re-read fresh from disk to confirm zero delayed GCS clobber!
+      const coldMem = new EncryptedMemoryStore(liveDir);
+      const coldBrain = new EncryptedBrainStore(liveDir, coldMem);
+      assert.ok(
+        coldBrain.getSnapshot().notes.some((n) => n.path === 'topics/restored-note.md'),
+        'restored brain note must survive on disk without pre-restore clobber'
+      );
+      assert.equal(
+        coldBrain.getSnapshot().notes.some((n) => n.path === 'topics/stale-pre-restore.md'),
+        false
+      );
+
+      // Legacy backup WITHOUT .haven-brain.enc must NOT resurrect pre-restore .haven-brain.enc!
+      liveBrain.saveUserNote('topics/before-legacy.md', '# Before legacy\n\nMust be gone.');
+      await flushAllPendingFileWritesAsync();
+      cancelPendingWritesUnder(liveDir);
+      fs.writeFileSync(memDest, savedMemFile, { mode: 0o600 });
+      recordFileWriteNow(memDest);
+      if (fs.existsSync(brainDest)) {
+        fs.unlinkSync(brainDest);
+      }
+      liveBrain.reloadAfterRestore(() => liveMem.reloadFromDisk());
+      await flushAllPendingFileWritesAsync();
+      assert.equal(fs.existsSync(brainDest), false, 'legacy restore must not resurrect stale .haven-brain.enc');
+
+      // Round-6 P1-1: pre-restore custom note matching a restored memory's slug MUST NOT cause reloadAfterRestore to rewrite the restored memory's slug!
+      const slugDir = makeTmpDir();
+      const sMem = new EncryptedMemoryStore(slugDir);
+      const sBrain = new EncryptedBrainStore(slugDir, sMem);
+      const restoredTask = sMem.add({ category: 'task', title: 'Renew passport', detail: 'Before March', source: 'manual' });
+      sMem.add({
+        category: 'plan',
+        title: 'Tokyo trip',
+        detail: 'Spring',
+        links: [`${restoredTask.slug}.md`],
+        source: 'manual',
+      });
+      await flushAllPendingFileWritesAsync();
+      const slugBackupMem = fs.readFileSync(path.join(slugDir, '.haven-memory.enc'), 'utf8');
+
+      // Live workspace has a pre-restore custom note at tasks/renew-passport.md
+      const targetDir = makeTmpDir();
+      const tMem = new EncryptedMemoryStore(targetDir);
+      const tBrain = new EncryptedBrainStore(targetDir, tMem);
+      tBrain.saveUserNote('tasks/renew-passport.md', '# Pre-restore custom note\n\nWill be replaced by restore.');
+      await flushAllPendingFileWritesAsync();
+
+      cancelPendingWritesUnder(targetDir);
+      fs.writeFileSync(path.join(targetDir, '.haven-memory.enc'), slugBackupMem, { mode: 0o600 });
+      recordFileWriteNow(path.join(targetDir, '.haven-memory.enc'));
+      if (fs.existsSync(path.join(targetDir, '.haven-brain.enc'))) {
+        fs.unlinkSync(path.join(targetDir, '.haven-brain.enc'));
+      }
+      recordFileWriteNow(path.join(targetDir, '.haven-brain.enc'));
+      const { memory: rSlugMem } = tBrain.reloadAfterRestore(() => tMem.reloadFromDisk());
+      await flushAllPendingFileWritesAsync();
+      const rTask = rSlugMem.find((m) => m.title === 'Renew passport')!;
+      assert.equal(rTask.slug, 'tasks/renew-passport', 'restored memory slug must NOT be rewritten by stale pre-restore custom note');
+      void sBrain;
+    } finally {
+      if (prevKService === undefined) delete process.env.K_SERVICE;
+      else process.env.K_SERVICE = prevKService;
+      if (prevPass === undefined) delete process.env.HAVEN_VAULT_PASSPHRASE;
+      else process.env.HAVEN_VAULT_PASSPHRASE = prevPass;
     }
   });
 });

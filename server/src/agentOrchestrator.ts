@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { v4 as uuid } from 'uuid';
+import { EncryptedBrainStore } from './brainStore.js';
 import {
   CONNECTOR_META,
   isAutomatedContactEmail,
@@ -1895,6 +1896,7 @@ export class AgentOrchestrator {
   private vault: EncryptedVault;
   private vm: EphemeralVMManager;
   private memory: EncryptedMemoryStore;
+  private brain: EncryptedBrainStore;
   private profile: LocalProfileStore;
   private connectors: LocalConnectorsStore;
   private push: PushNotificationService;
@@ -1904,6 +1906,7 @@ export class AgentOrchestrator {
     vault: EncryptedVault;
     vm: EphemeralVMManager;
     memory: EncryptedMemoryStore;
+    brain?: EncryptedBrainStore;
     profile: LocalProfileStore;
     connectors: LocalConnectorsStore;
     push: PushNotificationService;
@@ -1918,6 +1921,7 @@ export class AgentOrchestrator {
     this.push = params.push;
     this.dataDir = path.resolve(params.dataDir || process.cwd());
     fs.mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
+    this.brain = params.brain || new EncryptedBrainStore(this.dataDir, this.memory);
     this.messagesFile = path.join(this.dataDir, '.haven-messages.enc');
     this.getConfig = params.getConfig;
 
@@ -2244,7 +2248,7 @@ export class AgentOrchestrator {
       const lastUserMsg = [...this.messages].reverse().find((m) => m.sender === 'user')?.text;
       const safeLangSample = lastUserMsg ? redact(lastUserMsg) : undefined;
       const buildMemCtx = (hint?: string) =>
-        redact(`${this.profile.toPromptContext()}\n${this.memory.toPromptContext(hint)}`);
+        redact(`${this.profile.toPromptContext()}\n${this.brain.retrieveAssociativeContext(hint)}`);
 
       const inQuietHours = !opts?.manualTrigger && this.profile.isInQuietHours(now);
       const msSinceLastProactive = now.getTime() - this.connectors.getLastProactiveSentMs();
@@ -3372,7 +3376,7 @@ export class AgentOrchestrator {
 
       const currentUrl = this.vm.isRunning() ? this.vm.getState().currentUrl : null;
       const profileContext = this.profile.toPromptContext();
-      const rawMemoryContext = `${profileContext}\n${this.memory.toPromptContext(text)}${liveTravelContext}`;
+      const rawMemoryContext = `${profileContext}\n${this.brain.retrieveAssociativeContext(text)}${liveTravelContext}`;
       const rawConnectorsContext = this.connectors.toPromptContext(this.getSavedBankNames(), userTimeZone);
       const rawUserMessage = options?.internalPrompt || text;
       const rawHistory = options?.skipPushUser ? historyBefore.slice(0, -1) : historyBefore;
@@ -3711,7 +3715,7 @@ export class AgentOrchestrator {
         }));
 
       const savedBankNames = this.getSavedBankNames();
-      const memoryContext = redact(`${this.profile.toPromptContext()}\n${this.memory.toPromptContext(params.userMessage)}`);
+      const memoryContext = redact(`${this.profile.toPromptContext()}\n${this.brain.retrieveAssociativeContext(params.userMessage)}`);
       const connectorsContext = redact(this.connectors.toPromptContext(savedBankNames, userTz));
 
       const audit = await auditTurnForCorrection(params.config, {
@@ -3847,7 +3851,17 @@ export class AgentOrchestrator {
           const mergedSubject = op.subject === null ? '' : op.subject !== undefined ? op.subject : existing.subject || '';
           const mergedNeedsDetail =
             op.needsDetail === null ? '' : op.needsDetail !== undefined ? op.needsDetail : existing.needsDetail || '';
-          if (isUnsafeSecretMemory(mergedTitle, mergedDetail, mergedSubject, mergedNeedsDetail)) continue;
+          const mergedLinksText = Array.isArray(op.links) ? op.links.join(' ') : '';
+          if (
+            isUnsafeSecretMemory(
+              mergedTitle,
+              `${mergedDetail} ${mergedLinksText}`.trim(),
+              mergedSubject,
+              mergedNeedsDetail
+            )
+          ) {
+            continue;
+          }
           const updated = this.memory.update(op.id, {
             category: op.category,
             title: op.title,
@@ -3857,12 +3871,23 @@ export class AgentOrchestrator {
             status: op.status,
             followUpAt: op.followUpAt,
             needsDetail: op.needsDetail,
+            links: op.links,
           });
           if (updated) {
             applied.push({ op: 'updated', id: updated.id, title: updated.title });
           }
         } else if (op.op === 'add') {
-          if (isUnsafeSecretMemory(op.title, op.detail, op.subject || '', op.needsDetail || '')) continue;
+          const addLinksText = Array.isArray(op.links) ? op.links.join(' ') : '';
+          if (
+            isUnsafeSecretMemory(
+              op.title,
+              `${op.detail} ${addLinksText}`.trim(),
+              op.subject || '',
+              op.needsDetail || ''
+            )
+          ) {
+            continue;
+          }
           const beforeIds = new Set(this.memory.list().map((m) => m.id));
           const saved = this.memory.add({
             category: op.category,
@@ -3873,6 +3898,7 @@ export class AgentOrchestrator {
             status: op.status,
             followUpAt: op.followUpAt,
             needsDetail: op.needsDetail,
+            links: op.links,
             source: 'learned',
           });
           applied.push({
@@ -4771,7 +4797,7 @@ export class AgentOrchestrator {
     // If user wanted an action (trade, buy, sell, pay, transfer, update, logout), hand off to the
     // interactive action loop right from the signed-in page — protected by mandatory Yes/No confirmation!
     if (site.isActionIntent) {
-      const rawMemCtx = this.memory.toPromptContext();
+      const rawMemCtx = this.brain.retrieveAssociativeContext(originalGoal);
       const rawConnCtx = this.connectors.toPromptContext();
       steps[steps.length - 1] = { id: waitStepId, label: `Loaded ${site.siteName} account`, status: 'done' };
       syncCard();

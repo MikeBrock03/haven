@@ -238,9 +238,33 @@ export interface MemoryItem {
   followUpAt?: string;
   lastFollowedUpAt?: string;
   needsDetail?: string;
+  slug?: string;
+  links?: string[];
   source: 'learned' | 'manual';
   createdAt: string;
   updatedAt: string;
+}
+
+export interface BrainNoteSummary {
+  path: string; // e.g. 'SOUL.md', 'MEMORY.md', 'people/jake.md', 'tasks/renew-passport.md'
+  title: string;
+  folder: string; // 'system' | 'hub' | 'tasks' | 'goals' | 'people' | 'plans' | 'preferences' | 'lessons' | 'notes' | 'custom'
+  kind: 'system' | 'hub' | 'memory' | 'custom';
+  readOnly: boolean;
+  memoryId?: string;
+  links: string[];
+  backlinks: string[];
+  updatedAt: string;
+  content: string;
+}
+
+export interface BrainSnapshot {
+  notes: BrainNoteSummary[];
+  stats: {
+    totalNotes: number;
+    userNotes: number;
+    totalLinks: number;
+  };
 }
 
 export interface IntegrationReadiness {

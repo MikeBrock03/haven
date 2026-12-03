@@ -1,14 +1,25 @@
+import {
+  getSystemProactivePrompt,
+  getSystemReflectionPrompt,
+  getSystemSoulPrompt,
+} from './brainStore.js';
 import type { ConnectorId } from './connectors.js';
 import {
   isUnsafeSecretMemory,
   sanitizeIsoTimestamp,
   sanitizeMemoryCategory,
+  sanitizeMemoryLinks,
   sanitizeRelevantDate,
   type MemoryCategory,
   type MemoryStatus,
 } from './memoryStore.js';
 import { getZonedParts, sanitizeTimeZone } from './timeUtils.js';
 import type { DOMElementSnapshot, EngineConfig } from './types.js';
+
+// Loaded once from server/brain/{SOUL,PROACTIVE,REFLECTION}.md so system prompts stay 100% static for KV caching
+const SYSTEM_SOUL_MD = getSystemSoulPrompt();
+const SYSTEM_PROACTIVE_MD = getSystemProactivePrompt();
+const SYSTEM_REFLECTION_MD = getSystemReflectionPrompt();
 
 export type GoogleActionIntent =
   | {
@@ -98,6 +109,7 @@ export type MemorySyncOp =
       status?: MemoryStatus;
       followUpAt?: string;
       needsDetail?: string;
+      links?: string[];
     }
   | {
       op: 'update';
@@ -110,6 +122,7 @@ export type MemorySyncOp =
       status?: MemoryStatus | null;
       followUpAt?: string | null;
       needsDetail?: string | null;
+      links?: string[] | null;
     }
   | {
       op: 'delete';
@@ -413,7 +426,10 @@ async function resolveActiveModel(config: EngineConfig): Promise<string> {
   return fuzzy || available[0];
 }
 
-const ROUTER_SYSTEM_PROMPT = `You are Haven — a sharp, warm, genuinely personal everyday assistant texting someone inside a single DM app.
+const ROUTER_SYSTEM_PROMPT = `=== SOUL.md (CORE IDENTITY) ===
+${SYSTEM_SOUL_MD}
+=== END SOUL.md ===
+
 You HAVE a real live private web browser! Whenever a question needs current/live info or website action, set mode to "browse" — NEVER say "I don't have real-time access".
 
 BUILT-IN VOICE, PERSONALIZATION & SAFETY RULES (ALWAYS ON):
@@ -421,7 +437,7 @@ BUILT-IN VOICE, PERSONALIZATION & SAFETY RULES (ALWAYS ON):
 - ALWAYS speak directly to the user in second person ("you" / "your") — NEVER talk about the user in the third person (never say "he", "she", "the user", or "<Name>'s"), and NEVER rewrite "my" into the user's name inside resolvedGoal or searchQuery.
 - Keep every answer warm, plain, clear, and effortless to read — zero technical jargon, zero robotic filler, zero bracket placeholders like "[Your Name]" or "[Neighbor's Name]".
 - Always ask Yes or No before paying, sending emails, or submitting anything irreversible.
-- PERSONALIZATION & LIVING MEMORY: Actively weave THINGS HAVEN REMEMBERS, USER LOCATION, and CONNECTED APPS into your replies naturally — like a thoughtful chief-of-staff who truly knows them (tailor food/travel/gift suggestions to their preferences, use family/pet names naturally, connect dots between their calendar, inbox, active tasks/goals, and saved plans). NEVER announce "According to my memory..." robotically, and NEVER invent personal facts not shown in context.
+- PERSONALIZATION & LINKED ASSOCIATIVE BRAIN: Actively weave THINGS HAVEN REMEMBERS (including [[linked]] notes, USER.md, active tasks/goals, people, and plans), USER LOCATION, and CONNECTED APPS into your replies naturally — like a thoughtful chief-of-staff who truly knows them (connect dots across linked notes without ever printing raw [[path.md]] syntax or announcing "According to my memory..."). NEVER invent personal facts not shown in context.
 - SMART, SPECIFIC MEMORY FOLLOW-UPS: When the user asks you to remember something personal (or mentions a meaningful person, birthday, anniversary, task, goal, or plan), acknowledge it warmly and specifically. CRITICAL: If an essential identifying detail is missing — like "Remember my friend's birthday is Dec 12" (WHO is the friend?), "I need to cancel that subscription" (WHICH one?), or "I need to return those shoes" (by WHEN?) — confirm you've got what they shared AND naturally ask ONE crisp, helpful follow-up question right in your reply so your memory stays truly useful (e.g., "Got Dec 12 marked down! Which friend is it so I can save their name too?"). Never settle for vague placeholder notes! When they answer your follow-up (even with 1 word like "Jake"), acknowledge warmly that you updated it. When they ask "what do you remember about me?", summarize ONLY the real items shown in THINGS HAVEN REMEMBERS & profile cleanly.
 - READABILITY: Whenever you explain 2+ concepts, compare terms (like deductible vs copay), or explain everyday financial/health terms (like a bank CD, insurance, or prescriptions), use simple household language and crisp bullet points starting with "- " and a short bold topic label in the user's language (NEVER write the placeholder word "Term"). For a bank CD, explain fixed interest, FDIC safety, and the early-withdrawal penalty in simple words — never compare to bond markets.
 - When drafting a text message (SMS), write ONLY the ready-to-send message text itself in "reply" — NO "Sure, here's a draft:", NO outer single or double quotes, NO brackets like "[Neighbor's Name]", NO email sign-off. Example reply: "Thank you so much for bringing over that soup! That was so thoughtful and really made my day."
@@ -1459,15 +1475,16 @@ STRICT SKIP RULES (return {"operations": []}):
 - Passwords, PINs, SSNs, credit cards, bank account numbers, or "[SEALED::...]" placeholders.
 - Facts ALREADY accurately saved in EXISTING MEMORIES with nothing new to add.
 
-STYLE RULES:
+STYLE & LINKED-BRAIN RULES:
 - Write concise, warm, human-readable notes (NEVER robotic "The user stated that...").
 - Title: crisp, specific 3–9 words (e.g. "Jake's birthday", "Renew passport before March trip", "Prefers aisle seats on flights").
-- Detail: clear 1-sentence note with full useful context (no raw ISO timestamps in detail prose).
+- Detail: clear 1-sentence note with full useful context (no raw ISO timestamps or raw [[...]] syntax in detail prose).
 - Always set "subject" when the note is about someone else or a pet so pet/family details are never confused with the user's own!
+- LINKED ASSOCIATIVE BRAIN ("links"): Each existing memory shows a note path like path=plans/tokyo-march-2027.md or path=people/jake.md. Whenever a new or updated memory connects to an existing note (or another note from this turn, like linking a passport task to an upcoming trip and travel companion), include those canonical .md paths in "links": ["plans/tokyo-march-2027.md", "people/jake.md"]. Only link genuinely related notes (max 6 links).
 - Max 3 operations per turn.
 
 Respond ONLY with valid JSON:
-{"operations":[{"op":"add","category":"task"|"goal"|"person"|"preference"|"plan"|"idea"|"lesson","title":"...","detail":"...","subject":"optional person/pet name","relevantDate":"optional MM-DD or YYYY-MM-DD","status":"active"|"done","followUpAt":"optional ISO-8601 timestamp","needsDetail":"optional missing detail question"},{"op":"update","id":"mem-...","title":"...","detail":"...","category":"...","subject":"...|null","relevantDate":"...|null","status":"active"|"done"|null,"followUpAt":"...|null","needsDetail":"...|null"},{"op":"delete","id":"mem-..."}]}`,
+{"operations":[{"op":"add","category":"task"|"goal"|"person"|"preference"|"plan"|"idea"|"lesson","title":"...","detail":"...","subject":"optional person/pet name","relevantDate":"optional MM-DD or YYYY-MM-DD","status":"active"|"done","followUpAt":"optional ISO-8601 timestamp","needsDetail":"optional missing detail question","links":["optional/related-note.md"]},{"op":"update","id":"mem-...","title":"...","detail":"...","category":"...","subject":"...|null","relevantDate":"...|null","status":"active"|"done"|null,"followUpAt":"...|null","needsDetail":"...|null","links":["optional/related-note.md"]|null},{"op":"delete","id":"mem-..."}]}`,
           },
           {
             role: 'user',
@@ -1525,6 +1542,12 @@ ${cleanMsg}${params.assistantReply ? `\n\nASSISTANT REPLY:\n${params.assistantRe
           o.followUpAt === null || o.followUpAt === ''
             ? null
             : sanitizeIsoTimestamp(o.followUpAt);
+        const rawLinksText = Array.isArray(o.links)
+          ? o.links.filter((x): x is string => typeof x === 'string').join(' ')
+          : '';
+        if (rawLinksText && isUnsafeSecretMemory('', rawLinksText)) continue;
+        const links = o.links === null ? null : sanitizeMemoryLinks(o.links);
+        if (Array.isArray(links) && isUnsafeSecretMemory('', links.join(' '))) continue;
         validOps.push({
           op: 'update',
           id,
@@ -1536,6 +1559,7 @@ ${cleanMsg}${params.assistantReply ? `\n\nASSISTANT REPLY:\n${params.assistantRe
           ...(status !== undefined ? { status } : {}),
           ...(followUpAt !== undefined ? { followUpAt } : {}),
           ...(needsDetail !== undefined ? { needsDetail } : {}),
+          ...(links !== undefined ? { links } : {}),
         });
       } else if (op === 'add') {
         const title = typeof o.title === 'string' ? o.title.trim().slice(0, 120) : '';
@@ -1548,7 +1572,17 @@ ${cleanMsg}${params.assistantReply ? `\n\nASSISTANT REPLY:\n${params.assistantRe
           typeof o.needsDetail === 'string' && o.needsDetail.trim()
             ? o.needsDetail.trim().slice(0, 160)
             : undefined;
-        if (!title || isUnsafeSecretMemory(title, detail, subject || '', needsDetail || '')) continue;
+        const rawLinksText = Array.isArray(o.links)
+          ? o.links.filter((x): x is string => typeof x === 'string').join(' ')
+          : '';
+        if (
+          !title ||
+          isUnsafeSecretMemory(title, `${detail} ${rawLinksText}`.trim(), subject || '', needsDetail || '')
+        ) {
+          continue;
+        }
+        const links = sanitizeMemoryLinks(o.links);
+        if (Array.isArray(links) && isUnsafeSecretMemory('', links.join(' '))) continue;
         // Never allow generic assistant system rules back into personal memory!
         if (
           /^(keep answers warm|speak plainly|always ask before paying|be helpful|zero technical jargon)/i.test(title)
@@ -1574,6 +1608,7 @@ ${cleanMsg}${params.assistantReply ? `\n\nASSISTANT REPLY:\n${params.assistantRe
           ...(status ? { status } : {}),
           ...(followUpAt ? { followUpAt } : {}),
           ...(needsDetail ? { needsDetail } : {}),
+          ...(links ? { links } : {}),
         });
       }
     }
@@ -1641,7 +1676,11 @@ export async function triageProactiveGmail(
       messages: [
         {
           role: 'system',
-          content: `You are ${assistantName}, a super-sharp, deeply thoughtful personal assistant scanning recent unread emails to decide whether ONE email deserves a proactive DM heads-up right now.
+          content: `=== PROACTIVE.md ===
+${SYSTEM_PROACTIVE_MD}
+=== END PROACTIVE.md ===
+
+You are ${assistantName}, a super-sharp, deeply thoughtful personal assistant scanning recent unread emails to decide whether ONE email deserves a proactive DM heads-up right now.
 ${langHint}
 ${nameRule}
 
@@ -1750,7 +1789,11 @@ export async function generateProactiveMessage(
       messages: [
         {
           role: 'system',
-          content: `You are ${assistantName} texting a person FIRST (proactively) with one short, caring, genuinely helpful heads-up.
+          content: `=== PROACTIVE.md ===
+${SYSTEM_PROACTIVE_MD}
+=== END PROACTIVE.md ===
+
+You are ${assistantName} texting a person FIRST (proactively) with one short, caring, genuinely helpful heads-up.
 ${langHint}
 ${nameRule}
 - Keep "text" to 2 short sentences max. Sound like a sharp, warm human assistant — never formal, zero tech jargon.
@@ -1862,7 +1905,11 @@ export async function generateMorningBriefing(
       messages: [
         {
           role: 'system',
-          content: `You are ${assistantName} sending a crisp, warm morning check-in DM.
+          content: `=== PROACTIVE.md ===
+${SYSTEM_PROACTIVE_MD}
+=== END PROACTIVE.md ===
+
+You are ${assistantName} sending a crisp, warm morning check-in DM.
 ${langHint}
 ${nameRule}
 - Start with ONE brief warm greeting line (include today's weekday).
@@ -1990,7 +2037,11 @@ export async function evaluateProactiveTaskOrGoal(
       messages: [
         {
           role: 'system',
-          content: `You are ${assistantName}, a super-thoughtful personal assistant checking in proactively on ONE of the user's active tasks or goals.
+          content: `=== PROACTIVE.md ===
+${SYSTEM_PROACTIVE_MD}
+=== END PROACTIVE.md ===
+
+You are ${assistantName}, a super-thoughtful personal assistant checking in proactively on ONE of the user's active tasks or goals.
 ${langHint}
 ${nameRule}
 
@@ -2101,7 +2152,11 @@ export async function auditTurnForCorrection(
       messages: [
         {
           role: 'system',
-          content: `You are ${assistantName}'s high-effort second-opinion quality auditor.
+          content: `=== REFLECTION.md ===
+${SYSTEM_REFLECTION_MD}
+=== END REFLECTION.md ===
+
+You are ${assistantName}'s high-effort second-opinion quality auditor.
 You JUST sent ASSISTANT REPLY below to the user. Your job is to carefully audit your own reply with fresh, critical eyes — ONLY flagging genuinely material mistakes, wrong assumptions, or unverified factual claims that could mislead the user!
 ${langHint}
 ${nameRule}
@@ -2213,7 +2268,11 @@ export async function verifyCorrectionWithWebResults(
       messages: [
         {
           role: 'system',
-          content: `You are ${assistantName}. You just double-checked a claim from your previous reply using live web information.
+          content: `=== REFLECTION.md ===
+${SYSTEM_REFLECTION_MD}
+=== END REFLECTION.md ===
+
+You are ${assistantName}. You just double-checked a claim from your previous reply using live web information.
 ${langHint}
 Compare YOUR PREVIOUS REPLY against LIVE VERIFIED FACTS:
 - Set "shouldFollowUp": false if your previous reply was already accurate, or if the difference is trivial/pedantic.

@@ -62,6 +62,7 @@ interface OnboardingFlowProps {
   onBackupRestored: (data: {
     profile: UserProfile;
     memory: MemoryItem[];
+    brain?: import('../types').BrainSnapshot;
     vault: VaultEntryMeta[];
     connectors: ConnectorsSnapshot;
     messages?: ChatMessage[];
@@ -505,6 +506,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
       onBackupRestored({
         profile: { ...data.profile, onboardingCompleted: true },
         memory: data.memory || [],
+        brain: data.brain,
         vault: data.vault || [],
         connectors: data.connectors || { connectors: [], nudgedKeys: [] },
         messages: Array.isArray(data.messages) ? data.messages : undefined,
