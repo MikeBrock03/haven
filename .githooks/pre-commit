@@ -1,0 +1,12 @@
+#!/bin/sh
+# Automatically refreshes the live AUTO-SYNC section of docs/BRAIN.md into every commit
+# so every Haven conversation always sees the latest codebase & commit state without dirtying git status.
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)"
+if [ -n "$REPO_ROOT" ] && [ -f "$REPO_ROOT/scripts/sync-brain.mjs" ]; then
+  NODE_BIN="$(command -v node || echo /opt/homebrew/bin/node)"
+  if [ -x "$NODE_BIN" ]; then
+    "$NODE_BIN" "$REPO_ROOT/scripts/sync-brain.mjs" --stage >/dev/null 2>&1 || true
+  fi
+fi
+exit 0

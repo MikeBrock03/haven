@@ -1,0 +1,30 @@
+{
+  "haven-cross-convo-sync": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./hooks/sync-context.mjs",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./hooks/sync-context.mjs",
+        "timeout": 5
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command|edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/sync-context.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

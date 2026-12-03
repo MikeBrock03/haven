@@ -1,6 +1,6 @@
 # Haven — Master Project Brain
 
-*Last updated: November 30, 2026 · Latest shipped commit: `b0a8b40` · Cloud Run revision: `haven-00028-5cl` · Passed 30 blind adversarial review rounds.*
+*Curated architecture & roadmap maintained across all Haven conversations · Live commits & codebase inventory below auto-sync on every commit via `.githooks/pre-commit` + `scripts/sync-brain.mjs`.*
 
 ---
 
@@ -23,6 +23,7 @@
 ## 2. Live Deployment & Environments
 - **Web App (GitHub Pages):** `https://mikebrock03.github.io/haven/`
 - **Backend API (Cloud Run, 24/7):** `https://haven-vm6dhoxxxq-uc.a.run.app` (GCP project `links-434007`, region `us-central1`)
+- **Dedicated Browser VM (GCE):** `haven-browser-vm` (`e2-standard-2`, `us-central1-a`, static external IP `34.134.102.125`, private VPC `10.128.0.3`, persistent desktop Chrome + Xvfb per session)
 - **GitHub Repository:** `https://github.com/MikeBrock03/haven` (`main` branch)
 - **Active Cloud Integrations:**
   - **Groq API:** Hosted open-weights inference + native `browser_search`
@@ -51,48 +52,96 @@
   - **Strict email validation & smart typo/TLD repair:** Repairs obvious missing TLDs (`michael@gmail` → `michael@gmail.com`) and typos (`@gamil.com` → `@gmail.com`) visibly on the Yes/No card; checks Learned Contacts for unknown partial domains (`john@mycompany`) and asks cleanly if unresolved.
   - **OAuth & timezone resilience:** Accurate local-timezone conversion under Cloud Run UTC, opt-in neighborhood/city location awareness with travel-time context, `401`/`403` immediate reconnect prompts, partial-outage cache protection, and single-connector disconnect isolation.
 
-### C. Plaid Production — Banks, Credit Cards & Investments
+### C. Personal Memory, Always-On Proactivity, Active Tasks & Self-Correction (`855651c`, `11fea01`)
+- **Upgraded Personal Memory (`memoryStore.ts`, `MemoryView.tsx`, `PersonalizeView.tsx`):** Structured encrypted personal memory with live UI inspection, management, and preference learning across conversations.
+- **Always-On Proactive Calendar/Gmail Outreach (`pushService.ts`, `agentOrchestrator.ts`, `sw.js`):** Autonomous Web Push + in-app proactive check-ins and outreach triggered by real Calendar and Gmail context, without requiring manual opt-in toggles.
+- **Active Tasks & Post-Turn Self-Correction (`11fea01`):** Tracks ongoing user tasks across turns and runs post-turn self-correction to catch missed actions or incomplete context, backed by a comprehensive automated test suite (`server/tests/memoryAndProactive.test.ts`).
+
+### D. Plaid Production — Banks, Credit Cards & Investments
 - Multi-bank encrypted token storage (`.haven-plaid-items.enc`), incremental `/transactions/sync` with atomic cursor commits, per-bank `ITEM_LOGIN_REQUIRED` recovery, and OAuth redirect resumption (`?oauth_state_id=...` + auto-resume pending chat prompts).
 - **Investments Support (`optional_products: ['investments']`):** Fetches `/investments/holdings/get` (ETFs, stocks, tickers, share counts, market value, cost basis) and 45-day `/investments/transactions/get`, encrypted and persisted across restarts/reloads.
 
-### D. Fast, Persistent Live Web Search
+### E. Fast, Persistent Live Web Search
 - Tiered zero-CAPTCHA lookup stack:
   1. Clean RSS News fast-path (~0.3s)
   2. Official ESPN public live sports JSON scoreboard fast-path (~0.2s, guarded against non-sports/past-date false positives)
   3. **Groq native `browser_search`** (`openai/gpt-oss-120b` → `openai/gpt-oss-20b`, ~2–4s, zero datacenter CAPTCHAs)
   4. **Hardened Playwright fallback** (`Brave → Google → DuckDuckGo HTML → Mojeek`, simplified-query retry, navigation-safe `extractPageContext()` retries, 3-round self-correcting `assessAndSynthesizeLookup`, immediate VM shred).
 
-### E. Website-Native Browser Agent & Brokerage Trade Staging
+### F. Website-Native Browser Agent, Trade Staging & Dedicated Desktop Chrome VM (`b0a8b40`, `dacf877`)
 - **Shadow DOM & Brokerage Form Mastery (`vmManager.ts`):**
   - Pierces open Shadow DOM roots for both text and interactive controls; clears stale `[data-haven-idx]` across BOTH light DOM and Shadow DOM between steps.
   - Captures ARIA `tab`, `radio`, `option`, `combobox`, `menuitem`, `switch`; resolves `<label for>` / `aria-labelledby` safely; reports active `selected` state; prioritizes form controls ahead of top-bar nav links (44-element cap).
   - Strict, ~1ms `selectElementByIndex` with punctuation normalization (`···4321` vs `...4321`), account-mask digit safety (never picks wrong account), and disabled/blank placeholder filtering.
-  - Clean `waf_blocked` detection (`errors.edgesuite.net` / Akamai / Cloudflare 403, strictly scoped to top-frame non-form pages so 403 child analytics iframes never kill valid logins) with ~1s short-circuit and immediate VM shred.
+  - Clean `waf_blocked` detection (`errors.edgesuite.net` / Akamai / Cloudflare 403, strictly scoped to top-frame non-form pages) with ~1s short-circuit and immediate VM shred.
 - **Trade Staging & Hard Yes/No Approval Gate (`agentOrchestrator.ts`, `llmProviders.ts`):**
-  - 14-step action budget, bounded anti-laziness guard (prevents premature `"done"` before filling empty trade fields), safe auto-advance of strictly non-executing `"Preview Order"` / `"Review Order"` buttons, and bulletproof `isHighStakesSubmitClick` checking text + `aria-label` independently across all brokerage submit variants.
-  - Timeout-bounded Groq multi-model fallback chain (`openai/gpt-oss-120b → openai/gpt-oss-20b → qwen/qwen3.8-27b`) so multi-step actions never crash on single-model burst limits.
-  - Verified end-to-end in real Chromium on both **BUY** (`2 VOO` in Roth IRA, `8.5s`) and **SELL** (`5 VTI` in Individual Brokerage, `11.3s`) with live Order Preview screenshots and `0` trades executed.
+  - 14-step action budget, bounded anti-laziness guard, safe auto-advance of strictly non-executing `"Preview Order"` / `"Review Order"` buttons, and bulletproof `isHighStakesSubmitClick` checking text + `aria-label` independently across all brokerage submit variants.
+  - Timeout-bounded Groq multi-model fallback chain (`openai/gpt-oss-120b → openai/gpt-oss-20b → qwen/qwen3.8-27b`).
+  - Verified end-to-end in real Chromium on both **BUY** (`2 VOO` in Roth IRA) and **SELL** (`5 VTI` in Individual Brokerage) with live Order Preview screenshots and `0` trades executed.
+- **Dedicated Persistent Desktop Chrome VM Worker & `BrowserDriver` Layer (`dacf877`):**
+  - Added `server/src/browserDriver.ts` (`LocalPlaywrightDriver` + `RemoteBrowserWorkerDriver`) and `browser-worker/` (`server.mjs`, `provision-vm.sh`) deployed to dedicated GCE VM `haven-browser-vm` (`34.134.102.125`, private VPC `10.128.0.3`) with split OS users (`haven-worker` / `haven-chrome`), per-session isolated Xvfb displays, and persistent per-workspace Chrome profiles.
+  - Verified clean HTTP 200 login loads on **Vanguard, Capital One, Fidelity, Schwab, and United** from `haven-browser-vm` (zero Akamai `Access Denied`).
+  - Covered by automated unit tests (`server/tests/browserDriver.test.ts`) and deploy helper (`scripts/deploy-browser-worker.sh`).
 
 ---
 
-## 4. Active Workstreams & Roadmap (Split Across Focused Conversations)
+## 4. Active Workstreams & Roadmap (Synced Across Parallel Conversations)
 
 | Track | Focus Area | Status / Next Milestones | Reference Doc |
 | :--- | :--- | :--- | :--- |
-| **Track A** | **Website-Native Browser Execution** | Solve Cloud Run datacenter IP blocks on strict banks (Vanguard, Chase, Capital One): 1) Mac + Cloudflare Tunnel script for immediate mobile testing, 2) Haven Chrome Extension for desktop web users (like Meta Muse), 3) Native iOS `WKWebView` app for consumer phone scale. | `docs/BROWSER_EXECUTION_ARCHITECTURE.md` |
-| **Track B** | **Assistant Intelligence & Memory** | Deeper cross-turn / cross-app memory (preferences, family, recurring trips), calendar/email polish, proactive reminders & follow-ups. | `AGENTS.md` |
+| **Track A** | **Website-Native Browser Execution** | **Shipped:** Dedicated GCE desktop Chrome VM (`haven-browser-vm`) + `BrowserDriver` (`dacf877`, clean HTTP 200 on Vanguard/Capital One/Fidelity/Schwab/United). **Next:** Cloud Run VPC connector wiring, live interactive login/2FA/trade verification on GCE VM, Chrome Extension & mobile `WKWebView` roadmap. | `docs/BROWSER_EXECUTION_ARCHITECTURE.md` |
+| **Track B** | **Personal Memory & Always-On Proactivity** | **Shipped:** Upgraded personal memory, autonomous Calendar/Gmail proactive outreach, active tasks, post-turn self-correction (`855651c`, `11fea01`). **Next:** Deeper episodic/brain architecture, proactive scheduling polish, and live user verification. | `AGENTS.md` |
 | **Track C** | **Beta Launch & Public Verification** | Submit Google OAuth app verification (remove "unverified app" screen), triage tester feedback from Owner Inbox, refine onboarding & mobile PWA polish. | `AGENTS.md` |
-| **Track D** | **Privacy & On-Device Compute** | Streamlined local Ollama setup, Mac companion app, clear privacy transparency. | `docs/BROWSER_EXECUTION_ARCHITECTURE.md` |
+| **Track D** | **Privacy & On-Device Compute** | Streamlined local Ollama setup, Mac companion mode, clear privacy transparency. | `docs/BROWSER_EXECUTION_ARCHITECTURE.md` |
 
 ---
 
-## 5. Available Tools, Scripts & Workspace Skills
-- **Workspace Rules:** `AGENTS.md` (auto-loaded in every Haven conversation)
+## 5. Available Tools, Auto-Sync Hooks & Workspace Skills
+- **Workspace Rules:** `AGENTS.md` (auto-loaded in every Haven conversation, includes Multi-Conversation Sync Protocol)
+- **Cross-Conversation Auto-Sync:**
+  - `.agents/hooks.json` + `.agents/hooks/sync-context.mjs` — Real-time Antigravity lifecycle hooks (`SessionStart`, `PreInvocation`, `PostToolUse`) that notify every open Haven conversation whenever another conversation commits or edits files (zero noise when idle).
+  - `.githooks/pre-commit` + `scripts/sync-brain.mjs` (`npm run brain:sync`) — Automatically updates the `AUTO-SYNC` section below on every commit with zero dirty working tree.
 - **Workspace Skills (`.agents/skills/`):**
   - `haven-deploy-and-verify` — Build, push to GitHub Pages, deploy Cloud Run, run isolated disposable-tester live checks, and clean up.
   - `haven-blind-review` — Blind adversarial security, reliability, and UX audit checklist before shipping.
-- **Existing Scripts (`scripts/`):**
-  - `scripts/dev.mjs` — Local dev runner (`server` + `client`)
+- **Key Scripts (`scripts/`):**
+  - `scripts/sync-brain.mjs` — Auto-syncs `docs/BRAIN.md` from git history & tracked files
+  - `scripts/deploy-browser-worker.sh` — Deploys `browser-worker/` to `haven-browser-vm`
   - `scripts/deploy-cloud-run.sh` — Cloud Run deploy helper
   - `scripts/setup-permanent-tunnel.sh` — Cloudflare Tunnel setup helper for Mac/home hosting
-  - `scripts/haven-supervisor.mjs` — Local supervisor daemon
+  - `scripts/dev.mjs` & `scripts/haven-supervisor.mjs` — Local dev runner & supervisor daemon
+
+---
+
+## 6. Live Auto-Synced State
+
+<!-- AUTO-SYNC:START -->
+> Auto-synced from git on `main` (`dacf877`, 2026-12-01) via `scripts/sync-brain.mjs`.
+
+### Recent Shipped Commits (All Tracks)
+- `dacf877` (2026-12-01) — Add dedicated persistent desktop Chrome VM worker and BrowserDriver layer _[browser-worker, docs, scripts, server]_
+- `56a1a81` (2026-12-01) — Restore standalone server build compatibility on main _[server]_
+- `11fea01` (2026-12-01) — Make proactivity always-on, add active tasks and post-turn self-correction _[client, server, tests]_
+- `855651c` (2026-11-30) — Upgrade personal memory and autonomous Calendar/Gmail proactive outreach _[client, root, server, tests]_
+- `7d01f7c` (2026-11-30) — Add Haven project brain (AGENTS.md, docs/BRAIN.md, browser architecture) and workspace skills _[sync-hooks, docs]_
+- `b0a8b40` (2026-11-30) — Harden trade submit safety gate, dropdown account matching, and LLM timeout fallbacks _[server]_
+- `c271ea1` (2026-11-30) — Upgrade brokerage Buy/Sell trade staging, safety gates, and Groq multi-model fallback _[server]_
+- `781221c` (2026-11-30) — Persist Plaid holdings on reload, guard NaN/iframe WAF checks, and refine WAF handoff _[client, server]_
+- `e8e3691` (2026-11-30) — Add Plaid Investments holdings/OAuth for Vanguard and clean WAF-block handoff _[client, server]_
+- `71ded8e` (2026-11-30) — Harden Google sync, Shadow DOM cleanup, calendar patching, and multi-delete safety _[client, server]_
+- `5ce8f5e` (2026-11-30) — Add learned contacts, holistic multi-event calendar/Gmail actions, email typo repair, and persistent VM harness _[client, server]_
+- `bbe47e6` (2026-11-29) — Harden ESPN fast-path guards, lookup VM cleanup, multi-bank Plaid routing, and error handling _[client, server]_
+- `bb15e66` (2026-11-29) — Upgrade live lookups (Groq 120B browser_search, ESPN API, 3-round persistent Playwright) and Plaid-first routing _[client, server]_
+- `a1ad053` (2026-11-29) — Harden instant calendar/email matching, sign-in legacy handles, and feedback polish _[client, server]_
+- `47942ec` (2026-11-29) — Instant low-risk actions, tester feedback inbox, and email-first auth UI _[client, server]_
+
+### Live Codebase Inventory (Tracked / Staged)
+- **Server (`server/src/`, 18):** `agentOrchestrator.ts`, `browserDriver.ts`, `connectors.ts`, `cryptoHelper.ts`, `feedbackStore.ts`, `index.ts`, `linkSafety.ts`, `llmProviders.ts`, `locationService.ts`, `memoryStore.ts`, `profileStore.ts`, `pushService.ts`, `realIntegrations.ts`, `timeUtils.ts`, `types.ts`, `vault.ts`, `vmManager.ts`, `workspaceManager.ts`
+- **Client UI (`client/src/components/`, 12):** `BrowserModal.tsx`, `EditorialBackdrop.tsx`, `FeedbackModal.tsx`, `HavenAvatar.tsx`, `MemoryView.tsx`, `MessageCards.tsx`, `NavMenuDrawer.tsx`, `OnboardingFlow.tsx`, `PersonalizeView.tsx`, `PrivacyDrawer.tsx`, `RealConnectModal.tsx`, `RichText.tsx`
+- **Desktop Chrome VM Worker (`browser-worker/`):** `package.json`, `provision-vm.sh`, `server.mjs`
+- **Automated Tests (`server/tests/`):** `browserDriver.test.ts`, `memoryAndProactive.test.ts`
+- **Scripts (`scripts/`):** `deploy-browser-worker.sh`, `deploy-cloud-run.sh`, `dev.mjs`, `haven-supervisor.mjs`, `setup-permanent-tunnel.sh`, `sync-brain.mjs`
+- **Brain Docs (`docs/`):** `BRAIN.md`, `BROWSER_EXECUTION_ARCHITECTURE.md`
+- **Workspace Skills (`.agents/skills/`):** `haven-blind-review`, `haven-deploy-and-verify`
+- **Lifecycle Sync Hooks (`.agents/hooks/`):** `sync-context.mjs`
+<!-- AUTO-SYNC:END -->
