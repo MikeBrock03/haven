@@ -1051,7 +1051,18 @@ export class EphemeralVMManager {
                 /^(login|logon|signin|auth|verified)\./i.test(location.hostname) ||
                 /(^|\/)(login|logon|signin|sign-in|auth|oauth|authorize)\b/i.test(location.pathname);
 
-              const hasVisibleInput = Array.from(document.querySelectorAll<HTMLInputElement>('input')).some((el) => {
+              // Pierce open Shadow DOM roots (Vanguard / modern Web Component login forms!)
+              const allInputs: HTMLInputElement[] = [];
+              const roots: Array<Document | ShadowRoot> = [document];
+              while (roots.length > 0) {
+                const root = roots.pop()!;
+                root.querySelectorAll<HTMLInputElement>('input').forEach((el) => allInputs.push(el));
+                root.querySelectorAll('*').forEach((el) => {
+                  if (el.shadowRoot) roots.push(el.shadowRoot);
+                });
+              }
+
+              const hasVisibleInput = allInputs.some((el) => {
                 const st = window.getComputedStyle(el);
                 const r = el.getBoundingClientRect();
                 const meta = `${el.name || ''} ${el.id || ''} ${el.placeholder || ''} ${el.getAttribute('aria-label') || ''}`.toLowerCase();
@@ -1100,8 +1111,8 @@ export class EphemeralVMManager {
     }
 
     // Allow bank/OAuth security scripts (e.g. Auth0 / ThreatMetrix) to finish initializing before submitting
-    await page.waitForLoadState('networkidle', { timeout: 3500 }).catch(() => {});
-    await page.waitForTimeout(500);
+    await page.waitForLoadState('networkidle', { timeout: 1800 }).catch(() => {});
+    await page.waitForTimeout(250);
     return this.captureFrame('Loaded sign-in page', true);
   }
 
@@ -1121,11 +1132,24 @@ export class EphemeralVMManager {
         }
         const evalFrame = (frame: typeof page | ReturnType<Page['frames']>[number]) =>
           frame.evaluate(() => {
-            // Collect inputs across document + open Shadow DOM roots (iterative, zero named helpers for tsx!)
+            // Collect inputs & visible text across document + open Shadow DOM roots (iterative, zero named helpers for tsx!)
             const inputs: HTMLInputElement[] = [];
+            const shadowTextParts: string[] = [];
             const roots: Array<Document | ShadowRoot> = [document];
             while (roots.length > 0) {
               const root = roots.pop()!;
+              if (root !== document) {
+                const tw = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+                let n: Node | null;
+                let part = '';
+                while ((n = tw.nextNode()) && part.length < 1200) {
+                  const tag = n.parentElement?.tagName;
+                  if (tag === 'STYLE' || tag === 'SCRIPT' || tag === 'NOSCRIPT') continue;
+                  const s = (n.textContent || '').replace(/\s+/g, ' ').trim();
+                  if (s) part += (part ? ' ' : '') + s;
+                }
+                if (part) shadowTextParts.push(part);
+              }
               root.querySelectorAll<HTMLInputElement>('input').forEach((el) => {
                 const st = window.getComputedStyle(el);
                 const r = el.getBoundingClientRect();
@@ -1148,7 +1172,8 @@ export class EphemeralVMManager {
               });
             }
 
-            const text = (document.body?.innerText || '').replace(/\s+/g, ' ').trim();
+            const lightText = (document.body?.innerText || '').replace(/\s+/g, ' ').trim();
+            const text = (lightText + (shadowTextParts.length ? ' ' + shadowTextParts.join(' ') : '')).trim();
             const lower = text.toLowerCase();
             const host = location.hostname.toLowerCase();
             const path = location.pathname.toLowerCase();
@@ -1583,7 +1608,26 @@ export class EphemeralVMManager {
       await page.waitForLoadState('domcontentloaded', { timeout: 3000 }).catch(() => {});
       const curUrl = page.url();
       const bodyLen = await page
-        .evaluate(() => (document.body?.innerText || '').trim().length)
+        .evaluate(() => {
+          let total = (document.body?.innerText || '').trim().length;
+          const roots: Array<Document | ShadowRoot> = [document];
+          while (roots.length > 0 && total < 400) {
+            const root = roots.pop()!;
+            if (root !== document) {
+              const tw = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+              let n: Node | null;
+              while ((n = tw.nextNode()) && total < 400) {
+                const tag = n.parentElement?.tagName;
+                if (tag === 'STYLE' || tag === 'SCRIPT' || tag === 'NOSCRIPT') continue;
+                total += (n.textContent || '').trim().length;
+              }
+            }
+            root.querySelectorAll('*').forEach((el) => {
+              if (el.shadowRoot) roots.push(el.shadowRoot);
+            });
+          }
+          return total;
+        })
         .catch(() => 0);
 
       // Keep waiting while an intermediate OAuth/challenge initiate spinner is still loading!

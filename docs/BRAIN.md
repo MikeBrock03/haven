@@ -116,9 +116,10 @@
 ## 6. Live Auto-Synced State
 
 <!-- AUTO-SYNC:START -->
-> Auto-synced from git on `main` (`943a2bd`, 2026-12-02) via `scripts/sync-brain.mjs`.
+> Auto-synced from git on `main` (`33908ab`, 2026-12-02) via `scripts/sync-brain.mjs`.
 
 ### Recent Shipped Commits (All Tracks)
+- `33908ab` (2026-12-02) — Add linked-Markdown brain (SOUL/PROACTIVE/REFLECTION/MEMORY), associative recall, and buried editor _[client, docs, server-brain, server]_
 - `943a2bd` (2026-12-02) — Add automatic cross-conversation sync hooks and auto-updating BRAIN.md _[sync-hooks, docs, root, scripts]_
 - `dacf877` (2026-12-01) — Add dedicated persistent desktop Chrome VM worker and BrowserDriver layer _[browser-worker, docs, scripts, server]_
 - `56a1a81` (2026-12-01) — Restore standalone server build compatibility on main _[server]_
@@ -133,7 +134,6 @@
 - `5ce8f5e` (2026-11-30) — Add learned contacts, holistic multi-event calendar/Gmail actions, email typo repair, and persistent VM harness _[client, server]_
 - `bbe47e6` (2026-11-29) — Harden ESPN fast-path guards, lookup VM cleanup, multi-bank Plaid routing, and error handling _[client, server]_
 - `bb15e66` (2026-11-29) — Upgrade live lookups (Groq 120B browser_search, ESPN API, 3-round persistent Playwright) and Plaid-first routing _[client, server]_
-- `a1ad053` (2026-11-29) — Harden instant calendar/email matching, sign-in legacy handles, and feedback polish _[client, server]_
 
 ### Live Codebase Inventory (Tracked / Staged)
 - **Server (`server/src/`, 19):** `agentOrchestrator.ts`, `brainStore.ts`, `browserDriver.ts`, `connectors.ts`, `cryptoHelper.ts`, `feedbackStore.ts`, `index.ts`, `linkSafety.ts`, `llmProviders.ts`, `locationService.ts`, `memoryStore.ts`, `profileStore.ts`, `pushService.ts`, `realIntegrations.ts`, `timeUtils.ts`, `types.ts`, `vault.ts`, `vmManager.ts`, `workspaceManager.ts`
