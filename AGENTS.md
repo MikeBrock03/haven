@@ -4,6 +4,7 @@ You are working on **Haven**, a privacy-first personal AI assistant that acts li
 
 Before starting major feature work or architectural changes, read:
 - **Master Project Brain:** `docs/BRAIN.md` (everything built so far, architecture map, goals, active tracks, and live auto-synced git/codebase snapshot)
+- **Workspace Lessons Learned:** `docs/LESSONS_LEARNED.md` (hard-won security, LLM write-pipeline, prompt-injection, GCS FUSE, concurrency, timezone, and React session-race guardrails from past blind reviews & deploys)
 - **Website-Native Browser Execution Track:** `docs/BROWSER_EXECUTION_ARCHITECTURE.md` (dedicated GCE persistent desktop Chrome VM, `BrowserDriver`, Mac tunnel, Chrome Extension, mobile `WKWebView`, and WAF realities)
 
 ## Core Product Principles

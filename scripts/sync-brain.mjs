@@ -187,7 +187,7 @@ function buildCompactSummary() {
   } else {
     lines.push('Working tree: clean');
   }
-  lines.push('Reference docs: AGENTS.md, docs/BRAIN.md, docs/BROWSER_EXECUTION_ARCHITECTURE.md');
+  lines.push('Reference docs: AGENTS.md, docs/BRAIN.md, docs/LESSONS_LEARNED.md, docs/BROWSER_EXECUTION_ARCHITECTURE.md');
   return lines.join('\n');
 }
 

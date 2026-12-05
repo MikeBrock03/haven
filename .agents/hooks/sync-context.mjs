@@ -138,7 +138,7 @@ try {
         ? `\nUncommitted files currently in repo (${dirtyLines.length}): ${dirtyLines.slice(0, 8).join(', ')}`
         : '\nWorking tree: clean.';
     injectMessage(
-      `[Haven Live Brain Sync] Repo is on \`${branch}\` @ \`${headShort}\`.\nRecent commits across all Haven conversations:\n${recent}${dirtyNote}\nBefore editing shared files (agentOrchestrator.ts, index.ts, App.tsx, types.ts), always read the latest version from disk and check docs/BRAIN.md.`
+      `[Haven Live Brain Sync] Repo is on \`${branch}\` @ \`${headShort}\`.\nRecent commits across all Haven conversations:\n${recent}${dirtyNote}\nBefore editing shared files (agentOrchestrator.ts, index.ts, App.tsx, types.ts), always read the latest version from disk and check docs/BRAIN.md + docs/LESSONS_LEARNED.md.`
     );
     process.exit(0);
   }

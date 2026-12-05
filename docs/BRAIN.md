@@ -52,10 +52,10 @@
   - **Strict email validation & smart typo/TLD repair:** Repairs obvious missing TLDs (`michael@gmail` → `michael@gmail.com`) and typos (`@gamil.com` → `@gmail.com`) visibly on the Yes/No card; checks Learned Contacts for unknown partial domains (`john@mycompany`) and asks cleanly if unresolved.
   - **OAuth & timezone resilience:** Accurate local-timezone conversion under Cloud Run UTC, opt-in neighborhood/city location awareness with travel-time context, `401`/`403` immediate reconnect prompts, partial-outage cache protection, and single-connector disconnect isolation.
 
-### C. Personal Memory, Always-On Proactivity, Active Tasks & Self-Correction (`855651c`, `11fea01`)
-- **Upgraded Personal Memory (`memoryStore.ts`, `MemoryView.tsx`, `PersonalizeView.tsx`):** Structured encrypted personal memory with live UI inspection, management, and preference learning across conversations.
-- **Always-On Proactive Calendar/Gmail Outreach (`pushService.ts`, `agentOrchestrator.ts`, `sw.js`):** Autonomous Web Push + in-app proactive check-ins and outreach triggered by real Calendar and Gmail context, without requiring manual opt-in toggles.
-- **Active Tasks & Post-Turn Self-Correction (`11fea01`):** Tracks ongoing user tasks across turns and runs post-turn self-correction to catch missed actions or incomplete context, backed by a comprehensive automated test suite (`server/tests/memoryAndProactive.test.ts`).
+### C. Personal Memory, Linked-Markdown Brain, High-Signal Proactivity & Consolidation (`855651c`, `11fea01`, `33908ab`, `d9c87f7`, `c955b25`)
+- **Personal Memory & Linked-Markdown Brain (`memoryStore.ts`, `brainStore.ts`, `server/brain/*.md`, `MemoryView.tsx`, `BrainInspectorModal.tsx`):** Encrypted personal memory with zero fake starter rules, smart clarifying follow-ups, interlinked system guides (`SOUL.md`, `PROACTIVE.md`, `REFLECTION.md`), per-workspace `MEMORY.md` / `USER.md` / linked `.md` notes, 1–2 hop spreading-activation associative recall, everyday connected-card chips, and a discreet buried Markdown Brain Inspector.
+- **Autonomous Brain Consolidation Sweep (`c955b25`):** Daily silent "sleep consolidation" (plus rate-limited `POST /api/brain/sweep` & buried `Tidy & link` control) that prunes outdated one-off meetings/events, upgrades robotic phrasing, merges duplicates safely, and weaves semantic cross-links while strictly protecting manual notes, user-edited Markdown overrides, lessons, active tasks, pending follow-ups, and family/pet identity boundaries.
+- **High-Signal Always-On Proactivity & Self-Correction (`11fea01`, `d9c87f7`):** Always-on Calendar/Gmail/Task/Date/Finance outreach with strict promo/bulk/routine filtering, daily pacing & unanswered backoff, literal clickable action options + Ignore/auto-mute, Web Push (`pushService.ts`, `sw.js`), and silent-by-default post-turn self-correction — backed by 51 automated unit & adversarial regression tests (`server/tests/memoryAndProactive.test.ts`).
 
 ### D. Plaid Production — Banks, Credit Cards & Investments
 - Multi-bank encrypted token storage (`.haven-plaid-items.enc`), incremental `/transactions/sync` with atomic cursor commits, per-bank `ITEM_LOGIN_REQUIRED` recovery, and OAuth redirect resumption (`?oauth_state_id=...` + auto-resume pending chat prompts).
@@ -90,14 +90,14 @@
 | Track | Focus Area | Status / Next Milestones | Reference Doc |
 | :--- | :--- | :--- | :--- |
 | **Track A** | **Website-Native Browser Execution** | **Shipped:** Dedicated GCE desktop Chrome VM (`haven-browser-vm`) + `BrowserDriver` (`dacf877`, clean HTTP 200 on Vanguard/Capital One/Fidelity/Schwab/United). **Next:** Cloud Run VPC connector wiring, live interactive login/2FA/trade verification on GCE VM, Chrome Extension & mobile `WKWebView` roadmap. | `docs/BROWSER_EXECUTION_ARCHITECTURE.md` |
-| **Track B** | **Personal Memory & Always-On Proactivity** | **Shipped:** Upgraded personal memory, autonomous Calendar/Gmail proactive outreach, active tasks, post-turn self-correction (`855651c`, `11fea01`). **Next:** Deeper episodic/brain architecture, proactive scheduling polish, and live user verification. | `AGENTS.md` |
+| **Track B** | **Personal Memory & Always-On Proactivity** | **Shipped:** Linked-Markdown Brain (`33908ab`), high-signal proactivity & clickable action options (`d9c87f7`), autonomous daily Brain Consolidation Sweep (`c955b25`, 51/51 tests). **Next:** Live user tuning, richer multi-hop episodic context, and proactive scheduling polish. | `AGENTS.md`, `docs/LESSONS_LEARNED.md` |
 | **Track C** | **Beta Launch & Public Verification** | Submit Google OAuth app verification (remove "unverified app" screen), triage tester feedback from Owner Inbox, refine onboarding & mobile PWA polish. | `AGENTS.md` |
 | **Track D** | **Privacy & On-Device Compute** | Streamlined local Ollama setup, Mac companion mode, clear privacy transparency. | `docs/BROWSER_EXECUTION_ARCHITECTURE.md` |
 
 ---
 
 ## 5. Available Tools, Auto-Sync Hooks & Workspace Skills
-- **Workspace Rules:** `AGENTS.md` (auto-loaded in every Haven conversation, includes Multi-Conversation Sync Protocol)
+- **Workspace Rules & Guardrails:** `AGENTS.md` (auto-loaded in every Haven conversation, includes Multi-Conversation Sync Protocol) and `docs/LESSONS_LEARNED.md` (distilled engineering, security, LLM-pipeline, GCS FUSE, and UI lessons across all tracks)
 - **Cross-Conversation Auto-Sync:**
   - `.agents/hooks.json` + `.agents/hooks/sync-context.mjs` — Real-time Antigravity lifecycle hooks (`SessionStart`, `PreInvocation`, `PostToolUse`) that notify every open Haven conversation whenever another conversation commits or edits files (zero noise when idle).
   - `.githooks/pre-commit` + `scripts/sync-brain.mjs` (`npm run brain:sync`) — Automatically updates the `AUTO-SYNC` section below on every commit with zero dirty working tree.
@@ -116,9 +116,10 @@
 ## 6. Live Auto-Synced State
 
 <!-- AUTO-SYNC:START -->
-> Auto-synced from git on `main` (`c955b25`, 2026-12-04) via `scripts/sync-brain.mjs`.
+> Auto-synced from git on `main` (`71c2dad`, 2026-12-04) via `scripts/sync-brain.mjs`.
 
 ### Recent Shipped Commits (All Tracks)
+- `71c2dad` (2026-12-04) — Format clean human-readable 2FA prompts without raw page nav chrome _[docs, server, tests]_
 - `c955b25` (2026-12-04) — Enable native OS-guarded Chrome networking, universal secure 2FA card, and brain consolidation _[browser-worker, client, docs, server-brain]_
 - `19e8313` (2026-12-04) — Enable Qwen3.8-27B vision for browser actions and route saved bank logins to desktop VM _[docs, server, tests]_
 - `d9c87f7` (2026-12-04) — Overhaul Haven proactivity: high-signal filtering, pacing, and clickable action options _[client, docs, server-brain, server]_
@@ -133,7 +134,6 @@
 - `b0a8b40` (2026-11-30) — Harden trade submit safety gate, dropdown account matching, and LLM timeout fallbacks _[server]_
 - `c271ea1` (2026-11-30) — Upgrade brokerage Buy/Sell trade staging, safety gates, and Groq multi-model fallback _[server]_
 - `781221c` (2026-11-30) — Persist Plaid holdings on reload, guard NaN/iframe WAF checks, and refine WAF handoff _[client, server]_
-- `e8e3691` (2026-11-30) — Add Plaid Investments holdings/OAuth for Vanguard and clean WAF-block handoff _[client, server]_
 
 ### Live Codebase Inventory (Tracked / Staged)
 - **Server (`server/src/`, 19):** `agentOrchestrator.ts`, `brainStore.ts`, `browserDriver.ts`, `connectors.ts`, `cryptoHelper.ts`, `feedbackStore.ts`, `index.ts`, `linkSafety.ts`, `llmProviders.ts`, `locationService.ts`, `memoryStore.ts`, `profileStore.ts`, `pushService.ts`, `realIntegrations.ts`, `timeUtils.ts`, `types.ts`, `vault.ts`, `vmManager.ts`, `workspaceManager.ts`
@@ -142,7 +142,7 @@
 - **Desktop Chrome VM Worker (`browser-worker/`):** `package.json`, `provision-vm.sh`, `server.mjs`
 - **Automated Tests (`server/tests/`):** `browserDriver.test.ts`, `memoryAndProactive.test.ts`
 - **Scripts (`scripts/`):** `deploy-browser-worker.sh`, `deploy-cloud-run.sh`, `dev.mjs`, `haven-supervisor.mjs`, `setup-permanent-tunnel.sh`, `sync-brain.mjs`
-- **Brain Docs (`docs/`):** `BRAIN.md`, `BROWSER_EXECUTION_ARCHITECTURE.md`
+- **Brain Docs (`docs/`):** `BRAIN.md`, `BROWSER_EXECUTION_ARCHITECTURE.md`, `LESSONS_LEARNED.md`
 - **Workspace Skills (`.agents/skills/`):** `haven-blind-review`, `haven-deploy-and-verify`
 - **Lifecycle Sync Hooks (`.agents/hooks/`):** `sync-context.mjs`
 <!-- AUTO-SYNC:END -->
