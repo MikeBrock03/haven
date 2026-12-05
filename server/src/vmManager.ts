@@ -531,7 +531,7 @@ export class EphemeralVMManager {
         .catch(() => 0);
     }
 
-    const buf = await page.screenshot({ type: 'jpeg', quality: 76 });
+    const buf = await page.screenshot({ type: 'jpeg', quality: 72 });
 
     if (redactPii && redactedCount > 0) {
       await page

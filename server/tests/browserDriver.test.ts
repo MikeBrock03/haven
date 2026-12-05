@@ -14,6 +14,7 @@ import {
   selectStickyWorkerUrl,
   sharedLocalPlaywrightBackend,
 } from '../src/browserDriver.js';
+import { modelSupportsVision, stripImageContentForTextModel } from '../src/llmProviders.js';
 import { EncryptedVault } from '../src/vault.js';
 import { EphemeralVMManager } from '../src/vmManager.js';
 
@@ -60,6 +61,27 @@ function sendRawHttp(port: number, rawRequest: string): Promise<string> {
     sock.on('error', reject);
   });
 }
+
+test('modelSupportsVision enables Qwen3.8 vision and strips image_url parts cleanly for text-only fallbacks', () => {
+  assert.equal(modelSupportsVision('qwen/qwen3.8-27b'), true);
+  assert.equal(modelSupportsVision('qwen3.8:27b'), true);
+  assert.equal(modelSupportsVision('openai/gpt-oss-120b'), false);
+  assert.equal(modelSupportsVision('openai/gpt-oss-20b'), false);
+
+  const stripped = stripImageContentForTextModel([
+    { role: 'system', content: 'sys' },
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: 'Click Preview Order' },
+        { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,AAA=' } },
+      ],
+    },
+  ]) as Array<{ role: string; content: unknown }>;
+
+  assert.equal(stripped[0].content, 'sys');
+  assert.equal(stripped[1].content, 'Click Preview Order');
+});
 
 test('selectStickyWorkerUrl deterministically pins each workspaceId across multi-worker pools', () => {
   const workers = ['http://10.128.0.2:8787', 'http://10.128.0.3:8787', 'http://10.128.0.4:8787'];

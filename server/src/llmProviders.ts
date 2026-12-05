@@ -340,6 +340,24 @@ function ollamaOnlyOpts(config: EngineConfig): Record<string, unknown> {
   return config.provider === 'local_ollama' ? { keep_alive: -1 } : {};
 }
 
+export function modelSupportsVision(model: string): boolean {
+  return /qwen3\.8|qwen3\.5|vl|vision|llava|gemma3|pixtral|minicpm|llama-4/i.test(model);
+}
+
+export function stripImageContentForTextModel(messages: unknown): unknown {
+  if (!Array.isArray(messages)) return messages;
+  return messages.map((msg) => {
+    if (!msg || typeof msg !== 'object') return msg;
+    const m = msg as Record<string, unknown>;
+    if (!Array.isArray(m.content)) return msg;
+    const textParts = m.content
+      .filter((part): part is { type: string; text?: string } => Boolean(part && typeof part === 'object'))
+      .filter((part) => part.type === 'text' && typeof part.text === 'string')
+      .map((part) => part.text as string);
+    return { ...m, content: textParts.join('\n') };
+  });
+}
+
 function getFallbackCloudModels(config: EngineConfig, currentModel: string): string[] {
   if (config.provider === 'local_ollama') return [];
   if (/api\.groq\.com/i.test(config.baseUrl)) {
@@ -357,8 +375,9 @@ function cloudModelOpts(config: EngineConfig, model: string, body: Record<string
     const isReasoningModel = /gpt-oss|qwen3|deepseek-r1/i.test(model);
     const currentMax = Number(body.max_tokens || 0);
     if (isReasoningModel) {
+      const requestedEffort = typeof body.reasoning_effort === 'string' ? body.reasoning_effort : 'low';
       return {
-        reasoning_effort: 'low',
+        reasoning_effort: requestedEffort,
         max_tokens: Math.max(1400, currentMax),
       };
     }
@@ -391,7 +410,18 @@ async function postChatCompletion(
       if (remainingMs < 1500) break;
       const model = attemptModels[i];
       const perAttemptTimeout = attemptModels.length > 1 ? Math.min(remainingMs, 22000) : remainingMs;
-      const payload = { ...ollamaOnlyOpts(config), ...body, model, ...cloudModelOpts(config, model, body) };
+      // Strip image_url parts automatically whenever falling back from a vision model (qwen3.8-27b)
+      // to a text-only fallback model (gpt-oss-120b / gpt-oss-20b) so fallbacks never 400!
+      const normalizedBody =
+        !modelSupportsVision(model) && Array.isArray(body.messages)
+          ? { ...body, messages: stripImageContentForTextModel(body.messages) }
+          : body;
+      const payload = {
+        ...ollamaOnlyOpts(config),
+        ...normalizedBody,
+        model,
+        ...cloudModelOpts(config, model, normalizedBody),
+      };
       try {
         const res = await fetch(endpoint, {
           method: 'POST',
@@ -840,10 +870,13 @@ export async function planBrowserStep(
   }
 ): Promise<BrowserActionPlan> {
   const baseModel = await resolveActiveModel(config);
-  // Use 120B flagship model for interactive browser planning on Groq (auto-falls back to Qwen 27B on 429)
+  // Eyes & Hands vs. Voice & Brain split:
+  // Use Qwen3.8-27B (native vision VLM, ~600ms on Groq ZDR) as Haven's primary browser executor
+  // while preserving openai/gpt-oss-120b for warm DM conversation, Calendar/Gmail/Plaid reasoning & browser_search!
+  // Auto-falls back to text-only gpt-oss-120b / gpt-oss-20b cleanly if Qwen hits 429/503.
   const model =
     config.provider !== 'local_ollama' && /api\.groq\.com/i.test(config.baseUrl)
-      ? 'openai/gpt-oss-120b'
+      ? 'qwen/qwen3.8-27b'
       : baseModel;
 
   const elLines = params.elements
@@ -883,7 +916,7 @@ ${elLines || '(none)'}
 
 Return ONLY one JSON object.`;
 
-  const supportsVision = /vl|vision|llava|gemma3|pixtral|minicpm/i.test(model);
+  const supportsVision = modelSupportsVision(model);
   const userContent: unknown =
     supportsVision && params.screenshotDataUrl
       ? [
@@ -892,12 +925,17 @@ Return ONLY one JSON object.`;
         ]
       : promptText;
 
+  // Use 'medium' reasoning effort on real multi-step actions (higher ticker/button accuracy, ~600ms on Groq)
+  // and 'low' on quick read-only lookup navigation steps.
+  const reasoningEffort = params.taskKind === 'action' ? 'medium' : 'low';
+
   const res = await postChatCompletion(
     config,
     {
       model,
       temperature: 0.1,
-      max_tokens: 320,
+      max_tokens: 420,
+      reasoning_effort: reasoningEffort,
       response_format: { type: 'json_object' },
       messages: [
         { role: 'system', content: BROWSER_AGENT_SYSTEM_PROMPT },

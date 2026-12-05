@@ -3590,12 +3590,20 @@ export class AgentOrchestrator {
       // Never allow a proactive action button prompt to trigger site login / credential-phishing cards!
       const loginSite = !options?.internalPrompt && !options?.fromProactiveAction ? detectSiteLoginRequest(text) : null;
       if (loginSite) {
-        // Only bypass Official Plaid Link if the user explicitly asked for a direct browser/website login
-        // or requested an active write/trade/payment action (since banks/brokerages like Vanguard block cloud-server logins via WAF!).
+        // Respect Website-First Agency:
+        // - If Plaid ALREADY covers this bank and the user asked a casual read-only question, prefer instant Plaid.
+        // - If the user explicitly asks to log in / use the website, OR already has a saved Vault login/session
+        //   for this bank, OR requested a write/trade/payment action, drive the real website via Haven's dedicated desktop VM!
         const hasExplicitBrowserRequest =
-          /\b(website directly|in the browser|open the browser|via browser|via website|web portal|directly on [a-z0-9.-]+\.com)\b/i.test(
+          /\b(log\s*(?:in|on)|sign\s*(?:in|on)|website|web\s+portal|in\s+the\s+browser|open\s+the\s+browser|via\s+browser|directly\s+on\s+[a-z0-9.-]+\.com)\b/i.test(
             text
           );
+        const savedVaultForSite = this.vault.findByDomain(loginSite.domain);
+        const hasSavedVaultForSite = Boolean(
+          savedVaultForSite &&
+            ((savedVaultForSite.fields?.username && savedVaultForSite.fields?.password) ||
+              this.vault.hasSiteSession(loginSite.domain))
+        );
         const plaidConnected = this.connectors.isConnected('plaid') || hasPlaidItems(this.dataDir);
         const plaidCoversBank = this.plaidCoversSiteName(loginSite.siteName);
         const isFinancialSite = this.isPlaidFinancialDomain(loginSite.domain);
@@ -3621,9 +3629,9 @@ export class AgentOrchestrator {
           }
         }
 
-        // If Plaid is configured and user asked to log in / check a bank or brokerage not yet in Plaid,
-        // offer 1-tap Official Plaid Link instead of routing to Cloud Run's browser (where Akamai blocks bank logins)!
-        if (plaidConfigured && wantsPlaidReadOnly && !effectivePlaidCovers) {
+        // Only offer 1-tap Official Plaid Link when the bank is NOT in Plaid AND the user has NO saved Vault
+        // login/session for it AND did NOT explicitly ask to log into the website!
+        if (plaidConfigured && wantsPlaidReadOnly && !effectivePlaidCovers && !hasSavedVaultForSite) {
           const meta = CONNECTOR_META.plaid;
           const promptId = uuid();
           const msg = this.pushMessage({
