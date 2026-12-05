@@ -115,6 +115,67 @@ async function assertPublicHttpUrl(rawUrl: string): Promise<URL> {
   return parsed;
 }
 
+/**
+ * Formats a clean, human-readable 2FA prompt from raw webpage text — stripping
+ * header/navigation chrome ("Back", "United States English", duplicate labels, button text)
+ * so every website's security code card reads naturally.
+ */
+export function formatCleanTwoFactorHint(
+  rawText: string,
+  mode: 'code' | 'push_or_code' = 'code'
+): string {
+  if (mode === 'push_or_code') {
+    return 'Approve the sign-in notification on your phone, then tap below — or enter a security code instead.';
+  }
+
+  const text = String(rawText || '').replace(/\s+/g, ' ').trim();
+  const digitMatch = text.match(/\b([4678])[-\u2010-\u2015 ]?digit\b/i);
+  const codeWord = digitMatch ? `${digitMatch[1]}-digit code` : 'security code';
+
+  // Extract masked phone last-4 digits across common site formats:
+  // "(***) ***-1064", "***-***-1064", "•••-•••-1064", "+1 ••• ••• 1064", "XXX-XXX-1064",
+  // "sent to ***-1064", "ending in 1064", "last 4 digits 1064"
+  const phoneMatch =
+    text.match(/(?:^|[^\w*•●])(?:\+?1[\s.-]*)?(?:\([*•●xX]{3}\)\s*|[*•●xX]{3}[-\s.]?)[*•●xX]{3}[-\s.]?(\d{4})\b/) ||
+    text.match(
+      /\b(?:sent to|texted to|called|phone|mobile|number|sms)[^.?!]{0,40}?(?:ending (?:in|with)\s*)?[*•●·xX-]{2,8}(\d{4})\b/i
+    ) ||
+    text.match(/\b(?:ending (?:in|with)|last (?:4|four) digits?(?: of)?)\s*[*•●·xX-]*(\d{4})\b/i);
+  if (phoneMatch?.[1]) {
+    const digits = phoneMatch[1];
+    const isVoiceCall =
+      /\b(calling|phone call|voice call|automated call)\b/i.test(text) &&
+      !/\b(text|sms|texted)\b/i.test(text);
+    if (isVoiceCall) {
+      return `Enter the ${codeWord} from the phone call to •••-•••-${digits}.`;
+    }
+    const isExplicitSms = /\b(text|sms|texted)\b/i.test(text);
+    return isExplicitSms
+      ? `Enter the ${codeWord} texted to •••-•••-${digits}.`
+      : `Enter the ${codeWord} sent to •••-•••-${digits}.`;
+  }
+
+  // Extract masked or visible email address (excluding generic support/noreply addresses)
+  const emailMatch = text.match(/(?:^|[\s:(])([a-z0-9._%+*•●-]+@[a-z0-9*•●.-]+\.[a-z]{2,})\b/i);
+  if (emailMatch?.[1] && !/^(support|help|noreply|no-reply|info|contact)@/i.test(emailMatch[1])) {
+    return `Enter the ${codeWord} sent to ${emailMatch[1]}.`;
+  }
+
+  if (/\b(authenticator app|google authenticator|microsoft authenticator|authy|duo mobile|totp)\b/i.test(text)) {
+    return `Enter the ${codeWord} from your authenticator app.`;
+  }
+
+  if (/\b(text message|texted|sms|mobile number|check your phone|your phone)\b/i.test(text)) {
+    return `Enter the ${codeWord} sent to your phone.`;
+  }
+
+  if (/\b(your email|email address|emailed|check your email)\b/i.test(text)) {
+    return `Enter the ${codeWord} sent to your email.`;
+  }
+
+  return `Enter the ${codeWord} sent to your phone or authenticator app.`;
+}
+
 export class EphemeralVMManager {
   private browser: Browser | null = null;
   private context: BrowserContext | null = null;
@@ -1400,17 +1461,10 @@ export class EphemeralVMManager {
                 (hasActiveChallengeCopy && !hasSignedInMarkers) ||
                 (isChallengePath && !hasSignedInMarkers))
             ) {
-              const hintMatch = text.match(
-                /([^.!?\n]{10,140}(?:code|passcode|authenticator|text message|sms|email|push|phone|authenticate|verify|verification|approve)[^.!?\n]{0,80})/i
-              );
               return {
                 state: 'two_factor' as const,
                 twoFactorMode: looksLikePushApproval ? ('push_or_code' as const) : ('code' as const),
-                promptHint:
-                  hintMatch?.[1]?.trim() ||
-                  (looksLikePushApproval
-                    ? 'Approve the sign-in notification on your phone, or enter a 6-digit security code below.'
-                    : 'Enter the security code sent to your phone or authenticator app.'),
+                promptHint: text.slice(0, 1200),
               };
             }
 
@@ -1505,7 +1559,18 @@ export class EphemeralVMManager {
         ];
         for (const st of priority) {
           const hit = frameResults.find((r) => r.state === st);
-          if (hit) return { ...hit, url };
+          if (hit) {
+            if (hit.state === 'two_factor') {
+              const mode = hit.twoFactorMode || 'code';
+              return {
+                ...hit,
+                twoFactorMode: mode,
+                promptHint: formatCleanTwoFactorHint(hit.promptHint || '', mode),
+                url,
+              };
+            }
+            return { ...hit, url };
+          }
         }
         return { state: 'authenticated' as const, url };
       } catch {

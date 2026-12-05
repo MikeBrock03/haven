@@ -16,7 +16,7 @@ import {
 } from '../src/browserDriver.js';
 import { modelSupportsVision, stripImageContentForTextModel } from '../src/llmProviders.js';
 import { EncryptedVault } from '../src/vault.js';
-import { EphemeralVMManager } from '../src/vmManager.js';
+import { EphemeralVMManager, formatCleanTwoFactorHint } from '../src/vmManager.js';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
 const WORKER_SCRIPT = path.join(REPO_ROOT, 'browser-worker', 'server.mjs');
@@ -61,6 +61,48 @@ function sendRawHttp(port: number, rawRequest: string): Promise<string> {
     sock.on('error', reject);
   });
 }
+
+test('formatCleanTwoFactorHint strips raw page nav chrome and produces clean human prompts across all sites', () => {
+  assert.equal(
+    formatCleanTwoFactorHint('Back Check your phone We sent a code to ***-***-1064', 'code'),
+    'Enter the security code sent to •••-•••-1064.'
+  );
+  assert.equal(
+    formatCleanTwoFactorHint(
+      'United States English Please enter the 6-digit code sent to Please enter the 6-digit code sent to (***) ***-1064 6-Digit Code Submit Code Keep in mind this code will expire in 20 minutes',
+      'code'
+    ),
+    'Enter the 6-digit code sent to •••-•••-1064.'
+  );
+  assert.equal(
+    formatCleanTwoFactorHint('Back We texted a 6-digit verification code to +1 ••• ••• 1064', 'code'),
+    'Enter the 6-digit code texted to •••-•••-1064.'
+  );
+  assert.equal(
+    formatCleanTwoFactorHint('Skip to main content Enter the code sent to ***-1064', 'code'),
+    'Enter the security code sent to •••-•••-1064.'
+  );
+  assert.equal(
+    formatCleanTwoFactorHint('We are calling your phone ending in 1064 with your 6-digit code', 'code'),
+    'Enter the 6-digit code from the phone call to •••-•••-1064.'
+  );
+  assert.equal(
+    formatCleanTwoFactorHint('Skip to content Back We emailed an 8-digit code to m***@gmail.com', 'code'),
+    'Enter the 8-digit code sent to m***@gmail.com.'
+  );
+  assert.equal(
+    formatCleanTwoFactorHint('Back Code emailed to ***@icloud.com', 'code'),
+    'Enter the security code sent to ***@icloud.com.'
+  );
+  assert.equal(
+    formatCleanTwoFactorHint('Menu Open your Google Authenticator app for the 6-digit verification code', 'code'),
+    'Enter the 6-digit code from your authenticator app.'
+  );
+  assert.equal(
+    formatCleanTwoFactorHint('Back Check your Vanguard app to approve', 'push_or_code'),
+    'Approve the sign-in notification on your phone, then tap below — or enter a security code instead.'
+  );
+});
 
 test('modelSupportsVision enables Qwen3.8 vision and strips image_url parts cleanly for text-only fallbacks', () => {
   assert.equal(modelSupportsVision('qwen/qwen3.8-27b'), true);

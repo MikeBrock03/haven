@@ -5433,7 +5433,10 @@ export class AgentOrchestrator {
         status: 'paused',
         privacyTag: 'Private',
       });
-      syncCard();
+      const twoFactorFrame = await this.vm
+        .captureFrame(`Waiting for ${site.siteName} security code`, true)
+        .catch(() => undefined);
+      syncCard(twoFactorFrame);
       this.vm.setStatus('waiting_approval');
 
       const tfMode = authState.twoFactorMode || 'code';
