@@ -59,6 +59,7 @@ interface MessageBubbleProps {
   onShareLocation?: () => Promise<{ ok: boolean; label?: string; error?: string }>;
   isLatestMessage?: boolean;
   onQuickReply?: (text: string) => void;
+  onProactiveAction?: (messageId: string, actionId: string) => Promise<void> | void;
   onOpenMemory?: () => void;
 }
 
@@ -390,11 +391,13 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   onShareLocation,
   isLatestMessage = false,
   onQuickReply,
+  onProactiveAction,
   onOpenMemory,
 }) => {
   const [expandedCard, setExpandedCard] = useState(false);
   const [copiedText, setCopiedText] = useState(false);
   const [sharingLoc, setSharingLoc] = useState(false);
+  const [busyActionId, setBusyActionId] = useState<string | null>(null);
 
   const handleCopyReply = async () => {
     if (!message.text) return;
@@ -494,11 +497,59 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
     }
   })();
 
+  const isIgnoredProactive = Boolean(
+    message.isProactive && message.proactiveActionState?.status === 'ignored'
+  );
+  const isActedProactive = Boolean(
+    message.isProactive && message.proactiveActionState?.status === 'acted'
+  );
+  const hasStructuredProactiveActions = Boolean(
+    message.isProactive && message.proactiveActions && message.proactiveActions.length > 0
+  );
+  const isPendingProactiveActions = Boolean(
+    hasStructuredProactiveActions &&
+      (!message.proactiveActionState || message.proactiveActionState.status === 'pending')
+  );
+  const muteSenderLabel = (() => {
+    const raw =
+      message.proactiveMeta?.senderName ||
+      message.proactiveMeta?.senderDomain ||
+      message.proactiveMeta?.senderEmail ||
+      '';
+    const clean = raw.replace(/\s+/g, ' ').trim();
+    if (!clean) return '';
+    return clean.length > 26 ? `${clean.slice(0, 25)}…` : clean;
+  })();
+  const canOfferMuteSender = Boolean(
+    message.proactiveSource === 'gmail' &&
+      muteSenderLabel &&
+      (Boolean(message.proactiveMeta?.senderEmail) ||
+        (muteSenderLabel.length >= 3 && !/^(email|mail|gmail|inbox|alerts?|updates?|news|info|support)$/i.test(muteSenderLabel)))
+  );
+
+  const triggerProactiveAction = async (actionId: string) => {
+    if (!onProactiveAction || busyActionId) return;
+    setBusyActionId(actionId);
+    try {
+      await onProactiveAction(message.id, actionId);
+    } finally {
+      setBusyActionId(null);
+    }
+  };
+
   return (
     <div className={`animate-msg ${isFirstInGroup ? 'mt-4' : 'mt-1'}`}>
       {message.isProactive && (
-        <div className="ml-[40px] mb-1 inline-flex items-center gap-1.5 text-[12px] font-semibold text-[#174A38]">
-          <span className="h-1.5 w-1.5 rounded-full bg-[#1D6F52]" />
+        <div
+          className={`ml-[40px] mb-1 inline-flex items-center gap-1.5 text-[12px] font-semibold ${
+            isIgnoredProactive ? 'text-zinc-500' : 'text-[#174A38]'
+          }`}
+        >
+          <span
+            className={`h-1.5 w-1.5 rounded-full ${
+              isIgnoredProactive ? 'bg-zinc-400' : 'bg-[#1D6F52]'
+            }`}
+          />
           <span>{proactiveBadgeLabel}</span>
         </div>
       )}
@@ -514,7 +565,9 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
             <div
               className={`inline-block max-w-full ${havenCorner} bg-[#F1F0EB] px-4 py-2.5 ${
                 largeText ? 'text-[18px] leading-[1.52]' : 'text-[15.5px] leading-[1.48]'
-              } text-[#18181B] break-words [overflow-wrap:anywhere]`}
+              } text-[#18181B] break-words [overflow-wrap:anywhere] transition-opacity ${
+                isIgnoredProactive ? 'opacity-65' : ''
+              }`}
             >
               <RichText text={message.text} />
             </div>
@@ -544,23 +597,97 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
             </div>
           )}
 
-          {/* 1-Tap Quick Reply Pills on Active Proactive Messages */}
-          {isLatestMessage && message.quickReplies && message.quickReplies.length > 0 && onQuickReply && (
-            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-              {message.quickReplies.map((replyText) => (
-                <button
-                  key={replyText}
-                  type="button"
-                  onClick={() => onQuickReply(replyText)}
-                  className={`min-h-[44px] sm:min-h-[38px] px-3.5 py-1.5 rounded-full bg-white hover:bg-[#EEF6F1] border border-black/[0.11] hover:border-[#146C4B]/40 text-[#18181B] hover:text-[#174A38] font-semibold transition active:scale-[0.98] shadow-[0_1px_2px_rgba(24,24,27,0.05)] ${
-                    largeText ? 'text-[15px]' : 'text-[13.5px]'
-                  }`}
-                >
-                  {replyText}
-                </button>
-              ))}
+          {/* Literal Actionable Options + Ignore at the Bottom of Every Unresolved Proactive Message */}
+          {isPendingProactiveActions && onProactiveAction && (
+            <div className="flex flex-wrap items-center gap-1.5 pt-0.5" role="group" aria-label="Options for this update">
+              {message.proactiveActions!.map((action) => {
+                const isIgnore = action.kind === 'ignore';
+                const isPrimary = action.style === 'primary';
+                const isBusy = busyActionId === action.id;
+                const styleClass = isIgnore
+                  ? 'bg-[#F5F4F0] hover:bg-[#EAE8E0] border border-black/[0.08] text-zinc-600 hover:text-zinc-900 font-medium'
+                  : isPrimary
+                    ? 'bg-[#146C4B] hover:bg-[#0F553B] border border-[#146C4B] text-white font-semibold shadow-[0_2px_8px_rgba(20,108,75,0.18)]'
+                    : 'bg-white hover:bg-[#EEF6F1] border border-black/[0.11] hover:border-[#146C4B]/40 text-[#18181B] hover:text-[#174A38] font-semibold shadow-[0_1px_2px_rgba(24,24,27,0.05)]';
+
+                return (
+                  <button
+                    key={action.id}
+                    type="button"
+                    disabled={Boolean(busyActionId)}
+                    title={action.kind === 'prompt' ? action.prompt || action.label : undefined}
+                    onClick={() => void triggerProactiveAction(action.id)}
+                    className={`min-h-[44px] sm:min-h-[36px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full transition active:scale-[0.98] disabled:opacity-60 ${styleClass} ${
+                      largeText ? 'text-[15px]' : 'text-[13.5px]'
+                    }`}
+                  >
+                    {isBusy ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    ) : isIgnore ? (
+                      <X className="w-3.5 h-3.5 shrink-0" />
+                    ) : null}
+                    <span>{action.label}</span>
+                  </button>
+                );
+              })}
             </div>
           )}
+
+          {/* Resolved Proactive Action Status Pill */}
+          {isActedProactive && message.proactiveActionState?.chosenLabel && (
+            <div className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-[#174A38] pt-0.5">
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-[#1D6F52]" />
+              <span>{message.proactiveActionState.chosenLabel}</span>
+            </div>
+          )}
+
+          {isIgnoredProactive && (
+            <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[12.5px] text-zinc-500">
+              <span className="inline-flex items-center gap-1 font-medium">
+                <X className="w-3.5 h-3.5 shrink-0" />
+                <span>Ignored</span>
+              </span>
+              {message.proactiveActionState?.mutedSender ? (
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#F5F4F0] text-zinc-600 font-medium">
+                  Muted alerts from {message.proactiveActionState.mutedSender}
+                </span>
+              ) : (
+                canOfferMuteSender &&
+                onProactiveAction && (
+                  <button
+                    type="button"
+                    disabled={Boolean(busyActionId)}
+                    onClick={() => void triggerProactiveAction('mute_sender')}
+                    className="min-h-[36px] sm:min-h-[28px] px-2.5 py-1 rounded-full bg-[#F5F4F0] hover:bg-[#EAE8E0] text-zinc-700 hover:text-zinc-900 font-medium transition disabled:opacity-60"
+                  >
+                    {busyActionId === 'mute_sender' ? 'Muting…' : `Don’t alert me about ${muteSenderLabel}`}
+                  </button>
+                )
+              )}
+            </div>
+          )}
+
+          {/* Legacy 1-Tap Quick Reply Pills (for older saved messages without structured proactiveActions) */}
+          {!hasStructuredProactiveActions &&
+            isLatestMessage &&
+            message.quickReplies &&
+            message.quickReplies.length > 0 &&
+            onQuickReply && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                {message.quickReplies.map((replyText) => (
+                  <button
+                    key={replyText}
+                    type="button"
+                    onClick={() => onQuickReply(replyText)}
+                    className={`min-h-[44px] sm:min-h-[38px] px-3.5 py-1.5 rounded-full bg-white hover:bg-[#EEF6F1] border border-black/[0.11] hover:border-[#146C4B]/40 text-[#18181B] hover:text-[#174A38] font-semibold transition active:scale-[0.98] shadow-[0_1px_2px_rgba(24,24,27,0.05)] ${
+                      largeText ? 'text-[15px]' : 'text-[13.5px]'
+                    }`}
+                  >
+                    {replyText}
+                  </button>
+                ))}
+              </div>
+            )}
 
           {/* Opt-In 1-Tap Share Location Pill for Travel / Nearby Questions */}
           {message.locationPrompt && !hasLocation && onShareLocation && (

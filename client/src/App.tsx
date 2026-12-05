@@ -1257,6 +1257,98 @@ export default function App() {
     });
   };
 
+  const handleProactiveAction = async (messageId: string, actionId: string) => {
+    const targetMsg = messages.find((m) => m.id === messageId);
+    const targetAction = targetMsg?.proactiveActions?.find((a) => a.id === actionId);
+    const isPromptAction = targetAction?.kind === 'prompt';
+    // Set waitingReply BEFORE the HTTP request for prompt actions so a fast WS response can NEVER arrive first and wedge waitingReply=true!
+    if (isPromptAction) {
+      setWaitingReply(true);
+    }
+    const viewport = window.innerWidth < 640 ? 'mobile' : 'desktop';
+    let timeZone: string | undefined;
+    try {
+      timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    } catch {
+      // ignore
+    }
+    try {
+      const res = await apiFetch(`/api/proactive/${encodeURIComponent(messageId)}/action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ actionId, viewport, ...(timeZone ? { timeZone } : {}) }),
+      });
+      if (res.status === 401) {
+        sessionEpochRef.current += 1;
+        clearSessionAuth();
+        closeActiveWs();
+        resetBrainState();
+        setWaitingReply(false);
+        setPinLocked(true);
+        return;
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        message?: ChatMessage;
+        startedTurn?: boolean;
+        connectors?: ConnectorsSnapshot;
+      };
+      if (data.message) {
+        const updated = data.message;
+        setMessages((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+      }
+      if (data.connectors) {
+        setConnectors(data.connectors);
+      }
+      if (!res.ok || data.ok === false) {
+        if (isPromptAction) setWaitingReply(false);
+        showBanner(
+          assistantNameRef.current,
+          data.error || 'Could not complete that action right now — please try again.'
+        );
+        return;
+      }
+      if (isPromptAction && !data.startedTurn) {
+        setWaitingReply(false);
+      }
+    } catch {
+      if (isPromptAction) setWaitingReply(false);
+      showBanner(assistantNameRef.current, 'Could not complete that action right now — please try again.');
+    }
+  };
+
+  const handleUnmuteProactiveSender = async (target: string) => {
+    try {
+      const res = await apiFetch(`/api/proactive/muted?target=${encodeURIComponent(target)}`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target }),
+      });
+      if (res.status === 401) {
+        sessionEpochRef.current += 1;
+        clearSessionAuth();
+        closeActiveWs();
+        resetBrainState();
+        setPinLocked(true);
+        return;
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        connectors?: ConnectorsSnapshot;
+      };
+      if (!res.ok) {
+        showBanner(assistantNameRef.current, data.error || 'Could not unmute that sender right now.');
+        return;
+      }
+      if (data.connectors) {
+        setConnectors(data.connectors);
+      }
+    } catch {
+      showBanner(assistantNameRef.current, 'Could not unmute that sender right now.');
+    }
+  };
+
   const handleResolveCredential = async (
     promptId: string,
     payload: { decision: 'approve' | 'reject'; username?: string; password?: string; rememberSession: boolean }
@@ -2140,6 +2232,7 @@ export default function App() {
                       onShareLocation={() => handleShareLocation({ resumeInChat: true })}
                       isLatestMessage={idx === messages.length - 1 && !waitingReply}
                       onQuickReply={(replyText) => void sendMessage(replyText)}
+                      onProactiveAction={handleProactiveAction}
                       onOpenMemory={() => setActiveView('memory')}
                     />
                   );
@@ -2239,6 +2332,8 @@ export default function App() {
             notificationsEnabled={notificationsEnabled}
             onEnableNotifications={handleEnableNotifications}
             onSendTestNotification={handleSendTestNotification}
+            mutedProactiveSenders={connectors.mutedProactiveSenders || []}
+            onUnmuteProactiveSender={handleUnmuteProactiveSender}
             onBackToChat={() => setActiveView('chat')}
           />
         ) : (

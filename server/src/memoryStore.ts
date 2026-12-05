@@ -474,6 +474,41 @@ export class EncryptedMemoryStore {
     }
   }
 
+  /**
+   * Returns true if calling `add(...)` with this payload would match and mutate an existing memory
+   * (either by exact normalized title across any category or by near-duplicate learned title overlap).
+   * Used to enforce create-only safety when memory ops originate from proactive action buttons.
+   */
+  wouldOverwriteExistingOnAdd(input: {
+    category: MemoryCategory;
+    title: string;
+    subject?: string;
+    source?: 'learned' | 'manual';
+  }): boolean {
+    const cleanTitle = (input.title || '').trim().slice(0, 120);
+    if (!cleanTitle) return false;
+    const cleanCat = sanitizeMemoryCategory(input.category);
+    const cleanSubject =
+      typeof input.subject === 'string' && input.subject.trim()
+        ? input.subject.trim().slice(0, 60)
+        : undefined;
+    const normalized = cleanTitle.toLowerCase();
+    const incomingTokens = normalizeTokens(cleanTitle);
+    return this.items.some((m) => {
+      if (m.title.trim().toLowerCase() === normalized) return true;
+      if (input.source === 'learned' && m.category === cleanCat) {
+        const sameSubj = (m.subject || 'self').toLowerCase() === (cleanSubject || 'self').toLowerCase();
+        if (sameSubj && incomingTokens.size >= 2) {
+          const existingTokens = normalizeTokens(m.title);
+          if (tokenOverlapRatio(incomingTokens, existingTokens) >= 0.8) {
+            return true;
+          }
+        }
+      }
+      return false;
+    });
+  }
+
   add(input: {
     category: MemoryCategory;
     title: string;
@@ -907,14 +942,15 @@ export class EncryptedMemoryStore {
       const msSinceFollow = lastFollowMs ? nowMs - lastFollowMs : Infinity;
       const msSinceUpdated = nowMs - updatedMs;
 
-      // 1. Explicit followUpAt schedule: strictly respect future followUpAt (NEVER fall through and nag early!)
+      // 1. Explicit followUpAt schedule: strictly respect future followUpAt (NEVER fall through and nag early!),
+      // and fire on time when followUpAt was explicitly scheduled AFTER the last follow-up (e.g. user tapped "Remind tomorrow" at 3 PM -> fires at 9 AM next day!)
       if (item.followUpAt) {
         const followMs = Date.parse(item.followUpAt);
         if (!Number.isNaN(followMs)) {
           if (followMs > nowMs) {
             continue;
           }
-          if (msSinceFollow >= 20 * 3_600_000) {
+          if (lastFollowMs === 0 || followMs > lastFollowMs || msSinceFollow >= 20 * 3_600_000) {
             out.push({
               item: this.cloneItem(item),
               reason: 'scheduled_followup',

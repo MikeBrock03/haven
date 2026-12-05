@@ -827,6 +827,77 @@ app.post('/api/approval/:id', async (req, res) => {
   void ws.agent.resolveApproval(req.params.id, decision);
 });
 
+app.post('/api/proactive/:messageId/action', async (req, res) => {
+  const ws = getReqWorkspace(res);
+  const { actionId, viewport, timeZone } = (req.body || {}) as {
+    actionId?: string;
+    viewport?: 'mobile' | 'desktop';
+    timeZone?: string;
+  };
+  const cleanActionId = typeof actionId === 'string' ? actionId.trim() : '';
+  if (!cleanActionId || cleanActionId.length > 64) {
+    res.status(400).json({ error: 'actionId is required' });
+    return;
+  }
+  if (typeof timeZone === 'string' && timeZone.trim() && timeZone.trim() !== ws.profile.getTimeZone()) {
+    ws.profile.update({ timeZone: timeZone.trim() });
+  }
+  if (viewport === 'mobile' || viewport === 'desktop') {
+    await ws.vm.setViewportMode(viewport).catch(() => {});
+  }
+  const result = await ws.agent.resolveProactiveAction(req.params.messageId, cleanActionId, {
+    executePrompt: false,
+  });
+  if (!result.ok) {
+    res.status(404).json({ ok: false, error: result.error || 'Proactive action not found' });
+    return;
+  }
+  res.json({
+    ok: true,
+    stale: Boolean(result.stale),
+    message: result.message,
+    startedTurn: Boolean(result.startedTurn),
+    mutedSender: result.mutedSender ?? null,
+    connectors: ws.connectors.getSnapshot(),
+  });
+  if (result.promptToRun) {
+    void ws.agent.handleUserMessage(result.promptToRun, { fromProactiveAction: true });
+  }
+});
+
+app.post('/api/proactive/muted', (req, res) => {
+  const ws = getReqWorkspace(res);
+  const { target } = (req.body || {}) as { target?: string };
+  const muted = typeof target === 'string' ? ws.connectors.muteProactiveSender(target) : null;
+  if (!muted) {
+    res.status(400).json({ error: 'Please specify a valid sender or company name to mute.' });
+    return;
+  }
+  res.json({ ok: true, muted, connectors: ws.connectors.getSnapshot() });
+});
+
+app.delete('/api/proactive/muted', (req, res) => {
+  const ws = getReqWorkspace(res);
+  const bodyTarget = typeof (req.body as { target?: unknown } | undefined)?.target === 'string'
+    ? (req.body as { target: string }).target
+    : '';
+  const queryTarget = typeof req.query.target === 'string' ? req.query.target : '';
+  const target = bodyTarget || queryTarget;
+  if (!target.trim()) {
+    res.status(400).json({ error: 'target is required' });
+    return;
+  }
+  const removed = ws.connectors.unmuteProactiveSender(target);
+  res.json({ ok: true, removed, connectors: ws.connectors.getSnapshot() });
+});
+
+app.delete('/api/proactive/muted/:target', (req, res) => {
+  const ws = getReqWorkspace(res);
+  // Express already URL-decodes req.params.target — never double-decode (which throws URIError on '%'!)
+  const removed = ws.connectors.unmuteProactiveSender(req.params.target || '');
+  res.json({ ok: true, removed, connectors: ws.connectors.getSnapshot() });
+});
+
 app.post('/api/credential-prompt/:id', async (req, res) => {
   const ws = getReqWorkspace(res);
   const { decision, username, password, rememberSession } = req.body as {

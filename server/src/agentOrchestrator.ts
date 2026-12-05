@@ -4,7 +4,9 @@ import { v4 as uuid } from 'uuid';
 import { EncryptedBrainStore } from './brainStore.js';
 import {
   CONNECTOR_META,
+  extractProactiveMuteTarget,
   isAutomatedContactEmail,
+  normalizeProactiveMuteEntry,
   parseAddressHeaderList,
   type CalendarEvent,
   type ConnectorId,
@@ -22,12 +24,14 @@ import {
   planBrowserStep,
   routeUserTurn,
   runGroqBrowserSearch,
+  sanitizeProactiveSuggestedActions,
   syncMemoriesFromTurn,
   synthesizeWebAnswer,
   triageProactiveGmail,
   verifyCorrectionWithWebResults,
   type GoogleActionIntent,
   type MemorySyncOp,
+  type ProactiveSuggestedAction,
 } from './llmProviders.js';
 import { analyzeLinkSafety, probeDomainMetadataSafely } from './linkSafety.js';
 import { estimateTravelTime } from './locationService.js';
@@ -55,7 +59,7 @@ import {
   sanitizeTimeZone,
   zonedWallClockToDate,
 } from './timeUtils.js';
-import type { ChatMessage, EngineConfig } from './types.js';
+import type { ChatMessage, EngineConfig, ProactiveAction, ProactiveMeta } from './types.js';
 import { normalizeBaseDomain, type EncryptedVault } from './vault.js';
 import type { EphemeralVMManager } from './vmManager.js';
 
@@ -71,6 +75,7 @@ interface PendingConnectPrompt {
   messageId: string;
   connectorId: ConnectorId;
   originalUserMessage: string;
+  fromProactiveAction?: boolean;
 }
 
 interface SiteLoginTarget {
@@ -484,7 +489,7 @@ export function shouldSyncMemoryForMessage(
 
   // Active tasks, errands, commitments, goals, waiting-on loops, and task completions!
   const taskAndGoalRe =
-    /\b(?:i\s+(?:need\s+to|have\s+to|gotta|must|should|want\s+to|plan\s+to|am\s+trying\s+to|am\s+working\s+on|am\s+waiting\s+(?:on|for|to\s+hear)|finished|completed|done\s+with|crossed\s+off|already\s+(?:did|sent|paid|returned|booked|renewed|cancelled|canceled))|i'?m\s+(?:trying\s+to|working\s+on|waiting\s+(?:on|for|to\s+hear)|hoping\s+to|aiming\s+to|done\s+with)|need\s+to\s+(?:renew|return|cancel|call|email|pay|schedule|book|fix|submit|send|pick\s+up|drop\s+off|follow\s+up)|all\s+done\b|got\s+it\s+done\b|mark\s+(?:it|that)\s+done|still\s+need\s+to|my\s+goal\s+is|waiting\s+to\s+hear\s+back)\b/i;
+    /\b(?:(?:add|create|save|log|track|set)\s+(?:an?\s+)?(?:active\s+)?(?:task|goal|to-?do|follow[- ]?up)\b|i\s+(?:need\s+to|have\s+to|gotta|must|should|want\s+to|plan\s+to|am\s+trying\s+to|am\s+working\s+on|am\s+waiting\s+(?:on|for|to\s+hear)|finished|completed|done\s+with|crossed\s+off|already\s+(?:did|sent|paid|returned|booked|renewed|cancelled|canceled))|i'?m\s+(?:trying\s+to|working\s+on|waiting\s+(?:on|for|to\s+hear)|hoping\s+to|aiming\s+to|done\s+with)|need\s+to\s+(?:renew|return|cancel|call|email|pay|schedule|book|fix|submit|send|pick\s+up|drop\s+off|follow\s+up)|all\s+done\b|got\s+it\s+done\b|mark\s+(?:it|that)\s+done|still\s+need\s+to|my\s+goal\s+is|waiting\s+to\s+hear\s+back)\b/i;
   if (taskAndGoalRe.test(lower)) {
     return true;
   }
@@ -584,6 +589,206 @@ export function isInMorningBriefingWindow(
   const quietOff = qStart === qEnd;
   const morningStart = !quietOff && qEnd >= 6 && qEnd <= 10 ? qEnd : 8;
   return (localHour >= morningStart && localHour < 11) || (localHour === 11 && localMinute <= 30);
+}
+
+const REDUNDANT_DONE_OR_SNOOZE_LABEL_RE =
+  /^(?:all done!?|mark(?:ed)? done|done!?|remind(?: me)? (?:tomorrow|later|in \d+ ?(?:hr|hour|hours|min|minutes))|check back tomorrow|snooze.*)$/i;
+const REDUNDANT_IGNORE_LABEL_RE =
+  /^(?:ignore|dismiss|skip|never ?mind|no thanks|not now|looks fine(?:\s*[·-]\s*ignore|[,. ]+thanks)?|looks good(?:[,. ]+thanks)?)$/i;
+
+/**
+ * Builds literal, concrete, self-contained action buttons for the bottom of every proactive message,
+ * always ending with a zero-friction Ignore option (and instant Mark done / Snooze buttons for reminders & tasks).
+ * All suggested actions AND legacy quickReplies pass through sanitizeProactiveSuggestedActions so prompt-injection
+ * verbs and redaction placeholders can never bypass sanitization.
+ */
+export function buildProactiveActions(params: {
+  source: NonNullable<ChatMessage['proactiveSource']>;
+  suggestedActions?: ProactiveSuggestedAction[];
+  quickReplies?: string[];
+  meta?: ProactiveMeta;
+}): ProactiveAction[] {
+  const actions: ProactiveAction[] = [];
+  const seenLabels = new Set<string>();
+  const rawSuggested = sanitizeProactiveSuggestedActions(
+    params.suggestedActions?.length ? params.suggestedActions : undefined,
+    params.suggestedActions?.length ? undefined : params.quickReplies,
+    []
+  );
+
+  // Reserve built-in action labels so LLM suggestions can NEVER shadow instant buttons or Ignore!
+  const reservedBuiltInLabels = new Set<string>(['ignore', 'looks fine · ignore']);
+  if (params.source === 'reminder' && params.meta?.reminderId) {
+    reservedBuiltInLabels.add('mark done');
+    reservedBuiltInLabels.add('snooze 1 hr');
+  } else if (params.source === 'task' && params.meta?.taskId) {
+    reservedBuiltInLabels.add('mark done');
+    reservedBuiltInLabels.add('remind tomorrow');
+  }
+
+  const addAction = (act: ProactiveAction, allowReserved = false) => {
+    const key = act.label.trim().toLowerCase();
+    if (!key || seenLabels.has(key)) return;
+    if (!allowReserved && reservedBuiltInLabels.has(key)) return;
+    seenLabels.add(key);
+    actions.push(act);
+  };
+
+  if (params.source === 'reminder' && params.meta?.reminderId) {
+    addAction(
+      {
+        id: 'complete_reminder',
+        label: 'Mark done',
+        kind: 'complete_reminder',
+        style: 'primary',
+      },
+      true
+    );
+    addAction(
+      {
+        id: 'snooze_reminder_60',
+        label: 'Snooze 1 hr',
+        kind: 'snooze_reminder',
+        snoozeMinutes: 60,
+        style: 'secondary',
+      },
+      true
+    );
+    for (const s of rawSuggested) {
+      if (actions.length >= 3) break;
+      if (REDUNDANT_DONE_OR_SNOOZE_LABEL_RE.test(s.label.trim()) || REDUNDANT_IGNORE_LABEL_RE.test(s.label.trim())) {
+        continue;
+      }
+      addAction({
+        id: `prompt_${actions.length + 1}`,
+        label: s.label.trim().slice(0, 40),
+        kind: 'prompt',
+        prompt: (s.prompt || s.label).trim().slice(0, 180),
+        style: 'secondary',
+      });
+    }
+  } else if (params.source === 'task' && params.meta?.taskId) {
+    for (const s of rawSuggested) {
+      if (actions.length >= 1) break;
+      if (REDUNDANT_DONE_OR_SNOOZE_LABEL_RE.test(s.label.trim()) || REDUNDANT_IGNORE_LABEL_RE.test(s.label.trim())) {
+        continue;
+      }
+      addAction({
+        id: 'prompt_1',
+        label: s.label.trim().slice(0, 40),
+        kind: 'prompt',
+        prompt: (s.prompt || s.label).trim().slice(0, 180),
+        style: 'primary',
+      });
+    }
+    addAction(
+      {
+        id: 'complete_task',
+        label: 'Mark done',
+        kind: 'complete_task',
+        style: actions.length === 0 ? 'primary' : 'secondary',
+      },
+      true
+    );
+    addAction(
+      {
+        id: 'snooze_task_tomorrow',
+        label: 'Remind tomorrow',
+        kind: 'snooze_task',
+        snoozeMinutes: 24 * 60,
+        style: 'secondary',
+      },
+      true
+    );
+  } else {
+    let idx = 0;
+    for (const s of rawSuggested) {
+      if (actions.length >= 3) break;
+      const cleanLabel = s.label.trim().slice(0, 40);
+      if (!cleanLabel || REDUNDANT_IGNORE_LABEL_RE.test(cleanLabel)) continue;
+      idx += 1;
+      addAction({
+        id: `prompt_${idx}`,
+        label: cleanLabel,
+        kind: 'prompt',
+        prompt: (s.prompt || cleanLabel).trim().slice(0, 180),
+        style: actions.length === 0 ? 'primary' : 'secondary',
+      });
+    }
+  }
+
+  addAction(
+    {
+      id: 'ignore',
+      label: params.source === 'finance' ? 'Looks fine · Ignore' : 'Ignore',
+      kind: 'ignore',
+      style: 'muted',
+    },
+    true
+  );
+
+  return actions;
+}
+
+/**
+ * Counts consecutive unanswered (or ignored) non-reminder proactive messages at the tail of chat
+ * so Haven automatically backs off instead of piling up messages when the user hasn't engaged.
+ */
+export function countUnansweredProactiveStreak(messages: ChatMessage[]): {
+  count: number;
+  lastProactiveAtMs: number;
+} {
+  let count = 0;
+  let lastProactiveAtMs = 0;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.sender === 'user') break;
+    if (!m.isProactive) continue;
+    // User tapping an actionable option counts as positive engagement and resets the streak
+    if (m.proactiveActionState?.status === 'acted') break;
+    // Post-turn self-corrections & explicit user-requested reminders don't penalize the streak
+    if (m.proactiveSource === 'correction' || m.proactiveSource === 'reminder') continue;
+    count += 1;
+    if (!lastProactiveAtMs) {
+      const parsed = Date.parse(m.timestamp);
+      if (!Number.isNaN(parsed)) lastProactiveAtMs = parsed;
+    }
+  }
+  return { count, lastProactiveAtMs };
+}
+
+/**
+ * Parses explicit user chat commands to silence proactive alerts from a specific company/sender
+ * (e.g. "Stop alerting me about Fandango", "Don't notify me about AEG Presents emails", "Mute Fandango alerts").
+ * Strictly scoped so ordinary questions never false-positive!
+ */
+export function parseExplicitProactiveMuteCommand(rawText: string): string | null {
+  const clean = rawText.trim().replace(/[’‘]/g, "'");
+  if (clean.length < 10 || clean.length > 140 || /\?$/.test(clean)) return null;
+  // Never hijack multi-clause compound requests (e.g. "Stop alerting me about X and check my flight")
+  if (/\b(?:and|also|but)\s+(?:can|could|please|check|send|email|add|remind|tell|show|what|how|do)\b/i.test(clean)) {
+    return null;
+  }
+  const patterns = [
+    /^(?:please\s+)?(?:stop|quit)\s+(?:alerting|notifying|pinging|bothering|messaging|updating|nudging)\s+me\s+(?:about|for|from)\s+(.+?)(?:\s+(?:emails?|alerts?|notifications?|messages?|anymore|again))?[.!]*$/i,
+    /^(?:please\s+)?(?:don't|dont|do not|never)\s+(?:alert|notify|ping|bother|message|update|nudge)\s+me\s+(?:about|for|from)\s+(.+?)(?:\s+(?:emails?|alerts?|notifications?|messages?|anymore|again))?[.!]*$/i,
+    /^(?:please\s+)?mute\s+(?:proactive\s+)?(?:alerts?|notifications?|emails?)\s+(?:from|about)\s+(.+?)[.!]*$/i,
+    /^(?:please\s+)?mute\s+(.+?)\s+(?:alerts?|notifications?|proactive\s+emails?)[.!]*$/i,
+  ];
+  for (const re of patterns) {
+    const m = clean.match(re);
+    if (m?.[1]) {
+      const candidate = m[1]
+        .replace(/^(?:the|my|any)\s+/i, '')
+        .replace(/^(?:proactive\s+)?(?:emails?|alerts?|notifications?|messages?|updates?|promos?|newsletters?)\s+(?:from|about)\s+/i, '')
+        .replace(/^(?:the|my|any)\s+/i, '')
+        .replace(/'s\b/gi, '')
+        .trim();
+      const normalized = normalizeProactiveMuteEntry(candidate);
+      if (normalized) return normalized;
+    }
+  }
+  return null;
 }
 
 export function isScamVerificationQuestion(text: string): boolean {
@@ -1873,7 +2078,12 @@ export class AgentOrchestrator {
   private isBusy = false;
   private messageQueue: Array<{
     text: string;
-    options?: { skipPushUser?: boolean; internalPrompt?: string; queuedUserMsgId?: string };
+    options?: {
+      skipPushUser?: boolean;
+      internalPrompt?: string;
+      queuedUserMsgId?: string;
+      fromProactiveAction?: boolean;
+    };
   }> = [];
   private lastActivityAt = Date.now();
   private proactiveTimer: NodeJS.Timeout | null = null;
@@ -2126,9 +2336,16 @@ export class AgentOrchestrator {
     source: NonNullable<ChatMessage['proactiveSource']>;
     text: string;
     quickReplies?: string[];
+    suggestedActions?: ProactiveSuggestedAction[];
+    meta?: ProactiveMeta;
     evaluatedEmailIds?: string[];
     awaitPush?: boolean;
     skipCooldown?: boolean;
+    countTowardDailyBudget?: boolean;
+    updateCooldown?: boolean;
+    morningBriefDateKey?: string;
+    morningBriefEventIds?: string[];
+    now?: Date;
   }): Promise<boolean> {
     if (this.isShutDown) return false;
     // Synchronous atomic idempotency guard: never double-deliver the same nudge key!
@@ -2137,19 +2354,45 @@ export class AgentOrchestrator {
     }
 
     const assistantName = this.profile.get().assistantName || 'Haven';
+    const proactiveMeta: ProactiveMeta = {
+      ...(params.meta || {}),
+      triggerKey: params.key,
+    };
+    const proactiveActions = buildProactiveActions({
+      source: params.source,
+      suggestedActions: params.suggestedActions,
+      quickReplies: params.quickReplies,
+      meta: proactiveMeta,
+    });
+    const nonIgnoreLabels = proactiveActions
+      .filter((a) => a.kind !== 'ignore')
+      .map((a) => a.label);
+    const effectiveQuickReplies = params.quickReplies?.length
+      ? params.quickReplies
+      : nonIgnoreLabels;
+
     this.pushMessage({
       sender: 'haven',
       kind: 'text',
       isProactive: true,
       proactiveSource: params.source,
-      quickReplies: params.quickReplies?.length ? params.quickReplies : undefined,
+      quickReplies: effectiveQuickReplies.length ? effectiveQuickReplies : undefined,
+      proactiveActions,
+      proactiveActionState: { status: 'pending' },
+      proactiveMeta,
       text: params.text,
     });
     // Transactional single-write commit: ONLY mark nudged AFTER the message is generated and saved!
     if (params.skipCooldown) {
       this.connectors.markNudged(params.key);
     } else {
-      this.connectors.markProactiveDelivered(params.key, params.evaluatedEmailIds || []);
+      this.connectors.markProactiveDelivered(params.key, params.evaluatedEmailIds || [], {
+        countTowardDailyBudget: params.countTowardDailyBudget,
+        updateCooldown: params.updateCooldown,
+        morningBriefDateKey: params.morningBriefDateKey,
+        morningBriefEventIds: params.morningBriefEventIds,
+        now: params.now,
+      });
     }
 
     this.broadcast('notification', {
@@ -2180,6 +2423,211 @@ export class AgentOrchestrator {
       void pushPromise;
     }
     return true;
+  }
+
+  /**
+   * Resolves a literal action button tapped at the bottom of a proactive message:
+   * - ignore: quietly dismisses the card in place (zero chat clutter!) and records feedback
+   * - mute_sender: permanently silences proactive alerts from that sender/domain
+   * - complete_reminder / snooze_reminder: executes immediately on device
+   * - complete_task / snooze_task: updates active task immediately in memory
+   * - prompt: marks card acted and executes the concrete self-contained prompt in chat
+   */
+  async resolveProactiveAction(
+    messageId: string,
+    actionId: string,
+    opts?: { executePrompt?: boolean }
+  ): Promise<{
+    ok: boolean;
+    stale?: boolean;
+    message?: ChatMessage;
+    startedTurn?: boolean;
+    promptToRun?: string;
+    mutedSender?: string | null;
+    error?: string;
+  }> {
+    const msg = this.messages.find((m) => m.id === messageId);
+    if (!msg || !msg.isProactive) {
+      return { ok: false, error: 'Proactive message not found' };
+    }
+
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const meta = msg.proactiveMeta || {};
+
+    // Allow 1-tap "Don't alert me about [Sender]" even right after ignoring a Gmail card!
+    if (actionId === 'mute_sender') {
+      const target = meta.isAutomatedSender
+        ? extractProactiveMuteTarget(meta.senderEmail, meta.senderName)
+        : meta.senderEmail?.trim().toLowerCase() || normalizeProactiveMuteEntry(meta.senderName || '');
+      const muted = target ? this.connectors.muteProactiveSender(target) : null;
+      if (!muted) {
+        return { ok: false, error: 'Could not identify sender to mute' };
+      }
+      this.updateMessage(msg.id, {
+        proactiveActionState: {
+          status: msg.proactiveActionState?.status === 'acted' ? 'acted' : 'ignored',
+          chosenActionId: msg.proactiveActionState?.chosenActionId || 'ignore',
+          chosenLabel: msg.proactiveActionState?.chosenLabel || 'Ignored',
+          resolvedAt: msg.proactiveActionState?.resolvedAt || nowIso,
+          mutedSender: muted,
+        },
+      });
+      this.flushPendingWrites();
+      return {
+        ok: true,
+        message: this.messages.find((m) => m.id === msg.id),
+        startedTurn: false,
+        mutedSender: muted,
+      };
+    }
+
+    // Already resolved? Return idempotently without double-executing!
+    if (msg.proactiveActionState && msg.proactiveActionState.status !== 'pending') {
+      return { ok: true, stale: true, message: msg, startedTurn: false };
+    }
+
+    const action = (msg.proactiveActions || []).find((a) => a.id === actionId);
+    if (!action) {
+      return { ok: false, error: 'Action not found on message' };
+    }
+
+    if (action.kind === 'ignore') {
+      let autoMuted: string | null = null;
+      // Auto-learn mute ONLY for automated / company senders (never auto-mute real human contacts on passive ignores!)
+      if (msg.proactiveSource === 'gmail' && meta.isAutomatedSender) {
+        const dismissTarget = extractProactiveMuteTarget(meta.senderEmail, meta.senderName);
+        if (dismissTarget) {
+          autoMuted = this.connectors.recordProactiveDismissal(dismissTarget).autoMuted;
+        }
+      }
+      this.updateMessage(msg.id, {
+        proactiveActionState: {
+          status: 'ignored',
+          chosenActionId: action.id,
+          chosenLabel: action.label,
+          resolvedAt: nowIso,
+          ...(autoMuted ? { mutedSender: autoMuted } : {}),
+        },
+      });
+      this.flushPendingWrites();
+      return {
+        ok: true,
+        message: this.messages.find((m) => m.id === msg.id),
+        startedTurn: false,
+        mutedSender: autoMuted,
+      };
+    }
+
+    if (action.kind === 'complete_reminder') {
+      const completed = meta.reminderId ? this.connectors.completeReminder(meta.reminderId) : null;
+      this.updateMessage(msg.id, {
+        proactiveActionState: {
+          status: 'acted',
+          chosenActionId: action.id,
+          chosenLabel: completed ? 'Marked done' : 'Already cleared',
+          resolvedAt: nowIso,
+        },
+      });
+      this.flushPendingWrites();
+      return {
+        ok: true,
+        message: this.messages.find((m) => m.id === msg.id),
+        startedTurn: false,
+      };
+    }
+
+    if (action.kind === 'snooze_reminder') {
+      const snoozeMin = action.snoozeMinutes || 60;
+      const snoozed = meta.reminderId
+        ? this.connectors.snoozeReminder(meta.reminderId, snoozeMin, this.profile.getTimeZone(), now)
+        : null;
+      const chosenLabel = snoozed ? `Snoozed to ${snoozed.due}` : 'Already cleared';
+      this.updateMessage(msg.id, {
+        proactiveActionState: {
+          status: 'acted',
+          chosenActionId: action.id,
+          chosenLabel,
+          resolvedAt: nowIso,
+        },
+      });
+      this.flushPendingWrites();
+      return {
+        ok: true,
+        message: this.messages.find((m) => m.id === msg.id),
+        startedTurn: false,
+      };
+    }
+
+    if (action.kind === 'complete_task') {
+      const doneItem = meta.taskId ? this.memory.update(meta.taskId, { status: 'done', followUpAt: null }) : null;
+      this.updateMessage(msg.id, {
+        proactiveActionState: {
+          status: 'acted',
+          chosenActionId: action.id,
+          chosenLabel: doneItem ? 'Marked done' : 'Already cleared',
+          resolvedAt: nowIso,
+        },
+      });
+      this.flushPendingWrites();
+      return {
+        ok: true,
+        message: this.messages.find((m) => m.id === msg.id),
+        startedTurn: false,
+      };
+    }
+
+    if (action.kind === 'snooze_task') {
+      let snoozedItem = null;
+      if (meta.taskId) {
+        const existingTask = this.memory.getById(meta.taskId);
+        if (existingTask && existingTask.status !== 'done') {
+          const tz = sanitizeTimeZone(this.profile.getTimeZone());
+          const tomorrowZ = addCalendarDays(getZonedParts(now, tz), 1);
+          const tomorrowMorning = zonedWallClockToDate(
+            { year: tomorrowZ.year, month: tomorrowZ.month, day: tomorrowZ.day, hour: 9, minute: 0 },
+            tz
+          );
+          snoozedItem = this.memory.markFollowedUp(meta.taskId, tomorrowMorning.toISOString(), now);
+        }
+      }
+      this.updateMessage(msg.id, {
+        proactiveActionState: {
+          status: 'acted',
+          chosenActionId: action.id,
+          chosenLabel: snoozedItem ? 'Snoozed until tomorrow' : 'Already cleared',
+          resolvedAt: nowIso,
+        },
+      });
+      this.flushPendingWrites();
+      return {
+        ok: true,
+        message: this.messages.find((m) => m.id === msg.id),
+        startedTurn: false,
+      };
+    }
+
+    // kind === 'prompt': mark card acted and execute the concrete self-contained prompt!
+    const promptToRun = (action.prompt || action.label).trim();
+    this.updateMessage(msg.id, {
+      proactiveActionState: {
+        status: 'acted',
+        chosenActionId: action.id,
+        chosenLabel: action.label,
+        resolvedAt: nowIso,
+      },
+    });
+    this.flushPendingWrites();
+    const updatedMsg = this.messages.find((m) => m.id === msg.id);
+    if (opts?.executePrompt !== false && promptToRun) {
+      await this.handleUserMessage(promptToRun, { fromProactiveAction: true });
+    }
+    return {
+      ok: true,
+      message: updatedMsg,
+      startedTurn: Boolean(promptToRun),
+      promptToRun,
+    };
   }
 
   private async maybeSendAutonomousProactiveMessage(opts?: {
@@ -2252,10 +2700,22 @@ export class AgentOrchestrator {
 
       const inQuietHours = !opts?.manualTrigger && this.profile.isInQuietHours(now);
       const msSinceLastProactive = now.getTime() - this.connectors.getLastProactiveSentMs();
-      const inGeneralCooldown = !opts?.manualTrigger && msSinceLastProactive < 25 * 60_000;
-      const inUrgentCooldown = !opts?.manualTrigger && msSinceLastProactive < 8 * 60_000;
+      const inGeneralCooldown = !opts?.manualTrigger && msSinceLastProactive < 90 * 60_000;
+      const inUrgentCooldown = !opts?.manualTrigger && msSinceLastProactive < 15 * 60_000;
+      const dailyProactiveCount = this.connectors.getDailyProactiveCount(userTz, now);
+      const overDailyBudget = !opts?.manualTrigger && dailyProactiveCount >= 3;
+      const streak = countUnansweredProactiveStreak(this.messages);
+      const msSinceStreakMsg =
+        streak.lastProactiveAtMs > 0
+          ? Math.max(0, now.getTime() - streak.lastProactiveAtMs)
+          : msSinceLastProactive;
+      // Bounded backoff decay: 2 unanswered -> pause 12h; 3+ unanswered -> pause 36h (never silences Haven permanently!)
+      const inStreakBackoff =
+        !opts?.manualTrigger &&
+        ((streak.count >= 3 && msSinceStreakMsg < 36 * 3_600_000) ||
+          (streak.count >= 2 && msSinceStreakMsg < 12 * 3_600_000));
 
-      // 1. PRIORITY 1 — Due user-set Reminders (ALWAYS fires on time, even during quiet hours!)
+      // 1. PRIORITY 1 — Due user-set Reminders (ALWAYS fires on time, never consumes daily budget or poisons cooldown!)
       const remTrigger = this.connectors.findDueReminderTrigger(now);
       if (remTrigger) {
         const res = await generateProactiveMessage(cfg, {
@@ -2274,16 +2734,25 @@ export class AgentOrchestrator {
           source: 'reminder',
           text: res.text,
           quickReplies: res.quickReplies,
+          suggestedActions: res.actions,
+          meta: {
+            reminderId: remTrigger.reminder.id,
+            topic: remTrigger.reminder.title,
+          },
+          countTowardDailyBudget: false,
+          updateCooldown: false,
           awaitPush: opts?.awaitPush,
+          now,
         });
         return sent ? { triggered: true, source: 'reminder', message: res.text, syncedGoogle } : { triggered: false, syncedGoogle };
       }
 
-      // 2. PRIORITY 2 — Imminent Timed Calendar Event (10–105 min away, with REAL travel-time awareness!)
-      // During Quiet Hours, strictly limit to urgent flights/travel/medical events — never wake for routine Zoom calls!
+      // 2. PRIORITY 2 — Imminent Timed Calendar Event (with travel-time awareness & anti-redundancy!)
+      // During Quiet Hours, daily budget cap, or unanswered backoff, strictly limit to urgent flights/travel/medical/interview events!
       if (!inUrgentCooldown) {
         const soonCal = this.connectors.findImminentCalendarTrigger(userTz, now, {
-          urgentOnly: inQuietHours,
+          urgentOnly: inQuietHours || overDailyBudget || inStreakBackoff,
+          skipMorningBriefedNonEssential: !opts?.manualTrigger,
         });
         if (soonCal) {
           let travelNote = '';
@@ -2323,14 +2792,21 @@ export class AgentOrchestrator {
             source: 'calendar',
             text: res.text,
             quickReplies: res.quickReplies,
+            suggestedActions: res.actions,
+            meta: {
+              eventId: soonCal.event.id,
+              eventTitle: soonCal.event.title,
+            },
+            countTowardDailyBudget: !soonCal.isUrgentEvent,
             awaitPush: opts?.awaitPush,
+            now,
           });
           return sent ? { triggered: true, source: 'calendar', message: res.text, syncedGoogle } : { triggered: false, syncedGoogle };
         }
       }
 
-      // Respect quiet hours & 25-min anti-spam cooldown for non-urgent daytime check-ins
-      if (inQuietHours || inGeneralCooldown) {
+      // Respect quiet hours, 90-min anti-spam cooldown, daily budget (3/day), & unanswered streak backoff for non-urgent check-ins
+      if (inQuietHours || inGeneralCooldown || overDailyBudget || inStreakBackoff) {
         return { triggered: false, syncedGoogle };
       }
 
@@ -2366,7 +2842,7 @@ export class AgentOrchestrator {
             connectorId,
             originalUserMessage: 'Check my calendar and recent emails',
           });
-          this.connectors.markProactiveDelivered(reauthKey);
+          this.connectors.markProactiveDelivered(reauthKey, [], { now });
           return { triggered: true, source: connectorId, message: noticeText, syncedGoogle };
         }
       }
@@ -2384,6 +2860,7 @@ export class AgentOrchestrator {
             from: redact(e.from),
             subject: redact(e.subject),
             snippet: redact(e.snippet),
+            isAutomated: !e.fromEmail || isAutomatedContactEmail(e.fromEmail),
           })),
           calendarSummary: redact(calBrief),
           memoryContext: buildMemCtx(gmailCandidates.map((e) => `${e.from} ${e.subject}`).join(' ')),
@@ -2400,23 +2877,40 @@ export class AgentOrchestrator {
         }
 
         if (triage.shouldReachOut && triage.emailId && triage.message) {
+          const matchedEmail = gmailCandidates.find((e) => e.id === triage.emailId);
+          const senderEmail = matchedEmail?.fromEmail?.trim().toLowerCase();
+          const senderDomain = senderEmail ? extractProactiveMuteTarget(senderEmail) || undefined : undefined;
+          const isAutomatedSender = !senderEmail || isAutomatedContactEmail(senderEmail);
           // Only mark the delivered email evaluated so any co-arriving second urgent email is NOT silently lost!
           const sent = await this.deliverProactiveMessage({
             key: `real-gmail-${triage.emailId}`,
             source: 'gmail',
             text: triage.message,
             quickReplies: triage.quickReplies,
+            suggestedActions: triage.actions,
+            meta: {
+              emailId: triage.emailId,
+              ...(senderEmail ? { senderEmail } : {}),
+              ...(senderDomain ? { senderDomain } : {}),
+              ...(matchedEmail?.from ? { senderName: matchedEmail.from } : {}),
+              isAutomatedSender,
+              ...(matchedEmail?.subject ? { topic: matchedEmail.subject.slice(0, 80) } : {}),
+            },
             evaluatedEmailIds: [triage.emailId],
             awaitPush: opts?.awaitPush,
+            now,
           });
           return sent ? { triggered: true, source: 'gmail', message: triage.message, syncedGoogle } : { triggered: false, syncedGoogle };
         }
 
-        // None of the candidates warranted reaching out -> mark all evaluated so we don't re-spend tokens!
-        this.connectors.markEmailsEvaluated(gmailCandidates.map((e) => e.id));
+        // None of the candidates warranted reaching out -> mark evaluated AND rejected as noise so Morning Check-In NEVER resurrects them!
+        this.connectors.markEmailsEvaluated(
+          gmailCandidates.map((e) => e.id),
+          { rejectedAsNoise: true }
+        );
       }
 
-      // 4. PRIORITY 4 — Day-Before Heads-Up for Important Calendar Events
+      // 4. PRIORITY 4 — Day-Before Heads-Up ONLY for Truly High-Prep Calendar Events (flights, medical, interviews, milestones)
       const prepCal = this.connectors.findUpcomingPrepCalendarTrigger(userTz, now, {
         ...(opts?.manualTrigger ? { includeAnyWithinHours: 48 } : {}),
       });
@@ -2437,7 +2931,13 @@ export class AgentOrchestrator {
           source: 'calendar',
           text: res.text,
           quickReplies: res.quickReplies,
+          suggestedActions: res.actions,
+          meta: {
+            eventId: prepCal.event.id,
+            eventTitle: prepCal.event.title,
+          },
           awaitPush: opts?.awaitPush,
+          now,
         });
         return sent ? { triggered: true, source: 'calendar', message: res.text, syncedGoogle } : { triggered: false, syncedGoogle };
       }
@@ -2471,7 +2971,12 @@ export class AgentOrchestrator {
           source: 'memory',
           text: res.text,
           quickReplies: res.quickReplies,
+          suggestedActions: res.actions,
+          meta: {
+            topic: match.item.title,
+          },
           awaitPush: opts?.awaitPush,
+          now,
         });
         return sent ? { triggered: true, source: 'memory', message: res.text, syncedGoogle } : { triggered: false, syncedGoogle };
       }
@@ -2524,7 +3029,13 @@ export class AgentOrchestrator {
             source: 'task',
             text: decision.message,
             quickReplies: decision.quickReplies,
+            suggestedActions: decision.actions,
+            meta: {
+              taskId: decision.itemId,
+              topic: matched?.item.title,
+            },
             awaitPush: opts?.awaitPush,
+            now,
           });
           if (sent) {
             this.memory.markFollowedUp(decision.itemId, undefined, now);
@@ -2534,7 +3045,13 @@ export class AgentOrchestrator {
           this.connectors.markNudgedBatch([`real-task-eval-${decision.itemId}-${slot}`]);
           return { triggered: false, syncedGoogle };
         }
-        // None warranted reaching out in this slot -> batch-mark evaluated in ONE write so we don't re-spend tokens every 5 minutes!
+        // None warranted reaching out in this slot -> batch-mark evaluated in ONE write so we don't re-spend tokens every 5 minutes,
+        // and clear past-due scheduled followUpAt so future deadline/progress check-ins aren't permanently blocked!
+        for (const c of unEvaluatedTaskCandidates) {
+          if (c.reason === 'scheduled_followup' && c.item.followUpAt) {
+            this.memory.update(c.item.id, { followUpAt: null });
+          }
+        }
         this.connectors.markNudgedBatch(
           unEvaluatedTaskCandidates.map((c) => `real-task-eval-${c.item.id}-${taskSlotFor(c)}`)
         );
@@ -2567,12 +3084,21 @@ export class AgentOrchestrator {
             locationLabel: userLocLabel,
           });
           if (this.isBusy && !opts?.manualTrigger) return { triggered: false, syncedGoogle };
+          if (res.shouldSkip || !res.text.trim()) {
+            this.connectors.markNudged(morning.key);
+            return { triggered: false, syncedGoogle };
+          }
           const sent = await this.deliverProactiveMessage({
             key: morning.key,
             source: 'morning_brief',
             text: res.text,
             quickReplies: res.quickReplies,
+            suggestedActions: res.actions,
+            evaluatedEmailIds: morning.emailIds,
+            morningBriefDateKey: morning.todayKey,
+            morningBriefEventIds: morning.eventIds,
             awaitPush: opts?.awaitPush,
+            now,
           });
           return sent ? { triggered: true, source: 'morning_brief', message: res.text, syncedGoogle } : { triggered: false, syncedGoogle };
         }
@@ -2597,7 +3123,10 @@ export class AgentOrchestrator {
           source: 'finance',
           text: res.text,
           quickReplies: res.quickReplies,
+          suggestedActions: res.actions,
+          meta: { topic: 'finance' },
           awaitPush: opts?.awaitPush,
+          now,
         });
         return sent ? { triggered: true, source: 'finance', message: res.text, syncedGoogle } : { triggered: false, syncedGoogle };
       }
@@ -2822,7 +3351,12 @@ export class AgentOrchestrator {
 
   async handleUserMessage(
     rawText: string,
-    options?: { skipPushUser?: boolean; internalPrompt?: string; queuedUserMsgId?: string }
+    options?: {
+      skipPushUser?: boolean;
+      internalPrompt?: string;
+      queuedUserMsgId?: string;
+      fromProactiveAction?: boolean;
+    }
   ): Promise<void> {
     const text = String(rawText || '').trim();
     if (!text) return;
@@ -2886,6 +3420,7 @@ export class AgentOrchestrator {
       // 0. If user asks to retry/try again right after a site sign-in attempt, proactively retry with fresh cookies!
       if (
         !options?.skipPushUser &&
+        !options?.fromProactiveAction &&
         this.lastLoginAttempt &&
         /^(retry|try again|try that again|do it again|please retry|can you retry|try signing in again)\b/i.test(text)
       ) {
@@ -2903,6 +3438,7 @@ export class AgentOrchestrator {
       // 0.25 If the user finished signing in manually in the live browser and typed "I'm in" / "done" / "continue"!
       if (
         !options?.skipPushUser &&
+        !options?.fromProactiveAction &&
         this.pendingManualSignIn &&
         this.vm.isRunning() &&
         /^(i'?m (signed )?in|i signed in|signed in|logged in|i'?m logged in|done|ready|continue|go ahead|check now|check it|try now)\b/i.test(
@@ -2922,8 +3458,28 @@ export class AgentOrchestrator {
         return;
       }
 
+      // 0.35 Explicit user request to mute a noisy sender/company from proactive alerts (never invokable from an AI-generated proactive button prompt!)
+      if (!options?.internalPrompt && !options?.fromProactiveAction) {
+        const muteTarget = parseExplicitProactiveMuteCommand(text);
+        if (muteTarget) {
+          const muted = this.connectors.muteProactiveSender(muteTarget);
+          if (muted) {
+            skipMemorySync = true;
+            skipReflection = true;
+            applyReaction('👍');
+            this.pushMessage({
+              sender: 'haven',
+              kind: 'text',
+              text: `Got it — I won’t alert you about **${muted}** anymore. You can always unmute it anytime in Personalize.`,
+            });
+            return;
+          }
+        }
+      }
+
       // 0.5 REAL MULTI-SIGNAL LINK SAFETY & PHISHING ANALYZER (zero false positives, SSRF-safe, zero web-scrape hallucination!)
-      if (!options?.internalPrompt) {
+      // Never run outbound DNS/HTTPS probes from a proactive action button prompt!
+      if (!options?.internalPrompt && !options?.fromProactiveAction) {
         const linkAnalysis = analyzeLinkSafety(text);
         if (
           (linkAnalysis.verdict === 'high_risk_scam' ||
@@ -3031,7 +3587,8 @@ export class AgentOrchestrator {
       // IMPORTANT: If the user already linked that bank via Plaid (read-only balances/transactions), NEVER hijack
       // everyday balance/spending/card queries into website password prompts unless they explicitly ask to sign in
       // or take a write/payment/trade action!
-      const loginSite = !options?.internalPrompt ? detectSiteLoginRequest(text) : null;
+      // Never allow a proactive action button prompt to trigger site login / credential-phishing cards!
+      const loginSite = !options?.internalPrompt && !options?.fromProactiveAction ? detectSiteLoginRequest(text) : null;
       if (loginSite) {
         // Only bypass Official Plaid Link if the user explicitly asked for a direct browser/website login
         // or requested an active write/trade/payment action (since banks/brokerages like Vanguard block cloud-server logins via WAF!).
@@ -3091,6 +3648,7 @@ export class AgentOrchestrator {
             messageId: msg.id,
             connectorId: 'plaid',
             originalUserMessage: text,
+            ...(options?.fromProactiveAction ? { fromProactiveAction: true } : {}),
           });
           return;
         }
@@ -3107,6 +3665,7 @@ export class AgentOrchestrator {
       // bank/card question ("check my transactions", "what's in my checking account?", "did I get charged twice?"),
       // route directly to their saved bank instead of looping back into "Connect Banks & Cards"!
       const genericPersonalBankQuery =
+        !options?.fromProactiveAction &&
         !this.isPublicWebInfoQuery(text) &&
         !(this.connectors.isConnected('plaid') || hasPlaidItems(this.dataDir)) &&
         /\b(my|mine|did i|was i|check my|show my|what'?s in my|whats in my|how much is in my)\b/i.test(text) &&
@@ -3168,6 +3727,7 @@ export class AgentOrchestrator {
               messageId: msg.id,
               connectorId,
               originalUserMessage: text,
+              ...(options?.fromProactiveAction ? { fromProactiveAction: true } : {}),
             });
             return;
           }
@@ -3221,6 +3781,7 @@ export class AgentOrchestrator {
               messageId: msg.id,
               connectorId: 'plaid',
               originalUserMessage: text,
+              ...(options?.fromProactiveAction ? { fromProactiveAction: true } : {}),
             });
             return;
           }
@@ -3249,6 +3810,7 @@ export class AgentOrchestrator {
               messageId: msg.id,
               connectorId: 'plaid',
               originalUserMessage: text,
+              ...(options?.fromProactiveAction ? { fromProactiveAction: true } : {}),
             });
             return;
           }
@@ -3417,7 +3979,9 @@ export class AgentOrchestrator {
       if (decision.googleAction) {
         skipReflection = true;
         applyReaction('👍');
-        await this.handleGoogleAction(decision.googleAction, text, safeReply);
+        await this.handleGoogleAction(decision.googleAction, text, safeReply, {
+          fromProactiveAction: Boolean(options?.fromProactiveAction),
+        });
         return;
       }
 
@@ -3464,6 +4028,7 @@ export class AgentOrchestrator {
           messageId: msg.id,
           connectorId: suggestedId,
           originalUserMessage: text,
+          ...(options?.fromProactiveAction ? { fromProactiveAction: true } : {}),
         });
         return;
       }
@@ -3550,6 +4115,53 @@ export class AgentOrchestrator {
       this.setActivity(friendlyStatus);
 
       const isLookup = (decision.taskKind || 'lookup') === 'lookup';
+      // Indirect prompt-injection guard: a proactive button tap must NEVER launch autonomous browser `action` automation without explicit user confirmation!
+      if (options?.fromProactiveAction && !isLookup) {
+        skipReflection = true;
+        const approvalId = uuid();
+        const approvalMsg = this.pushMessage({
+          sender: 'haven',
+          kind: 'approval',
+          text: '',
+          approval: {
+            id: approvalId,
+            title: 'Open Website Action',
+            description: 'Double-check below — tap Yes before I open a browser and take action on this.',
+            merchantOrSite: 'Private Browser',
+            details: [{ label: 'Action', value: effectiveGoal.slice(0, 120) }],
+            riskLevel: 'submission',
+            status: 'pending',
+          },
+        });
+        this.pendingApproval = {
+          approvalId,
+          messageId: approvalMsg.id,
+          onApprove: async () => {
+            await this.runRealBrowserTask({
+              goal: redactIfExternal(effectiveGoal),
+              taskKind: 'action',
+              intro: 'On it — opening that up for you now.',
+              startUrl: '',
+              searchQuery: decision.searchQuery || '',
+              friendlyStatus,
+              config,
+              memoryContext,
+              connectorsContext,
+              offerLocationPrompt: shouldOfferLocationPrompt,
+              fromProactiveAction: true,
+            });
+          },
+          onReject: async () => {
+            this.pushMessage({
+              sender: 'haven',
+              kind: 'text',
+              text: 'No problem — I didn’t open any website.',
+            });
+          },
+        };
+        return;
+      }
+
       const introLine = isLookup
         ? ''
         : safeReply && !refusedLiveData && !/\[current time\]|\[date\]/i.test(safeReply)
@@ -3561,13 +4173,14 @@ export class AgentOrchestrator {
         goal: redactIfExternal(effectiveGoal),
         taskKind: decision.taskKind || 'lookup',
         intro: introLine,
-        startUrl: decision.startUrl || '',
+        startUrl: options?.fromProactiveAction ? '' : decision.startUrl || '',
         searchQuery: decision.searchQuery || '',
         friendlyStatus,
         config,
         memoryContext,
         connectorsContext,
         offerLocationPrompt: shouldOfferLocationPrompt,
+        fromProactiveAction: Boolean(options?.fromProactiveAction),
       });
     } catch (err) {
       skipReflection = true;
@@ -3598,14 +4211,18 @@ export class AgentOrchestrator {
           userMessage: text,
           assistantReply: replyForTurn?.text || '',
           targetReplyMsgId: replyForTurn?.id,
+          fromProactiveAction: Boolean(options?.fromProactiveAction),
         }).finally(() => {
           if (this.pendingMemorySync === syncTask) {
             this.pendingMemorySync = null;
           }
         });
         this.pendingMemorySync = syncTask;
-        // For explicit "remember/forget" requests or clarifying follow-up answers, settle BEFORE releasing isBusy so chips & follow-ups stay ordered!
-        if (isExplicitMemoryCommand(text) || isClarifyingAnswer) {
+        // For explicit "remember/forget" requests, explicit task-save prompts, or clarifying follow-up answers, settle BEFORE releasing isBusy so chips & follow-ups stay ordered!
+        const isExplicitTaskSave = /\b(?:add|create|save|log|track|set)\s+(?:an?\s+)?(?:active\s+)?(?:task|goal|to-?do|follow[- ]?up)\b/i.test(
+          text
+        );
+        if (isExplicitMemoryCommand(text) || isClarifyingAnswer || isExplicitTaskSave) {
           let memTimeout: NodeJS.Timeout | undefined;
           try {
             await Promise.race([
@@ -3787,6 +4404,7 @@ export class AgentOrchestrator {
     userMessage: string;
     assistantReply: string;
     targetReplyMsgId?: string;
+    fromProactiveAction?: boolean;
   }): Promise<void> {
     try {
       if (this.isShutDown) return;
@@ -3820,7 +4438,7 @@ export class AgentOrchestrator {
       });
 
       if (this.isShutDown || !ops.length) return;
-      const applied = this.applyMemorySyncOps(ops);
+      const applied = this.applyMemorySyncOps(ops, { fromProactiveAction: params.fromProactiveAction });
       if (applied.length > 0 && params.targetReplyMsgId) {
         const target = this.messages.find((m) => m.id === params.targetReplyMsgId);
         if (target) {
@@ -3833,10 +4451,28 @@ export class AgentOrchestrator {
   }
 
   applyMemorySyncOps(
-    ops: MemorySyncOp[]
+    ops: MemorySyncOp[],
+    opts?: { fromProactiveAction?: boolean }
   ): Array<{ op: 'added' | 'updated' | 'deleted'; id: string; title: string }> {
     const applied: Array<{ op: 'added' | 'updated' | 'deleted'; id: string; title: string }> = [];
     for (const op of ops.slice(0, 3)) {
+      // Indirect prompt-injection guard: proactive button taps may ONLY create brand-new active 'task' items (e.g. "Save to review later"),
+      // NEVER delete/update/overwrite any existing memory (even via title upsert!) or inject lessons/people/preferences/plans!
+      if (opts?.fromProactiveAction) {
+        if (op.op !== 'add' || op.category !== 'task' || op.status === 'done') {
+          continue;
+        }
+        if (
+          this.memory.wouldOverwriteExistingOnAdd({
+            category: 'task',
+            title: op.title,
+            subject: op.subject,
+            source: 'learned',
+          })
+        ) {
+          continue;
+        }
+      }
       try {
         if (op.op === 'delete') {
           const existing = this.memory.getById(op.id);
@@ -4888,6 +5524,7 @@ export class AgentOrchestrator {
 
     await this.handleUserMessage(pending.originalUserMessage, {
       skipPushUser: true,
+      ...(pending.fromProactiveAction ? { fromProactiveAction: true } : {}),
       internalPrompt: `The user JUST connected their real ${meta.name}! Now fulfill their original request (answer directly using real data in ${meta.name}, OR emit googleAction if they asked to add/delete a calendar event or send/reply/delete an email): "${pending.originalUserMessage}"`,
     });
     return true;
@@ -4896,8 +5533,10 @@ export class AgentOrchestrator {
   private async handleGoogleAction(
     action: GoogleActionIntent,
     rawUserText: string,
-    safeReply: string
+    safeReply: string,
+    opts?: { fromProactiveAction?: boolean }
   ): Promise<void> {
+    const requireProactiveApproval = Boolean(opts?.fromProactiveAction);
     const isCal =
       action.type === 'create_calendar_event' ||
       action.type === 'update_calendar_event' ||
@@ -4931,6 +5570,7 @@ export class AgentOrchestrator {
         messageId: msg.id,
         connectorId,
         originalUserMessage: rawUserText,
+        ...(requireProactiveApproval ? { fromProactiveAction: true } : {}),
       });
       return;
     }
@@ -5071,38 +5711,80 @@ export class AgentOrchestrator {
       }
       const attendees = attendeeRes.resolved;
 
-      // Low-risk reversible action on the user's own calendar: execute immediately without a confirmation card!
-      try {
-        const created = await createGoogleCalendarEvent(
-          {
-            title,
-            startIso: resolved.dueAt,
-            endIso,
-            location: action.location,
-            notes: action.notes,
-            attendees,
-          },
-          this.dataDir,
-          userTimeZone
-        );
-        for (const att of attendees) {
-          this.connectors.recordContactInteraction({ email: att, source: 'calendar' });
+      const executeCreate = async () => {
+        try {
+          const created = await createGoogleCalendarEvent(
+            {
+              title,
+              startIso: resolved.dueAt,
+              endIso,
+              location: action.location,
+              notes: action.notes,
+              attendees,
+            },
+            this.dataDir,
+            userTimeZone
+          );
+          for (const att of attendees) {
+            this.connectors.recordContactInteraction({ email: att, source: 'calendar' });
+          }
+          await syncAfterMutation();
+          const locBit = action.location ? ` at **${action.location}**` : '';
+          const invBit = attendees.length ? ` *(invited ${attendees.join(', ')})*` : '';
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `Added **${created.title}** to your Google Calendar for **${resolved.dueLabel} – ${endTimeLabel}**${locBit}${invBit}.`,
+          });
+        } catch (err) {
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `I couldn’t add **${title}** to your Google Calendar right now (${err instanceof Error ? err.message : 'please try again'}).`,
+          });
         }
-        await syncAfterMutation();
-        const locBit = action.location ? ` at **${action.location}**` : '';
-        const invBit = attendees.length ? ` *(invited ${attendees.join(', ')})*` : '';
-        this.pushMessage({
+      };
+
+      // Any mutation triggered by a proactive button ALWAYS requires explicit 1-tap Yes/No approval (indirect prompt-injection defense)!
+      if (requireProactiveApproval) {
+        const approvalId = uuid();
+        const details: Array<{ label: string; value: string }> = [
+          { label: 'Event', value: title },
+          { label: 'When', value: `${resolved.dueLabel} – ${endTimeLabel}` },
+        ];
+        if (action.location) details.push({ label: 'Where', value: action.location });
+        if (attendees.length) details.push({ label: 'Invite', value: attendees.join(', ') });
+        const approvalMsg = this.pushMessage({
           sender: 'haven',
-          kind: 'text',
-          text: `Added **${created.title}** to your Google Calendar for **${resolved.dueLabel} – ${endTimeLabel}**${locBit}${invBit}.`,
+          kind: 'approval',
+          text: '',
+          approval: {
+            id: approvalId,
+            title: 'Add Calendar Event',
+            description: 'Double-check the details below — tap Yes to add this to your Google Calendar.',
+            merchantOrSite: 'Google Calendar',
+            details,
+            riskLevel: 'submission',
+            status: 'pending',
+          },
         });
-      } catch (err) {
-        this.pushMessage({
-          sender: 'haven',
-          kind: 'text',
-          text: `I couldn’t add **${title}** to your Google Calendar right now (${err instanceof Error ? err.message : 'please try again'}).`,
-        });
+        this.pendingApproval = {
+          approvalId,
+          messageId: approvalMsg.id,
+          onApprove: executeCreate,
+          onReject: async () => {
+            this.pushMessage({
+              sender: 'haven',
+              kind: 'text',
+              text: 'No problem — I didn’t add anything to your calendar.',
+            });
+          },
+        };
+        return;
       }
+
+      // Low-risk reversible action on the user's own calendar: execute immediately without a confirmation card!
+      await executeCreate();
       return;
     }
 
@@ -5274,27 +5956,67 @@ export class AgentOrchestrator {
         return;
       }
 
-      try {
-        const updated = await updateGoogleCalendarEvent(target.id, patch, this.dataDir, userTimeZone);
-        for (const att of addedAtts) {
-          this.connectors.recordContactInteraction({ email: att, source: 'calendar' });
+      const executeUpdate = async () => {
+        try {
+          const updated = await updateGoogleCalendarEvent(target.id, patch, this.dataDir, userTimeZone);
+          for (const att of addedAtts) {
+            this.connectors.recordContactInteraction({ email: att, source: 'calendar' });
+          }
+          await syncAfterMutation();
+          const whenPart = newWhenLabel ? ` to **${newWhenLabel}**` : '';
+          const locPart = patch.location ? ` at **${patch.location}**` : '';
+          const attPart = addedAtts.length ? ` *(invited ${addedAtts.join(', ')})*` : '';
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `Updated **${updated.title}**${whenPart}${locPart}${attPart} on your Google Calendar.`,
+          });
+        } catch (err) {
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `I couldn’t update **${target.title}** right now (${err instanceof Error ? err.message : 'please try again'}).`,
+          });
         }
-        await syncAfterMutation();
-        const whenPart = newWhenLabel ? ` to **${newWhenLabel}**` : '';
-        const locPart = patch.location ? ` at **${patch.location}**` : '';
-        const attPart = addedAtts.length ? ` *(invited ${addedAtts.join(', ')})*` : '';
-        this.pushMessage({
+      };
+
+      if (requireProactiveApproval) {
+        const approvalId = uuid();
+        const details: Array<{ label: string; value: string }> = [{ label: 'Event', value: target.title }];
+        if (newWhenLabel) details.push({ label: 'New time', value: newWhenLabel });
+        if (patch.title) details.push({ label: 'New title', value: patch.title });
+        if (patch.location) details.push({ label: 'Location', value: patch.location });
+        if (addedAtts.length) details.push({ label: 'Add invitees', value: addedAtts.join(', ') });
+        const approvalMsg = this.pushMessage({
           sender: 'haven',
-          kind: 'text',
-          text: `Updated **${updated.title}**${whenPart}${locPart}${attPart} on your Google Calendar.`,
+          kind: 'approval',
+          text: '',
+          approval: {
+            id: approvalId,
+            title: 'Update Calendar Event',
+            description: 'Double-check the change below — tap Yes to update your Google Calendar.',
+            merchantOrSite: 'Google Calendar',
+            details,
+            riskLevel: 'submission',
+            status: 'pending',
+          },
         });
-      } catch (err) {
-        this.pushMessage({
-          sender: 'haven',
-          kind: 'text',
-          text: `I couldn’t update **${target.title}** right now (${err instanceof Error ? err.message : 'please try again'}).`,
-        });
+        this.pendingApproval = {
+          approvalId,
+          messageId: approvalMsg.id,
+          onApprove: executeUpdate,
+          onReject: async () => {
+            this.pushMessage({
+              sender: 'haven',
+              kind: 'text',
+              text: `No problem — I left **${target.title}** unchanged on your calendar.`,
+            });
+          },
+        };
+        return;
       }
+
+      await executeUpdate();
       return;
     }
 
@@ -5447,10 +6169,9 @@ export class AgentOrchestrator {
         }
       }
 
-      // Single clearly matched event: execute immediately (low-friction!).
-      // 2+ events (multi-leg trip or bulk removal): show a 1-tap Yes/No confirmation card listing every event
-      // before permanently calling Google Calendar DELETE!
-      if (targets.length >= 2) {
+      // Single clearly matched event from direct user chat: execute immediately (low-friction!).
+      // 2+ events OR ANY deletion triggered from a proactive button: show a 1-tap Yes/No confirmation card first!
+      if (targets.length >= 2 || requireProactiveApproval) {
         const approvalId = uuid();
         const approvalMsg = this.pushMessage({
           sender: 'haven',
@@ -5458,8 +6179,14 @@ export class AgentOrchestrator {
           text: '',
           approval: {
             id: approvalId,
-            title: `Remove ${targets.length} Calendar Events`,
-            description: 'Double-check all related events below — tap Yes to remove them from your Google Calendar.',
+            title:
+              targets.length === 1
+                ? 'Remove Calendar Event'
+                : `Remove ${targets.length} Calendar Events`,
+            description:
+              targets.length === 1
+                ? 'Double-check this event below — tap Yes to remove it from your Google Calendar.'
+                : 'Double-check all related events below — tap Yes to remove them from your Google Calendar.',
             merchantOrSite: 'Google Calendar',
             details: targets.slice(0, 8).map((ev) => ({
               label: ev.title.slice(0, 36),
@@ -5477,7 +6204,10 @@ export class AgentOrchestrator {
             this.pushMessage({
               sender: 'haven',
               kind: 'text',
-              text: 'No problem — I kept all of those events on your calendar.',
+              text:
+                targets.length === 1
+                  ? 'No problem — I kept that event on your calendar.'
+                  : 'No problem — I kept all of those events on your calendar.',
             });
           },
         };
@@ -5922,9 +6652,9 @@ export class AgentOrchestrator {
         }
       }
 
-      // Single clearly matched email: move to Gmail Trash immediately (recoverable 30 days).
-      // 2+ emails: show a clean 1-tap Yes/No confirmation card listing every message!
-      if (targets.length >= 2) {
+      // Single clearly matched email from direct user chat: move to Gmail Trash immediately (recoverable 30 days).
+      // 2+ emails OR ANY email trash triggered from a proactive button: show a 1-tap Yes/No confirmation card first!
+      if (targets.length >= 2 || requireProactiveApproval) {
         const approvalId = uuid();
         const approvalMsg = this.pushMessage({
           sender: 'haven',
@@ -5932,8 +6662,11 @@ export class AgentOrchestrator {
           text: '',
           approval: {
             id: approvalId,
-            title: `Trash ${targets.length} Emails`,
-            description: 'Tap Yes to move all of these messages to Gmail Trash (recoverable for 30 days).',
+            title: targets.length === 1 ? 'Trash Email' : `Trash ${targets.length} Emails`,
+            description:
+              targets.length === 1
+                ? 'Tap Yes to move this message to Gmail Trash (recoverable for 30 days).'
+                : 'Tap Yes to move all of these messages to Gmail Trash (recoverable for 30 days).',
             merchantOrSite: 'Gmail',
             details: targets.slice(0, 8).map((em) => ({
               label: em.from.slice(0, 32),
@@ -5951,7 +6684,10 @@ export class AgentOrchestrator {
             this.pushMessage({
               sender: 'haven',
               kind: 'text',
-              text: 'No problem — I left all of those emails in your inbox.',
+              text:
+                targets.length === 1
+                  ? 'No problem — I left that email in your inbox.'
+                  : 'No problem — I left all of those emails in your inbox.',
             });
           },
         };
@@ -6025,6 +6761,7 @@ export class AgentOrchestrator {
     memoryContext: string;
     connectorsContext: string;
     offerLocationPrompt?: boolean;
+    fromProactiveAction?: boolean;
   }) {
     const {
       goal,
@@ -6039,6 +6776,7 @@ export class AgentOrchestrator {
       memoryContext,
       connectorsContext,
       offerLocationPrompt,
+      fromProactiveAction,
     } = params;
     const maxSteps = taskKind === 'lookup' ? 3 : 14;
     const isSilentLookup = taskKind === 'lookup' && !existingProgress;
@@ -6087,12 +6825,15 @@ export class AgentOrchestrator {
 
     let braveApiSearch: { results: SearchResultItem[]; summaryText: string } | null = null;
     let triedGroqSearch = false;
-    const rawExplicitUserUrl =
-      goal.match(/https?:\/\/[^\s]+/i)?.[0] ||
-      goal.match(/\b([a-z0-9-]+\.(?:com|org|gov|io|net|edu|ai)(?:\/[^\s]*)?)\b/i)?.[0] ||
-      '';
+    // Never extract or directly navigate to URLs from a proactive button prompt (prevents 1-click private-data exfiltration!)
+    const rawExplicitUserUrl = fromProactiveAction
+      ? ''
+      : goal.match(/https?:\/\/[^\s]+/i)?.[0] ||
+        goal.match(/\b([a-z0-9-]+\.(?:com|org|gov|io|net|edu|ai)(?:\/[^\s]*)?)\b/i)?.[0] ||
+        '';
     const explicitUserUrl = rawExplicitUserUrl.replace(/[.,;:!?)'"]+$/, '');
-    const userRequestedExactSite = Boolean(explicitUserUrl) || /hacker\s*news|y\s*combinator/i.test(goal);
+    const userRequestedExactSite =
+      !fromProactiveAction && (Boolean(explicitUserUrl) || /hacker\s*news|y\s*combinator/i.test(goal));
 
     // Strictly scrub PII (including emails & user location string) before sending to external live search!
     const externalSearchGoal =
@@ -6107,9 +6848,9 @@ export class AgentOrchestrator {
 
     try {
     if (!skipInitialNavigation) {
-      // Resolve trusted direct URLs cleanly — NEVER visit hallucinated domains!
-      let resolvedStartUrl = isAllowedDirectUrl(startUrl, goal) ? startUrl : '';
-      if (!resolvedStartUrl) {
+      // Resolve trusted direct URLs cleanly — NEVER visit hallucinated domains or URLs injected via proactive buttons!
+      let resolvedStartUrl = !fromProactiveAction && isAllowedDirectUrl(startUrl, goal) ? startUrl : '';
+      if (!resolvedStartUrl && !fromProactiveAction) {
         if (explicitUserUrl) {
           resolvedStartUrl = /^https?:\/\//i.test(explicitUserUrl) ? explicitUserUrl : `https://${explicitUserUrl}`;
         } else if (/hacker\s*news/i.test(goal)) {

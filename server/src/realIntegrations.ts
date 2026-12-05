@@ -317,13 +317,14 @@ async function fetchGoogleCalendarAndGmailWithToken(
         topMsgs.map(async (m) => {
           try {
             const detailRes = await fetch(
-              `https://gmail.googleapis.com/gmail/v1/users/me/messages/${m.id}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date`,
+              `https://gmail.googleapis.com/gmail/v1/users/me/messages/${m.id}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=List-Unsubscribe&metadataHeaders=List-Id&metadataHeaders=Auto-Submitted&metadataHeaders=Precedence`,
               { headers: authHeader, signal: AbortSignal.timeout(10000) }
             );
             if (!detailRes.ok) return null;
             return (await detailRes.json()) as {
               id: string;
               threadId?: string;
+              labelIds?: string[];
               internalDate?: string;
               snippet?: string;
               payload?: { headers?: Array<{ name: string; value: string }> };
@@ -356,6 +357,20 @@ async function fetchGoogleCalendarAndGmailWithToken(
               minute: '2-digit',
             })
           : rawDate.slice(0, 24);
+        const labelIds = Array.isArray(d.labelIds)
+          ? d.labelIds.filter((l): l is string => typeof l === 'string' && l.length > 0).slice(0, 16)
+          : undefined;
+        const isUnread = labelIds ? labelIds.includes('UNREAD') : undefined;
+        const listUnsub = hdr('List-Unsubscribe').trim();
+        const listId = hdr('List-Id').trim();
+        const autoSub = hdr('Auto-Submitted').trim().toLowerCase();
+        const precedence = hdr('Precedence').trim().toLowerCase();
+        const isListOrBulk = Boolean(
+          listUnsub ||
+            listId ||
+            (autoSub && autoSub !== 'no') ||
+            /\b(bulk|list|junk|auto_reply)\b/i.test(precedence)
+        );
         out.push({
           id: d.id,
           threadId: d.threadId,
@@ -368,6 +383,9 @@ async function fetchGoogleCalendarAndGmailWithToken(
           ...(receivedAtIso ? { receivedAtIso } : {}),
           snippet: d.snippet || '',
           actionable: direction === 'inbox',
+          ...(labelIds?.length ? { labelIds } : {}),
+          ...(typeof isUnread === 'boolean' ? { isUnread } : {}),
+          ...(isListOrBulk ? { isListOrBulk: true } : {}),
         });
       }
       return { ok: true, items: out };

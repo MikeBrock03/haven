@@ -49,6 +49,7 @@ export interface ConnectorDefinition {
 export interface ConnectorsSnapshot {
   connectors: ConnectorDefinition[];
   nudgedKeys: string[];
+  mutedProactiveSenders?: string[];
 }
 
 export type VMStatus =
@@ -166,6 +167,46 @@ export interface TwoFactorPromptCard {
   status: 'pending' | 'submitted' | 'cancelled';
 }
 
+export type ProactiveActionKind =
+  | 'prompt'
+  | 'ignore'
+  | 'complete_reminder'
+  | 'snooze_reminder'
+  | 'complete_task'
+  | 'snooze_task'
+  | 'mute_sender';
+
+export interface ProactiveAction {
+  id: string;
+  label: string;
+  kind: ProactiveActionKind;
+  prompt?: string;
+  style?: 'primary' | 'secondary' | 'muted';
+  snoozeMinutes?: number;
+}
+
+export interface ProactiveMeta {
+  triggerKey?: string;
+  emailId?: string;
+  senderEmail?: string;
+  senderDomain?: string;
+  senderName?: string;
+  isAutomatedSender?: boolean;
+  eventId?: string;
+  eventTitle?: string;
+  reminderId?: string;
+  taskId?: string;
+  topic?: string;
+}
+
+export interface ProactiveActionState {
+  status: 'pending' | 'acted' | 'ignored';
+  chosenActionId?: string;
+  chosenLabel?: string;
+  resolvedAt?: string;
+  mutedSender?: string;
+}
+
 export interface ChatMessage {
   id: string;
   sender: 'user' | 'haven' | 'system';
@@ -191,6 +232,9 @@ export interface ChatMessage {
     | 'task'
     | 'correction';
   quickReplies?: string[];
+  proactiveActions?: ProactiveAction[];
+  proactiveActionState?: ProactiveActionState;
+  proactiveMeta?: ProactiveMeta;
   memoryUpdates?: Array<{ op: 'added' | 'updated' | 'deleted'; id: string; title: string }>;
   browserSteps?: Array<{
     id: string;

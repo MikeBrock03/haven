@@ -55,6 +55,9 @@ export interface EmailSnippet {
   receivedAtIso?: string;
   snippet: string;
   actionable?: boolean;
+  labelIds?: string[];
+  isUnread?: boolean;
+  isListOrBulk?: boolean;
 }
 
 export interface LearnedContact {
@@ -110,6 +113,7 @@ export interface ReminderItem {
   title: string;
   due: string;
   dueAt?: string;
+  exactDue?: boolean;
   done: boolean;
 }
 
@@ -142,6 +146,7 @@ export interface PrescriptionItem {
 export interface ConnectorsSnapshot {
   connectors: ConnectorDefinition[];
   nudgedKeys: string[];
+  mutedProactiveSenders?: string[];
 }
 
 interface PersistedConnectorsData {
@@ -151,6 +156,11 @@ interface PersistedConnectorsData {
   calendarIcsUrl?: string;
   nudgedKeys: string[];
   evaluatedEmailIds?: string[];
+  rejectedNoiseEmailIds?: string[];
+  mutedProactiveSenders?: string[];
+  proactiveDismissCounts?: Record<string, number>;
+  dailyProactiveTimestamps?: string[];
+  morningBriefedEventIds?: Record<string, string[]>;
   lastGoogleBackgroundSyncAt?: string;
   lastIcsBackgroundSyncAt?: string;
   lastPlaidBackgroundSyncAt?: string;
@@ -277,6 +287,11 @@ function createDefaultData(): PersistedConnectorsData {
     sourceLabels: {},
     nudgedKeys: [],
     evaluatedEmailIds: [],
+    rejectedNoiseEmailIds: [],
+    mutedProactiveSenders: [],
+    proactiveDismissCounts: {},
+    dailyProactiveTimestamps: [],
+    morningBriefedEventIds: {},
     events: [],
     emails: [],
     sentEmails: [],
@@ -291,13 +306,335 @@ function createDefaultData(): PersistedConnectorsData {
   };
 }
 
-const AUTOMATED_EMAIL_RE =
-  /(no[-_.]?reply|do[-_.]?not[-_.]?reply|mailer[-_.]?daemon|postmaster|notifications?@|alerts?@|newsletter|updates?@|support@|help@|billing@|receipts?@|orders?@|info@|hello@|team@|news@|marketing@|promo@|deals@|offers@|sales@|digest@|campaigns?@|bounce|unsubscribe|calendar-notification@google\.com|@docs\.google\.com|@group\.calendar\.google\.com|@resource\.calendar\.google\.com)/i;
+// Anchored & boundary-safe automated email detection:
+// - Never false-positives on real human names ending in 'e'/'em'/'mail' (alice@, mike@, dave@, salem@, ismail@)
+// - Catches suffix-bot addresses (capitalone-noreply@, chase-alerts@, customer-support@, weekly-newsletter@)
+// - Catches multi-label marketing subdomains (email.shop.co.uk, notify.mail.capitalone.com)
+// - Never misclassifies real .edu/.gov/.mil human addresses at mail.* / email.* (dr.lee@mail.nih.gov, sarah@email.unc.edu)
+const AUTOMATED_EXACT_SHORT_LOCAL_RE = /^(?:e|em)@/i;
+const AUTOMATED_LOCAL_PREFIX_RE =
+  /^(?:info|hello|team|news|deals|offers|sales|events?|tickets?|concerts?|boxoffice|shows?|movies?|rewards?|loyalty|members?|announce(?:ments?)?|comms?|messages?|mail|email|orders?|billing|receipts?|help)(?:[._+-].*)?@/i;
+const AUTOMATED_LOCAL_TOKEN_RE =
+  /(?:^|[._+-])(?:no[-_.]?reply|do[-_.]?not[-_.]?reply|mailer[-_.]?daemon|postmaster|notifications?|alerts?|newsletters?|unsubscribe|bounce|support|updates?|digest|marketing|promo(?:tions?)?)(?:@|[._+-][^@]*@)/i;
+const AUTOMATED_EXACT_DOMAIN_RE =
+  /(?:^calendar-notification@google\.com$|@(?:docs\.google\.com|group\.calendar\.google\.com|resource\.calendar\.google\.com)$)/i;
+const AUTOMATED_SUBDOMAIN_RE =
+  /@(?:em|e|m|news|promo|deals|offers|marketing|info|alerts|notify|notification|notifications|messages|comms|tickets|events|movies|boxoffice|updates|campaigns|send|bounce|reply)(?:\.[a-z0-9-]+)+\.[a-z]{2,}$/i;
+const AUTOMATED_MAIL_SUBDOMAIN_RE =
+  /@(?:email|mail)(?:\.[a-z0-9-]+)+\.(?!edu$|gov$|mil$)[a-z]{2,}$/i;
 
 export function isAutomatedContactEmail(email: string): boolean {
   const clean = email.trim().toLowerCase();
   if (!clean || !/^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(clean)) return true;
-  return AUTOMATED_EMAIL_RE.test(clean);
+  return (
+    AUTOMATED_EXACT_SHORT_LOCAL_RE.test(clean) ||
+    AUTOMATED_LOCAL_PREFIX_RE.test(clean) ||
+    AUTOMATED_LOCAL_TOKEN_RE.test(clean) ||
+    AUTOMATED_EXACT_DOMAIN_RE.test(clean) ||
+    AUTOMATED_SUBDOMAIN_RE.test(clean) ||
+    AUTOMATED_MAIL_SUBDOMAIN_RE.test(clean)
+  );
+}
+
+const CONSUMER_WEBMAIL_DOMAINS = new Set([
+  'gmail.com',
+  'googlemail.com',
+  'yahoo.com',
+  'ymail.com',
+  'outlook.com',
+  'hotmail.com',
+  'live.com',
+  'msn.com',
+  'icloud.com',
+  'me.com',
+  'mac.com',
+  'proton.me',
+  'protonmail.com',
+  'aol.com',
+  'fastmail.com',
+  'hey.com',
+  'comcast.net',
+  'verizon.net',
+  'att.net',
+]);
+
+const TWO_PART_PUBLIC_SUFFIXES = new Set([
+  'co.uk',
+  'org.uk',
+  'ac.uk',
+  'gov.uk',
+  'com.au',
+  'net.au',
+  'org.au',
+  'edu.au',
+  'gov.au',
+  'co.nz',
+  'org.nz',
+  'co.jp',
+  'ne.jp',
+  'or.jp',
+  'ac.jp',
+  'com.br',
+  'com.mx',
+  'co.in',
+  'com.sg',
+  'com.hk',
+  'co.za',
+  'com.cn',
+  'co.kr',
+  'com.tw',
+]);
+
+const COMMON_SINGLE_CHAR_DOMAIN_TLDS = new Set([
+  'com',
+  'org',
+  'net',
+  'co',
+  'io',
+  'ai',
+  'me',
+  'tv',
+  'gg',
+  'so',
+  'us',
+  'uk',
+  'ca',
+  'eu',
+  'de',
+  'fr',
+  'au',
+  'nz',
+  'jp',
+  'in',
+  'app',
+  'dev',
+  'xyz',
+  'info',
+  'biz',
+  'edu',
+  'gov',
+  'mil',
+]);
+
+const GENERIC_MUTE_BLOCKLIST = new Set([
+  'email',
+  'emails',
+  'mail',
+  'gmail',
+  'googlemail',
+  'yahoo',
+  'ymail',
+  'icloud',
+  'outlook',
+  'hotmail',
+  'live',
+  'msn',
+  'proton',
+  'protonmail',
+  'aol',
+  'comcast',
+  'verizon',
+  'att',
+  'fastmail',
+  'hey',
+  'inbox',
+  'calendar',
+  'events',
+  'event',
+  'alerts',
+  'alert',
+  'notifications',
+  'notification',
+  'notify',
+  'messages',
+  'message',
+  'everything',
+  'anything',
+  'all',
+  'people',
+  'updates',
+  'news',
+  'promo',
+  'promos',
+  'spam',
+  'info',
+  'support',
+  'help',
+  'www',
+  'app',
+  'noreply',
+  'no-reply',
+  'com',
+  'org',
+  'net',
+  'edu',
+  'gov',
+  'mil',
+  'int',
+  'biz',
+  'xyz',
+  'dev',
+]);
+
+function isValidMuteDomainSyntax(candidate: string): boolean {
+  const clean = candidate.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/$/, '');
+  if (!clean || /\s/.test(clean) || clean.includes('@')) return false;
+  // Valid DNS labels (1+ chars, no leading/trailing hyphens) + 2-12 letter TLD
+  if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.[a-z]{2,12}$/.test(clean)) {
+    return false;
+  }
+  // Reject bare multi-part public suffixes like "co.uk" or "com.au" so users never accidentally mute an entire country TLD!
+  if (TWO_PART_PUBLIC_SUFFIXES.has(clean)) return false;
+  const parts = clean.split('.');
+  const tld = parts[parts.length - 1];
+  // For 2-label strings with a 1-char first label (e.g. "j.crew" vs "x.com" / "t.co"),
+  // require a common real TLD so dotted brand initials like "j.crew" stay brand display names while "x.com" / "t.co" parse as domains!
+  if (parts.length === 2 && parts[0].length === 1) {
+    return COMMON_SINGLE_CHAR_DOMAIN_TLDS.has(tld);
+  }
+  if (parts.length >= 3) {
+    const reg = extractRegistrableDomain(clean);
+    const sld = extractDomainSld(reg);
+    return sld.length >= 2 || COMMON_SINGLE_CHAR_DOMAIN_TLDS.has(tld);
+  }
+  return true;
+}
+
+function extractDomainSld(registrableDomain: string): string {
+  const parts = registrableDomain.toLowerCase().split('.').filter(Boolean);
+  if (parts.length < 2) return '';
+  if (parts.length >= 3 && TWO_PART_PUBLIC_SUFFIXES.has(parts.slice(-2).join('.'))) {
+    return parts[parts.length - 3] || '';
+  }
+  return parts[parts.length - 2] || '';
+}
+
+export function extractRegistrableDomain(rawHost: string): string {
+  const host = rawHost
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/\/.*$/, '')
+    .replace(/^www\./, '')
+    .replace(/\.+$/, '');
+  const parts = host.split('.').filter(Boolean);
+  if (parts.length <= 2) return host;
+  const lastTwo = parts.slice(-2).join('.');
+  if (TWO_PART_PUBLIC_SUFFIXES.has(lastTwo) && parts.length >= 3) {
+    return parts.slice(-3).join('.');
+  }
+  return lastTwo;
+}
+
+export function isConsumerWebmailDomain(domain: string): boolean {
+  return CONSUMER_WEBMAIL_DOMAINS.has(extractRegistrableDomain(domain));
+}
+
+/**
+ * Extracts a safe, scoped proactive mute target:
+ * - Consumer webmail (gmail.com, icloud.com, etc.) -> exact email address (NEVER mutes all of gmail.com!)
+ * - Corporate/brand domains (email.fandango.com, em.aegpresents.com) -> registrable brand domain (fandango.com)
+ * - Fallback to clean display name if no valid email is available
+ */
+export function extractProactiveMuteTarget(senderEmail?: string, senderName?: string): string | null {
+  const email = (senderEmail || '').trim().toLowerCase();
+  if (email && /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(email)) {
+    const [, rawDomain] = email.split('@');
+    const reg = extractRegistrableDomain(rawDomain || '');
+    if (reg) {
+      // Preserve exact email for consumer webmail AND real human work addresses; collapse ONLY automated/brand senders to registrable domain!
+      if (isConsumerWebmailDomain(reg) || !isAutomatedContactEmail(email)) {
+        return email;
+      }
+      return reg;
+    }
+  }
+  return normalizeProactiveMuteEntry(senderName || '');
+}
+
+export function normalizeProactiveMuteEntry(raw: string): string | null {
+  const trimmed = (raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^["'`(<[]+|[>"'`)[\].,!?;:]+$/g, '')
+    .replace(/\s+/g, ' ');
+  if (!trimmed || trimmed.length < 3 || trimmed.length > 80) return null;
+  if (/^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(trimmed)) {
+    const [, rawDomain] = trimmed.split('@');
+    const reg = extractRegistrableDomain(rawDomain || '');
+    if (!reg) return null;
+    if (isConsumerWebmailDomain(reg) || !isAutomatedContactEmail(trimmed)) {
+      return trimmed;
+    }
+    return reg;
+  }
+  if (isValidMuteDomainSyntax(trimmed)) {
+    const reg = extractRegistrableDomain(trimmed);
+    if (!reg || reg.length < 4 || isConsumerWebmailDomain(reg) || TWO_PART_PUBLIC_SUFFIXES.has(reg)) {
+      return null;
+    }
+    return reg;
+  }
+  const cleanName = trimmed
+    .replace(/\b(?:emails?|alerts?|notifications?|messages?|updates?|promos?|newsletters?)\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (
+    cleanName.length < 3 ||
+    GENERIC_MUTE_BLOCKLIST.has(cleanName) ||
+    TWO_PART_PUBLIC_SUFFIXES.has(cleanName)
+  ) {
+    return null;
+  }
+  if (isConsumerWebmailDomain(cleanName)) return null;
+  return cleanName;
+}
+
+export function isEmailMutedByProactiveFilters(
+  email: Pick<EmailSnippet, 'from' | 'fromEmail' | 'subject'>,
+  mutedEntries: string[] = []
+): boolean {
+  if (!mutedEntries.length) return false;
+  const senderEmail = (email.fromEmail || '').trim().toLowerCase();
+  const senderHost = senderEmail.includes('@') ? senderEmail.split('@')[1] || '' : '';
+  const senderReg = senderHost ? extractRegistrableDomain(senderHost) : '';
+  const senderSld = senderReg && !isConsumerWebmailDomain(senderReg) ? extractDomainSld(senderReg) : '';
+  const fromLower = (email.from || '').trim().toLowerCase();
+
+  for (const rawEntry of mutedEntries) {
+    const entry = rawEntry.trim().toLowerCase();
+    if (!entry || entry.length < 3) continue;
+    if (entry.includes('@')) {
+      if (senderEmail && senderEmail === entry) return true;
+      continue;
+    }
+    if (isValidMuteDomainSyntax(entry)) {
+      if (senderHost && (senderHost === entry || senderHost.endsWith(`.${entry}`) || senderReg === entry)) {
+        return true;
+      }
+      continue;
+    }
+    // Brand / sender name match:
+    // 1. Check ONLY the registrable domain's SLD (never TLDs, generic subdomains, or consumer webmail domains!)
+    const compactEntry = entry.replace(/[^a-z0-9]/g, '');
+    if (
+      senderSld &&
+      compactEntry.length >= 3 &&
+      !GENERIC_MUTE_BLOCKLIST.has(compactEntry) &&
+      (senderSld === compactEntry || senderSld === entry)
+    ) {
+      return true;
+    }
+    // 2. Boundary-safe match against From display name (supports dotted brand names like "U.S. Bank" and "J.Crew")
+    const escaped = entry.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (
+      fromLower &&
+      new RegExp(`(?:^|[\\s"'(<\\[,;:/-])${escaped}(?:$|[\\s"')}>\\],;:/-])`, 'i').test(fromLower)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function parseAddressHeaderList(rawHeader: string): Array<{ name: string; email: string }> {
@@ -418,31 +755,98 @@ export function isPhysicalLocation(raw?: string): boolean {
   return true;
 }
 
+const GENUINE_FRAUD_OR_PAYMENT_ISSUE_RE =
+  /\b(fraud(?:ulent)?|suspicious activity|unusual activity|unauthorized|did you authorize|card declined|transaction declined|payment declined|payment failed|past due|overdue|final notice|insufficient funds|overdraft|account locked|card locked|card frozen|account compromised|security alert|dispute)\b/i;
+
+const GENUINE_FLIGHT_OR_MEDICAL_RE =
+  /\b(boarding pass|boarding soon|check[- ]?in is open|online check[- ]?in|check[- ]?in\b[^.!?\n]{0,28}\bflight|(?:delay(?:ed)?|cancel(?:led|ed|lation))\b[^.!?\n]{0,28}\bflight|flight\b[^.!?\n]{0,36}\b(?:delay(?:ed)?|cancel(?:led|ed|lation)|check[- ]?in|confirmation|itinerary|boarding|gate|rescheduled|status|change)|gate changed?|appointment (?:reminder|confirmation|reschedule|cancel(?:led|ed)|moved|changed)|reschedule your appointment|doctor(?:'s)? (?:office|appointment|visit)|dentist appointment|prescription (?:ready|refill)|(?:lab|test) results?)\b/i;
+
 const HIGH_URGENCY_EMAIL_RE =
-  /\b(flight|boarding|check[- ]?in|delayed|cancelled|canceled|gate change|itinerary|appointment|reschedule|rescheduling|doctor|dentist|clinic|medical|prescription|refill|bill|past due|payment due|payment failed|autopay|invoice due|statement ready|action required|urgent|fraud|security alert|suspicious|unusual activity|out for delivery|delivery today|delivery failed|package requires|interview|offer letter|lease|rent due|rsvp|invited you|invitation:)\b/i;
+  /\b(boarding pass|boarding soon|check[- ]?in is open|online check[- ]?in|check[- ]?in\b[^.!?\n]{0,28}\bflight|(?:delay(?:ed)?|cancel(?:led|ed|lation))\b[^.!?\n]{0,28}\bflight|flight\b[^.!?\n]{0,36}\b(?:delay(?:ed)?|cancel(?:led|ed|lation)|check[- ]?in|confirmation|itinerary|boarding|gate|rescheduled|status|change)|gate changed?|appointment|reschedule|rescheduling|doctor(?:'s)? (?:office|appointment|visit)|dentist|clinic|medical|prescription|refill|(?:lab|test) results?|bill due|past due|overdue|payment due|payment failed|payment declined|card declined|transaction declined|invoice due|final notice|action required|urgent|fraud(?:ulent)?|security alert|suspicious activity|unusual activity|unauthorized|did you authorize|insufficient funds|overdraft|account locked|card locked|card frozen|account compromised|dispute|out for delivery|delivery today|delivery failed|package requires|interview|offer letter|lease|rent due)\b/i;
+
+const ROUTINE_BANK_ALERT_RE =
+  /\b(a new transaction (?:was |has )?(?:charged|posted|hit|made)|transaction alert|purchase alert|card was used|card(?:-|\s+)not(?:-|\s+)present purchase|purchase of \$|you spent \$|thank you for your payment|payment received|payment posted|statement is ready|your statement is available|e-?statement ready|autopay (?:is )?scheduled|monthly summary|spending summary|credit score update|your fico score|balance alert|direct deposit received|card purchase notification)\b/i;
+
+const HARD_MARKETING_PROMO_RE =
+  /\b(% off|flash sale|black friday|cyber monday|promo code|discount|limited time offer|shop now|free shipping|new show lineup|show lineup|tickets on sale|presale|on sale now|tour dates|upcoming shows|concert lineup|movie tickets|see it in theaters|now playing|showtimes|your tickets for|sent tickets for|live events near you|don't miss out|early access)\b/i;
 
 const OBVIOUS_PROMO_OR_NOISE_RE =
-  /\b(unsubscribe|% off|flash sale|black friday|cyber monday|promo code|discount|limited time offer|shop now|free shipping|weekly digest|daily digest|newsletter|weekly roundup|new followers?|liked your|commented on|mentioned you|trending on|recommended for you|top stories|job alert|jobs for you|people also viewed|verify your email address to get started)\b/i;
+  /\b(unsubscribe|% off|flash sale|black friday|cyber monday|promo code|discount|limited time offer|shop now|free shipping|weekly digest|daily digest|newsletter|weekly roundup|new followers?|liked your|commented on|mentioned you|trending on|recommended for you|top stories|job alert|jobs for you|people also viewed|verify your email address to get started|new show lineup|show lineup|just announced|tickets on sale|presale|on sale now|tour dates|upcoming shows|concert lineup|movie tickets|get tickets|see it in theaters|now playing|showtimes|your tickets for|sent tickets for|e-?tickets|order confirmation|thanks for your order|thank you for your purchase|receipt for your|your receipt from|rate your|leave a review|how was your (?:order|delivery|experience|visit|stay|purchase|ride|meal|trip with)|earn points|reward points|new releases|what to watch|live events near you|don't miss out|early access)\b/i;
 
-const BULK_NOISE_DOMAIN_RE =
-  /@([^.]+\.)?(linkedin\.com|facebookmail\.com|instagram\.com|x\.com|twitter\.com|tiktok\.com|pinterest\.com|quora\.com|medium\.com|substack\.com|github\.com|gitlab\.com|linear\.app|jira\.com|atlassian\.net|slack\.com|discord\.com|mailchimp\.com|sendgrid\.net|klaviyo\.com)$/i;
+// Pure ticketing / bulk-marketing / digest domains (unconditionally noise unless explicitly a known contact)
+const PURE_BULK_OR_TICKETING_DOMAIN_RE =
+  /@([^.]+\.)*(facebookmail\.com|mailchimp\.com|sendgrid\.net|klaviyo\.com|fandango\.com|aegpresents\.com|axs\.com|ticketmaster\.com|livenation\.com|stubhub\.com|seatgeek\.com|eventbrite\.com|bandsintown\.com|songkick\.com|dice\.fm|amctheatres\.com|regmovies\.com|cinemark\.com|groupon\.com|meetup\.com|substack\.com|medium\.com|quora\.com)$/i;
+
+// Consumer platforms & tech employers: block automated/bulk/promo mail from these domains, while letting real human recruiters/employees through!
+const CONSUMER_PLATFORM_DOMAIN_RE =
+  /@([^.]+\.)*(linkedin\.com|instagram\.com|x\.com|twitter\.com|tiktok\.com|pinterest\.com|github\.com|gitlab\.com|linear\.app|jira\.com|atlassian\.net|slack\.com|discord\.com|spotify\.com|netflix\.com|hulu\.com|doordash\.com|ubereats\.com|grubhub\.com|yelp\.com|opentable\.com)$/i;
+
+const GMAIL_NOISE_CATEGORY_LABELS = new Set([
+  'CATEGORY_PROMOTIONS',
+  'CATEGORY_SOCIAL',
+  'CATEGORY_FORUMS',
+]);
 
 export function classifyProactiveGmailCandidate(
-  email: Pick<EmailSnippet, 'from' | 'fromEmail' | 'subject' | 'snippet'>,
-  isKnownContact: boolean
+  email: Pick<EmailSnippet, 'from' | 'fromEmail' | 'subject' | 'snippet' | 'labelIds' | 'isUnread' | 'isListOrBulk'>,
+  isKnownContact: boolean,
+  opts?: { mutedSenders?: string[]; strictMorning?: boolean }
 ): { include: boolean; score: number } {
-  const senderEmail = (email.fromEmail || '').trim().toLowerCase();
-  const textBlob = `${email.subject || ''} ${email.snippet || ''}`;
-  const hasHighUrgency = HIGH_URGENCY_EMAIL_RE.test(textBlob);
-  const isPromoNoise = OBVIOUS_PROMO_OR_NOISE_RE.test(textBlob);
-  const isBulkDomain = Boolean(senderEmail && BULK_NOISE_DOMAIN_RE.test(senderEmail));
-  const isAutomated = !senderEmail || isAutomatedContactEmail(senderEmail);
-
-  // Drop marketing promos, newsletters, and social/bot digests unless they carry urgent real-life signals
-  if (isPromoNoise && !hasHighUrgency) {
+  if (opts?.mutedSenders?.length && isEmailMutedByProactiveFilters(email, opts.mutedSenders)) {
     return { include: false, score: 0 };
   }
-  if (isBulkDomain && !hasHighUrgency && !isKnownContact) {
+
+  const senderEmail = (email.fromEmail || '').trim().toLowerCase();
+  const textBlob = `${email.subject || ''} ${email.snippet || ''}`;
+  const hasGenuineFraudOrPaymentIssue = GENUINE_FRAUD_OR_PAYMENT_ISSUE_RE.test(textBlob);
+  const hasGenuineFlightOrMedical = GENUINE_FLIGHT_OR_MEDICAL_RE.test(textBlob);
+  const hasCriticalUrgency = hasGenuineFraudOrPaymentIssue || hasGenuineFlightOrMedical;
+  const hasHighUrgency = hasCriticalUrgency || HIGH_URGENCY_EMAIL_RE.test(textBlob);
+  const isRoutineBankAlert = ROUTINE_BANK_ALERT_RE.test(textBlob);
+  const isHardMarketingPromo = HARD_MARKETING_PROMO_RE.test(textBlob);
+  const isPromoNoise = OBVIOUS_PROMO_OR_NOISE_RE.test(textBlob);
+  const isPureBulkDomain = Boolean(senderEmail && PURE_BULK_OR_TICKETING_DOMAIN_RE.test(senderEmail));
+  const isConsumerPlatformDomain = Boolean(senderEmail && CONSUMER_PLATFORM_DOMAIN_RE.test(senderEmail));
+  const isAutomated = !senderEmail || isAutomatedContactEmail(senderEmail);
+  const hasNoiseGmailCategory = Boolean(
+    email.labelIds?.some((lbl) => GMAIL_NOISE_CATEGORY_LABELS.has(lbl))
+  );
+  const isListOrBulk = Boolean(email.isListOrBulk);
+  const isBulkOrTicketingNoise =
+    isPureBulkDomain ||
+    (isConsumerPlatformDomain && (isAutomated || isListOrBulk || hasNoiseGmailCategory || isPromoNoise));
+  const isTrustedHuman =
+    isKnownContact && !isAutomated && !isListOrBulk && !hasNoiseGmailCategory && !isPureBulkDomain;
+
+  // Drop Gmail Promotions / Social / Forums tabs (never let airline/movie promos bypass via "flight"/"doctor" keywords!)
+  if (hasNoiseGmailCategory && !(hasGenuineFraudOrPaymentIssue && !isPromoNoise && !isBulkOrTicketingNoise)) {
+    return { include: false, score: 0 };
+  }
+
+  // Always drop pure ticketing/bulk domains AND automated/promo mail from consumer platforms (while allowing real human recruiters at Netflix/GitHub/LinkedIn!)
+  if (isBulkOrTicketingNoise && !isKnownContact) {
+    return { include: false, score: 0 };
+  }
+
+  // Drop routine credit card / bank purchase & statement alerts (protecting known human contacts like landlords!)
+  if (isRoutineBankAlert && !hasGenuineFraudOrPaymentIssue && !isTrustedHuman) {
+    return { include: false, score: 0 };
+  }
+
+  // Drop marketing promos, newsletters, ticketing/show-lineup blasts, and routine receipts
+  // Exempt trusted human contacts AND genuine non-marketing flight/medical/fraud alerts (e.g. MyChart or United delay with an "unsubscribe" footer!)
+  const isRealFlightOrMedicalNotPromo =
+    hasGenuineFlightOrMedical && !isHardMarketingPromo && !isPureBulkDomain && !hasNoiseGmailCategory;
+  if (
+    isPromoNoise &&
+    !isTrustedHuman &&
+    !(hasGenuineFraudOrPaymentIssue && !isPureBulkDomain) &&
+    !isRealFlightOrMedicalNotPromo
+  ) {
+    return { include: false, score: 0 };
+  }
+
+  if (isListOrBulk && !hasHighUrgency && !isKnownContact) {
     return { include: false, score: 0 };
   }
 
@@ -451,10 +855,30 @@ export function classifyProactiveGmailCandidate(
     return { include: false, score: 0 };
   }
 
+  // Morning Check-In bar is even stricter: only real known humans OR genuine non-automated urgent logistics!
+  if (opts?.strictMorning) {
+    const isPersonalHuman = isTrustedHuman;
+    const isGenuineUrgent =
+      hasHighUrgency &&
+      !isHardMarketingPromo &&
+      !isBulkOrTicketingNoise &&
+      (!isRoutineBankAlert || hasGenuineFraudOrPaymentIssue) &&
+      !hasNoiseGmailCategory;
+    if (!isPersonalHuman && !isGenuineUrgent) {
+      return { include: false, score: 0 };
+    }
+    // Skip already-read non-urgent emails in Morning Check-In
+    if (email.isUnread === false && !hasCriticalUrgency) {
+      return { include: false, score: 0 };
+    }
+  }
+
   let score = 10;
   if (isKnownContact) score += 25;
   if (!isAutomated) score += 15;
   if (hasHighUrgency) score += 20;
+  if (hasCriticalUrgency) score += 10;
+  if (email.isUnread === true) score += 6;
   if (/\?/.test(email.subject || '') || /\?/.test((email.snippet || '').slice(0, 180))) score += 6;
   return { include: true, score };
 }
@@ -549,6 +973,42 @@ export class LocalConnectorsStore {
           evaluatedEmailIds: Array.isArray(loaded.evaluatedEmailIds)
             ? loaded.evaluatedEmailIds.filter((id): id is string => typeof id === 'string' && id.length > 0).slice(-250)
             : [],
+          rejectedNoiseEmailIds: Array.isArray(loaded.rejectedNoiseEmailIds)
+            ? loaded.rejectedNoiseEmailIds.filter((id): id is string => typeof id === 'string' && id.length > 0).slice(-250)
+            : [],
+          mutedProactiveSenders: Array.isArray(loaded.mutedProactiveSenders)
+            ? Array.from(
+                new Set(
+                  loaded.mutedProactiveSenders
+                    .filter((s): s is string => typeof s === 'string')
+                    .map((s) => normalizeProactiveMuteEntry(s))
+                    .filter((s): s is string => Boolean(s))
+                )
+              ).slice(-80)
+            : [],
+          proactiveDismissCounts:
+            loaded.proactiveDismissCounts && typeof loaded.proactiveDismissCounts === 'object'
+              ? Object.fromEntries(
+                  Object.entries(loaded.proactiveDismissCounts)
+                    .filter(([k, v]) => typeof k === 'string' && k.length >= 3 && typeof v === 'number' && Number.isFinite(v) && v > 0)
+                    .slice(-120)
+                )
+              : {},
+          dailyProactiveTimestamps: Array.isArray(loaded.dailyProactiveTimestamps)
+            ? loaded.dailyProactiveTimestamps
+                .filter((t): t is string => typeof t === 'string' && !Number.isNaN(Date.parse(t)))
+                .slice(-30)
+            : [],
+          morningBriefedEventIds:
+            loaded.morningBriefedEventIds && typeof loaded.morningBriefedEventIds === 'object'
+              ? Object.fromEntries(
+                  Object.entries(loaded.morningBriefedEventIds)
+                    .filter(([k, v]) => /^\d{4}-\d{2}-\d{2}$/.test(k) && Array.isArray(v))
+                    .sort(([a], [b]) => a.localeCompare(b))
+                    .slice(-3)
+                    .map(([k, v]) => [k, (v as unknown[]).filter((id): id is string => typeof id === 'string' && id.length > 0).slice(0, 30)])
+                )
+              : {},
           lastGoogleBackgroundSyncAt:
             typeof loaded.lastGoogleBackgroundSyncAt === 'string' ? loaded.lastGoogleBackgroundSyncAt : undefined,
           lastIcsBackgroundSyncAt:
@@ -632,6 +1092,7 @@ export class LocalConnectorsStore {
         itemCount: this.data.enabled[id] ? this.countFor(id) : 0,
       })),
       nudgedKeys: [...this.data.nudgedKeys],
+      mutedProactiveSenders: [...(this.data.mutedProactiveSenders || [])],
     };
   }
 
@@ -666,6 +1127,7 @@ export class LocalConnectorsStore {
       this.data.events = [];
       delete this.data.calendarIcsUrl;
       delete this.data.lastIcsBackgroundSyncAt;
+      this.data.morningBriefedEventIds = {};
       this.data.nudgedKeys = this.data.nudgedKeys.filter((k) => !k.startsWith('real-cal-'));
       if (!this.data.enabled.gmail) {
         this.data.learnedContacts = [];
@@ -675,6 +1137,8 @@ export class LocalConnectorsStore {
       this.data.emails = [];
       this.data.sentEmails = [];
       this.data.evaluatedEmailIds = [];
+      this.data.rejectedNoiseEmailIds = [];
+      this.data.proactiveDismissCounts = {};
       this.data.nudgedKeys = this.data.nudgedKeys.filter((k) => !k.startsWith('real-gmail-'));
       if (!this.data.enabled.calendar) {
         this.data.learnedContacts = [];
@@ -986,8 +1450,50 @@ export class LocalConnectorsStore {
     return item;
   }
 
+  completeReminder(id: string): ReminderItem | null {
+    const target = this.data.reminders.find((r) => r.id === id);
+    if (!target) return null;
+    if (!target.done) {
+      target.done = true;
+      this.persist();
+      this.emit();
+    }
+    return { ...target };
+  }
+
+  snoozeReminder(
+    id: string,
+    minutes = 60,
+    userTimeZone?: string,
+    now = new Date()
+  ): ReminderItem | null {
+    const target = this.data.reminders.find((r) => r.id === id);
+    if (!target) return null;
+    const clampedMin = Math.max(5, Math.min(7 * 24 * 60, Math.round(minutes || 60)));
+    const nextDt = new Date(now.getTime() + clampedMin * 60_000);
+    const tz = sanitizeTimeZone(userTimeZone);
+    target.done = false;
+    target.dueAt = nextDt.toISOString();
+    target.exactDue = true;
+    target.due = nextDt.toLocaleString('en-US', {
+      timeZone: tz,
+      weekday: 'short',
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+    });
+    // Allow the reminder to fire cleanly again at its new snoozed time!
+    const nudgeKey = `real-rem-${target.id}`;
+    this.data.nudgedKeys = this.data.nudgedKeys.filter((k) => k !== nudgeKey);
+    this.persist();
+    this.emit();
+    return { ...target };
+  }
+
   /**
-   * Finds due user-set Reminders saved on this device (15 min before dueAt up to 12h overdue).
+   * Finds due user-set Reminders saved on this device (15 min before dueAt for regular reminders,
+   * or exact dueAt within 60s for snoozed reminders so "Snooze 1 hr" fires in 60 min — not 45 min!).
    */
   findDueReminderTrigger(now = new Date()): { key: string; summary: string; reminder: ReminderItem } | null {
     const nowMs = now.getTime();
@@ -996,7 +1502,8 @@ export class LocalConnectorsStore {
       if (rem.done || !rem.dueAt) continue;
       const dueMs = new Date(rem.dueAt).getTime();
       if (Number.isNaN(dueMs)) continue;
-      if (dueMs <= nowMs + 15 * 60_000 && dueMs >= nowMs - 12 * 60 * 60_000) {
+      const leadMs = rem.exactDue ? 60_000 : 15 * 60_000;
+      if (dueMs <= nowMs + leadMs && dueMs >= nowMs - 12 * 60 * 60_000) {
         const key = `real-rem-${rem.id}`;
         if (!this.data.nudgedKeys.includes(key)) {
           return {
@@ -1011,14 +1518,17 @@ export class LocalConnectorsStore {
   }
 
   /**
-   * Finds imminent timed calendar events (starting in 10–105 minutes) — skips public holiday observances
-   * and all-day dates, and keys by event id + start timestamp so rescheduling triggers cleanly again.
-   * When `urgentOnly` is true (e.g. during Quiet Hours), only urgent flights/travel/medical events qualify.
+   * Finds imminent timed calendar events that genuinely warrant a tap on the shoulder:
+   * - Events with a physical location (for live travel/leave-by time) or high-stakes travel/medical/interview events: 10–95 min before start
+   * - Other meaningful timed events: 10–55 min before start
+   * - Skips generic solo placeholder blocks ("Busy", "Focus time", "Scheduled meeting" with no attendees or physical location)
+   * - Skips redundant re-pings for routine events ALREADY covered in today's Morning Check-In unless they have a physical location, are urgent, or have external attendees within 40 min
+   * - During Quiet Hours (`urgentOnly: true`), only urgent flights/travel/medical/interview events qualify.
    */
   findImminentCalendarTrigger(
     userTimeZone?: string,
     now = new Date(),
-    opts?: { urgentOnly?: boolean }
+    opts?: { urgentOnly?: boolean; skipMorningBriefedNonEssential?: boolean }
   ): {
     key: string;
     summary: string;
@@ -1032,21 +1542,41 @@ export class LocalConnectorsStore {
     const tz = sanitizeTimeZone(userTimeZone);
     const URGENT_EVENT_RE =
       /\b(flight|fly|airport|boarding|amtrak|train|shuttle|doctor|dentist|hospital|clinic|surgery|medical|urgent|interview)\b/i;
+    const GENERIC_SOLO_BLOCK_RE =
+      /^(?:busy|hold|block|blocked|focus|focus time|deep work|do not disturb|dnd|tentative|out of office|ooo|lunch|lunch break|commute|gym|workout|scheduled meeting|meeting|sync|catch up|placeholder)$/i;
+    const skipBriefed = opts?.skipMorningBriefedNonEssential !== false;
 
     for (const ev of this.data.events) {
       if (isPublicHolidayObservance(ev)) continue;
       const parsed = parseCalendarEventStart(ev, tz);
       if (!parsed || parsed.isAllDay) continue;
       const diffMin = Math.round((parsed.startMs - nowMs) / 60_000);
-      // Fire between 10 minutes and 105 minutes before start (and allow up to 10 min after if tick just woke up)
-      if (diffMin < -10 || diffMin > 105) continue;
       const isUrgentEvent = URGENT_EVENT_RE.test(`${ev.title} ${ev.location || ''} ${ev.notes || ''}`);
+      const physicalLocation = isPhysicalLocation(ev.location) ? ev.location!.trim() : undefined;
+      const hasAttendees = Boolean(ev.attendees?.length);
+
+      // Tighter lead window for routine/virtual events (10..55 min); wider (10..95 min) only for travel/urgent events
+      const maxLeadMin = physicalLocation || isUrgentEvent ? 95 : 55;
+      if (diffMin < -10 || diffMin > maxLeadMin) continue;
       if (opts?.urgentOnly && !isUrgentEvent) continue;
+
+      // Skip generic solo calendar blocks ("Busy", "Focus time", "Scheduled meeting") with no attendees & no physical location
+      if (!isUrgentEvent && !physicalLocation && !hasAttendees && GENERIC_SOLO_BLOCK_RE.test(ev.title.trim())) {
+        continue;
+      }
+
+      // Avoid redundant nagging if today's Morning Check-In already briefed this event — unless travel time, urgent stakes, or imminent external meeting!
+      const briefedToday = this.data.morningBriefedEventIds?.[parsed.dateKey] || [];
+      if (skipBriefed && briefedToday.includes(ev.id)) {
+        const deservesSecondTap =
+          isUrgentEvent || Boolean(physicalLocation) || (hasAttendees && diffMin <= 40);
+        if (!deservesSecondTap) continue;
+      }
+
       const key = `real-cal-soon-${ev.id}-${parsed.startKey}`;
       if (this.data.nudgedKeys.includes(key)) continue;
 
       const humanWindow = formatCalendarEventWindow(ev.startIso || ev.start, ev.end, tz);
-      const physicalLocation = isPhysicalLocation(ev.location) ? ev.location!.trim() : undefined;
       const attPart = ev.attendees?.length
         ? ` with ${ev.attendees
             .slice(0, 3)
@@ -1071,8 +1601,9 @@ export class LocalConnectorsStore {
   }
 
   /**
-   * Finds important/high-prep upcoming calendar events happening in the next 12–28 hours
-   * (or tomorrow for all-day personal events; up to 48 hours when `includeAnySoon` is true on manual checks).
+   * Finds truly high-prep upcoming calendar events happening in the next 12–28 hours
+   * (flights, trips, medical appointments, interviews, weddings/birthdays, or tomorrow's all-day personal milestones).
+   * Never nags day-before for ordinary meetings, calls, lunches, or casual evening plans!
    */
   findUpcomingPrepCalendarTrigger(
     userTimeZone?: string,
@@ -1106,10 +1637,9 @@ export class LocalConnectorsStore {
 
       const isHighPrep =
         Boolean(opts?.includeAnyWithinHours) ||
-        Boolean(ev.attendees?.length) ||
-        Boolean(ev.location?.trim()) ||
-        /\b(flight|fly|airport|doctor|dentist|checkup|vet|interview|dinner|lunch|reservation|trip|hotel|wedding|birthday|anniversary|concert|game|show|appointment|meeting|call with)\b/i.test(
-          `${ev.title} ${ev.notes || ''}`
+        parsed.isAllDay ||
+        /\b(flight|fly|airport|train|amtrak|hotel|trip|vacation|doctor|dentist|checkup|vet|hospital|clinic|surgery|medical|interview|wedding|birthday|anniversary)\b/i.test(
+          `${ev.title} ${ev.location || ''} ${ev.notes || ''}`
         );
       if (!isHighPrep) continue;
 
@@ -1131,12 +1661,13 @@ export class LocalConnectorsStore {
   }
 
   /**
-   * Returns fresh, un-evaluated, non-spammy Gmail inbox candidates for intelligent LLM proactive triage.
-   * Automatically skips bulk promos/newsletters, threads the user already replied to, and previously evaluated IDs.
+   * Returns fresh, un-evaluated, high-signal Gmail inbox candidates for intelligent LLM proactive triage.
+   * Automatically skips bulk promos/newsletters, ticketing/event blasts, routine card transaction alerts,
+   * muted senders, threads the user already replied to, and previously evaluated IDs.
    */
   findProactiveGmailCandidates(
     now = new Date(),
-    opts?: { maxAgeHours?: number; includeEvaluated?: boolean }
+    opts?: { maxAgeHours?: number; includeEvaluated?: boolean; strictMorning?: boolean }
   ): Array<{
     id: string;
     from: string;
@@ -1145,11 +1676,14 @@ export class LocalConnectorsStore {
     receivedAt: string;
     snippet: string;
     isKnownContact: boolean;
+    isUnread?: boolean;
   }> {
     if (!this.data.enabled.gmail || !this.data.emails.length) return [];
     const nowMs = now.getTime();
     const maxAgeMs = (opts?.maxAgeHours ?? 36) * 3_600_000;
     const evaluatedSet = new Set(this.data.evaluatedEmailIds || []);
+    const rejectedNoiseSet = new Set(this.data.rejectedNoiseEmailIds || []);
+    const mutedSenders = this.data.mutedProactiveSenders || [];
     // Only treat someone as a trusted "known contact" if the user actually emailed them, met with them, or mentioned them in chat!
     const knownContactEmails = new Set(
       (this.data.learnedContacts || [])
@@ -1181,6 +1715,8 @@ export class LocalConnectorsStore {
 
     for (const m of this.data.emails) {
       if (!m?.id) continue;
+      // Never resurface emails already rejected as noise by Gmail triage (even when includeEvaluated is true for Morning Check-In!)
+      if (rejectedNoiseSet.has(m.id)) continue;
       if (this.data.nudgedKeys.includes(`real-gmail-${m.id}`)) continue;
       if (!opts?.includeEvaluated && evaluatedSet.has(m.id)) continue;
 
@@ -1197,7 +1733,10 @@ export class LocalConnectorsStore {
 
       const senderEmail = (m.fromEmail || '').trim().toLowerCase();
       const isKnownContact = Boolean(senderEmail && knownContactEmails.has(senderEmail));
-      const check = classifyProactiveGmailCandidate(m, isKnownContact);
+      const check = classifyProactiveGmailCandidate(m, isKnownContact, {
+        mutedSenders,
+        strictMorning: opts?.strictMorning,
+      });
       if (!check.include) continue;
 
       candidates.push({
@@ -1208,6 +1747,7 @@ export class LocalConnectorsStore {
         receivedAt: m.receivedAt,
         snippet: m.snippet,
         isKnownContact,
+        ...(typeof m.isUnread === 'boolean' ? { isUnread: m.isUnread } : {}),
         score: check.score,
       });
     }
@@ -1220,29 +1760,36 @@ export class LocalConnectorsStore {
 
   /**
    * Builds a daily morning briefing payload for today in the user's local timezone.
-   * Returns null if already sent today OR if today has zero real highlights (never sends empty spam!).
+   * Returns null if already sent today OR if today has zero real highlights (never sends empty or promo spam!).
    */
   buildMorningBriefingTrigger(
     userTimeZone?: string,
     upcomingMemoryLines: string[] = [],
     now = new Date(),
     activeTaskLines: string[] = []
-  ): { key: string; todayItemsSummary: string } | null {
+  ): { key: string; todayKey: string; todayItemsSummary: string; eventIds: string[]; emailIds: string[] } | null {
     const tz = sanitizeTimeZone(userTimeZone);
     const todayZ = getZonedParts(now, tz);
     const todayKey = `${todayZ.year}-${String(todayZ.month).padStart(2, '0')}-${String(todayZ.day).padStart(2, '0')}`;
     const key = `morning-brief-${todayKey}`;
     if (this.data.nudgedKeys.includes(key)) return null;
 
+    const GENERIC_MORNING_SKIP_RE = /^(?:busy|hold|block|blocked|focus|focus time|deep work|do not disturb|dnd|lunch break|commute)$/i;
     const highlights: string[] = [];
+    const eventIds: string[] = [];
+    const emailIds: string[] = [];
 
     if (this.data.enabled.calendar) {
       for (const ev of this.data.events) {
         if (isPublicHolidayObservance(ev)) continue;
         const parsed = parseCalendarEventStart(ev, tz);
         if (!parsed || parsed.dateKey !== todayKey) continue;
+        if (!ev.attendees?.length && !isPhysicalLocation(ev.location) && GENERIC_MORNING_SKIP_RE.test(ev.title.trim())) {
+          continue;
+        }
         const win = formatCalendarEventWindow(ev.startIso || ev.start, ev.end, tz);
         highlights.push(`- Calendar: "${ev.title}" (${win}${ev.location ? `, at ${ev.location}` : ''})`);
+        eventIds.push(ev.id);
         if (highlights.length >= 5) break;
       }
     }
@@ -1268,17 +1815,20 @@ export class LocalConnectorsStore {
       highlights.push(`- Active task: ${taskLine}`);
     }
 
-    if (this.data.enabled.gmail && highlights.length < 7) {
-      const recentNotable = this.findProactiveGmailCandidates(now, { maxAgeHours: 18, includeEvaluated: true })
-        .filter((e) => e.isKnownContact || !isAutomatedContactEmail(e.fromEmail || ''))
-        .slice(0, 2);
+    if (this.data.enabled.gmail && highlights.length < 6) {
+      const recentNotable = this.findProactiveGmailCandidates(now, {
+        maxAgeHours: 18,
+        includeEvaluated: true,
+        strictMorning: true,
+      }).slice(0, 2);
       for (const m of recentNotable) {
-        highlights.push(`- Recent email from ${m.from}: "${m.subject}"`);
+        highlights.push(`- Important email from ${m.from}: "${m.subject}"`);
+        emailIds.push(m.id);
       }
     }
 
     if (highlights.length === 0) return null;
-    return { key, todayItemsSummary: highlights.join('\n') };
+    return { key, todayKey, todayItemsSummary: highlights.join('\n'), eventIds, emailIds };
   }
 
   /**
@@ -1435,10 +1985,22 @@ export class LocalConnectorsStore {
   }
 
   /**
-   * Atomically records a nudged key + proactive sent timestamp (and optional evaluated email ID)
-   * in ONE single encrypted write to respect Cloud Run GCS FUSE's 1-write/sec limit.
+   * Atomically records a nudged key + proactive sent timestamp (and optional evaluated email IDs,
+   * daily budget accounting, and morning-briefed event IDs) in ONE single encrypted write to respect
+   * Cloud Run GCS FUSE's 1-write/sec limit.
    */
-  markProactiveDelivered(key: string, evaluatedEmailIds: string[] = []) {
+  markProactiveDelivered(
+    key: string,
+    evaluatedEmailIds: string[] = [],
+    opts?: {
+      countTowardDailyBudget?: boolean;
+      updateCooldown?: boolean;
+      morningBriefDateKey?: string;
+      morningBriefEventIds?: string[];
+      now?: Date;
+    }
+  ) {
+    const nowIso = (opts?.now || new Date()).toISOString();
     if (!this.data.nudgedKeys.includes(key)) {
       this.data.nudgedKeys.push(key);
       if (this.data.nudgedKeys.length > 400) {
@@ -1452,25 +2014,131 @@ export class LocalConnectorsStore {
       }
       this.data.evaluatedEmailIds = Array.from(set).slice(-250);
     }
-    this.data.lastProactiveSentAt = new Date().toISOString();
+    if (opts?.countTowardDailyBudget !== false) {
+      const list = [...(this.data.dailyProactiveTimestamps || []), nowIso];
+      this.data.dailyProactiveTimestamps = list.slice(-30);
+    }
+    if (opts?.morningBriefDateKey && opts.morningBriefEventIds?.length) {
+      const map = { ...(this.data.morningBriefedEventIds || {}) };
+      const existing = new Set(map[opts.morningBriefDateKey] || []);
+      for (const id of opts.morningBriefEventIds) {
+        if (id) existing.add(id);
+      }
+      map[opts.morningBriefDateKey] = Array.from(existing).slice(0, 30);
+      // Keep only the last 3 date keys so storage stays compact
+      const trimmedKeys = Object.keys(map).sort().slice(-3);
+      this.data.morningBriefedEventIds = Object.fromEntries(trimmedKeys.map((k) => [k, map[k]]));
+    }
+    if (opts?.updateCooldown !== false) {
+      this.data.lastProactiveSentAt = nowIso;
+    }
     this.persist();
     this.emit();
   }
 
-  markEmailsEvaluated(ids: string[]) {
+  markEmailsEvaluated(ids: string[], opts?: { rejectedAsNoise?: boolean }) {
     if (!ids.length) return;
     const set = new Set(this.data.evaluatedEmailIds || []);
+    const noiseSet = new Set(this.data.rejectedNoiseEmailIds || []);
     let changed = false;
     for (const id of ids) {
       if (id && !set.has(id)) {
         set.add(id);
         changed = true;
       }
+      if (opts?.rejectedAsNoise && id && !noiseSet.has(id)) {
+        noiseSet.add(id);
+        changed = true;
+      }
     }
     if (changed) {
       this.data.evaluatedEmailIds = Array.from(set).slice(-250);
+      if (opts?.rejectedAsNoise) {
+        this.data.rejectedNoiseEmailIds = Array.from(noiseSet).slice(-250);
+      }
       this.persist();
     }
+  }
+
+  getDailyProactiveCount(userTimeZone?: string, now = new Date()): number {
+    const tz = sanitizeTimeZone(userTimeZone);
+    const todayZ = getZonedParts(now, tz);
+    const todayKey = `${todayZ.year}-${String(todayZ.month).padStart(2, '0')}-${String(todayZ.day).padStart(2, '0')}`;
+    let count = 0;
+    for (const ts of this.data.dailyProactiveTimestamps || []) {
+      const ms = Date.parse(ts);
+      if (Number.isNaN(ms)) continue;
+      const z = getZonedParts(new Date(ms), tz);
+      const k = `${z.year}-${String(z.month).padStart(2, '0')}-${String(z.day).padStart(2, '0')}`;
+      if (k === todayKey) count += 1;
+    }
+    return count;
+  }
+
+  getMutedProactiveSenders(): string[] {
+    return [...(this.data.mutedProactiveSenders || [])];
+  }
+
+  muteProactiveSender(rawTarget: string): string | null {
+    const clean = normalizeProactiveMuteEntry(rawTarget);
+    if (!clean) return null;
+    const existing = new Set(this.data.mutedProactiveSenders || []);
+    if (!existing.has(clean)) {
+      existing.add(clean);
+      this.data.mutedProactiveSenders = Array.from(existing).slice(-80);
+      this.persist();
+      this.emit();
+    }
+    return clean;
+  }
+
+  unmuteProactiveSender(rawTarget: string): boolean {
+    const target = (rawTarget || '').trim().toLowerCase();
+    const normalized = normalizeProactiveMuteEntry(rawTarget) || target;
+    const before = this.data.mutedProactiveSenders || [];
+    const after = before.filter((s) => s !== target && s !== normalized);
+    if (after.length === before.length) return false;
+    this.data.mutedProactiveSenders = after;
+    if (this.data.proactiveDismissCounts) {
+      delete this.data.proactiveDismissCounts[target];
+      delete this.data.proactiveDismissCounts[normalized];
+    }
+    this.persist();
+    this.emit();
+    return true;
+  }
+
+  /**
+   * Records a user dismissal ("Ignore") on a proactive alert so Haven learns what the user doesn't care about.
+   * Auto-mutes non-consumer company domains after 2 ignores (or individual addresses/names after 3 ignores).
+   */
+  recordProactiveDismissal(
+    rawTarget: string | null | undefined,
+    opts?: { autoMuteThreshold?: number }
+  ): { target: string | null; count: number; autoMuted: string | null } {
+    const target = rawTarget ? normalizeProactiveMuteEntry(rawTarget) : null;
+    if (!target) return { target: null, count: 0, autoMuted: null };
+    const counts = { ...(this.data.proactiveDismissCounts || {}) };
+    const nextCount = (counts[target] || 0) + 1;
+    counts[target] = nextCount;
+    const entries = Object.entries(counts);
+    this.data.proactiveDismissCounts =
+      entries.length > 120 ? Object.fromEntries(entries.slice(-120)) : counts;
+
+    const isCorporateDomain = target.includes('.') && !target.includes('@');
+    const threshold = opts?.autoMuteThreshold ?? (isCorporateDomain ? 2 : 3);
+    let autoMuted: string | null = null;
+    if (nextCount >= threshold) {
+      const existing = new Set(this.data.mutedProactiveSenders || []);
+      if (!existing.has(target)) {
+        existing.add(target);
+        this.data.mutedProactiveSenders = Array.from(existing).slice(-80);
+      }
+      autoMuted = target;
+    }
+    this.persist();
+    this.emit();
+    return { target, count: nextCount, autoMuted };
   }
 
   getLastGoogleBackgroundSyncMs(): number {
