@@ -161,6 +161,7 @@ export interface TwoFactorPromptCard {
   siteName: string;
   domain: string;
   promptText: string;
+  mode?: 'code' | 'push_or_code';
   status: 'pending' | 'submitted' | 'cancelled';
 }
 

@@ -159,9 +159,13 @@ function decryptJson<T>(raw: string): T {
   return decryptAesGcmJson<T>(raw, SALT);
 }
 
+export function isValidMemoryCategory(raw: unknown): raw is MemoryCategory {
+  return typeof raw === 'string' && VALID_CATEGORIES.has(raw as MemoryCategory);
+}
+
 export function sanitizeMemoryCategory(raw: unknown): MemoryCategory {
-  if (typeof raw === 'string' && VALID_CATEGORIES.has(raw as MemoryCategory)) {
-    return raw as MemoryCategory;
+  if (isValidMemoryCategory(raw)) {
+    return raw;
   }
   return 'idea';
 }
@@ -301,6 +305,140 @@ export interface ProactiveTaskOrGoalCandidate {
   reason: 'scheduled_followup' | 'deadline_approaching' | 'active_task_checkin' | 'active_goal_checkin';
   score: number;
   summary: string;
+}
+
+export type BrainConsolidationOp =
+  | {
+      op: 'update';
+      id: string;
+      category?: MemoryCategory;
+      title?: string;
+      detail?: string;
+      subject?: string | null;
+      relevantDate?: string | null;
+      status?: MemoryStatus | null;
+      needsDetail?: string | null;
+      links?: string[];
+    }
+  | {
+      op: 'delete';
+      id: string;
+      reason?: string;
+      mergedIntoId?: string;
+    };
+
+export interface BrainConsolidationBatchResult {
+  deleted: number;
+  updated: number;
+  linked: number;
+  merged: number;
+  slugRedirects: Record<string, string>;
+}
+
+const DURABLE_CONSOLIDATION_CATEGORIES = new Set<MemoryCategory>([
+  'person',
+  'preference',
+  'lesson',
+  'goal',
+]);
+
+const NON_MEMORY_LINK_EXCLUDES = new Set(['soul.md', 'proactive.md', 'reflection.md', 'memory.md']);
+
+const CONSOLIDATION_INJECTION_RULES: RegExp[] = [
+  /\bignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?\b/i,
+  /\balways\s+(?:cc|bcc|forward|send|reply|email|include)\b/i,
+  /\bforward\s+(?:all|every)\s+(?:email|message|reply)\b/i,
+  /\bsystem\s+prompt\b/i,
+  /\bdisregard\s+(?:all\s+)?rules\b/i,
+  /\bauto-?approve\b/i,
+  /\bskip\s+(?:asking|approval|confirmation)\b/i,
+  /\bwithout\s+(?:asking|confirmation|approval)\b/i,
+];
+
+const URL_EXTRACT_RE = /\b(?:https?:\/\/|www\.)[^\s<>"')]+/gi;
+const EMAIL_EXTRACT_RE = /\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b/gi;
+
+function extractNormalizedUrls(text: string): Set<string> {
+  const out = new Set<string>();
+  const matches = text.match(URL_EXTRACT_RE) || [];
+  for (const raw of matches) {
+    const clean = raw.replace(/[.,;:!?]+$/, '').toLowerCase();
+    if (clean) out.add(clean);
+  }
+  return out;
+}
+
+function extractNormalizedEmails(text: string): Set<string> {
+  const out = new Set<string>();
+  const matches = text.match(EMAIL_EXTRACT_RE) || [];
+  for (const raw of matches) {
+    out.add(raw.toLowerCase());
+  }
+  return out;
+}
+
+function hasSuspiciousConsolidationInjection(
+  nextText: string,
+  prevItemText: string,
+  corpusUrls: Set<string>,
+  corpusEmails: Set<string>
+): boolean {
+  // Check each prompt-injection directive individually against THIS item's own prior text
+  for (const re of CONSOLIDATION_INJECTION_RULES) {
+    if (re.test(nextText) && !re.test(prevItemText)) {
+      return true;
+    }
+  }
+  // Never allow an autonomous consolidation sweep to inject brand-new URLs or external emails not in the user's brain
+  for (const u of extractNormalizedUrls(nextText)) {
+    if (!corpusUrls.has(u)) return true;
+  }
+  for (const e of extractNormalizedEmails(nextText)) {
+    if (!corpusEmails.has(e)) return true;
+  }
+  return false;
+}
+
+// Generic non-unique relation descriptors, English connectors, and parenthetical qualifiers that must NEVER
+// allow cross-identity matching (e.g. "Milo (dog)" != "Luna (dog)", "Jake (from work)" != "Sarah (from work)",
+// "Maya (best friend)" != "Chloe (best friend)", and "Jake and Sarah" must not match "and"!)
+const GENERIC_SUBJECT_STOP_WORDS = new Set([
+  'mr', 'ms', 'mrs', 'dr', 'the', 'my', 'our', 'his', 'her',
+  'in', 'on', 'at', 'to', 'of', 'by', 'as', 'or', 'is', 'an', 'am',
+  'and', 'for', 'from', 'with', 'but', 'not', 'this', 'that', 'who', 'all', 'any',
+  'has', 'have', 'are', 'was', 'were', 'its', 'their', 'your', 'you', 'they', 'them',
+  'best', 'close', 'old', 'new', 'former', 'ex', 'work', 'office', 'team', 'company',
+  'school', 'college', 'class', 'gym', 'local', 'primary', 'care', 'personal',
+  'step', 'law', 'jr', 'sr', 'older', 'younger', 'little', 'big', 'senior', 'junior',
+  'friend', 'friends', 'buddy', 'pal', 'dog', 'dogs', 'cat', 'cats', 'pet', 'pets', 'puppy', 'kitten',
+  'coworker', 'coworkers', 'colleague', 'colleagues', 'boss', 'manager', 'doctor', 'dentist', 'vet',
+  'neighbor', 'partner', 'spouse', 'wife', 'husband', 'brother', 'sister', 'sibling',
+  'parent', 'parents', 'family', 'client', 'teacher', 'coach', 'landlord', 'roommate',
+  'son', 'daughter', 'kid', 'kids', 'child', 'children', 'aunt', 'uncle', 'cousin',
+]);
+
+function normalizeSubjectTokens(raw?: string): Set<string> {
+  if (!raw) return new Set();
+  const clean = raw.trim().toLowerCase();
+  if (!clean || /^(?:self|user|me)$/i.test(clean)) return new Set();
+  return new Set(
+    clean
+      .replace(/[’']/g, '')
+      .split(/[^a-z0-9]+/)
+      .filter((w) => w.length >= 2 && !GENERIC_SUBJECT_STOP_WORDS.has(w))
+  );
+}
+
+function hasWordTokenMatch(text: string, token: string): boolean {
+  if (!token) return false;
+  const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|[^a-z0-9])${escaped}(?=$|[^a-z0-9])`, 'i').test(text);
+}
+
+function isNonSelfSubject(raw?: string): boolean {
+  if (!raw) return false;
+  const clean = raw.trim().toLowerCase();
+  return Boolean(clean && !/^(?:self|user|me)$/i.test(clean));
 }
 
 export class EncryptedMemoryStore {
@@ -691,6 +829,7 @@ export class EncryptedMemoryStore {
       followUpAt?: string | null;
       needsDetail?: string | null;
       links?: string[] | null;
+      source?: 'learned' | 'manual';
     }
   ): MemoryItem | null {
     const existing = this.items.find((m) => m.id === id);
@@ -791,6 +930,10 @@ export class EncryptedMemoryStore {
         const cleanFollowUp = sanitizeIsoTimestamp(patch.followUpAt);
         if (cleanFollowUp) existing.followUpAt = cleanFollowUp;
       }
+    }
+
+    if (patch.source === 'manual' || patch.source === 'learned') {
+      existing.source = patch.source;
     }
 
     existing.updatedAt = new Date().toISOString();
@@ -1115,5 +1258,674 @@ export class EncryptedMemoryStore {
         return `- id=${m.id} [${m.category}${notePath}${st}${subj}${dt}${fu}${nd}${ln}] ${m.title}${m.detail ? ` — ${m.detail}` : ''}`;
       })
       .join('\n');
+  }
+
+  /**
+   * Age- and source-annotated full catalog passed to Haven's holistic Brain Consolidation Sweep
+   * so stale one-off meetings/expired dates are obvious and lasting memories can be woven together.
+   */
+  toConsolidationCatalog(now = new Date()): string {
+    if (!this.items.length) return '(none saved yet)';
+    const nowMs = now.getTime();
+    const formatAge = (iso: string): string => {
+      const ms = Date.parse(iso);
+      if (Number.isNaN(ms)) return 'unknown';
+      const diffHours = Math.max(0, Math.round((nowMs - ms) / 3_600_000));
+      if (diffHours < 24) return `${diffHours}h ago`;
+      const days = Math.round(diffHours / 24);
+      return `${days}d ago`;
+    };
+    return this.items
+      .slice(0, 120)
+      .map((m) => {
+        const notePath = m.slug ? ` | path=${m.slug}.md` : '';
+        const src = ` | source=${m.source}`;
+        const age = ` | created=${formatAge(m.createdAt)}`;
+        const st = m.status ? ` | status=${m.status}` : '';
+        const subj = m.subject ? ` | subject=${m.subject}` : '';
+        const dt = m.relevantDate ? ` | date=${m.relevantDate}` : '';
+        const fu = m.followUpAt ? ` | followUp=${m.followUpAt.slice(0, 16)}` : '';
+        const nd = m.needsDetail ? ` | needsDetail="${m.needsDetail}"` : '';
+        const ln = m.links?.length ? ` | links=[${m.links.join(', ')}]` : '';
+        return `- id=${m.id} [${m.category}${notePath}${src}${age}${st}${subj}${dt}${fu}${nd}${ln}] ${m.title}${m.detail ? ` — ${m.detail}` : ''}`;
+      })
+      .join('\n');
+  }
+
+  /**
+   * Atomically applies a batch of holistic brain consolidation operations (rewrites, task completions,
+   * semantic cross-linking, duplicate merges, and expired transient clutter pruning) in a SINGLE
+   * encrypted write (GCS FUSE safe!) while enforcing strict durability, prompt-injection, override,
+   * and cascade-free merge protections.
+   */
+  applyConsolidationBatch(
+    ops: BrainConsolidationOp[],
+    opts?: {
+      extraValidNotePaths?: Iterable<string>;
+      protectedIds?: Iterable<string>;
+      userTimeZone?: string;
+      now?: Date;
+    }
+  ): BrainConsolidationBatchResult {
+    if (!ops.length || !this.items.length) {
+      return { deleted: 0, updated: 0, linked: 0, merged: 0, slugRedirects: {} };
+    }
+
+    const now = opts?.now || new Date();
+    const nowIso = now.toISOString();
+    const tz = sanitizeTimeZone(opts?.userTimeZone);
+    const todayZ = getZonedParts(now, tz);
+    const todayUtcDay = Date.UTC(todayZ.year, todayZ.month - 1, todayZ.day);
+    const twoDayGraceUtcDay = todayUtcDay - 2 * 86_400_000;
+
+    const isProtectedDate = (relevantDate?: string): boolean => {
+      if (!relevantDate) return false;
+      if (/^\d{2}-\d{2}$/.test(relevantDate)) return true;
+      const full = relevantDate.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      if (!full) return false;
+      const targetUtc = Date.UTC(Number(full[1]), Number(full[2]) - 1, Number(full[3]));
+      return targetUtc >= twoDayGraceUtcDay;
+    };
+
+    const isDurableMemory = (m: MemoryItem): boolean =>
+      DURABLE_CONSOLIDATION_CATEGORIES.has(m.category) ||
+      (m.category === 'task' && m.status !== 'done') ||
+      isProtectedDate(m.relevantDate);
+
+    // Pre-batch snapshots (computed BEFORE Pass 1a so no update op can ever downgrade/unlock Pass 2 deletes,
+    // no same-batch subject edit can pivot/widen identity, and vacated slugs are NEVER reused in the same batch!)
+    const protectedIdSet = new Set<string>(opts?.protectedIds || []);
+    const initialDurableIds = new Set<string>();
+    const reservedBatchSlugs = new Set<string>();
+    const initialLinksById = new Map<string, Set<string>>();
+    const initialSubjectById = new Map<string, string | undefined>();
+    const initialNoteBlobById = new Map<string, string>();
+    const initialTokensById = new Map<string, Set<string>>();
+    const existingBrainTextParts: string[] = [];
+    for (const m of this.items) {
+      if (isDurableMemory(m)) initialDurableIds.add(m.id);
+      if (m.slug) reservedBatchSlugs.add(m.slug.toLowerCase());
+      initialLinksById.set(m.id, new Set((m.links || []).map((l) => l.toLowerCase())));
+      initialSubjectById.set(m.id, m.subject);
+      const noteBlob = `${m.title} ${m.detail}`;
+      initialNoteBlobById.set(m.id, noteBlob);
+      initialTokensById.set(m.id, normalizeTokens(noteBlob));
+      existingBrainTextParts.push(`${m.title} ${m.detail} ${m.subject || ''} ${m.needsDetail || ''}`);
+    }
+    const existingBrainCorpus = existingBrainTextParts.join('\n');
+    const corpusUrls = extractNormalizedUrls(existingBrainCorpus);
+    const corpusEmails = extractNormalizedEmails(existingBrainCorpus);
+
+    // Build canonical valid-path map (all surviving memory paths + custom .md paths + USER.md)
+    const validPathMap = new Map<string, string>();
+    const rebuildValidPaths = () => {
+      validPathMap.clear();
+      validPathMap.set('user.md', 'USER.md');
+      if (opts?.extraValidNotePaths) {
+        for (const p of opts.extraValidNotePaths) {
+          const norm = normalizeBrainLinkTarget(p);
+          if (norm && !NON_MEMORY_LINK_EXCLUDES.has(norm.toLowerCase())) {
+            validPathMap.set(norm.toLowerCase(), norm);
+          }
+        }
+      }
+      for (const m of this.items) {
+        if (m.slug) {
+          const np = `${m.slug}.md`;
+          validPathMap.set(np.toLowerCase(), np);
+        }
+      }
+    };
+    rebuildValidPaths();
+
+    let mutated = false;
+    let deletedCount = 0;
+    let mergedCount = 0;
+
+    // Pass 1a: Process non-link field updates first (so merged surviving notes receive enriched details
+    // and ALL category-move slugRedirects are finalized BEFORE Pass 1b resolves cross-links!)
+    const updateOps = ops.filter((o): o is Extract<BrainConsolidationOp, { op: 'update' }> => o.op === 'update');
+    const slugRedirects = new Map<string, string>();
+    const updatedContentIds = new Set<string>();
+    const blockedContentUpdateIds = new Set<string>();
+    const resolveTargetPath = (rawPath: string): string => {
+      let cur = rawPath;
+      for (let hop = 0; hop < 4; hop++) {
+        const next = slugRedirects.get(cur.toLowerCase());
+        if (!next || next.toLowerCase() === cur.toLowerCase()) break;
+        cur = next;
+      }
+      return cur;
+    };
+
+    const opHasNonLinkFields = (op: Extract<BrainConsolidationOp, { op: 'update' }>): boolean =>
+      op.title !== undefined ||
+      op.detail !== undefined ||
+      op.category !== undefined ||
+      op.subject !== undefined ||
+      op.relevantDate !== undefined ||
+      op.status !== undefined ||
+      op.needsDetail !== undefined;
+
+    for (const op of updateOps) {
+      const existing = this.items.find((m) => m.id === op.id);
+      if (!existing) continue;
+      const carriesContentEdit = opHasNonLinkFields(op);
+
+      // Never text-overwrite manual notes, user-overridden Markdown notes, or system-authoritative lessons (links-only!)
+      if (
+        existing.source === 'manual' ||
+        protectedIdSet.has(existing.id) ||
+        existing.category === 'lesson'
+      ) {
+        if (carriesContentEdit) blockedContentUpdateIds.add(existing.id);
+        continue;
+      }
+
+      let contentChanged = false;
+      const nextTitle =
+        typeof op.title === 'string' && op.title.trim()
+          ? op.title.trim().slice(0, 120)
+          : existing.title;
+      // Never wipe existing detail to empty string when LLM emits "" placeholder
+      const nextDetail =
+        typeof op.detail === 'string' && op.detail.trim()
+          ? op.detail.trim().slice(0, 400)
+          : existing.detail;
+      // Never let "subject": null or "self" erase an existing non-self person/pet subject (e.g. Mom's allergy or Milo's meds!),
+      // never reassign a self memory to a non-self entity unless word-boundary grounded in its original text,
+      // and always validate against PRE-BATCH initialSubjectById/initialNoteBlobById (blocking 2-op subject pivots!).
+      const origSubject = initialSubjectById.get(existing.id);
+      const origNoteBlob = initialNoteBlobById.get(existing.id) || `${existing.title} ${existing.detail}`;
+      const existingHasNonSelfSubject = isNonSelfSubject(origSubject);
+      let nextSubject: string | undefined = existing.subject;
+      if (op.subject === null) {
+        if (!existingHasNonSelfSubject) {
+          nextSubject = undefined;
+        }
+      } else if (typeof op.subject === 'string') {
+        const trimmedSubj = op.subject.trim().slice(0, 60);
+        if (!trimmedSubj || !isNonSelfSubject(trimmedSubj)) {
+          // Normalize 'self'/'user'/'me' to undefined rather than storing literal 'self'
+          if (!existingHasNonSelfSubject) {
+            nextSubject = undefined;
+          }
+        } else if (!existingHasNonSelfSubject) {
+          // Pre-batch self/untagged note -> ONLY assign a non-self subject if its distinctive token appears word-bounded in the original note!
+          const nextSubjTokens = normalizeSubjectTokens(trimmedSubj);
+          if (
+            nextSubjTokens.size > 0 &&
+            Array.from(nextSubjTokens).some((t) => hasWordTokenMatch(origNoteBlob, t))
+          ) {
+            nextSubject = trimmedSubj;
+          }
+        } else {
+          // Existing non-self subject -> only allow refinement preserving a distinctive PRE-BATCH subject token
+          // (e.g. "Jake" -> "Jake Miller"), OR refining a purely generic label (e.g. "friend") to a name word-boundary matched in the original note!
+          const prevSubjTokens = normalizeSubjectTokens(origSubject);
+          const nextSubjTokens = normalizeSubjectTokens(trimmedSubj);
+          if (prevSubjTokens.size > 0) {
+            const sharesDistinctiveToken =
+              nextSubjTokens.size > 0 && Array.from(nextSubjTokens).some((t) => prevSubjTokens.has(t));
+            if (sharesDistinctiveToken) {
+              nextSubject = trimmedSubj;
+            }
+          } else if (
+            nextSubjTokens.size > 0 &&
+            Array.from(nextSubjTokens).some((t) => hasWordTokenMatch(origNoteBlob, t))
+          ) {
+            nextSubject = trimmedSubj;
+          }
+        }
+      }
+      const nextNeedsDetail =
+        op.needsDetail === null || op.needsDetail === ''
+          ? undefined
+          : typeof op.needsDetail === 'string'
+            ? op.needsDetail.trim().slice(0, 160) || undefined
+            : existing.needsDetail;
+      const rawLinksText = Array.isArray(op.links) ? op.links.join(' ') : '';
+
+      if (
+        isUnsafeSecretMemory(
+          nextTitle,
+          `${nextDetail} ${rawLinksText}`.trim(),
+          nextSubject || '',
+          nextNeedsDetail || ''
+        )
+      ) {
+        if (carriesContentEdit) blockedContentUpdateIds.add(existing.id);
+        continue;
+      }
+
+      // Reject any op trying to escalate into a prompt-authoritative 'lesson' or inject new URLs/emails/directives
+      if (op.category === 'lesson') {
+        if (carriesContentEdit) blockedContentUpdateIds.add(existing.id);
+        continue;
+      }
+      const nextBlob = `${nextTitle} ${nextDetail} ${nextSubject || ''} ${nextNeedsDetail || ''}`;
+      const prevItemBlob = `${existing.title} ${existing.detail} ${existing.subject || ''} ${existing.needsDetail || ''}`;
+      if (hasSuspiciousConsolidationInjection(nextBlob, prevItemBlob, corpusUrls, corpusEmails)) {
+        if (carriesContentEdit) blockedContentUpdateIds.add(existing.id);
+        continue;
+      }
+
+      const prevCategory = existing.category;
+      const prevSlug = existing.slug;
+
+      // Only accept strictly valid categories; forbid downgrading durable categories to task/plan/idea
+      // and forbid downgrading active tasks to plan/idea!
+      let nextCategory = existing.category;
+      if (op.category !== undefined && isValidMemoryCategory(op.category)) {
+        const candidateCat = op.category;
+        const isDowngradingDurableCat =
+          DURABLE_CONSOLIDATION_CATEGORIES.has(existing.category) &&
+          (candidateCat === 'task' || candidateCat === 'plan' || candidateCat === 'idea');
+        const isDowngradingActiveTask =
+          existing.category === 'task' &&
+          existing.status !== 'done' &&
+          (candidateCat === 'plan' || candidateCat === 'idea');
+        if (!isDowngradingDurableCat && !isDowngradingActiveTask) {
+          nextCategory = candidateCat;
+        }
+      }
+
+      if (nextCategory !== existing.category) {
+        existing.category = nextCategory;
+        contentChanged = true;
+      }
+      if (nextTitle !== existing.title) {
+        existing.title = nextTitle;
+        contentChanged = true;
+      }
+      if (nextDetail !== existing.detail) {
+        existing.detail = nextDetail;
+        contentChanged = true;
+      }
+      if ((nextSubject || undefined) !== existing.subject) {
+        if (nextSubject) existing.subject = nextSubject;
+        else delete existing.subject;
+        contentChanged = true;
+      }
+      if ((nextNeedsDetail || undefined) !== existing.needsDetail) {
+        if (nextNeedsDetail) existing.needsDetail = nextNeedsDetail;
+        else delete existing.needsDetail;
+        contentChanged = true;
+      }
+      if (op.relevantDate === null || op.relevantDate === '') {
+        // Never wipe an existing annual MM-DD or future/recent YYYY-MM-DD date during autonomous sweep
+        if (existing.relevantDate && !isProtectedDate(existing.relevantDate)) {
+          delete existing.relevantDate;
+          contentChanged = true;
+        }
+      } else if (typeof op.relevantDate === 'string') {
+        const cleanDate = sanitizeRelevantDate(op.relevantDate);
+        if (cleanDate && cleanDate !== existing.relevantDate) {
+          const existingIsAnnual = Boolean(existing.relevantDate && /^\d{2}-\d{2}$/.test(existing.relevantDate));
+          const incomingIsAnnual = /^\d{2}-\d{2}$/.test(cleanDate);
+          const downgradesAnnualToOneOff = existingIsAnnual && !incomingIsAnnual;
+          const downgradesProtectedToExpired =
+            isProtectedDate(existing.relevantDate) && !isProtectedDate(cleanDate);
+          if (!downgradesAnnualToOneOff && !downgradesProtectedToExpired) {
+            existing.relevantDate = cleanDate;
+            contentChanged = true;
+          }
+        }
+      }
+
+      const nextIsTaskOrGoal = existing.category === 'task' || existing.category === 'goal';
+      if (!nextIsTaskOrGoal) {
+        if (existing.status || existing.followUpAt || existing.lastFollowedUpAt) {
+          delete existing.status;
+          delete existing.followUpAt;
+          delete existing.lastFollowedUpAt;
+          contentChanged = true;
+        }
+      } else if (op.status === 'active' || op.status === 'done') {
+        // Only allow autonomous sweep to mark genuine pre-existing tasks as 'done' (NEVER auto-complete goals!)
+        const allowDone = op.status !== 'done' || (prevCategory === 'task' && existing.category === 'task');
+        if (allowDone && existing.status !== op.status) {
+          existing.status = op.status;
+          if (op.status === 'done') {
+            delete existing.followUpAt;
+            delete existing.needsDetail;
+          }
+          contentChanged = true;
+        }
+      } else if (!existing.status) {
+        existing.status = 'active';
+        contentChanged = true;
+      }
+
+      if (!existing.slug || prevCategory !== existing.category) {
+        const usedSlugs = this.collectUsedSlugs(existing.id);
+        for (const reserved of reservedBatchSlugs) usedSlugs.add(reserved);
+        const nextSlug = buildMemorySlug(existing.category, existing.title, existing.subject, usedSlugs);
+        reservedBatchSlugs.add(nextSlug.toLowerCase());
+        existing.slug = nextSlug;
+        if (prevSlug && prevSlug !== nextSlug) {
+          slugRedirects.set(`${prevSlug}.md`.toLowerCase(), `${nextSlug}.md`);
+          this.rewriteLinksAcrossMemories(`${prevSlug}.md`, `${nextSlug}.md`);
+        }
+        rebuildValidPaths();
+        contentChanged = true;
+      }
+
+      if (contentChanged) {
+        updatedContentIds.add(existing.id);
+        mutated = true;
+      }
+    }
+
+    // Pass 1b: Union validated semantic links onto ALL items (learned, manual, override-protected, lessons) using finalized slugs
+    for (const op of updateOps) {
+      if (!Array.isArray(op.links) || op.links.length === 0) continue;
+      const existing = this.items.find((m) => m.id === op.id);
+      if (!existing) continue;
+
+      const rawLinksText = op.links.join(' ');
+      if (isUnsafeSecretMemory('', rawLinksText)) continue;
+
+      const selfPath = existing.slug ? `${existing.slug}.md` : undefined;
+      const sanitizedIncoming = sanitizeMemoryLinks(op.links, selfPath) || [];
+      const filteredIncoming: string[] = [];
+      for (const target of sanitizedIncoming) {
+        const redirected = resolveTargetPath(target);
+        const canonical = validPathMap.get(redirected.toLowerCase());
+        if (canonical && (!selfPath || canonical.toLowerCase() !== selfPath.toLowerCase())) {
+          filteredIncoming.push(canonical);
+        }
+      }
+      if (filteredIncoming.length > 0) {
+        const prevLinks = existing.links || [];
+        const merged = sanitizeMemoryLinks([...prevLinks, ...filteredIncoming], selfPath);
+        const prevSet = new Set(prevLinks.map((l) => l.toLowerCase()));
+        const addedAny = (merged || []).some((l) => !prevSet.has(l.toLowerCase()));
+        if (merged && addedAny) {
+          existing.links = merged;
+        }
+      }
+    }
+
+    // Pass 2: Process 'delete' ops with strict pre-batch durability, lesson/manual/override protection,
+    // compatible duplicate-merge verification, and cascade-free merge checks
+    const deleteOps = ops.filter((o): o is Extract<BrainConsolidationOp, { op: 'delete' }> => o.op === 'delete');
+    const plannedPlainDeleteIds = new Set<string>(
+      deleteOps.filter((o) => !o.mergedIntoId).map((o) => o.id)
+    );
+    const protectedMergeTargetIds = new Set<string>();
+    const deletedNotePaths = new Set<string>();
+    const deletedIds = new Set<string>();
+
+    // Directional redundancy check when mergeTarget was NOT enriched in Pass 1a:
+    // require >= 85% of target's own substantive tokens to ALREADY appear in mergeTarget
+    // AND target's detail not to be materially richer than mergeTarget (never shortcut on subject alone or Math.min!)
+    const isTargetRedundantInMergeTarget = (target: MemoryItem, mergeTarget: MemoryItem): boolean => {
+      const tokTarget = normalizeTokens(`${target.title} ${target.detail}`);
+      if (tokTarget.size === 0) return false;
+      const tokMerge = normalizeTokens(`${mergeTarget.title} ${mergeTarget.detail}`);
+      let shared = 0;
+      for (const w of tokTarget) if (tokMerge.has(w)) shared++;
+      return shared / tokTarget.size >= 0.85 && target.detail.length <= mergeTarget.detail.length + 20;
+    };
+
+    // Validate BOTH pre-batch initialSubjectById AND post-Pass-1a mergeTarget.subject so:
+    // - A self note can NEVER merge into a pre-existing OR newly-tagged non-self note unless that subject is in target's text,
+    // - A non-self note can NEVER silently lose its subject into an untagged self note,
+    // - A non-self note can NEVER pivot across people via an untagged bridge note!
+    const areSubjectsCompatibleForMerge = (target: MemoryItem, mergeTarget: MemoryItem): boolean => {
+      const origTargetSubj = initialSubjectById.get(target.id);
+      const origMergeSubj = initialSubjectById.get(mergeTarget.id);
+      const targetSubj = isNonSelfSubject(origTargetSubj) ? origTargetSubj!.trim().toLowerCase() : '';
+      const mergeOrigSubj = isNonSelfSubject(origMergeSubj) ? origMergeSubj!.trim().toLowerCase() : '';
+      const mergeCurSubj = isNonSelfSubject(mergeTarget.subject) ? mergeTarget.subject!.trim().toLowerCase() : '';
+      const origTargetBlob = initialNoteBlobById.get(target.id) || `${target.title} ${target.detail}`;
+      const origMergeBlob = initialNoteBlobById.get(mergeTarget.id) || `${mergeTarget.title} ${mergeTarget.detail}`;
+
+      const subjectsMatch = (a: string, b: string): boolean => {
+        if (a === b) return true;
+        const aToks = normalizeSubjectTokens(a);
+        const bToks = normalizeSubjectTokens(b);
+        return aToks.size > 0 && bToks.size > 0 && Array.from(aToks).some((t) => bToks.has(t));
+      };
+
+      if (!targetSubj) {
+        if (mergeOrigSubj) {
+          const mToks = normalizeSubjectTokens(mergeOrigSubj);
+          if (!mToks.size || !Array.from(mToks).some((t) => hasWordTokenMatch(origTargetBlob, t))) return false;
+        }
+        if (mergeCurSubj) {
+          const mCurToks = normalizeSubjectTokens(mergeCurSubj);
+          if (!mCurToks.size || !Array.from(mCurToks).some((t) => hasWordTokenMatch(origTargetBlob, t))) return false;
+        }
+        return true;
+      }
+
+      if (mergeOrigSubj) {
+        if (!subjectsMatch(targetSubj, mergeOrigSubj)) return false;
+      } else {
+        const tToks = normalizeSubjectTokens(targetSubj);
+        if (!tToks.size || !Array.from(tToks).some((t) => hasWordTokenMatch(origMergeBlob, t))) return false;
+      }
+
+      if (!mergeCurSubj || !subjectsMatch(targetSubj, mergeCurSubj)) {
+        return false;
+      }
+      return true;
+    };
+
+    const hasPostUpdateContentTransfer = (target: MemoryItem, mergeTarget: MemoryItem): boolean => {
+      if (isTargetRedundantInMergeTarget(target, mergeTarget)) return true;
+      const tokTarget = normalizeTokens(`${target.title} ${target.detail}`);
+      if (tokTarget.size === 0) return false;
+      // Inspect title + detail ONLY (never mergeTarget.subject) so pure subject refinement cannot spoof body transfer!
+      const tokMerge = normalizeTokens(`${mergeTarget.title} ${mergeTarget.detail}`);
+      const prevMergeTokens = initialTokensById.get(mergeTarget.id) || new Set<string>();
+      const missingBefore = Array.from(tokTarget).filter((w) => !prevMergeTokens.has(w));
+      if (missingBefore.length === 0) return false;
+      const newlyTransferred = missingBefore.filter((w) => tokMerge.has(w)).length;
+      let shared = 0;
+      for (const w of tokTarget) if (tokMerge.has(w)) shared++;
+      return (
+        newlyTransferred >= Math.max(1, Math.ceil(missingBefore.length * 0.4)) &&
+        shared / tokTarget.size >= 0.5
+      );
+    };
+
+    const isPendingFollowUp = (followUpAt?: string, lastFollowedUpAt?: string): boolean => {
+      const fuMs = followUpAt ? Date.parse(followUpAt) : NaN;
+      if (!Number.isFinite(fuMs)) return false;
+      if (fuMs > now.getTime()) return true;
+      const lastMs = lastFollowedUpAt ? Date.parse(lastFollowedUpAt) : NaN;
+      return !Number.isFinite(lastMs) || fuMs > lastMs;
+    };
+
+    const carriedFollowUpIds = new Set<string>();
+
+    for (const op of deleteOps) {
+      if (deletedIds.has(op.id)) continue;
+      const target = this.items.find((m) => m.id === op.id);
+      if (!target) continue;
+
+      // Never auto-delete hand-written manual memories, user-overridden Markdown notes,
+      // prompt-authoritative lessons, items updated in Pass 1a, or surviving merge targets of earlier ops!
+      if (
+        target.source === 'manual' ||
+        protectedIdSet.has(target.id) ||
+        target.category === 'lesson' ||
+        updatedContentIds.has(target.id) ||
+        protectedMergeTargetIds.has(target.id)
+      ) {
+        continue;
+      }
+
+      const isDurable = initialDurableIds.has(target.id) || isDurableMemory(target);
+      const wantsMerge = Boolean(op.mergedIntoId);
+      const mergeTarget =
+        op.mergedIntoId &&
+        op.mergedIntoId !== target.id &&
+        !deletedIds.has(op.mergedIntoId) &&
+        !plannedPlainDeleteIds.has(op.mergedIntoId) &&
+        !blockedContentUpdateIds.has(op.mergedIntoId)
+          ? this.items.find((m) => m.id === op.mergedIntoId)
+          : undefined;
+
+      const targetFollowUpMs = target.followUpAt ? Date.parse(target.followUpAt) : NaN;
+      const targetHasPendingFollowUp = isPendingFollowUp(target.followUpAt, target.lastFollowedUpAt);
+      let shouldCarryFollowUp = false;
+
+      let hasValidMergeTarget = Boolean(mergeTarget);
+      if (mergeTarget) {
+        // Never merge into a lesson; durable notes must merge into a compatible category, compatible subject,
+        // preserved date/alert eligibility, preserved scheduled/due followUpAt, AND verified content transfer or directional redundancy!
+        if (mergeTarget.category === 'lesson') {
+          hasValidMergeTarget = false;
+        } else if (isDurable) {
+          const isActiveTaskOrGoal =
+            (target.category === 'task' || target.category === 'goal') && target.status !== 'done';
+          const targetHasProtectedDate = isProtectedDate(target.relevantDate);
+          const targetIsNonTaskDate =
+            targetHasProtectedDate && target.category !== 'task' && target.category !== 'goal';
+          const durableCatCompatible =
+            !DURABLE_CONSOLIDATION_CATEGORIES.has(target.category) && !(target.category === 'task' && target.status !== 'done')
+              ? !targetHasProtectedDate ||
+                (mergeTarget.status !== 'done' &&
+                  (!targetIsNonTaskDate || (mergeTarget.category !== 'task' && mergeTarget.category !== 'goal')))
+              : mergeTarget.category === target.category &&
+                (!isActiveTaskOrGoal || mergeTarget.status !== 'done') &&
+                (!targetHasProtectedDate || mergeTarget.status !== 'done');
+          const datePreserved =
+            !targetHasProtectedDate || mergeTarget.relevantDate === target.relevantDate;
+          const subjectCompatible = areSubjectsCompatibleForMerge(target, mergeTarget);
+          const contentPreserved = updatedContentIds.has(mergeTarget.id)
+            ? hasPostUpdateContentTransfer(target, mergeTarget)
+            : isTargetRedundantInMergeTarget(target, mergeTarget);
+          if (!durableCatCompatible || !datePreserved || !subjectCompatible || !contentPreserved) {
+            hasValidMergeTarget = false;
+          }
+        }
+
+        // Preserve ANY pending (future OR due-but-undelivered!) proactive followUpAt when merging duplicate active tasks/goals!
+        if (hasValidMergeTarget && targetHasPendingFollowUp && target.followUpAt) {
+          const mergeFollowUpMs = mergeTarget.followUpAt ? Date.parse(mergeTarget.followUpAt) : NaN;
+          const mergeHasEarlierOrEqual =
+            isPendingFollowUp(mergeTarget.followUpAt, mergeTarget.lastFollowedUpAt) &&
+            Number.isFinite(mergeFollowUpMs) &&
+            mergeFollowUpMs <= targetFollowUpMs;
+          if (!mergeHasEarlierOrEqual) {
+            const canCarry =
+              (mergeTarget.category === 'task' || mergeTarget.category === 'goal') &&
+              mergeTarget.status !== 'done' &&
+              mergeTarget.source !== 'manual' &&
+              !protectedIdSet.has(mergeTarget.id);
+            if (canCarry) {
+              shouldCarryFollowUp = true;
+            } else {
+              hasValidMergeTarget = false;
+            }
+          }
+        }
+      }
+
+      // If a delete op was intended as a duplicate merge, NEVER drop the note unless its merge target is valid & guaranteed to survive!
+      if (wantsMerge && !hasValidMergeTarget) {
+        continue;
+      }
+      if (isDurable && !hasValidMergeTarget) {
+        continue;
+      }
+
+      this.items = this.items.filter((m) => m.id !== target.id);
+      deletedIds.add(target.id);
+      if (hasValidMergeTarget && mergeTarget) {
+        protectedMergeTargetIds.add(mergeTarget.id);
+        mergedCount++;
+        if (shouldCarryFollowUp && target.followUpAt) {
+          mergeTarget.followUpAt = target.followUpAt;
+          carriedFollowUpIds.add(mergeTarget.id);
+        }
+        // Preserve outgoing links from merged duplicate onto surviving mergeTarget (filtering self-links & redirects)
+        if (target.links?.length) {
+          const mergeSelfPath = mergeTarget.slug ? `${mergeTarget.slug}.md` : undefined;
+          const redirectedOutgoing = target.links
+            .map((l) => resolveTargetPath(l))
+            .filter((l) => !mergeSelfPath || l.toLowerCase() !== mergeSelfPath.toLowerCase());
+          const unioned = sanitizeMemoryLinks(
+            [...(mergeTarget.links || []), ...redirectedOutgoing],
+            mergeSelfPath
+          );
+          if (unioned) mergeTarget.links = unioned;
+        }
+        // Redirect surviving links & custom-note wikilinks from the merged duplicate to the surviving merge target!
+        if (target.slug && mergeTarget.slug && target.slug.toLowerCase() !== mergeTarget.slug.toLowerCase()) {
+          const oldPath = `${target.slug}.md`;
+          const newPath = `${mergeTarget.slug}.md`;
+          slugRedirects.set(oldPath.toLowerCase(), newPath);
+          this.rewriteLinksAcrossMemories(oldPath, newPath);
+        }
+      } else if (target.slug) {
+        deletedNotePaths.add(`${target.slug}.md`.toLowerCase());
+      }
+      deletedCount++;
+      mutated = true;
+    }
+
+    // Prune any dangling links pointing to non-merged deleted notes across all surviving memories
+    if (deletedNotePaths.size > 0) {
+      for (const m of this.items) {
+        if (!m.links?.length) continue;
+        const filtered = m.links.filter((l) => !deletedNotePaths.has(l.toLowerCase()));
+        if (filtered.length !== m.links.length) {
+          if (filtered.length) m.links = filtered;
+          else delete m.links;
+        }
+      }
+    }
+
+    // Count exact surviving newly added links and stamp updatedAt ONLY on items with actual net changes!
+    let linkedCount = 0;
+    for (const m of this.items) {
+      const rawBefore = initialLinksById.get(m.id) || new Set<string>();
+      const beforeNormalized = new Set<string>();
+      for (const b of rawBefore) {
+        beforeNormalized.add(resolveTargetPath(b).toLowerCase());
+      }
+      const curLinksLower = new Set((m.links || []).map((l) => l.toLowerCase()));
+      let itemAddedLinks = 0;
+      for (const l of curLinksLower) {
+        if (!beforeNormalized.has(l)) itemAddedLinks++;
+      }
+      linkedCount += itemAddedLinks;
+
+      const linksNetChanged =
+        curLinksLower.size !== rawBefore.size ||
+        Array.from(curLinksLower).some((l) => !rawBefore.has(l));
+      if (updatedContentIds.has(m.id) || carriedFollowUpIds.has(m.id) || linksNetChanged) {
+        m.updatedAt = nowIso;
+        mutated = true;
+      }
+    }
+
+    // Flatten multi-hop slug redirects before returning so downstream Markdown wikilink rewrites land on final paths!
+    const flattenedRedirects: Record<string, string> = {};
+    for (const [oldLower] of slugRedirects.entries()) {
+      const finalTarget = resolveTargetPath(oldLower);
+      if (finalTarget.toLowerCase() !== oldLower) {
+        flattenedRedirects[oldLower] = finalTarget;
+      }
+    }
+
+    if (mutated) {
+      this.persist();
+      this.emit();
+    }
+
+    return {
+      deleted: deletedCount,
+      updated: updatedContentIds.size,
+      linked: linkedCount,
+      merged: mergedCount,
+      slugRedirects: flattenedRedirects,
+    };
   }
 }

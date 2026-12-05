@@ -204,9 +204,15 @@ test('hardened pipe-CDP browser-worker + RemoteBrowserWorkerClient + EphemeralVM
     const healthRes = await fetch(`http://127.0.0.1:${workerPort}/health`, {
       headers: { Authorization: `Bearer ${secret}` },
     });
-    const healthJson = (await healthRes.json()) as { ok: boolean; cdpTransport: string; activeSessions: number };
+    const healthJson = (await healthRes.json()) as {
+      ok: boolean;
+      cdpTransport: string;
+      osEgressGuard: boolean;
+      activeSessions: number;
+    };
     assert.equal(healthJson.ok, true);
     assert.equal(healthJson.cdpTransport, 'pipe');
+    assert.equal(healthJson.osEgressGuard, false, 'osEgressGuard must fail closed when Linux iptables guard is absent');
     assert.equal(healthJson.activeSessions, 0);
 
     // 4. Concurrent ensureBooted() calls MUST serialize and NOT leak extra sessions!
@@ -249,6 +255,11 @@ test('hardened pipe-CDP browser-worker + RemoteBrowserWorkerClient + EphemeralVM
     await assert.rejects(
       () => vm!.navigate(`http://127.0.0.1:${workerPort}/health`),
       /Blocked private or internal network address/i
+    );
+    assert.equal(
+      vault.getAuditLog().some((a) => a.category === 'egress_block'),
+      true,
+      'Expected navigate() SSRF rejection to record an egress_block audit entry'
     );
     const wsBlocked = await page1.evaluate((p) => {
       return new Promise<boolean>((resolve) => {

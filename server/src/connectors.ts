@@ -1937,6 +1937,46 @@ export class LocalConnectorsStore {
   }
 
   /**
+   * Strictly trusted-contact inbox summary for autonomous Brain Consolidation Sweep (task completion check only).
+   * Restricts to verified contacts the user has actually emailed, met on Calendar, or mentioned in chat
+   * (`sentCount > 0 || calendarCount > 0 || source === 'chat'`) — NEVER cold inbound-only strangers from OAuth sync,
+   * promos, lists, rejected noise, or muted senders — redacting BEFORE slicing!
+   */
+  getConsolidationInboxBrief(
+    limit = 6,
+    redactFn?: (s: string) => string,
+    mutedSenders?: string[]
+  ): string {
+    if (!this.data.enabled.gmail || !this.data.emails.length) return '';
+    const knownContactEmails = new Set(
+      (this.data.learnedContacts || [])
+        .filter((c) => c.sentCount > 0 || c.calendarCount > 0 || c.source === 'chat')
+        .map((c) => c.email.trim().toLowerCase())
+        .filter(Boolean)
+    );
+    if (knownContactEmails.size === 0) return '';
+    const rejectedNoiseSet = new Set(this.data.rejectedNoiseEmailIds || []);
+    const safe = (v: string) => (redactFn ? redactFn(v) : v);
+    const lines: string[] = [];
+    for (const m of this.data.emails) {
+      if (rejectedNoiseSet.has(m.id)) continue;
+      const senderEmail = (m.fromEmail || '').trim().toLowerCase();
+      if (!senderEmail || !knownContactEmails.has(senderEmail)) continue;
+      if (isAutomatedContactEmail(senderEmail)) continue;
+      if (m.isListOrBulk) continue;
+      if (Array.isArray(m.labelIds) && m.labelIds.some((l) => GMAIL_NOISE_CATEGORY_LABELS.has(l))) {
+        continue;
+      }
+      if (mutedSenders?.length && isEmailMutedByProactiveFilters(m, mutedSenders)) continue;
+      lines.push(
+        `- From ${safe(m.from)} (${m.receivedAt}): "${safe(m.subject)}" — ${safe(m.snippet || '').slice(0, 140)}`
+      );
+      if (lines.length >= limit) break;
+    }
+    return lines.join('\n');
+  }
+
+  /**
    * Legacy convenience wrapper kept for compatibility (delegates to due reminder + imminent/upcoming calendar).
    */
   findNextProactiveTrigger(userTimeZone?: string, now = new Date()): { key: string; summary: string } | null {

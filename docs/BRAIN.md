@@ -116,9 +116,10 @@
 ## 6. Live Auto-Synced State
 
 <!-- AUTO-SYNC:START -->
-> Auto-synced from git on `main` (`d9c87f7`, 2026-12-04) via `scripts/sync-brain.mjs`.
+> Auto-synced from git on `main` (`19e8313`, 2026-12-04) via `scripts/sync-brain.mjs`.
 
 ### Recent Shipped Commits (All Tracks)
+- `19e8313` (2026-12-04) — Enable Qwen3.8-27B vision for browser actions and route saved bank logins to desktop VM _[docs, server, tests]_
 - `d9c87f7` (2026-12-04) — Overhaul Haven proactivity: high-signal filtering, pacing, and clickable action options _[client, docs, server-brain, server]_
 - `9ef740d` (2026-12-03) — Pierce Shadow DOM in waitForLoginPageReady and inspectAuthState for faster bank logins _[docs, server]_
 - `33908ab` (2026-12-02) — Add linked-Markdown brain (SOUL/PROACTIVE/REFLECTION/MEMORY), associative recall, and buried editor _[client, docs, server-brain, server]_
@@ -133,7 +134,6 @@
 - `781221c` (2026-11-30) — Persist Plaid holdings on reload, guard NaN/iframe WAF checks, and refine WAF handoff _[client, server]_
 - `e8e3691` (2026-11-30) — Add Plaid Investments holdings/OAuth for Vanguard and clean WAF-block handoff _[client, server]_
 - `71ded8e` (2026-11-30) — Harden Google sync, Shadow DOM cleanup, calendar patching, and multi-delete safety _[client, server]_
-- `5ce8f5e` (2026-11-30) — Add learned contacts, holistic multi-event calendar/Gmail actions, email typo repair, and persistent VM harness _[client, server]_
 
 ### Live Codebase Inventory (Tracked / Staged)
 - **Server (`server/src/`, 19):** `agentOrchestrator.ts`, `brainStore.ts`, `browserDriver.ts`, `connectors.ts`, `cryptoHelper.ts`, `feedbackStore.ts`, `index.ts`, `linkSafety.ts`, `llmProviders.ts`, `locationService.ts`, `memoryStore.ts`, `profileStore.ts`, `pushService.ts`, `realIntegrations.ts`, `timeUtils.ts`, `types.ts`, `vault.ts`, `vmManager.ts`, `workspaceManager.ts`

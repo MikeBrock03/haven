@@ -124,6 +124,31 @@ const workspaces = new WorkspaceManager({
 });
 const feedbackStore = new FeedbackStore(DATA_ROOT);
 const feedbackTimestamps = new Map<string, number[]>();
+const brainSweepTimestamps = new Map<string, number[]>();
+const manualBrainSweepInFlight = new Set<string>();
+
+function getBrainSweepThrottleError(workspaceId: string): string | null {
+  const now = Date.now();
+  pruneRateLimitMaps(now);
+  const recent = (brainSweepTimestamps.get(workspaceId) || []).filter((ts) => now - ts < 60 * 60 * 1000);
+  if (recent.length === 0) brainSweepTimestamps.delete(workspaceId);
+  else brainSweepTimestamps.set(workspaceId, recent);
+  const latest = recent[recent.length - 1];
+  if (latest && now - latest < 60_000) {
+    return 'You just tidied your brain notes — please wait a minute before running again.';
+  }
+  if (recent.length >= 6) {
+    return 'You have tidied your brain notes several times this hour — please try again a bit later.';
+  }
+  return null;
+}
+
+function recordBrainSweepAttempt(workspaceId: string): void {
+  const now = Date.now();
+  const recent = (brainSweepTimestamps.get(workspaceId) || []).filter((ts) => now - ts < 60 * 60 * 1000);
+  recent.push(now);
+  brainSweepTimestamps.set(workspaceId, recent);
+}
 
 function isFeedbackThrottled(workspaceId: string): boolean {
   const now = Date.now();
@@ -179,6 +204,13 @@ function pruneRateLimitMaps(now: number): void {
       const fresh = list.filter((ts) => now - ts < 60 * 60 * 1000);
       if (fresh.length === 0) feedbackTimestamps.delete(k);
       else feedbackTimestamps.set(k, fresh);
+    }
+  }
+  if (brainSweepTimestamps.size > 500) {
+    for (const [k, list] of brainSweepTimestamps.entries()) {
+      const fresh = list.filter((ts) => now - ts < 60 * 60 * 1000);
+      if (fresh.length === 0) brainSweepTimestamps.delete(k);
+      else brainSweepTimestamps.set(k, fresh);
     }
   }
 }
@@ -595,6 +627,7 @@ app.get('/api/admin/browser-worker/health', async (_req, res) => {
       freeMemMb: h.freeMemMb,
       totalMemMb: h.totalMemMb,
       headful: h.headful,
+      osEgressGuard: h.osEgressGuard,
       ...(h.error ? { error: h.error } : {}),
     })),
   });
@@ -921,21 +954,52 @@ app.post('/api/credential-prompt/:id', async (req, res) => {
 
 app.post('/api/two-factor/:id', async (req, res) => {
   const ws = getReqWorkspace(res);
-  const { decision, code, trustDevice } = req.body as {
-    decision?: 'submit' | 'cancel';
-    code?: string;
-    trustDevice?: boolean;
-  };
-  if (decision !== 'submit' && decision !== 'cancel') {
-    res.status(400).json({ error: 'decision must be submit or cancel' });
+  const body =
+    req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+      ? (req.body as Record<string, unknown>)
+      : {};
+  const decision = body.decision;
+  const rawCode = body.code;
+  const trustDevice = body.trustDevice !== false;
+
+  if (decision !== 'submit' && decision !== 'approved_push' && decision !== 'cancel') {
+    res.status(400).json({ ok: false, error: 'decision must be submit, approved_push, or cancel' });
     return;
   }
-  res.json({ ok: true });
-  void ws.agent.resolveTwoFactorPrompt(req.params.id, {
-    decision,
-    code: code || '',
-    trustDevice: trustDevice !== false,
-  });
+
+  let safeCode = '';
+  if (decision === 'submit') {
+    if (typeof rawCode !== 'string') {
+      res.status(400).json({ ok: false, error: 'Security code must be a text string.' });
+      return;
+    }
+    safeCode = rawCode.trim();
+    if (safeCode.length < 1 || safeCode.length > 32) {
+      res.status(400).json({ ok: false, error: 'Security code must be between 1 and 32 characters.' });
+      return;
+    }
+  }
+
+  if (!ws.agent.hasPendingTwoFactorPrompt(req.params.id)) {
+    res.json({ ok: true, stale: true });
+    return;
+  }
+
+  if (ws.agent.isBusyNow()) {
+    res.status(409).json({ ok: false, error: 'Haven is finishing another step — please retry in a moment.' });
+    return;
+  }
+
+  res.json({ ok: true, stale: false });
+  void ws.agent
+    .resolveTwoFactorPrompt(req.params.id, {
+      decision,
+      code: safeCode,
+      trustDevice,
+    })
+    .catch((err) => {
+      console.error('[TwoFactor] Unhandled resolveTwoFactorPrompt error:', err instanceof Error ? err.message : String(err));
+    });
 });
 
 // Real W3C / iOS Safari 16.4+ Web Push Notifications (isolated per workspace)
@@ -1473,6 +1537,7 @@ app.post('/api/memory', (req, res) => {
       links: cleanLinks,
       source: 'manual',
     });
+    ws.agent.touchActivity();
     res.json({ ok: true, item, items: ws.memory.list() });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Could not save memory note.' });
@@ -1537,6 +1602,13 @@ app.patch('/api/memory/:id', (req, res) => {
     return;
   }
   try {
+    const editedContentOrMeta =
+      body.category !== undefined ||
+      typeof body.title === 'string' ||
+      typeof body.detail === 'string' ||
+      body.subject !== undefined ||
+      body.relevantDate !== undefined ||
+      body.links !== undefined;
     const updated = ws.memory.update(req.params.id, {
       ...(body.category !== undefined ? { category: body.category } : {}),
       ...(typeof body.title === 'string' ? { title: body.title } : {}),
@@ -1559,11 +1631,13 @@ app.patch('/api/memory/:id', (req, res) => {
         : Array.isArray(body.links)
           ? { links: body.links.filter((x): x is string => typeof x === 'string') }
           : {}),
+      ...(editedContentOrMeta ? { source: 'manual' as const } : {}),
     });
     if (!updated) {
       res.status(404).json({ error: 'Memory note not found.' });
       return;
     }
+    ws.agent.touchActivity();
     res.json({ ok: true, item: updated, items: ws.memory.list() });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Could not update memory note.' });
@@ -1572,6 +1646,7 @@ app.patch('/api/memory/:id', (req, res) => {
 
 app.delete('/api/memory/:id', (req, res) => {
   const ws = getReqWorkspace(res);
+  ws.agent.touchActivity();
   const deleted = ws.memory.delete(req.params.id);
   res.json({ ok: deleted, items: ws.memory.list() });
 });
@@ -1579,11 +1654,76 @@ app.delete('/api/memory/:id', (req, res) => {
 // Encrypted Linked-Markdown Brain API (SOUL.md, PROACTIVE.md, REFLECTION.md + per-user MEMORY.md, USER.md & linked notes)
 app.get('/api/brain', (_req, res) => {
   const ws = getReqWorkspace(res);
+  ws.agent.touchActivity();
   res.json(ws.brain.getSnapshot());
+});
+
+app.post('/api/brain/sweep', async (_req, res) => {
+  const ws = getReqWorkspace(res);
+  ws.agent.touchActivity();
+  const coalescingExisting =
+    manualBrainSweepInFlight.has(ws.id) && ws.agent.isBrainSweepInFlight();
+  let ownsInFlight = false;
+  if (!coalescingExisting) {
+    const throttleErr = getBrainSweepThrottleError(ws.id);
+    if (throttleErr) {
+      res.status(429).json({ error: throttleErr });
+      return;
+    }
+    manualBrainSweepInFlight.add(ws.id);
+    ownsInFlight = true;
+  }
+  try {
+    const result = await ws.agent.runBrainConsolidationSweep({ force: true });
+    // Release manual in-flight lock IMMEDIATELY once sweep settles (before GCS FUSE flush!)
+    // so a request arriving during flushAllPendingFileWritesAsync() cannot skip rate-limiting!
+    if (ownsInFlight) {
+      manualBrainSweepInFlight.delete(ws.id);
+      ownsInFlight = false;
+    }
+    if (result.skippedReason === 'busy') {
+      res.status(409).json({
+        error: 'Haven is currently replying in chat — please try tidying again in a moment.',
+      });
+      return;
+    }
+    if (!coalescingExisting) {
+      recordBrainSweepAttempt(ws.id);
+    }
+    if (result.skippedReason === 'stale') {
+      res.status(409).json({
+        error: 'Your memories changed while tidying — please wait a minute and try again.',
+      });
+      return;
+    }
+    if (result.skippedReason === 'error' || !result.ran) {
+      res.status(502).json({
+        error: 'Could not tidy brain notes right now — please wait a minute and try again.',
+      });
+      return;
+    }
+    await flushAllPendingFileWritesAsync();
+    res.json({
+      ok: true,
+      result,
+      brain: ws.brain.getSnapshot(),
+      memory: ws.memory.list(),
+    });
+  } catch (err) {
+    console.error('[BrainSweep] manual error:', err);
+    res.status(502).json({
+      error: 'Could not tidy brain notes right now — please wait a minute and try again.',
+    });
+  } finally {
+    if (ownsInFlight) {
+      manualBrainSweepInFlight.delete(ws.id);
+    }
+  }
 });
 
 app.put('/api/brain/note', async (req, res) => {
   const ws = getReqWorkspace(res);
+  ws.agent.touchActivity();
   const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
     path?: unknown;
     content?: unknown;
@@ -1610,6 +1750,7 @@ app.put('/api/brain/note', async (req, res) => {
 
 app.delete('/api/brain/note', (req, res) => {
   const ws = getReqWorkspace(res);
+  ws.agent.touchActivity();
   const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { path?: unknown };
   const rawPath =
     typeof body.path === 'string'

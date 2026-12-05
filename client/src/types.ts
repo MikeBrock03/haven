@@ -164,6 +164,7 @@ export interface TwoFactorPromptCard {
   siteName: string;
   domain: string;
   promptText: string;
+  mode?: 'code' | 'push_or_code';
   status: 'pending' | 'submitted' | 'cancelled';
 }
 
@@ -302,6 +303,14 @@ export interface BrainNoteSummary {
   content: string;
 }
 
+export interface BrainSweepSummary {
+  sweptAt: string;
+  deleted: number;
+  updated: number;
+  linked: number;
+  merged: number;
+}
+
 export interface BrainSnapshot {
   notes: BrainNoteSummary[];
   stats: {
@@ -309,6 +318,8 @@ export interface BrainSnapshot {
     userNotes: number;
     totalLinks: number;
   };
+  lastSweepAt?: string;
+  lastSweepSummary?: BrainSweepSummary;
 }
 
 export interface IntegrationReadiness {

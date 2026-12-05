@@ -76,7 +76,12 @@ sudo tee /etc/opt/chrome/policies/managed/haven.json >/dev/null <<'EOF'
   "SafeBrowsingExtendedReportingEnabled": false,
   "DefaultClipboardSetting": 2,
   "DiskCacheSize": 52428800,
-  "BackgroundModeEnabled": false
+  "BackgroundModeEnabled": false,
+  "URLBlocklist": [
+    "file://*",
+    "ftp://*",
+    "filesystem:*"
+  ]
 }
 EOF
 sudo chmod 0644 /etc/opt/chrome/policies/managed/haven.json
@@ -287,78 +292,95 @@ sudo tee /usr/local/sbin/haven-egress-guard.sh >/dev/null <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Fail closed immediately before mutating any firewall chains
+rm -f /run/haven-browser/egress-guard.active
+
 CHROME_UID="$(id -u haven-chrome)"
 
 # Clean up any legacy haven-browser UID jump rule from initial provisioning
 if OLD_UID="$(id -u haven-browser 2>/dev/null)"; then
-  while iptables -C OUTPUT -m owner --uid-owner "$OLD_UID" -j HAVEN_CHROME_OUT 2>/dev/null; do
-    iptables -D OUTPUT -m owner --uid-owner "$OLD_UID" -j HAVEN_CHROME_OUT
+  while iptables -w 5 -C OUTPUT -m owner --uid-owner "$OLD_UID" -j HAVEN_CHROME_OUT 2>/dev/null; do
+    iptables -w 5 -D OUTPUT -m owner --uid-owner "$OLD_UID" -j HAVEN_CHROME_OUT
   done
-  while ip6tables -C OUTPUT -m owner --uid-owner "$OLD_UID" -j HAVEN_CHROME_OUT6 2>/dev/null; do
-    ip6tables -D OUTPUT -m owner --uid-owner "$OLD_UID" -j HAVEN_CHROME_OUT6
+  while ip6tables -w 5 -C OUTPUT -m owner --uid-owner "$OLD_UID" -j HAVEN_CHROME_OUT6 2>/dev/null; do
+    ip6tables -w 5 -D OUTPUT -m owner --uid-owner "$OLD_UID" -j HAVEN_CHROME_OUT6
   done
 fi
 
-# IPv4 egress filter for Chrome UID (blocks loopback except systemd-resolved :53, 0.0.0.0/8, link-local, RFC1918, CGNAT, multicast/reserved)
-iptables -N HAVEN_CHROME_OUT 2>/dev/null || true
-iptables -F HAVEN_CHROME_OUT
-iptables -A HAVEN_CHROME_OUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-iptables -A HAVEN_CHROME_OUT -d 127.0.0.53/32 -p udp --dport 53 -j ACCEPT
-iptables -A HAVEN_CHROME_OUT -d 127.0.0.53/32 -p tcp --dport 53 -j ACCEPT
-iptables -A HAVEN_CHROME_OUT -d 127.0.0.0/8 -j DROP
-iptables -A HAVEN_CHROME_OUT -d 0.0.0.0/8 -j DROP
-iptables -A HAVEN_CHROME_OUT -d 169.254.0.0/16 -j DROP
-iptables -A HAVEN_CHROME_OUT -d 10.0.0.0/8 -j DROP
-iptables -A HAVEN_CHROME_OUT -d 172.16.0.0/12 -j DROP
-iptables -A HAVEN_CHROME_OUT -d 192.168.0.0/16 -j DROP
-iptables -A HAVEN_CHROME_OUT -d 100.64.0.0/10 -j DROP
-iptables -A HAVEN_CHROME_OUT -d 224.0.0.0/4 -j DROP
-iptables -A HAVEN_CHROME_OUT -d 240.0.0.0/4 -j DROP
-iptables -A HAVEN_CHROME_OUT -j RETURN
-while iptables -C OUTPUT -m owner --uid-owner "$CHROME_UID" -j HAVEN_CHROME_OUT 2>/dev/null; do
-  iptables -D OUTPUT -m owner --uid-owner "$CHROME_UID" -j HAVEN_CHROME_OUT
+# IPv4 egress filter for Chrome UID (full parity with vmManager BLOCKED_IPV4_LIST: loopback except systemd-resolved :53,
+# 0.0.0.0/8, link-local/metadata, RFC1918, CGNAT, RFC2544 198.18.0.0/15, doc/test nets, multicast/reserved/broadcast)
+iptables -w 5 -N HAVEN_CHROME_OUT 2>/dev/null || true
+iptables -w 5 -F HAVEN_CHROME_OUT
+iptables -w 5 -A HAVEN_CHROME_OUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -w 5 -A HAVEN_CHROME_OUT -d 127.0.0.53/32 -p udp --dport 53 -j ACCEPT
+iptables -w 5 -A HAVEN_CHROME_OUT -d 127.0.0.53/32 -p tcp --dport 53 -j ACCEPT
+iptables -w 5 -A HAVEN_CHROME_OUT -d 127.0.0.0/8 -j DROP
+iptables -w 5 -A HAVEN_CHROME_OUT -d 0.0.0.0/8 -j DROP
+iptables -w 5 -A HAVEN_CHROME_OUT -d 169.254.0.0/16 -j DROP
+iptables -w 5 -A HAVEN_CHROME_OUT -d 10.0.0.0/8 -j DROP
+iptables -w 5 -A HAVEN_CHROME_OUT -d 172.16.0.0/12 -j DROP
+iptables -w 5 -A HAVEN_CHROME_OUT -d 192.0.0.0/24 -j DROP
+iptables -w 5 -A HAVEN_CHROME_OUT -d 192.0.2.0/24 -j DROP
+iptables -w 5 -A HAVEN_CHROME_OUT -d 192.168.0.0/16 -j DROP
+iptables -w 5 -A HAVEN_CHROME_OUT -d 100.64.0.0/10 -j DROP
+iptables -w 5 -A HAVEN_CHROME_OUT -d 198.18.0.0/15 -j DROP
+iptables -w 5 -A HAVEN_CHROME_OUT -d 198.51.100.0/24 -j DROP
+iptables -w 5 -A HAVEN_CHROME_OUT -d 203.0.113.0/24 -j DROP
+iptables -w 5 -A HAVEN_CHROME_OUT -d 224.0.0.0/4 -j DROP
+iptables -w 5 -A HAVEN_CHROME_OUT -d 240.0.0.0/4 -j DROP
+iptables -w 5 -A HAVEN_CHROME_OUT -d 255.255.255.255/32 -j DROP
+iptables -w 5 -A HAVEN_CHROME_OUT -j RETURN
+while iptables -w 5 -C OUTPUT -m owner --uid-owner "$CHROME_UID" -j HAVEN_CHROME_OUT 2>/dev/null; do
+  iptables -w 5 -D OUTPUT -m owner --uid-owner "$CHROME_UID" -j HAVEN_CHROME_OUT
 done
-iptables -I OUTPUT 1 -m owner --uid-owner "$CHROME_UID" -j HAVEN_CHROME_OUT
+iptables -w 5 -I OUTPUT 1 -m owner --uid-owner "$CHROME_UID" -j HAVEN_CHROME_OUT
 
-# IPv6 egress filter for Chrome UID
-ip6tables -N HAVEN_CHROME_OUT6 2>/dev/null || true
-ip6tables -F HAVEN_CHROME_OUT6
-ip6tables -A HAVEN_CHROME_OUT6 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-ip6tables -A HAVEN_CHROME_OUT6 -d ::1/128 -j DROP
-ip6tables -A HAVEN_CHROME_OUT6 -d ::/128 -j DROP
-ip6tables -A HAVEN_CHROME_OUT6 -d ::ffff:0:0/96 -j DROP
-ip6tables -A HAVEN_CHROME_OUT6 -d fe80::/10 -j DROP
-ip6tables -A HAVEN_CHROME_OUT6 -d fc00::/7 -j DROP
-ip6tables -A HAVEN_CHROME_OUT6 -d 64:ff9b::/96 -j DROP
-ip6tables -A HAVEN_CHROME_OUT6 -d ff00::/8 -j DROP
-ip6tables -A HAVEN_CHROME_OUT6 -j RETURN
-while ip6tables -C OUTPUT -m owner --uid-owner "$CHROME_UID" -j HAVEN_CHROME_OUT6 2>/dev/null; do
-  ip6tables -D OUTPUT -m owner --uid-owner "$CHROME_UID" -j HAVEN_CHROME_OUT6
+# IPv6 egress filter for Chrome UID (full parity with vmManager BLOCKED_IPV6_LIST)
+ip6tables -w 5 -N HAVEN_CHROME_OUT6 2>/dev/null || true
+ip6tables -w 5 -F HAVEN_CHROME_OUT6
+ip6tables -w 5 -A HAVEN_CHROME_OUT6 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+ip6tables -w 5 -A HAVEN_CHROME_OUT6 -d ::1/128 -j DROP
+ip6tables -w 5 -A HAVEN_CHROME_OUT6 -d ::/96 -j DROP
+ip6tables -w 5 -A HAVEN_CHROME_OUT6 -d ::ffff:0:0/96 -j DROP
+ip6tables -w 5 -A HAVEN_CHROME_OUT6 -d 64:ff9b::/96 -j DROP
+ip6tables -w 5 -A HAVEN_CHROME_OUT6 -d 64:ff9b:1::/48 -j DROP
+ip6tables -w 5 -A HAVEN_CHROME_OUT6 -d 100::/64 -j DROP
+ip6tables -w 5 -A HAVEN_CHROME_OUT6 -d fe80::/10 -j DROP
+ip6tables -w 5 -A HAVEN_CHROME_OUT6 -d fc00::/7 -j DROP
+ip6tables -w 5 -A HAVEN_CHROME_OUT6 -d ff00::/8 -j DROP
+ip6tables -w 5 -A HAVEN_CHROME_OUT6 -j RETURN
+while ip6tables -w 5 -C OUTPUT -m owner --uid-owner "$CHROME_UID" -j HAVEN_CHROME_OUT6 2>/dev/null; do
+  ip6tables -w 5 -D OUTPUT -m owner --uid-owner "$CHROME_UID" -j HAVEN_CHROME_OUT6
 done
-ip6tables -I OUTPUT 1 -m owner --uid-owner "$CHROME_UID" -j HAVEN_CHROME_OUT6
+ip6tables -w 5 -I OUTPUT 1 -m owner --uid-owner "$CHROME_UID" -j HAVEN_CHROME_OUT6
 
 # Host INPUT defense-in-depth: port 8787 accepts ONLY loopback and private VPC RFC1918 ranges
-iptables -N HAVEN_WORKER_IN 2>/dev/null || true
-iptables -F HAVEN_WORKER_IN
-iptables -A HAVEN_WORKER_IN -i lo -j ACCEPT
-iptables -A HAVEN_WORKER_IN -s 10.0.0.0/8 -j ACCEPT
-iptables -A HAVEN_WORKER_IN -s 172.16.0.0/12 -j ACCEPT
-iptables -A HAVEN_WORKER_IN -s 192.168.0.0/16 -j ACCEPT
-iptables -A HAVEN_WORKER_IN -j DROP
-while iptables -C INPUT -p tcp --dport 8787 -j HAVEN_WORKER_IN 2>/dev/null; do
-  iptables -D INPUT -p tcp --dport 8787 -j HAVEN_WORKER_IN
+iptables -w 5 -N HAVEN_WORKER_IN 2>/dev/null || true
+iptables -w 5 -F HAVEN_WORKER_IN
+iptables -w 5 -A HAVEN_WORKER_IN -i lo -j ACCEPT
+iptables -w 5 -A HAVEN_WORKER_IN -s 10.0.0.0/8 -j ACCEPT
+iptables -w 5 -A HAVEN_WORKER_IN -s 172.16.0.0/12 -j ACCEPT
+iptables -w 5 -A HAVEN_WORKER_IN -s 192.168.0.0/16 -j ACCEPT
+iptables -w 5 -A HAVEN_WORKER_IN -j DROP
+while iptables -w 5 -C INPUT -p tcp --dport 8787 -j HAVEN_WORKER_IN 2>/dev/null; do
+  iptables -w 5 -D INPUT -p tcp --dport 8787 -j HAVEN_WORKER_IN
 done
-iptables -I INPUT 1 -p tcp --dport 8787 -j HAVEN_WORKER_IN
+iptables -w 5 -I INPUT 1 -p tcp --dport 8787 -j HAVEN_WORKER_IN
 
 # IPv6 INPUT defense-in-depth on port 8787 (loopback only)
-ip6tables -N HAVEN_WORKER_IN6 2>/dev/null || true
-ip6tables -F HAVEN_WORKER_IN6
-ip6tables -A HAVEN_WORKER_IN6 -i lo -j ACCEPT
-ip6tables -A HAVEN_WORKER_IN6 -j DROP
-while ip6tables -C INPUT -p tcp --dport 8787 -j HAVEN_WORKER_IN6 2>/dev/null; do
-  ip6tables -D INPUT -p tcp --dport 8787 -j HAVEN_WORKER_IN6
+ip6tables -w 5 -N HAVEN_WORKER_IN6 2>/dev/null || true
+ip6tables -w 5 -F HAVEN_WORKER_IN6
+ip6tables -w 5 -A HAVEN_WORKER_IN6 -i lo -j ACCEPT
+ip6tables -w 5 -A HAVEN_WORKER_IN6 -j DROP
+while ip6tables -w 5 -C INPUT -p tcp --dport 8787 -j HAVEN_WORKER_IN6 2>/dev/null; do
+  ip6tables -w 5 -D INPUT -p tcp --dport 8787 -j HAVEN_WORKER_IN6
 done
-ip6tables -I INPUT 1 -p tcp --dport 8787 -j HAVEN_WORKER_IN6
+ip6tables -w 5 -I INPUT 1 -p tcp --dport 8787 -j HAVEN_WORKER_IN6
+
+# Signal to haven-browser-worker ONLY after all IPv4 + IPv6 kernel rules succeeded
+install -d -m 0711 -o root -g root /run/haven-browser
+printf 'uid=%s\n' "$CHROME_UID" > /run/haven-browser/egress-guard.active
+chmod 0644 /run/haven-browser/egress-guard.active
 EOF
 sudo chmod 0750 /usr/local/sbin/haven-egress-guard.sh
 
@@ -372,6 +394,7 @@ Wants=network-online.target
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/local/sbin/haven-egress-guard.sh
+ExecStop=/bin/rm -f /run/haven-browser/egress-guard.active
 
 [Install]
 WantedBy=multi-user.target
@@ -401,6 +424,7 @@ WORKER_PORT=8787
 MAX_SESSIONS=10
 HAVEN_DEFAULT_TZ=America/Los_Angeles
 CHROME_RUN_AS_USER=haven-chrome
+HAVEN_OS_EGRESS_GUARD=1
 HAVEN_PROFILES_DIR=${PROFILES_DIR}
 HAVEN_EPHEMERAL_DIR=${EPHEMERAL_DIR}
 HAVEN_BROWSER_WORKER_SECRET=${NEW_SECRET}
@@ -409,6 +433,7 @@ else
   # Preserve existing secret while migrating new hardened env keys idempotently
   sudo grep -q '^CHROME_RUN_AS_USER=' "$ENV_FILE" || echo "CHROME_RUN_AS_USER=haven-chrome" | sudo tee -a "$ENV_FILE" >/dev/null
   sudo grep -q '^HAVEN_DEFAULT_TZ=' "$ENV_FILE" || echo "HAVEN_DEFAULT_TZ=America/Los_Angeles" | sudo tee -a "$ENV_FILE" >/dev/null
+  sudo grep -q '^HAVEN_OS_EGRESS_GUARD=' "$ENV_FILE" || echo "HAVEN_OS_EGRESS_GUARD=1" | sudo tee -a "$ENV_FILE" >/dev/null
   sudo sed -i "s|^HAVEN_EPHEMERAL_DIR=.*|HAVEN_EPHEMERAL_DIR=${EPHEMERAL_DIR}|" "$ENV_FILE"
 fi
 sudo chown haven-worker:haven-worker "$ENV_FILE"

@@ -25,6 +25,14 @@ export interface BrainNoteSummary {
   content: string;
 }
 
+export interface BrainSweepSummary {
+  sweptAt: string;
+  deleted: number;
+  updated: number;
+  linked: number;
+  merged: number;
+}
+
 export interface BrainSnapshot {
   notes: BrainNoteSummary[];
   stats: {
@@ -32,10 +40,14 @@ export interface BrainSnapshot {
     userNotes: number;
     totalLinks: number;
   };
+  lastSweepAt?: string;
+  lastSweepSummary?: BrainSweepSummary;
 }
 
 interface StoredBrainData {
   memoryHubNotes?: string;
+  lastBrainSweepAt?: string;
+  lastBrainSweepSummary?: BrainSweepSummary;
   userNotes: Record<string, { content: string; updatedAt: string }>;
   memoryOverrides: Record<string, { content: string; updatedAt: string; syncedFingerprint?: string }>;
 }
@@ -218,6 +230,132 @@ export function extractWikilinks(markdown: string, selfPath?: string): string[] 
   return out;
 }
 
+function rewriteWikilinksInMarkdown(
+  content: string,
+  redirects: Record<string, string>,
+  selfPath?: string
+): string {
+  const entries = Object.entries(redirects);
+  if (!entries.length) return content;
+  const map = new Map<string, string>();
+  for (const [oldPath, newPath] of entries) {
+    const cleanOld = oldPath.trim().toLowerCase();
+    if (cleanOld && newPath) {
+      map.set(cleanOld, newPath);
+      map.set(cleanOld.replace(/\.md$/, ''), newPath);
+    }
+  }
+  const selfLower = selfPath ? selfPath.trim().toLowerCase() : '';
+  const rewriteOutsideInlineCode = (line: string): string => {
+    const isRelatedMeta = /^[-*]\s+\*\*Related:\*\*/i.test(line.trim());
+    const rewritten = line.replace(/(`[^`\n]*`|\[\[[^\]\n]{1,220}\]\])/g, (tok) => {
+      if (tok.startsWith('`')) return tok;
+      const inner = tok.slice(2, -2);
+      const pipeIdx = inner.indexOf('|');
+      const rawTarget = (pipeIdx >= 0 ? inner.slice(0, pipeIdx) : inner).trim();
+      const labelSuffix = pipeIdx >= 0 ? inner.slice(pipeIdx) : '';
+      const norm = sanitizeBrainNotePath(rawTarget);
+      let cur = norm || rawTarget;
+      let changed = false;
+      for (let hop = 0; hop < 4; hop++) {
+        const key = cur.toLowerCase();
+        const next = map.get(key) || map.get(key.replace(/\.md$/, ''));
+        if (!next || next.toLowerCase() === key) break;
+        cur = next;
+        changed = true;
+      }
+      if (!changed) return tok;
+      if (selfLower && cur.toLowerCase() === selfLower) {
+        // On a Related metadata line, drop the self-reference cleanly; in prose, preserve readable label
+        if (isRelatedMeta) return '';
+        return pipeIdx >= 0 ? inner.slice(pipeIdx + 1).trim() || cur : humanizeWikilinksForCard(`[[${cur}]]`);
+      }
+      return `[[${cur}${labelSuffix}]]`;
+    });
+    if (!isRelatedMeta) return rewritten;
+    // Tidy up any empty comma slots left behind if a self-reference was dropped from Related
+    const match = rewritten.match(/^([-*]\s+\*\*Related:\*\*)(.*)$/i);
+    if (!match) return rewritten;
+    const cleanedItems = match[2]
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return cleanedItems.length ? `${match[1]} ${cleanedItems.join(', ')}` : '';
+  };
+
+  const lines = content.split(/\r?\n/);
+  let inCodeFence = false;
+  const outLines: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^```/.test(line.trim())) {
+      inCodeFence = !inCodeFence;
+      outLines.push(line);
+      continue;
+    }
+    if (!inCodeFence) {
+      const next = rewriteOutsideInlineCode(line);
+      if (next === '' && /^[-*]\s+\*\*Related:\*\*/i.test(line.trim())) {
+        continue;
+      }
+      outLines.push(next);
+    } else {
+      outLines.push(line);
+    }
+  }
+  return outLines.join('\n');
+}
+
+function syncRelatedLinksInOverrideMarkdown(
+  content: string,
+  links: string[],
+  notePath: string
+): string {
+  if (!links.length) return content;
+
+  // Compute ONLY links not already linked anywhere in the user's hand-authored Markdown (preserving aliases & custom lines!)
+  const existingInline = new Set(extractWikilinks(content, notePath).map((l) => l.toLowerCase()));
+  const missingLinks = links.filter((l) => !existingInline.has(l.toLowerCase()));
+  if (!missingLinks.length) return content;
+
+  const missingFormatted = missingLinks.map((l) => `[[${l}]]`).join(', ');
+  const lines = content.split(/\r?\n/);
+  let inCodeFence = false;
+  let relatedIdx = -1;
+  let lastMetaIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (/^```/.test(trimmed)) {
+      inCodeFence = !inCodeFence;
+      continue;
+    }
+    if (inCodeFence) continue;
+    if (relatedIdx < 0 && /^[-*]\s+\*\*Related:\*\*/i.test(trimmed)) {
+      relatedIdx = i;
+      break;
+    }
+    if (
+      i < 20 &&
+      /^[-*]\s+\*\*(?:Type|Status|About|Date|Next check-in|Still missing):\*\*/i.test(trimmed)
+    ) {
+      lastMetaIdx = i;
+    }
+  }
+
+  if (relatedIdx >= 0) {
+    const curLine = lines[relatedIdx].trimEnd().replace(/,\s*$/, '');
+    const sep = /:\*\*\s*$/.test(curLine) ? ' ' : ', ';
+    lines[relatedIdx] = `${curLine}${sep}${missingFormatted}`;
+    return lines.join('\n');
+  }
+  const relatedLine = `- **Related:** ${missingFormatted}`;
+  if (lastMetaIdx >= 0) {
+    lines.splice(lastMetaIdx + 1, 0, relatedLine);
+    return lines.join('\n');
+  }
+  return `${content.trimEnd()}\n\n${relatedLine}\n`;
+}
+
 function humanizeWikilinksForCard(text: string): string {
   return text.replace(/\[\[([^\]\n]{1,220})\]\]/g, (_full, inner: string) => {
     const pipeIdx = inner.indexOf('|');
@@ -395,6 +533,8 @@ function cloneSnapshot(snap: BrainSnapshot): BrainSnapshot {
       backlinks: [...n.backlinks],
     })),
     stats: { ...snap.stats },
+    ...(snap.lastSweepAt ? { lastSweepAt: snap.lastSweepAt } : {}),
+    ...(snap.lastSweepSummary ? { lastSweepSummary: { ...snap.lastSweepSummary } } : {}),
   };
 }
 
@@ -463,8 +603,29 @@ export class EncryptedBrainStore {
           typeof raw.memoryHubNotes === 'string' && raw.memoryHubNotes.trim()
             ? raw.memoryHubNotes.slice(0, MAX_NOTE_CHARS)
             : undefined;
+        const lastBrainSweepAt =
+          typeof raw.lastBrainSweepAt === 'string' && !Number.isNaN(Date.parse(raw.lastBrainSweepAt))
+            ? raw.lastBrainSweepAt
+            : undefined;
+        let lastBrainSweepSummary: BrainSweepSummary | undefined;
+        if (
+          raw.lastBrainSweepSummary &&
+          typeof raw.lastBrainSweepSummary === 'object' &&
+          typeof raw.lastBrainSweepSummary.sweptAt === 'string' &&
+          !Number.isNaN(Date.parse(raw.lastBrainSweepSummary.sweptAt))
+        ) {
+          lastBrainSweepSummary = {
+            sweptAt: raw.lastBrainSweepSummary.sweptAt,
+            deleted: Math.max(0, Number(raw.lastBrainSweepSummary.deleted) || 0),
+            updated: Math.max(0, Number(raw.lastBrainSweepSummary.updated) || 0),
+            linked: Math.max(0, Number(raw.lastBrainSweepSummary.linked) || 0),
+            merged: Math.max(0, Number(raw.lastBrainSweepSummary.merged) || 0),
+          };
+        }
         this.data = {
           ...(memoryHubNotes ? { memoryHubNotes } : {}),
+          ...(lastBrainSweepAt ? { lastBrainSweepAt } : {}),
+          ...(lastBrainSweepSummary ? { lastBrainSweepSummary } : {}),
           userNotes,
           memoryOverrides,
         };
@@ -501,6 +662,151 @@ export class EncryptedBrainStore {
     const snap = this.getSnapshot();
     for (const fn of this.listeners) fn(snap);
     return snap;
+  }
+
+  getLastBrainSweepAt(): string | undefined {
+    return this.data.lastBrainSweepAt;
+  }
+
+  /**
+   * Returns true when a workspace has memories to tidy/link AND either has never been swept yet
+   * or >= 24 hours have elapsed since its last consolidation sweep.
+   */
+  isBrainSweepDue(now = new Date(), minIntervalHours = 24): boolean {
+    if (this.memory.list().length === 0) return false;
+    if (!this.data.lastBrainSweepAt) return true;
+    const lastMs = Date.parse(this.data.lastBrainSweepAt);
+    if (Number.isNaN(lastMs)) return true;
+    return now.getTime() - lastMs >= minIntervalHours * 3_600_000;
+  }
+
+  recordBrainSweep(summary: BrainSweepSummary): BrainSnapshot {
+    this.data.lastBrainSweepAt = summary.sweptAt;
+    this.data.lastBrainSweepSummary = { ...summary };
+    this.cachedSnapshot = null;
+    this.persist();
+    const snap = this.getSnapshot();
+    for (const fn of this.listeners) fn(snap);
+    return snap;
+  }
+
+  /**
+   * Coordinates a memory consolidation batch + protected override sync + wikilink redirect rewrite +
+   * lastBrainSweepAt recording in ONE single .haven-brain.enc persist and ONE brain_update broadcast
+   * (zero GCS write storms and zero loss of hand-authored Markdown overrides!).
+   */
+  applySweepAndRecord<
+    T extends {
+      deleted: number;
+      updated: number;
+      linked: number;
+      merged: number;
+      slugRedirects?: Record<string, string>;
+    },
+  >(
+    runMemoryBatch: (protectedIds: string[]) => T,
+    sweptAt = new Date().toISOString()
+  ): { batch: T; summary: BrainSweepSummary; brain: BrainSnapshot } {
+    const protectedIds = Object.keys(this.data.memoryOverrides);
+    const validOverrideIdsBeforeSweep = new Set<string>();
+    for (const m of this.memory.list()) {
+      const ov = this.data.memoryOverrides[m.id];
+      if (!ov) continue;
+      const matched = ov.syncedFingerprint
+        ? ov.syncedFingerprint === memorySyncFingerprint(m)
+        : (Date.parse(ov.updatedAt) || 0) >= (Date.parse(m.updatedAt) || 0);
+      if (matched) validOverrideIdsBeforeSweep.add(m.id);
+    }
+
+    this.suppressMemorySync = true;
+    let batch: T;
+    try {
+      batch = runMemoryBatch(protectedIds);
+    } finally {
+      this.suppressMemorySync = false;
+    }
+
+    const survivingById = new Map<string, MemoryItem>();
+    for (const m of this.memory.list()) {
+      survivingById.set(m.id, m);
+    }
+
+    const redirects = batch.slugRedirects || {};
+    const hasRedirects = Object.keys(redirects).length > 0;
+    if (hasRedirects) {
+      if (this.data.memoryHubNotes) {
+        this.data.memoryHubNotes = rewriteWikilinksInMarkdown(
+          this.data.memoryHubNotes,
+          redirects,
+          'MEMORY.md'
+        );
+      }
+      for (const [notePath, rec] of Object.entries(this.data.userNotes)) {
+        rec.content = rewriteWikilinksInMarkdown(rec.content, redirects, notePath);
+      }
+      for (const [id, rec] of Object.entries(this.data.memoryOverrides)) {
+        const curMem = survivingById.get(id);
+        const selfNotePath = curMem?.slug ? `${curMem.slug}.md` : undefined;
+        rec.content = rewriteWikilinksInMarkdown(rec.content, redirects, selfNotePath);
+      }
+    }
+
+    for (const id of Object.keys(this.data.memoryOverrides)) {
+      const curMem = survivingById.get(id);
+      if (!curMem) {
+        delete this.data.memoryOverrides[id];
+        continue;
+      }
+      if (!validOverrideIdsBeforeSweep.has(id)) continue;
+      // Preserve live hand-authored Markdown overrides seamlessly when only semantic `links` changed during sweep
+      const override = this.data.memoryOverrides[id];
+      const curFp = memorySyncFingerprint(curMem);
+      if (override.syncedFingerprint !== curFp) {
+        const notePath = `${curMem.slug || 'notes/note'}.md`;
+        override.content = syncRelatedLinksInOverrideMarkdown(
+          override.content,
+          curMem.links || [],
+          notePath
+        );
+        override.syncedFingerprint = curFp;
+        override.updatedAt = curMem.updatedAt;
+      }
+    }
+
+    const summary: BrainSweepSummary = {
+      sweptAt,
+      deleted: batch.deleted,
+      updated: batch.updated,
+      linked: batch.linked,
+      merged: batch.merged,
+    };
+    this.data.lastBrainSweepAt = sweptAt;
+    this.data.lastBrainSweepSummary = { ...summary };
+    this.cachedSnapshot = null;
+    this.persist();
+    const brain = this.getSnapshot();
+    for (const fn of this.listeners) fn(brain);
+    return { batch, summary, brain };
+  }
+
+  listCustomNotePaths(): string[] {
+    return Object.keys(this.data.userNotes).sort();
+  }
+
+  toCustomNotesCatalog(redactFn?: (s: string) => string): string {
+    const paths = this.listCustomNotePaths();
+    if (!paths.length) return '(none)';
+    return paths
+      .slice(0, 30)
+      .map((p) => {
+        const rec = this.data.userNotes[p];
+        // ALWAYS redact full note content BEFORE extracting title/summary or slicing to 140 chars!
+        const safeContent = redactFn ? redactFn(rec.content) : rec.content;
+        const title = extractTitleFromMarkdown(safeContent, p);
+        const snippet = extractSummaryFromMarkdown(safeContent).slice(0, 140);
+        return `- path=${p} | ${title}${snippet ? ` — ${snippet}` : ''}`;
+      })
+      .join('\n');
   }
 
   /**
@@ -759,6 +1065,10 @@ export class EncryptedBrainStore {
         userNotes: nodes.filter((n) => !n.readOnly).length,
         totalLinks,
       },
+      ...(this.data.lastBrainSweepAt ? { lastSweepAt: this.data.lastBrainSweepAt } : {}),
+      ...(this.data.lastBrainSweepSummary
+        ? { lastSweepSummary: { ...this.data.lastBrainSweepSummary } }
+        : {}),
     };
     this.cachedSnapshot = built;
     return cloneSnapshot(built);
@@ -1116,6 +1426,7 @@ export class EncryptedBrainStore {
           title: parsedTitle,
           detail: parsedDetail,
           links: parsedLinks.length ? parsedLinks : null,
+          source: 'manual',
         });
       } finally {
         this.suppressMemorySync = false;

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   Check,
   Loader2,
@@ -17,6 +17,7 @@ import {
   Eye,
   EyeOff,
   ShieldCheck,
+  Smartphone,
   Copy,
   MapPin,
   Sparkles,
@@ -50,8 +51,8 @@ interface MessageBubbleProps {
   ) => void;
   onResolveTwoFactor: (
     promptId: string,
-    payload: { decision: 'submit' | 'cancel'; code?: string; trustDevice: boolean }
-  ) => void;
+    payload: { decision: 'submit' | 'approved_push' | 'cancel'; code?: string; trustDevice: boolean }
+  ) => Promise<{ ok: boolean; stale?: boolean; error?: string } | void> | void;
   onRequestPermissionSheet: (card: ConnectPromptCard) => void;
   onDismissConnect: (promptId: string) => void;
   onOpenPrivacy: () => void;
@@ -252,81 +253,305 @@ const InlineTwoFactorCard: React.FC<{
   card: TwoFactorPromptCard;
   onResolve: MessageBubbleProps['onResolveTwoFactor'];
 }> = ({ card, onResolve }) => {
+  const isPushMode = card.mode === 'push_or_code';
   const [code, setCode] = useState('');
   const [trustDevice, setTrustDevice] = useState(true);
+  const [focused, setFocused] = useState(false);
+  const [masked, setMasked] = useState(false);
+  const [flexibleMode, setFlexibleMode] = useState(false);
+  const [showCodeOnPush, setShowCodeOnPush] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [errorText, setErrorText] = useState<string | null>(null);
+  const otpInputRef = useRef<HTMLInputElement>(null);
+
+  const handleOtpChange = (raw: string) => {
+    if (errorText) setErrorText(null);
+    if (flexibleMode) {
+      setCode(raw.replace(/\s+/g, '').slice(0, 32));
+      return;
+    }
+    const stripped = raw.replace(/[\s-]+/g, '');
+    if (/[^0-9]/.test(stripped) || stripped.length > 6) {
+      // Automatically switch to flexible input if bank sent a 7-8+ digit or alphanumeric code (preserve keyboard focus!)
+      setFlexibleMode(true);
+      setCode(stripped.slice(0, 32));
+      setTimeout(() => otpInputRef.current?.focus(), 40);
+      return;
+    }
+    setCode(stripped.slice(0, 6));
+  };
+
+  const handleSubmitCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = code.trim();
+    if (!cleaned || submitting) return;
+    setErrorText(null);
+    setSubmitting(true);
+    const res = await onResolve(card.id, { decision: 'submit', code: cleaned, trustDevice });
+    if (res && !res.ok) {
+      setSubmitting(false);
+      setErrorText(res.error || 'Could not submit code — please try again.');
+      return;
+    }
+    setCode('');
+  };
+
+  const handleApprovedPush = async () => {
+    if (submitting) return;
+    setErrorText(null);
+    setSubmitting(true);
+    const res = await onResolve(card.id, { decision: 'approved_push', trustDevice });
+    if (res && !res.ok) {
+      setSubmitting(false);
+      setErrorText(res.error || 'Could not confirm approval — please try again.');
+    }
+  };
+
+  const handleCancel = async () => {
+    if (submitting) return;
+    setErrorText(null);
+    setSubmitting(true);
+    const res = await onResolve(card.id, { decision: 'cancel', trustDevice: false });
+    if (res && !res.ok) {
+      setSubmitting(false);
+      setErrorText(res.error || 'Could not cancel — please try again.');
+      return;
+    }
+    setCode('');
+  };
+
+  const slots = [0, 1, 2, 3, 4, 5];
 
   return (
     <div className="rounded-[24px] bg-white border border-black/[0.08] shadow-[0_14px_38px_-14px_rgba(24,24,27,0.13)] overflow-hidden">
-      <div className="px-5 pt-4 pb-3.5 border-b border-black/[0.06] flex items-start gap-3">
-        <div className="h-10 w-10 rounded-2xl bg-[#F2F7F4] text-[#1D6F52] flex items-center justify-center shrink-0 mt-0.5">
+      <div className="px-5 pt-4 pb-3.5 border-b border-black/[0.06] bg-gradient-to-b from-[#FAFBF9] to-white flex items-start gap-3">
+        <div className="h-10 w-10 rounded-2xl bg-[#ECF6F0] border border-[#1D6F52]/15 text-[#1D6F52] flex items-center justify-center shrink-0 mt-0.5">
           <ShieldCheck className="w-5 h-5" />
         </div>
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-zinc-400">
-            <Lock className="w-3 h-3 text-[#1D6F52]" />
-            <span className="truncate">{card.domain}</span>
+          <div className="flex items-center flex-wrap gap-1.5 text-[11.5px] font-medium text-zinc-400">
+            <span className="inline-flex items-center gap-1 text-zinc-500">
+              <Lock className="w-3 h-3 text-[#1D6F52]" />
+              <span className="truncate">{card.domain}</span>
+            </span>
+            <span className="text-zinc-300">·</span>
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#ECF6F0] text-[#1D6F52] text-[10.5px] font-semibold">
+              Private · Never saved
+            </span>
           </div>
           <h3 className="text-[15.5px] font-semibold tracking-[-0.015em] text-[#18181B] mt-0.5">
-            {card.siteName} security code
+            {card.siteName} {isPushMode ? 'verification' : 'security code'}
           </h3>
         </div>
       </div>
 
-      <div className="px-5 py-4 space-y-3">
+      <div className="px-5 py-4 space-y-3.5">
         {card.status === 'pending' ? (
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (!code.trim()) return;
-              onResolve(card.id, { decision: 'submit', code: code.trim(), trustDevice });
-            }}
-            className="space-y-3"
-          >
+          <form onSubmit={handleSubmitCode} className="space-y-3.5">
             <p className="text-[13.5px] text-zinc-600 leading-relaxed">{card.promptText}</p>
-            <input
-              type="text"
-              inputMode="numeric"
-              autoComplete="one-time-code"
-              value={code}
-              onChange={(e) => setCode(e.target.value)}
-              placeholder="123456"
-              className="w-full px-4 py-3 rounded-xl bg-[#F5F4F0] focus:bg-white border border-transparent focus:border-black/[0.18] text-center font-mono text-[19px] tracking-[0.26em] text-[#18181B] placeholder:text-zinc-300 outline-none transition"
-            />
-            <label className="flex items-center gap-2.5 min-h-[44px] text-[13.5px] text-zinc-700 cursor-pointer select-none">
+
+            {isPushMode && !showCodeOnPush ? (
+              <div className="space-y-2.5">
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={handleApprovedPush}
+                  className="w-full min-h-[48px] px-4 rounded-2xl bg-[#1D6F52] hover:bg-[#175941] disabled:opacity-60 text-white text-[14.5px] font-semibold flex items-center justify-center gap-2 shadow-sm transition"
+                >
+                  {submitting ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Checking approval…</span>
+                    </>
+                  ) : (
+                    <>
+                      <Smartphone className="w-4 h-4" />
+                      <span>I approved it on my phone</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => {
+                    setShowCodeOnPush(true);
+                    setTimeout(() => otpInputRef.current?.focus(), 60);
+                  }}
+                  className="w-full py-1.5 text-[12.5px] font-medium text-zinc-500 hover:text-[#18181B] transition"
+                >
+                  Or enter a security code instead
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {!flexibleMode ? (
+                  <div
+                    className="relative select-none"
+                    onClick={() => otpInputRef.current?.focus()}
+                  >
+                    <input
+                      ref={otpInputRef}
+                      type="text"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      autoComplete="one-time-code"
+                      enterKeyHint="done"
+                      aria-label={`${card.siteName} 6-digit security code`}
+                      value={code}
+                      onFocus={() => setFocused(true)}
+                      onBlur={() => setFocused(false)}
+                      onChange={(e) => handleOtpChange(e.target.value)}
+                      disabled={submitting}
+                      className="absolute inset-0 w-full h-full opacity-0 cursor-text z-10 text-[16px]"
+                    />
+                    <div className="flex items-center justify-between gap-1.5">
+                      {slots.map((idx) => {
+                        const char = code[idx] || '';
+                        const isActive = focused && (code.length === idx || (code.length === 6 && idx === 5));
+                        return (
+                          <React.Fragment key={idx}>
+                            {idx === 3 && (
+                              <span className="text-zinc-300 font-semibold text-sm px-0.5" aria-hidden="true">
+                                ·
+                              </span>
+                            )}
+                            <div
+                              className={`flex-1 h-[54px] rounded-2xl border flex items-center justify-center font-mono text-[22px] font-semibold transition-all ${
+                                isActive
+                                  ? 'bg-white border-[#1D6F52] ring-2 ring-[#1D6F52]/15 text-[#18181B] shadow-xs'
+                                  : char
+                                    ? 'bg-white border-black/[0.16] text-[#18181B]'
+                                    : 'bg-[#F5F4F0] border-black/[0.06] text-zinc-300'
+                              }`}
+                            >
+                              {char ? (masked ? '•' : char) : isActive ? (
+                                <span className="w-[2px] h-5 bg-[#1D6F52] rounded-full animate-pulse" />
+                              ) : (
+                                ''
+                              )}
+                            </div>
+                          </React.Fragment>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : (
+                  <input
+                    ref={otpInputRef}
+                    type={masked ? 'password' : 'text'}
+                    inputMode="text"
+                    autoComplete="one-time-code"
+                    enterKeyHint="done"
+                    aria-label={`${card.siteName} security code`}
+                    value={code}
+                    onChange={(e) => handleOtpChange(e.target.value)}
+                    disabled={submitting}
+                    placeholder="Enter security code"
+                    className="w-full h-[52px] px-4 rounded-2xl bg-[#F5F4F0] focus:bg-white border border-black/[0.08] focus:border-[#1D6F52] focus:ring-2 focus:ring-[#1D6F52]/15 text-center font-mono text-[19px] font-semibold tracking-[0.2em] text-[#18181B] placeholder:text-zinc-400 placeholder:tracking-normal placeholder:font-sans placeholder:text-[14px] outline-none transition"
+                  />
+                )}
+
+                <div className="flex items-center justify-between pt-0.5 text-[11.5px] text-zinc-500">
+                  <button
+                    type="button"
+                    onClick={() => setMasked((m) => !m)}
+                    className="inline-flex items-center gap-1 hover:text-[#18181B] transition"
+                  >
+                    {masked ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                    <span>{masked ? 'Show code' : 'Hide code'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFlexibleMode((f) => !f);
+                      if (flexibleMode) setCode((c) => c.replace(/\D/g, '').slice(0, 6));
+                      setTimeout(() => otpInputRef.current?.focus(), 40);
+                    }}
+                    className="hover:text-[#18181B] transition"
+                  >
+                    {flexibleMode ? 'Use 6-digit boxes' : 'Longer code or letters?'}
+                  </button>
+                </div>
+                {isPushMode && (
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => setShowCodeOnPush(false)}
+                    className="w-full pt-0.5 text-[12px] font-medium text-[#1D6F52] hover:underline transition text-left"
+                  >
+                    ← Back to phone approval
+                  </button>
+                )}
+              </div>
+            )}
+
+            {errorText && (
+              <div className="rounded-xl bg-rose-50 border border-rose-200/80 px-3 py-2 text-[12px] font-medium text-rose-700">
+                {errorText}
+              </div>
+            )}
+
+            <div className="rounded-xl bg-[#F7F8F6] border border-black/[0.05] px-3 py-2 flex items-center gap-2 text-[11.5px] text-zinc-500">
+              <KeyRound className="w-3.5 h-3.5 text-[#1D6F52] shrink-0" />
+              <span>Typed directly into your private browser · Never logged or sent to AI</span>
+            </div>
+
+            <label className="flex items-center gap-2.5 min-h-[40px] text-[13px] text-zinc-700 cursor-pointer select-none">
               <input
                 type="checkbox"
                 checked={trustDevice}
+                disabled={submitting}
                 onChange={(e) => setTrustDevice(e.target.checked)}
-                className="h-5 w-5 accent-[#1D6F52] shrink-0"
+                className="h-4 w-4 accent-[#1D6F52] rounded shrink-0"
               />
               <span>Remember this private browser on {card.siteName}</span>
             </label>
-            <div className="grid grid-cols-2 gap-2.5 pt-1">
+
+            {(!isPushMode || showCodeOnPush) ? (
+              <div className="grid grid-cols-2 gap-2.5 pt-0.5">
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={handleCancel}
+                  className="min-h-[46px] px-3 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] disabled:opacity-50 text-[#18181B] text-[14px] font-semibold transition"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={!code.trim() || submitting}
+                  className="min-h-[46px] px-3 rounded-full bg-[#18181B] hover:bg-[#1D6F52] disabled:bg-black/[0.1] disabled:text-zinc-500 text-white text-[14px] font-semibold inline-flex items-center justify-center gap-1.5 transition"
+                >
+                  {submitting ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Verifying…</span>
+                    </>
+                  ) : (
+                    <span>Verify privately</span>
+                  )}
+                </button>
+              </div>
+            ) : (
               <button
                 type="button"
-                onClick={() => onResolve(card.id, { decision: 'cancel', trustDevice: false })}
-                className="min-h-[46px] px-3 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] text-[#18181B] text-[14.5px] font-semibold transition"
+                disabled={submitting}
+                onClick={handleCancel}
+                className="w-full min-h-[42px] px-3 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] disabled:opacity-50 text-[#18181B] text-[13.5px] font-semibold transition"
               >
-                No, cancel
+                Cancel sign-in
               </button>
-              <button
-                type="submit"
-                disabled={!code.trim()}
-                className="min-h-[46px] px-3 rounded-full bg-[#18181B] hover:bg-[#1D6F52] disabled:bg-black/[0.1] disabled:text-zinc-500 text-white text-[14.5px] font-semibold transition"
-              >
-                Yes, submit code
-              </button>
-            </div>
+            )}
           </form>
         ) : card.status === 'submitted' ? (
           <div className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-[#1D6F52]">
             <CheckCircle2 className="w-4 h-4" />
-            <span>Code entered privately · Never saved</span>
+            <span>Verified privately · Never saved or shared with AI</span>
           </div>
         ) : (
           <div className="inline-flex items-center gap-1.5 text-[12.5px] text-zinc-400">
             <X className="w-4 h-4" />
-            <span>Sign-in cancelled</span>
+            <span>Verification cancelled</span>
           </div>
         )}
       </div>

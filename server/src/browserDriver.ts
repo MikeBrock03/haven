@@ -24,6 +24,8 @@ export interface AcquiredBrowserSession {
   page: Page;
   /** True when the session uses a persistent isolated per-workspace Chrome profile on a dedicated desktop VM */
   persistentProfile: boolean;
+  /** True ONLY when the remote Linux VM verified kernel-level iptables/ip6tables SSRF egress blocking on UID haven-chrome */
+  osEgressGuard?: boolean;
   regionLabel: string;
   isolationLabel: string;
   /** Cleanly releases the session (idempotent — duplicate callers await the same in-flight teardown) */
@@ -38,6 +40,7 @@ export interface RemoteWorkerHealth {
   freeMemMb?: number;
   totalMemMb?: number;
   headful?: boolean;
+  osEgressGuard?: boolean;
   error?: string;
 }
 
@@ -162,6 +165,7 @@ export class RemoteBrowserWorkerClient {
             freeMemMb: typeof data.freeMemMb === 'number' ? data.freeMemMb : undefined,
             totalMemMb: typeof data.totalMemMb === 'number' ? data.totalMemMb : undefined,
             headful: typeof data.headful === 'boolean' ? data.headful : undefined,
+            osEgressGuard: typeof data.osEgressGuard === 'boolean' ? data.osEgressGuard : undefined,
           };
         } catch (err) {
           return {
@@ -177,7 +181,14 @@ export class RemoteBrowserWorkerClient {
   private async createSessionOnWorker(
     workerUrl: string,
     params: { workspaceId: string; ephemeral: boolean; viewport: BrowserViewport; timeZone?: string }
-  ): Promise<{ workerUrl: string; sessionId: string; wsUrl: string; ephemeral: boolean; chromeVersion: string }> {
+  ): Promise<{
+    workerUrl: string;
+    sessionId: string;
+    wsUrl: string;
+    ephemeral: boolean;
+    osEgressGuard: boolean;
+    chromeVersion: string;
+  }> {
     const res = await fetch(`${workerUrl}/sessions`, {
       method: 'POST',
       headers: this.authHeaders({ 'Content-Type': 'application/json' }),
@@ -195,6 +206,7 @@ export class RemoteBrowserWorkerClient {
       sessionId?: string;
       cdpPath?: string;
       ephemeral?: boolean;
+      osEgressGuard?: boolean;
       chromeVersion?: string;
       error?: string;
     };
@@ -208,6 +220,7 @@ export class RemoteBrowserWorkerClient {
       sessionId: body.sessionId,
       wsUrl: toWebSocketUrl(workerUrl, body.cdpPath),
       ephemeral: Boolean(body.ephemeral),
+      osEgressGuard: body.osEgressGuard === true,
       chromeVersion: body.chromeVersion || 'Chrome',
     };
   }
@@ -217,7 +230,14 @@ export class RemoteBrowserWorkerClient {
     ephemeral: boolean;
     viewport: BrowserViewport;
     timeZone?: string;
-  }): Promise<{ workerUrl: string; sessionId: string; wsUrl: string; ephemeral: boolean; chromeVersion: string }> {
+  }): Promise<{
+    workerUrl: string;
+    sessionId: string;
+    wsUrl: string;
+    ephemeral: boolean;
+    osEgressGuard: boolean;
+    chromeVersion: string;
+  }> {
     const primary = this.getWorkerUrlForWorkspace(params.workspaceId);
     // Ephemeral lookups can safely fail over across other workers in the pool on 503/network errors;
     // persistent profiles stay sticky to their assigned worker so trusted-device profiles remain consistent.
@@ -304,14 +324,17 @@ export class RemoteBrowserWorkerClient {
       }
       await page.setViewportSize(opts.viewport).catch(() => {});
 
-      // Keep CDP session attached for the lifetime of the page so Chromium preserves Network.setBypassServiceWorker=true
+      // Only bypass Service Workers via CDP when the worker does NOT have verified Linux kernel iptables egress blocking
+      // (on hardened GCE Linux VMs, kernel iptables on UID haven-chrome already blocks private/loopback/metadata traffic from Service Workers too!).
       let swBypassCdp: Awaited<ReturnType<BrowserContext['newCDPSession']>> | null = null;
-      try {
-        swBypassCdp = await context.newCDPSession(page);
-        await swBypassCdp.send('Network.enable').catch(() => {});
-        await swBypassCdp.send('Network.setBypassServiceWorker', { bypass: true }).catch(() => {});
-      } catch {
-        swBypassCdp = null;
+      if (!created.osEgressGuard) {
+        try {
+          swBypassCdp = await context.newCDPSession(page);
+          await swBypassCdp.send('Network.enable').catch(() => {});
+          await swBypassCdp.send('Network.setBypassServiceWorker', { bypass: true }).catch(() => {});
+        } catch {
+          swBypassCdp = null;
+        }
       }
 
       const persistentProfile = !created.ephemeral;
@@ -323,6 +346,7 @@ export class RemoteBrowserWorkerClient {
         context,
         page,
         persistentProfile,
+        osEgressGuard: created.osEgressGuard,
         regionLabel: 'dedicated-desktop-vm',
         isolationLabel: persistentProfile
           ? 'Dedicated private desktop browser · Isolated per account'

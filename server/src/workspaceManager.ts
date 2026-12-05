@@ -718,6 +718,8 @@ export class WorkspaceManager {
   async runProactiveTickAll(): Promise<{ checked: number; triggered: number }> {
     let checked = 0;
     let triggered = 0;
+    let sweepsAttempted = 0;
+    const MAX_SWEEPS_PER_TICK = 3;
     const ids = Array.from(this.accounts.keys());
     const BATCH_SIZE = 3;
 
@@ -726,6 +728,7 @@ export class WorkspaceManager {
       await Promise.allSettled(
         batch.map(async (id) => {
           let timer: NodeJS.Timeout | undefined;
+          let sweepTimer: NodeJS.Timeout | undefined;
           try {
             const rt = this.getOrCreateRuntime(id);
             const res = await Promise.race([
@@ -736,10 +739,21 @@ export class WorkspaceManager {
             ]);
             checked++;
             if (res.triggered) triggered++;
+            // Run silent daily Brain Consolidation Sweep only for truly eligible workspaces (capped per tick; never starves later workspaces!)
+            if (!res.triggered && sweepsAttempted < MAX_SWEEPS_PER_TICK && rt.agent.isBackgroundBrainSweepEligible()) {
+              sweepsAttempted++;
+              await Promise.race([
+                rt.agent.runBrainConsolidationSweep(),
+                new Promise<void>((r) => {
+                  sweepTimer = setTimeout(() => r(), 20000);
+                }),
+              ]);
+            }
           } catch {
             // non-fatal
           } finally {
             if (timer) clearTimeout(timer);
+            if (sweepTimer) clearTimeout(sweepTimer);
           }
         })
       );

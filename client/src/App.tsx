@@ -1363,14 +1363,51 @@ export default function App() {
 
   const handleResolveTwoFactor = async (
     promptId: string,
-    payload: { decision: 'submit' | 'cancel'; code?: string; trustDevice: boolean }
-  ) => {
-    if (payload.decision === 'submit') setWaitingReply(true);
-    await apiFetch(`/api/two-factor/${promptId}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
+    payload: { decision: 'submit' | 'approved_push' | 'cancel'; code?: string; trustDevice: boolean }
+  ): Promise<{ ok: boolean; stale?: boolean; error?: string }> => {
+    if (payload.decision === 'submit' || payload.decision === 'approved_push') setWaitingReply(true);
+    try {
+      const res = await apiFetch(`/api/two-factor/${promptId}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        stale?: boolean;
+        error?: string;
+      };
+      if (!res.ok || data.ok === false) {
+        setWaitingReply(false);
+        return {
+          ok: false,
+          error:
+            data.error ||
+            (res.status === 401
+              ? 'Your session expired — please refresh and unlock Haven.'
+              : 'Couldn’t send verification — please try again.'),
+        };
+      }
+      if (data.stale) {
+        setWaitingReply(false);
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.twoFactorPrompt?.id === promptId
+              ? { ...m, twoFactorPrompt: { ...m.twoFactorPrompt, status: 'cancelled' } }
+              : m
+          )
+        );
+        return {
+          ok: false,
+          stale: true,
+          error: 'That verification prompt expired — ask Haven to try again.',
+        };
+      }
+      return { ok: true };
+    } catch {
+      setWaitingReply(false);
+      return { ok: false, error: 'Network hiccup — please check your connection and try again.' };
+    }
   };
 
   const handleToggleTakeover = async (active: boolean) => {
@@ -1613,6 +1650,29 @@ export default function App() {
     if (data.items) setMemory(data.items);
   };
 
+  const formatBrainNetworkError = (err: unknown, fallback: string): string => {
+    if (err instanceof TypeError || (err instanceof Error && /failed to fetch|load failed|networkerror/i.test(err.message))) {
+      return 'Couldn’t reach Haven right now — please check your connection and try again.';
+    }
+    return err instanceof Error && err.message ? err.message : fallback;
+  };
+
+  const resolveBrain429Error = (data: { error?: unknown; pinRequired?: unknown }): string => {
+    const fallback = 'Too many attempts — please wait a moment and try again.';
+    const friendly =
+      typeof data.error === 'string' && data.error.trim() && data.error !== 'rate_limited'
+        ? data.error
+        : fallback;
+    if (data.pinRequired) {
+      sessionEpochRef.current += 1;
+      closeActiveWs();
+      resetBrainState();
+      setPinError(friendly);
+      setPinLocked(true);
+    }
+    return friendly;
+  };
+
   const fetchBrainSnapshot = async () => {
     const epoch = brainEpochRef.current;
     const seq = ++brainFetchSeqRef.current;
@@ -1630,13 +1690,18 @@ export default function App() {
         setPinLocked(true);
         return;
       }
+      if (res.status === 429) {
+        const friendly = resolveBrain429Error(data);
+        if (data.pinRequired) return;
+        throw new Error(friendly);
+      }
       if (!res.ok) {
         throw new Error(data.error || 'Could not load brain notes right now.');
       }
       setBrainSnapshot(data as BrainSnapshot);
     } catch (err) {
       if (epoch !== brainEpochRef.current || seq !== brainFetchSeqRef.current || pinRequiredRef.current) return;
-      setBrainError(err instanceof Error ? err.message : 'Could not load brain notes right now.');
+      setBrainError(formatBrainNetworkError(err, 'Could not load brain notes right now.'));
     } finally {
       if (epoch === brainEpochRef.current && seq === brainFetchSeqRef.current) {
         setBrainLoading(false);
@@ -1650,21 +1715,21 @@ export default function App() {
     void fetchBrainSnapshot();
   };
 
-  const handleSaveBrainNote = async (
-    notePath: string,
-    content: string,
-    opts?: { createOnly?: boolean }
-  ) => {
+  const handleSweepBrain = async (): Promise<{
+    deleted: number;
+    updated: number;
+    linked: number;
+    merged: number;
+  }> => {
     const epoch = brainEpochRef.current;
-    const res = await apiFetch('/api/brain/note', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        path: notePath,
-        content,
-        ...(opts?.createOnly ? { createOnly: true } : {}),
-      }),
-    });
+    let res: Response;
+    try {
+      res = await apiFetch('/api/brain/sweep', {
+        method: 'POST',
+      });
+    } catch (err) {
+      throw new Error(formatBrainNetworkError(err, 'Could not tidy brain notes right now.'));
+    }
     const data = await res.json().catch(() => ({}));
     if (epoch !== brainEpochRef.current || pinRequiredRef.current) {
       throw new Error('Your session changed — please sign in again.');
@@ -1676,6 +1741,61 @@ export default function App() {
       resetBrainState();
       setPinLocked(true);
       throw new Error('Your session expired — please sign in again.');
+    }
+    if (res.status === 429) {
+      throw new Error(resolveBrain429Error(data));
+    }
+    if (!res.ok) {
+      throw new Error(data.error || 'Could not tidy brain notes right now.');
+    }
+    if (data.brain) {
+      brainFetchSeqRef.current += 1;
+      setBrainLoading(false);
+      setBrainSnapshot(data.brain as BrainSnapshot);
+    }
+    if (Array.isArray(data.memory)) setMemory(data.memory as MemoryItem[]);
+    return {
+      deleted: Number(data.result?.deleted || 0),
+      updated: Number(data.result?.updated || 0),
+      linked: Number(data.result?.linked || 0),
+      merged: Number(data.result?.merged || 0),
+    };
+  };
+
+  const handleSaveBrainNote = async (
+    notePath: string,
+    content: string,
+    opts?: { createOnly?: boolean }
+  ) => {
+    const epoch = brainEpochRef.current;
+    let res: Response;
+    try {
+      res = await apiFetch('/api/brain/note', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          path: notePath,
+          content,
+          ...(opts?.createOnly ? { createOnly: true } : {}),
+        }),
+      });
+    } catch (err) {
+      throw new Error(formatBrainNetworkError(err, 'Could not save this note.'));
+    }
+    const data = await res.json().catch(() => ({}));
+    if (epoch !== brainEpochRef.current || pinRequiredRef.current) {
+      throw new Error('Your session changed — please sign in again.');
+    }
+    if (res.status === 401) {
+      sessionEpochRef.current += 1;
+      clearSessionAuth();
+      closeActiveWs();
+      resetBrainState();
+      setPinLocked(true);
+      throw new Error('Your session expired — please sign in again.');
+    }
+    if (res.status === 429) {
+      throw new Error(resolveBrain429Error(data));
     }
     if (!res.ok) {
       throw new Error(data.error || 'Could not save this note.');
@@ -1690,11 +1810,16 @@ export default function App() {
 
   const handleDeleteBrainNote = async (notePath: string) => {
     const epoch = brainEpochRef.current;
-    const res = await apiFetch('/api/brain/note', {
-      method: 'DELETE',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: notePath }),
-    });
+    let res: Response;
+    try {
+      res = await apiFetch('/api/brain/note', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: notePath }),
+      });
+    } catch (err) {
+      throw new Error(formatBrainNetworkError(err, 'Could not delete this note.'));
+    }
     const data = await res.json().catch(() => ({}));
     if (epoch !== brainEpochRef.current || pinRequiredRef.current) {
       throw new Error('Your session changed — please sign in again.');
@@ -1706,6 +1831,9 @@ export default function App() {
       resetBrainState();
       setPinLocked(true);
       throw new Error('Your session expired — please sign in again.');
+    }
+    if (res.status === 429) {
+      throw new Error(resolveBrain429Error(data));
     }
     if (!res.ok) {
       throw new Error(data.error || 'Could not delete this note.');
@@ -2478,6 +2606,7 @@ export default function App() {
         initialPath={brainInitialPath}
         onClose={() => setBrainOpen(false)}
         onRefresh={fetchBrainSnapshot}
+        onSweepBrain={handleSweepBrain}
         onSaveNote={handleSaveBrainNote}
         onDeleteNote={handleDeleteBrainNote}
       />

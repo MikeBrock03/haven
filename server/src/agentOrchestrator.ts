@@ -18,6 +18,7 @@ import { decryptAesGcmJson, encryptAesGcmJson, writeFileSafe } from './cryptoHel
 import {
   assessAndSynthesizeLookup,
   auditTurnForCorrection,
+  consolidateBrainMemories,
   evaluateProactiveTaskOrGoal,
   generateMorningBriefing,
   generateProactiveMessage,
@@ -59,7 +60,7 @@ import {
   sanitizeTimeZone,
   zonedWallClockToDate,
 } from './timeUtils.js';
-import type { ChatMessage, EngineConfig, ProactiveAction, ProactiveMeta } from './types.js';
+import type { BrowserFrame, ChatMessage, EngineConfig, ProactiveAction, ProactiveMeta } from './types.js';
 import { normalizeBaseDomain, type EncryptedVault } from './vault.js';
 import type { EphemeralVMManager } from './vmManager.js';
 
@@ -100,11 +101,19 @@ interface PendingTwoFactorPrompt {
   promptId: string;
   messageId: string;
   site: SiteLoginTarget;
+  /** Exact hostname observed when the 2FA card was created (pins external IdP challenges without wildcard trust) */
+  expectedChallengeHost?: string;
   originalGoal: string;
   rememberSession: boolean;
   progressMsgId: string;
   steps: NonNullable<ChatMessage['browserSteps']>;
   attemptCount: number;
+  /** Optional continuation callback for mid-session step-up 2FA during autonomous browser actions */
+  onResumeAfterTwoFactor?: (
+    authState: Awaited<ReturnType<EphemeralVMManager['inspectAuthState']>>,
+    frame: BrowserFrame,
+    filled?: boolean
+  ) => Promise<void>;
 }
 
 const KNOWN_LOGIN_SITES: Array<{
@@ -2101,6 +2110,19 @@ export class AgentOrchestrator {
   private reflectedMsgIds = new Set<string>();
   private pendingReflection: Promise<void> | null = null;
   private lastGentleBootstrapCheckAt = 0;
+  private memoryMutationSeq = 0;
+  private lastBrainSweepFailureAt = 0;
+  private lastBrainSweepStaleAt = 0;
+  private lastUiInteractionAt = 0;
+  private brainSweepPromotedToManual = false;
+  private brainSweepInFlight: Promise<{
+    ran: boolean;
+    deleted: number;
+    updated: number;
+    linked: number;
+    merged: number;
+    skippedReason?: 'busy' | 'not_due' | 'empty' | 'stale' | 'error';
+  }> | null = null;
   private readonly dataDir: string;
   private readonly messagesFile: string;
   private vault: EncryptedVault;
@@ -2134,6 +2156,13 @@ export class AgentOrchestrator {
     this.brain = params.brain || new EncryptedBrainStore(this.dataDir, this.memory);
     this.messagesFile = path.join(this.dataDir, '.haven-messages.enc');
     this.getConfig = params.getConfig;
+
+    // Automatically cancel any pending 2FA cards if the private browser shreds, crashes, or idles out
+    this.vm.onStateChange((vmState) => {
+      if (vmState.status === 'shredding' || vmState.status === 'sleeping') {
+        this.cancelStalePendingTwoFactors();
+      }
+    });
 
     this.loadPersistedMessages();
     const p = this.profile.get();
@@ -2170,6 +2199,13 @@ export class AgentOrchestrator {
           this.broadcast('message_update', first);
         }
       }
+    });
+
+    this.memory.onChange(() => {
+      this.memoryMutationSeq++;
+    });
+    this.brain.onChange(() => {
+      this.memoryMutationSeq++;
     });
 
     this.startProactiveWatcher();
@@ -2228,9 +2264,54 @@ export class AgentOrchestrator {
     // Message persistence routes directly through cryptoHelper.writeFileSafe, flushed via flushAllPendingFileWritesAsync().
   }
 
+  /**
+   * Marks the user as actively interacting with Haven (chat, Memory cards, or Brain Inspector)
+   * so background idle sweeps wait until editing/viewing settles.
+   */
+  touchActivity(): void {
+    const now = Date.now();
+    this.lastActivityAt = now;
+    this.lastUiInteractionAt = now;
+  }
+
+  /**
+   * Returns true while a Brain Consolidation Sweep is actively executing.
+   */
+  isBrainSweepInFlight(): boolean {
+    return this.brainSweepInFlight !== null;
+  }
+
+  /**
+   * Fast pre-check for background schedulers (e.g. Cloud Scheduler `/api/internal/tick`) so
+   * capped tick slots are only consumed by workspaces actually eligible to run a consolidation sweep.
+   */
+  isBackgroundBrainSweepEligible(now = new Date()): boolean {
+    if (this.isShutDown || this.isBusy || this.proactiveRunPromise || this.pendingMemorySync || this.brainSweepInFlight) {
+      return false;
+    }
+    if (!this.profile.get().onboardingCompleted) return false;
+    if (!this.brain.isBrainSweepDue(now)) return false;
+    const nowMs = now.getTime();
+    if (nowMs - this.lastBrainSweepFailureAt < 10 * 60_000) return false;
+    if (nowMs - this.lastBrainSweepStaleAt < 2 * 60_000) return false;
+    if (this.lastUiInteractionAt > 0 && Date.now() - this.lastUiInteractionAt < 60_000) return false;
+    return true;
+  }
+
   private startProactiveWatcher() {
     this.proactiveTimer = setInterval(() => {
-      void this.maybeSendAutonomousProactiveMessage();
+      void this.maybeSendAutonomousProactiveMessage()
+        .then((res) => {
+          if (
+            !res.triggered &&
+            Date.now() - this.lastActivityAt >= 60_000 &&
+            this.isBackgroundBrainSweepEligible()
+          ) {
+            return this.runBrainConsolidationSweep();
+          }
+          return undefined;
+        })
+        .catch(() => {});
     }, 15000);
   }
 
@@ -2648,6 +2729,10 @@ export class AgentOrchestrator {
       }
     }
     if (this.isBusy && !opts?.manualTrigger) return { triggered: false };
+    // Never let the 15s background proactive watcher collide with & stale-abort an in-flight brain consolidation sweep!
+    if (this.brainSweepInFlight && !opts?.manualTrigger && !opts?.awaitPush) {
+      return { triggered: false };
+    }
 
     const p = this.profile.get();
     if (!p.onboardingCompleted && !opts?.manualTrigger) return { triggered: false };
@@ -3162,7 +3247,202 @@ export class AgentOrchestrator {
     const now = Date.now();
     if (now - this.lastGentleBootstrapCheckAt < 3 * 60_000) return;
     this.lastGentleBootstrapCheckAt = now;
-    void this.maybeSendAutonomousProactiveMessage({ ignoreIdleCooldown: true });
+    void this.maybeSendAutonomousProactiveMessage({ ignoreIdleCooldown: true })
+      .then((res) => {
+        if (!res.triggered && this.isBackgroundBrainSweepEligible()) {
+          return this.runBrainConsolidationSweep();
+        }
+        return undefined;
+      })
+      .catch(() => {});
+  }
+
+  /**
+   * Quiet autonomous Brain Consolidation Sweep ("sleep consolidation"):
+   * Periodically prunes expired transient meetings/events, upgrades robotic phrasing into personal notes,
+   * merges duplicates, and weaves semantic `links` across memories so Haven's memory behaves like a connected brain.
+   * Single-flight, zero chat noise, and strictly aborts if chat or manual memory edits occur mid-flight.
+   */
+  async runBrainConsolidationSweep(opts?: {
+    force?: boolean;
+    now?: Date;
+  }): Promise<{
+    ran: boolean;
+    deleted: number;
+    updated: number;
+    linked: number;
+    merged: number;
+    skippedReason?: 'busy' | 'not_due' | 'empty' | 'stale' | 'error';
+  }> {
+    if (this.brainSweepInFlight) {
+      if (opts?.force) this.brainSweepPromotedToManual = true;
+      return this.brainSweepInFlight;
+    }
+    if (this.isShutDown) {
+      return { ran: false, deleted: 0, updated: 0, linked: 0, merged: 0, skippedReason: 'busy' };
+    }
+    if (this.isBusy || (!opts?.force && (this.pendingMemorySync || this.proactiveRunPromise))) {
+      return { ran: false, deleted: 0, updated: 0, linked: 0, merged: 0, skippedReason: 'busy' };
+    }
+
+    const now = opts?.now || new Date();
+    const p = this.profile.get();
+    if (!opts?.force) {
+      if (!p.onboardingCompleted) {
+        return { ran: false, deleted: 0, updated: 0, linked: 0, merged: 0, skippedReason: 'not_due' };
+      }
+      if (!this.brain.isBrainSweepDue(now)) {
+        return { ran: false, deleted: 0, updated: 0, linked: 0, merged: 0, skippedReason: 'not_due' };
+      }
+      if (now.getTime() - this.lastBrainSweepFailureAt < 10 * 60_000) {
+        return { ran: false, deleted: 0, updated: 0, linked: 0, merged: 0, skippedReason: 'not_due' };
+      }
+      if (now.getTime() - this.lastBrainSweepStaleAt < 2 * 60_000) {
+        return { ran: false, deleted: 0, updated: 0, linked: 0, merged: 0, skippedReason: 'not_due' };
+      }
+      // Pause background sweeps for 60s after Memory/Brain/chat UI interaction so an active editor draft is never interrupted
+      if (this.lastUiInteractionAt > 0 && Date.now() - this.lastUiInteractionAt < 60_000) {
+        return { ran: false, deleted: 0, updated: 0, linked: 0, merged: 0, skippedReason: 'busy' };
+      }
+    }
+
+    this.brainSweepPromotedToManual = Boolean(opts?.force);
+    const run = (async () => {
+      // On forced manual sweep, wait briefly for any in-flight post-turn memory sync or proactive scan BEFORE checking empty/snapshotting
+      if (opts?.force && (this.pendingMemorySync || this.proactiveRunPromise)) {
+        let waitTimer: NodeJS.Timeout | undefined;
+        const waits: Promise<unknown>[] = [];
+        if (this.pendingMemorySync) waits.push(this.pendingMemorySync.catch(() => {}));
+        if (this.proactiveRunPromise) waits.push(this.proactiveRunPromise.catch(() => {}));
+        await Promise.race([
+          Promise.all(waits),
+          new Promise<void>((r) => {
+            waitTimer = setTimeout(r, 5000);
+          }),
+        ]);
+        if (waitTimer) clearTimeout(waitTimer);
+      }
+      if (
+        this.isShutDown ||
+        this.isBusy ||
+        this.pendingMemorySync !== null ||
+        this.proactiveRunPromise !== null
+      ) {
+        return { ran: false, deleted: 0, updated: 0, linked: 0, merged: 0, skippedReason: 'busy' as const };
+      }
+
+      if (this.memory.list().length === 0) {
+        if (opts?.force) {
+          this.brain.recordBrainSweep({
+            sweptAt: now.toISOString(),
+            deleted: 0,
+            updated: 0,
+            linked: 0,
+            merged: 0,
+          });
+          return { ran: true, deleted: 0, updated: 0, linked: 0, merged: 0 };
+        }
+        return { ran: false, deleted: 0, updated: 0, linked: 0, merged: 0, skippedReason: 'empty' as const };
+      }
+
+      const startTurnSeq = this.turnSeq;
+      const startMemSeq = this.memoryMutationSeq;
+      const startUiInteractionAt = this.lastUiInteractionAt;
+      try {
+        const cfg = this.getConfig();
+        const shouldRedact = Boolean(cfg.redactPiiBeforeModel && cfg.provider !== 'local_ollama');
+        const redact = (val: string) =>
+          shouldRedact ? this.vault.redactTextForModel(val, { preserveEmails: true }).redacted : val;
+
+        const userTz = this.profile.getTimeZone();
+        const currentMemories = this.memory.list();
+        const hasActiveTasks = currentMemories.some((m) => m.category === 'task' && m.status !== 'done');
+        const memoryCatalog = redact(this.memory.toConsolidationCatalog(now));
+        const customNotesRaw = this.brain.toCustomNotesCatalog(shouldRedact ? redact : undefined);
+        const customNotesSummary = customNotesRaw !== '(none)' ? customNotesRaw : undefined;
+        const calendarBrief = this.connectors.getUpcomingCalendarBrief(userTz, 10);
+        const calendarSummary = calendarBrief ? redact(calendarBrief) : undefined;
+        // Minimize indirect prompt-injection surface: only attach strictly trusted-contact inbox when active tasks exist!
+        const recentInboxSummary = hasActiveTasks
+          ? this.connectors.getConsolidationInboxBrief(
+              6,
+              shouldRedact ? redact : undefined,
+              this.connectors.getMutedProactiveSenders()
+            ) || undefined
+          : undefined;
+        // Pass verified contact names only (sent/calendar/chat contacts — NEVER cold inbound-only OAuth senders or email addresses!)
+        const contactsRaw = this.connectors
+          .getLearnedContacts()
+          .filter((c) => c.sentCount > 0 || c.calendarCount > 0 || c.source === 'chat')
+          .slice(0, 15)
+          .map((c) => c.name.trim())
+          .filter((name) => Boolean(name) && !name.includes('@'))
+          .map((name) => `- ${name}`)
+          .join('\n');
+        const contactsSummary = contactsRaw ? redact(contactsRaw) : undefined;
+
+        const ops = await consolidateBrainMemories(cfg, {
+          memoryCatalog,
+          customNotesSummary,
+          calendarSummary,
+          recentInboxSummary,
+          contactsSummary,
+          userTimeZone: userTz,
+          userName: p.userName,
+          now,
+        });
+
+        // Abort cleanly if a chat turn, proactive scan, post-turn memory sync, UI open/edit (unpromoted background sweeps),
+        // manual memory edit, or backup restore happened while LLM was thinking!
+        const effectiveForce = Boolean(opts?.force || this.brainSweepPromotedToManual);
+        if (
+          this.isShutDown ||
+          this.isBusy ||
+          this.pendingMemorySync !== null ||
+          this.proactiveRunPromise !== null ||
+          this.turnSeq !== startTurnSeq ||
+          this.memoryMutationSeq !== startMemSeq ||
+          (!effectiveForce && this.lastUiInteractionAt !== startUiInteractionAt)
+        ) {
+          if (!effectiveForce) {
+            this.lastBrainSweepStaleAt = now.getTime();
+          }
+          return { ran: false, deleted: 0, updated: 0, linked: 0, merged: 0, skippedReason: 'stale' as const };
+        }
+
+        const { batch } = this.brain.applySweepAndRecord(
+          (protectedIds) =>
+            this.memory.applyConsolidationBatch(ops, {
+              extraValidNotePaths: this.brain.listCustomNotePaths(),
+              protectedIds,
+              userTimeZone: userTz,
+              now,
+            }),
+          now.toISOString()
+        );
+
+        return {
+          ran: true,
+          deleted: batch.deleted,
+          updated: batch.updated,
+          linked: batch.linked,
+          merged: batch.merged,
+        };
+      } catch (err) {
+        this.lastBrainSweepFailureAt = now.getTime();
+        console.error('[BrainSweep] skipped:', err);
+        return { ran: false, deleted: 0, updated: 0, linked: 0, merged: 0, skippedReason: 'error' as const };
+      }
+    })();
+
+    const guarded = run.finally(() => {
+      if (this.brainSweepInFlight === guarded) {
+        this.brainSweepInFlight = null;
+        this.brainSweepPromotedToManual = false;
+      }
+    });
+    this.brainSweepInFlight = guarded;
+    return guarded;
   }
 
   /**
@@ -3360,6 +3640,7 @@ export class AgentOrchestrator {
   ): Promise<void> {
     const text = String(rawText || '').trim();
     if (!text) return;
+    this.lastUiInteractionAt = Date.now();
 
     const historyBefore = this.getConversationHistory();
     let userMsgId: string | null = options?.queuedUserMsgId || null;
@@ -3386,6 +3667,8 @@ export class AgentOrchestrator {
 
     const config = this.getConfig();
     const currentTurnSeq = ++this.turnSeq;
+    // Invalidate any prior unanswered 2FA cards so stale cards can never collide with a new user turn
+    this.cancelStalePendingTwoFactors();
     this.isBusy = true;
     this.setActivity(buildFriendlyStatus(text, undefined, true));
     const anchorMsgId = this.messages.at(-1)?.id || null;
@@ -4723,6 +5006,10 @@ export class AgentOrchestrator {
         rememberSession: payload.rememberSession,
       });
     } catch (err) {
+      console.error(
+        `[SignIn] ${pending.site.domain} sign-in error:`,
+        err instanceof Error ? err.message : String(err)
+      );
       await this.vm.shred('Sign-in failed — private browser closed').catch(() => {});
       this.pushMessage({
         sender: 'haven',
@@ -4836,6 +5123,19 @@ export class AgentOrchestrator {
         text: `${site.siteName} is asking for a quick security check before signing in — tap **Sign in on ${site.siteName}** above, finish the check, and tap **I’m signed in — Check now**.`,
       });
       return;
+    } else if (initialAuth.state === 'two_factor' || initialAuth.state === 'interstitial') {
+      // Persistent browser profile already kept the password session alive and jumped straight to 2FA / interstitial!
+      steps.push({
+        id: 'session-2fa',
+        label:
+          initialAuth.state === 'two_factor'
+            ? `Verification requested by ${site.siteName}`
+            : `Continuing into ${site.siteName}`,
+        status: 'done',
+        privacyTag: 'Private',
+      });
+      syncCard();
+      finalAuth = initialAuth;
     } else {
       const savedEntry = this.vault.findByDomain(site.domain);
       const hasStoredCreds = Boolean(savedEntry?.fields?.username && savedEntry?.fields?.password);
@@ -5108,10 +5408,15 @@ export class AgentOrchestrator {
       syncCard(afterSkipFrame);
     }
 
+    if (authState.state === 'two_factor' && authState.twoFactorMode !== 'push_or_code') {
+      authState = await this.vm.walkTwoFactorMethodPickerIfNeeded(authState);
+    }
+
     if (authState.state === 'two_factor') {
       // Anti-loop guard: never ask for security codes endlessly if 2 attempts already ran!
       if (twoFactorAttempts >= 2) {
         steps.push({ id: '2fa-stop', label: `Paused on ${site.siteName} verification`, status: 'paused' });
+        this.vm.setStatus('waiting_approval');
         syncCard();
         this.pushMessage({
           sender: 'haven',
@@ -5121,6 +5426,7 @@ export class AgentOrchestrator {
         return;
       }
 
+      this.cancelStalePendingTwoFactors();
       steps.push({
         id: `2fa-${twoFactorAttempts + 1}`,
         label: `Waiting for ${site.siteName} security code`,
@@ -5130,26 +5436,40 @@ export class AgentOrchestrator {
       syncCard();
       this.vm.setStatus('waiting_approval');
 
+      const tfMode = authState.twoFactorMode || 'code';
       const tfId = uuid();
       const tfMsg = this.pushMessage({
         sender: 'haven',
         kind: 'two_factor_prompt',
-        text: `${site.siteName} asked for a quick security code — type it below so you don’t have to open the browser.`,
+        text:
+          tfMode === 'push_or_code'
+            ? `${site.siteName} asked to verify your sign-in — approve the prompt on your phone or enter your security code below.`
+            : `${site.siteName} asked for a quick security code — enter it securely below so you don’t have to open the browser.`,
         twoFactorPrompt: {
           id: tfId,
           siteName: site.siteName,
           domain: site.domain,
+          mode: tfMode,
           promptText:
             authState.promptHint ||
-            'Enter the 6-digit code from your text message or authenticator app.',
+            (tfMode === 'push_or_code'
+              ? 'Approve the notification in your mobile app, then tap below — or enter a 6-digit code instead.'
+              : 'Enter the 6-digit code from your text message or authenticator app.'),
           status: 'pending',
         },
       });
 
+      let challengeHost: string | undefined;
+      try {
+        challengeHost = new URL(authState.url).hostname.toLowerCase();
+      } catch {
+        challengeHost = undefined;
+      }
       this.pendingTwoFactors.set(tfId, {
         promptId: tfId,
         messageId: tfMsg.id,
         site,
+        expectedChallengeHost: challengeHost,
         originalGoal,
         rememberSession,
         progressMsgId,
@@ -5166,6 +5486,7 @@ export class AgentOrchestrator {
 
     if (authState.state === 'captcha') {
       steps.push({ id: 'captcha', label: 'Human check requested', status: 'paused' });
+      this.vm.setStatus('waiting_approval');
       syncCard();
       this.pushMessage({
         sender: 'haven',
@@ -5228,6 +5549,7 @@ export class AgentOrchestrator {
     await this.continueAuthenticatedGoal({
       site,
       originalGoal,
+      rememberSession,
       progressMsgId,
       steps,
     });
@@ -5299,13 +5621,44 @@ export class AgentOrchestrator {
     }
   }
 
+  hasPendingTwoFactorPrompt(promptId: string): boolean {
+    return this.pendingTwoFactors.has(promptId);
+  }
+
+  isBusyNow(): boolean {
+    return this.isBusy;
+  }
+
+  private cancelStalePendingTwoFactors(): void {
+    if (this.pendingTwoFactors.size === 0) return;
+    for (const pending of this.pendingTwoFactors.values()) {
+      const msg = this.messages.find((m) => m.id === pending.messageId);
+      if (msg?.twoFactorPrompt && msg.twoFactorPrompt.status === 'pending') {
+        this.updateMessage(pending.messageId, {
+          twoFactorPrompt: {
+            ...msg.twoFactorPrompt,
+            status: 'cancelled',
+          },
+        });
+      }
+    }
+    this.pendingTwoFactors.clear();
+  }
+
   async resolveTwoFactorPrompt(
     promptId: string,
-    payload: { decision: 'submit' | 'cancel'; code: string; trustDevice: boolean }
+    payload: { decision: 'submit' | 'approved_push' | 'cancel'; code: string; trustDevice: boolean }
   ): Promise<boolean> {
-    this.turnSeq++;
+    if (this.isBusy) return false;
     const pending = this.pendingTwoFactors.get(promptId);
     if (!pending) return false;
+
+    const safeCode = typeof payload.code === 'string' ? payload.code.trim().slice(0, 32) : '';
+    const isSubmitting =
+      payload.decision === 'approved_push' ||
+      (payload.decision === 'submit' && Boolean(safeCode));
+
+    this.turnSeq++;
     this.pendingTwoFactors.delete(promptId);
 
     const msg = this.messages.find((m) => m.id === pending.messageId);
@@ -5313,62 +5666,143 @@ export class AgentOrchestrator {
       this.updateMessage(pending.messageId, {
         twoFactorPrompt: {
           ...msg.twoFactorPrompt,
-          status: payload.decision === 'submit' ? 'submitted' : 'cancelled',
+          status: isSubmitting ? 'submitted' : 'cancelled',
         },
       });
     }
 
-    if (payload.decision === 'cancel' || !payload.code.trim()) {
+    if (!isSubmitting) {
       await this.vm.shred(`Cancelled ${pending.site.siteName} sign-in`).catch(() => {});
+      if (pending.progressMsgId) {
+        const last = pending.steps[pending.steps.length - 1];
+        if (last && last.status === 'paused') {
+          last.label = 'Verification cancelled';
+          last.status = 'done';
+        }
+        this.updateMessage(pending.progressMsgId, {
+          browserSteps: [...pending.steps],
+          browserCompleted: true,
+        });
+      }
       this.pushMessage({
         sender: 'haven',
         kind: 'text',
-        text: `Cancelled ${pending.site.siteName} sign-in.`,
+        text: `Cancelled ${pending.site.siteName} verification.`,
+      });
+      return true;
+    }
+
+    // Guard BEFORE locking isBusy: ensure the live browser session is still running on an HTTP(S) page!
+    const activeUrl = this.vm.isRunning() ? this.vm.getState().currentUrl || '' : '';
+    if (!activeUrl.startsWith('http://') && !activeUrl.startsWith('https://')) {
+      if (pending.progressMsgId) {
+        this.updateMessage(pending.progressMsgId, { browserCompleted: true });
+      }
+      this.pushMessage({
+        sender: 'haven',
+        kind: 'text',
+        text: `Your ${pending.site.siteName} sign-in session timed out before verification finished — ask me again and I’ll reopen it cleanly.`,
       });
       return true;
     }
 
     this.isBusy = true;
-    this.setActivity(`Submitting ${pending.site.siteName} security code…`);
+    this.setActivity(
+      payload.decision === 'approved_push'
+        ? `Confirming ${pending.site.siteName} approval…`
+        : `Submitting ${pending.site.siteName} security code…`
+    );
     try {
-      // Guard: ensure the live browser session is still on the site's 2FA screen (never type into about:blank!)
-      const activeUrl = this.vm.isRunning() ? this.vm.getState().currentUrl || '' : '';
-      if (!activeUrl.startsWith('http://') && !activeUrl.startsWith('https://')) {
+      let submitRes: {
+        authState: Awaited<ReturnType<EphemeralVMManager['inspectAuthState']>>;
+        frame: BrowserFrame;
+        filled?: boolean;
+      };
+      try {
+        this.vm.setStatus('active');
+        submitRes =
+          payload.decision === 'approved_push'
+            ? await this.vm.waitForPushTwoFactorApproval(
+                payload.trustDevice,
+                pending.site.domain,
+                pending.expectedChallengeHost
+              )
+            : await this.vm.submitTwoFactorCode(
+                safeCode,
+                payload.trustDevice,
+                pending.site.domain,
+                pending.expectedChallengeHost
+              );
+
+        const last = pending.steps[pending.steps.length - 1];
+        if (last) {
+          last.label =
+            payload.decision === 'approved_push'
+              ? 'Confirmed mobile approval'
+              : submitRes.filled === false
+                ? 'Checked verification screen'
+                : 'Submitted security code privately';
+          last.status = 'done';
+        }
+        if (pending.progressMsgId) {
+          this.updateMessage(pending.progressMsgId, {
+            browserSteps: [...pending.steps],
+            frame: submitRes.frame,
+          });
+        }
+      } catch (submitErr) {
+        await this.vm.shred('Closed private browser after verification error').catch(() => {});
+        if (pending.progressMsgId) {
+          this.updateMessage(pending.progressMsgId, { browserCompleted: true });
+        }
         this.pushMessage({
           sender: 'haven',
           kind: 'text',
-          text: `Your ${pending.site.siteName} sign-in session timed out before the code was entered — say “check ${pending.site.siteName}” and I’ll sign right back in.`,
+          text: friendlyErrorText(
+            submitErr,
+            `Couldn’t submit that ${pending.site.siteName} security code — please try again.`
+          ),
         });
         return true;
       }
 
-      this.vm.setStatus('active');
-      const res = await this.vm.submitTwoFactorCode(payload.code, payload.trustDevice);
-      const last = pending.steps[pending.steps.length - 1];
-      if (last) {
-        last.label = 'Submitted security code privately';
-        last.status = 'done';
+      try {
+        if (pending.onResumeAfterTwoFactor) {
+          if (
+            submitRes.authState.state === 'authenticated' &&
+            payload.trustDevice &&
+            pending.rememberSession
+          ) {
+            await this.vm.persistSiteSession(pending.site.domain).catch(() => {});
+          }
+          await pending.onResumeAfterTwoFactor(submitRes.authState, submitRes.frame, submitRes.filled);
+        } else {
+          await this.handlePostAuthState({
+            authState: submitRes.authState,
+            site: pending.site,
+            originalGoal: pending.originalGoal,
+            rememberSession: pending.rememberSession,
+            progressMsgId: pending.progressMsgId,
+            steps: pending.steps,
+            twoFactorAttempts: pending.attemptCount,
+          });
+        }
+      } catch (resumeErr) {
+        if (!this.pendingApproval && this.pendingTwoFactors.size === 0 && this.vm.isRunning()) {
+          await this.vm.shred('Closed private browser after unexpected error').catch(() => {});
+          if (pending.progressMsgId) {
+            this.updateMessage(pending.progressMsgId, { browserCompleted: true });
+          }
+        }
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: friendlyErrorText(
+            resumeErr,
+            `Hit a quick snag continuing on ${pending.site.siteName} after verification — please try again.`
+          ),
+        });
       }
-      this.updateMessage(pending.progressMsgId, {
-        browserSteps: [...pending.steps],
-        frame: res.frame,
-      });
-
-      await this.handlePostAuthState({
-        authState: res.authState,
-        site: pending.site,
-        originalGoal: pending.originalGoal,
-        rememberSession: pending.rememberSession,
-        progressMsgId: pending.progressMsgId,
-        steps: pending.steps,
-        twoFactorAttempts: pending.attemptCount,
-      });
-    } catch (err) {
-      this.pushMessage({
-        sender: 'haven',
-        kind: 'text',
-        text: friendlyErrorText(err, `Couldn’t submit that ${pending.site.siteName} security code — please try again.`),
-      });
     } finally {
       this.isBusy = false;
       this.setActivity(null);
@@ -5379,10 +5813,11 @@ export class AgentOrchestrator {
   private async continueAuthenticatedGoal(params: {
     site: SiteLoginTarget;
     originalGoal: string;
+    rememberSession?: boolean;
     progressMsgId: string;
     steps: NonNullable<ChatMessage['browserSteps']>;
   }) {
-    const { site, originalGoal, progressMsgId, steps } = params;
+    const { site, originalGoal, rememberSession = true, progressMsgId, steps } = params;
     const config = this.getConfig();
     const syncCard = (frame?: ChatMessage['frame'], browserCompleted?: boolean) => {
       const running = steps.find((s) => s.status === 'running');
@@ -5411,11 +5846,45 @@ export class AgentOrchestrator {
       (safeText.trim().length < 180 ||
         (!/\$[\d,]+/.test(safeText) && !/welcome to the secure area|account|portfolio|holdings|statement|balance/i.test(safeText)))
     ) {
+      // Catch delayed SPA redirects into a 2FA/challenge screen immediately instead of waiting 16s!
+      const liveRecheck = await this.vm.inspectAuthState().catch(() => null);
+      if (liveRecheck && (liveRecheck.state === 'two_factor' || liveRecheck.state === 'captcha' || liveRecheck.state === 'waf_blocked')) {
+        steps.pop();
+        await this.handlePostAuthState({
+          authState: liveRecheck,
+          site,
+          originalGoal,
+          rememberSession,
+          progressMsgId,
+          steps,
+          twoFactorAttempts: 0,
+        });
+        return;
+      }
       await new Promise((r) => setTimeout(r, 1100));
       ctx = await this.vm.extractPageContext();
       safeText = config.redactPiiBeforeModel
         ? this.vault.redactTextForModel(ctx.visibleText).redacted
         : ctx.visibleText;
+    }
+
+    // Final safety check before synthesizing an answer: never synthesize if the SPA settled on a 2FA/security challenge!
+    const postWaitAuth = await this.vm.inspectAuthState().catch(() => null);
+    if (
+      postWaitAuth &&
+      (postWaitAuth.state === 'two_factor' || postWaitAuth.state === 'captcha' || postWaitAuth.state === 'waf_blocked')
+    ) {
+      steps.pop();
+      await this.handlePostAuthState({
+        authState: postWaitAuth,
+        site,
+        originalGoal,
+        rememberSession,
+        progressMsgId,
+        steps,
+        twoFactorAttempts: 0,
+      });
+      return;
     }
 
     // Strict anti-hallucination guard: NEVER ask the LLM to synthesize from an empty or blank page!
@@ -5452,6 +5921,7 @@ export class AgentOrchestrator {
         startUrl: '',
         searchQuery: '',
         skipInitialNavigation: true,
+        rememberSession,
         existingProgress: { messageId: progressMsgId, steps },
         config,
         memoryContext: shouldRedactPrompt ? this.vault.redactTextForModel(rawMemCtx).redacted : rawMemCtx,
@@ -6764,6 +7234,7 @@ export class AgentOrchestrator {
     searchQuery: string;
     friendlyStatus?: string;
     skipInitialNavigation?: boolean;
+    rememberSession?: boolean;
     existingProgress?: { messageId: string; steps: NonNullable<ChatMessage['browserSteps']> };
     config: EngineConfig;
     memoryContext: string;
@@ -6779,6 +7250,7 @@ export class AgentOrchestrator {
       searchQuery,
       friendlyStatus,
       skipInitialNavigation,
+      rememberSession = true,
       existingProgress,
       config,
       memoryContext,
@@ -7437,7 +7909,156 @@ export class AgentOrchestrator {
     }
 
     let prematureDoneNudges = 0;
+    let stepUpTwoFactorAttempts = 0;
+
+    const deriveSiteTargetFromUrl = (rawUrl: string): SiteLoginTarget => {
+      let host = '';
+      try {
+        host = new URL(rawUrl).hostname.toLowerCase();
+      } catch {
+        host = '';
+      }
+      const domain = normalizeBaseDomain(host) || host || 'website';
+      const known = KNOWN_LOGIN_SITES.find(
+        (k) => domain === k.domain || domain.endsWith(`.${k.domain}`) || k.pattern.test(rawUrl)
+      );
+      if (known) {
+        return {
+          siteName: known.siteName,
+          domain: known.domain,
+          loginUrl: known.loginUrl,
+          dashboardUrl: known.dashboardUrl,
+          actionSummary: goal,
+          isActionIntent: taskKind === 'action',
+        };
+      }
+      const labelBase = domain.split('.')[0] || 'Site';
+      const siteName = labelBase.charAt(0).toUpperCase() + labelBase.slice(1);
+      return {
+        siteName,
+        domain,
+        loginUrl: rawUrl,
+        actionSummary: goal,
+        isActionIntent: taskKind === 'action',
+      };
+    };
+
     const runLoop = async (startStep: number) => {
+      const presentStepUpTwoFactor = async (
+        currentUrl: string,
+        promptHint: string,
+        mode: 'code' | 'push_or_code',
+        resumeAtStep: number
+      ) => {
+        const siteTarget = deriveSiteTargetFromUrl(currentUrl);
+        if (stepUpTwoFactorAttempts >= 2) {
+          steps.push({ id: 'stepup-2fa-stop', label: `Paused on ${siteTarget.siteName} verification`, status: 'paused' });
+          this.vm.setStatus('waiting_approval');
+          const pausedFrame = await this.vm.captureFrame(`Paused on ${siteTarget.siteName} verification`, true).catch(() => undefined);
+          syncCard(pausedFrame);
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `${siteTarget.siteName} is still asking for verification after two tries — tap **Watch live** above so you can finish it directly.`,
+          });
+          return;
+        }
+
+        this.cancelStalePendingTwoFactors();
+        stepUpTwoFactorAttempts += 1;
+        steps.push({
+          id: `stepup-2fa-${stepUpTwoFactorAttempts}`,
+          label: `Waiting for ${siteTarget.siteName} security code`,
+          status: 'paused',
+          privacyTag: 'Private',
+        });
+        const pausedFrame = await this.vm.captureFrame(`Waiting for ${siteTarget.siteName} verification`, true).catch(() => undefined);
+        syncCard(pausedFrame);
+        this.vm.setStatus('waiting_approval');
+
+        const tfId = uuid();
+        const tfMsg = this.pushMessage({
+          sender: 'haven',
+          kind: 'two_factor_prompt',
+          text:
+            mode === 'push_or_code'
+              ? `${siteTarget.siteName} asked for a quick verification — approve the prompt on your phone or enter your security code below.`
+              : `${siteTarget.siteName} asked for a security code — enter it securely below and I’ll continue right away.`,
+          twoFactorPrompt: {
+            id: tfId,
+            siteName: siteTarget.siteName,
+            domain: siteTarget.domain,
+            mode,
+            promptText:
+              promptHint ||
+              (mode === 'push_or_code'
+                ? 'Approve the notification on your phone, then tap below — or enter a 6-digit code instead.'
+                : 'Enter the 6-digit security code sent to your phone or authenticator app.'),
+            status: 'pending',
+          },
+        });
+
+        const safeResumeStep = Math.max(1, Math.min(resumeAtStep, maxSteps));
+        let stepChallengeHost: string | undefined;
+        try {
+          stepChallengeHost = new URL(currentUrl).hostname.toLowerCase();
+        } catch {
+          stepChallengeHost = undefined;
+        }
+        this.pendingTwoFactors.set(tfId, {
+          promptId: tfId,
+          messageId: tfMsg.id,
+          site: siteTarget,
+          expectedChallengeHost: stepChallengeHost,
+          originalGoal: goal,
+          rememberSession,
+          progressMsgId: progressMsgId || '',
+          steps,
+          attemptCount: stepUpTwoFactorAttempts,
+          onResumeAfterTwoFactor: async (afterAuth, afterFrame, filled) => {
+            if (afterAuth.state === 'waf_blocked') {
+              await this.handleWafBlockedSiteLogin(siteTarget, goal, progressMsgId || '', steps);
+              return;
+            }
+            if (afterAuth.state === 'captcha') {
+              steps.push({ id: 'stepup-captcha', label: 'Human check requested', status: 'paused' });
+              this.vm.setStatus('waiting_approval');
+              syncCard(afterFrame);
+              this.pushMessage({
+                sender: 'haven',
+                kind: 'text',
+                text: `${siteTarget.siteName} asked for a quick human check — tap **Watch live** above to finish it once, then let me know and I’ll continue.`,
+              });
+              return;
+            }
+            if (afterAuth.state === 'login_form' || afterAuth.state === 'login_error') {
+              steps.push({ id: 'stepup-relogin', label: `Paused on ${siteTarget.siteName} sign-in`, status: 'paused' });
+              this.vm.setStatus('waiting_approval');
+              syncCard(afterFrame);
+              this.pushMessage({
+                sender: 'haven',
+                kind: 'text',
+                text: `${siteTarget.siteName} returned to its sign-in screen — tap **Watch live** above or ask me to sign in again.`,
+              });
+              return;
+            }
+            if (afterAuth.state === 'two_factor' || filled === false) {
+              await presentStepUpTwoFactor(
+                afterAuth.url || currentUrl,
+                filled === false
+                  ? `Couldn’t find the code box on ${siteTarget.siteName} yet — approve the notification on your phone or enter the latest code below.`
+                  : afterAuth.promptHint || 'That code didn’t go through yet — enter the latest security code below.',
+                afterAuth.twoFactorMode || (filled === false ? 'push_or_code' : 'code'),
+                safeResumeStep
+              );
+              return;
+            }
+            stepsHistory.push('User completed step-up 2FA security verification privately');
+            await runLoop(safeResumeStep);
+          },
+        });
+      };
+
       try {
       for (let stepNum = startStep; stepNum <= maxSteps; stepNum++) {
         let ctx;
@@ -7451,6 +8072,30 @@ export class AgentOrchestrator {
           ? this.vault.redactTextForModel(ctx.visibleText)
           : { redacted: ctx.visibleText };
 
+        // Universal mid-session step-up 2FA guard across ALL websites (never ask for 2FA codes in plain chat!)
+        // Only suppress on genuine payment-card entry forms (NEVER suppress on bank pages that merely mention "Credit Cards" in navigation!)
+        const looksLikeCardCheckoutForm =
+          ctx.elements.some((el) => {
+            if (el.tag !== 'input') return false;
+            const m = `${el.text || ''} ${el.placeholder || ''} ${el.ariaLabel || ''}`.toLowerCase();
+            return /(card.?number|expir|\bcvv\b|\bcvc\b|\bcid\b|security code on (?:the )?(?:front|back))/i.test(m);
+          }) ||
+          /(enter (?:your )?card number|card number[\s\S]{0,120}expir|\bcvv\b|\bcvc\b|\bcid\b|security code on (?:the )?(?:front|back))/i.test(
+            ctx.visibleText
+          );
+        if (taskKind === 'action' && !looksLikeCardCheckoutForm) {
+          const midAuth = await this.vm.inspectAuthState().catch(() => null);
+          if (midAuth?.state === 'two_factor') {
+            await presentStepUpTwoFactor(
+              midAuth.url || ctx.url,
+              midAuth.promptHint || 'Enter the 6-digit security code sent to your phone or authenticator app.',
+              midAuth.twoFactorMode || 'code',
+              stepNum
+            );
+            return;
+          }
+        }
+
         if (safeText.trim()) {
           const existingIdx = gatheredPages.findIndex((p) => p.url === ctx.url);
           const entry = { url: ctx.url, title: ctx.title, text: safeText };
@@ -7461,6 +8106,21 @@ export class AgentOrchestrator {
         const frameForModel = await this.vm
           .captureFrame(`Reading ${ctx.title || ctx.url}`, config.redactPiiBeforeModel)
           .catch(() => null);
+
+        const safeElements = config.redactPiiBeforeModel
+          ? ctx.elements.map((el) => ({
+              ...el,
+              text: el.text ? this.vault.redactTextForModel(el.text).redacted : el.text,
+              placeholder: el.placeholder ? this.vault.redactTextForModel(el.placeholder).redacted : el.placeholder,
+              ariaLabel: el.ariaLabel ? this.vault.redactTextForModel(el.ariaLabel).redacted : el.ariaLabel,
+              valuePreview:
+                el.isSensitive && el.valuePreview
+                  ? '[SEALED]'
+                  : el.valuePreview
+                    ? this.vault.redactTextForModel(el.valuePreview).redacted
+                    : el.valuePreview,
+            }))
+          : ctx.elements;
 
         const rawStepLoc = this.profile.getLocationSummary();
         const safeStepLoc =
@@ -7474,7 +8134,7 @@ export class AgentOrchestrator {
           url: ctx.url,
           title: ctx.title,
           visibleText: safeText,
-          elements: ctx.elements,
+          elements: safeElements,
           screenshotDataUrl: frameForModel?.screenshotDataUrl,
           vaultManifest: this.vault.getPromptManifest(),
           memoryContext,
@@ -7553,13 +8213,37 @@ export class AgentOrchestrator {
           return;
         }
 
+        if (act.type === 'request_two_factor') {
+          const promptText =
+            String(act.prompt || '').trim() ||
+            'Enter the security code sent to your phone or authenticator app.';
+          const mode = act.mode === 'push_or_code' ? 'push_or_code' : 'code';
+          await presentStepUpTwoFactor(ctx.url, promptText, mode, stepNum);
+          return;
+        }
+
         if (act.type === 'ask_user') {
-          const pausedFrame = await this.vm.captureFrame('Waiting on you');
+          const qText = String(act.question || '').trim() || 'What details would you like me to use?';
+          const isCardCvvAsk = /\b(cvv|cvc|cid|card security code|credit card|debit card|back of (?:your )?card)\b/i.test(qText);
+          const looksLikeTwoFactorAsk =
+            taskKind === 'action' &&
+            !isCardCvvAsk &&
+            /(\b(2fa|two[-\u2010-\u2015 ]factor|verification code|security code|one[-\u2010-\u2015 ]time|otp|passcode|texted code|sms code|authenticator|approve.*notification|approve.*sign[-\u2010-\u2015]?in|mobile app.*approve)\b|código de (?:verificación|seguridad)|code de vérification|验证码|認証コード)/i.test(
+              qText
+            );
+          if (looksLikeTwoFactorAsk) {
+            const looksPush =
+              /\b(approve|push notification|mobile app)\b/i.test(qText) &&
+              !/\b([468][-\u2010-\u2015 ]?digit|enter the code|texted)\b/i.test(qText);
+            await presentStepUpTwoFactor(ctx.url, qText, looksPush ? 'push_or_code' : 'code', stepNum);
+            return;
+          }
+          const pausedFrame = await this.vm.captureFrame('Waiting on you', true);
           syncCard(pausedFrame);
           this.pushMessage({
             sender: 'haven',
             kind: 'text',
-            text: String(act.question || '').trim() || 'What details would you like me to use?',
+            text: qText,
           });
           return;
         }
@@ -7865,7 +8549,7 @@ export class AgentOrchestrator {
         ...(offerLocationPrompt ? { locationPrompt: true } : {}),
       });
       } catch (loopErr) {
-        if (!this.pendingApproval && this.vm.isRunning()) {
+        if (!this.pendingApproval && this.pendingTwoFactors.size === 0 && this.vm.isRunning()) {
           await this.vm.shred('Closed private browser after unexpected error').catch(() => {});
         }
         throw loopErr;

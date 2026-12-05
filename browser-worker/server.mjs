@@ -28,6 +28,22 @@ const DISPLAY_MIN = Number(process.env.XVFB_DISPLAY_MIN || 100);
 const DISPLAY_MAX = Number(process.env.XVFB_DISPLAY_MAX || 199);
 const FORCE_NO_SANDBOX = process.env.CHROME_NO_SANDBOX === '1' || process.env.CHROME_NO_SANDBOX === 'true';
 const HEADLESS_FALLBACK = process.env.CHROME_HEADLESS === '1' || process.env.CHROME_HEADLESS === 'true';
+const OS_EGRESS_GUARD_ENABLED = process.env.HAVEN_OS_EGRESS_GUARD === '1';
+const OS_EGRESS_GUARD_MARKER = '/run/haven-browser/egress-guard.active';
+
+function isOsEgressGuardActive() {
+  if (process.platform !== 'linux' || RUN_AS_USER !== 'haven-chrome' || !OS_EGRESS_GUARD_ENABLED) {
+    return false;
+  }
+  try {
+    const st = fs.lstatSync(OS_EGRESS_GUARD_MARKER);
+    if (!st.isFile() || st.uid !== 0) return false;
+    const raw = fs.readFileSync(OS_EGRESS_GUARD_MARKER, 'utf8').trim();
+    return /^uid=\d+$/.test(raw);
+  } catch {
+    return false;
+  }
+}
 
 if (WORKER_SECRET.length < 24) {
   console.error('[BrowserWorker] FATAL: HAVEN_BROWSER_WORKER_SECRET must be set (>= 24 chars).');
@@ -752,6 +768,7 @@ async function createSession({ workspaceId, ephemeral = false, viewport, timeZon
         cdpPath: `/cdp/${sessionId}`,
         chromeVersion: session.chromeVersion,
         ephemeral: session.ephemeral,
+        osEgressGuard: isOsEgressGuardActive(),
       };
     } catch (err) {
       if (pipe) pipe.destroy();
@@ -867,6 +884,7 @@ const server = http.createServer(async (req, res) => {
         chromeBinary: path.basename(CHROME_BIN),
         headful: !HEADLESS_FALLBACK,
         isolatedUser: Boolean(RUN_AS_USER),
+        osEgressGuard: isOsEgressGuardActive(),
         cdpTransport: 'pipe',
       });
       return;

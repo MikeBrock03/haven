@@ -26,6 +26,7 @@ interface BrainInspectorModalProps {
   initialPath?: string | null;
   onClose: () => void;
   onRefresh: () => Promise<void>;
+  onSweepBrain?: () => Promise<{ deleted: number; updated: number; linked: number; merged: number }>;
   onSaveNote: (path: string, content: string, opts?: { createOnly?: boolean }) => Promise<void>;
   onDeleteNote: (path: string) => Promise<void>;
 }
@@ -85,6 +86,33 @@ function extractScratchpadForEditor(memoryMdContent: string): string {
   return raw;
 }
 
+function formatLastSwept(iso?: string): string | null {
+  if (!iso) return null;
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return null;
+  const diffMs = Math.max(0, Date.now() - ts);
+  if (diffMs < 60_000) return 'just now';
+  if (diffMs < 3_600_000) return `${Math.floor(diffMs / 60_000)}m ago`;
+  if (diffMs < 86_400_000) return `${Math.floor(diffMs / 3_600_000)}h ago`;
+  return new Date(ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
+function formatSweepSummaryMessage(r: {
+  deleted: number;
+  updated: number;
+  linked: number;
+  merged: number;
+}): string {
+  const parts: string[] = [];
+  const pruned = Math.max(0, r.deleted - r.merged);
+  if (pruned > 0) parts.push(`${pruned} outdated ${pruned === 1 ? 'note' : 'notes'} removed`);
+  if (r.merged > 0) parts.push(`${r.merged} ${r.merged === 1 ? 'duplicate' : 'duplicates'} merged`);
+  if (r.updated > 0) parts.push(`${r.updated} ${r.updated === 1 ? 'note' : 'notes'} refreshed`);
+  if (r.linked > 0) parts.push(`${r.linked} new ${r.linked === 1 ? 'connection' : 'connections'}`);
+  if (!parts.length) return 'Everything looks fresh and connected.';
+  return `Tidied: ${parts.join(' · ')}.`;
+}
+
 function isWordChar(ch: string | undefined): boolean {
   return Boolean(ch && /[A-Za-z0-9_]/.test(ch));
 }
@@ -133,6 +161,11 @@ function renderInlineSegments(
       const pipeIdx = inner.indexOf('|');
       const rawTarget = (pipeIdx >= 0 ? inner.slice(0, pipeIdx) : inner).trim();
       const displayLabel = (pipeIdx >= 0 ? inner.slice(pipeIdx + 1) : rawTarget).trim();
+      if (!rawTarget.replace(/^\/+/, '')) {
+        parts.push(tok);
+        lastIndex = m.index + tok.length;
+        continue;
+      }
       const canonical = normalizeWikilinkKey(rawTarget);
       const targetNote = noteMap.get(canonical.toLowerCase());
       parts.push(
@@ -189,6 +222,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
   initialPath,
   onClose,
   onRefresh,
+  onSweepBrain,
   onSaveNote,
   onDeleteNote,
 }) => {
@@ -200,6 +234,8 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
   const [editing, setEditing] = useState(false);
   const [draftContent, setDraftContent] = useState('');
   const [saving, setSaving] = useState(false);
+  const [sweeping, setSweeping] = useState(false);
+  const [sweepNotice, setSweepNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [savedToast, setSavedToast] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -211,6 +247,8 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
 
   const contentScrollRef = useRef<HTMLDivElement | null>(null);
   const savedToastTimerRef = useRef<number | null>(null);
+  const sweepNoticeTimerRef = useRef<number | null>(null);
+  const sweepSeqRef = useRef<number>(0);
 
   const notes = brain?.notes || [];
   const noteMap = useMemo(() => {
@@ -228,21 +266,39 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
     }, 1800);
   };
 
+  const showSweepNotice = (msg: string) => {
+    if (sweepNoticeTimerRef.current) window.clearTimeout(sweepNoticeTimerRef.current);
+    setSweepNotice(msg);
+    sweepNoticeTimerRef.current = window.setTimeout(() => {
+      setSweepNotice(null);
+      sweepNoticeTimerRef.current = null;
+    }, 5500);
+  };
+
   useEffect(() => {
     return () => {
+      sweepSeqRef.current += 1;
       if (savedToastTimerRef.current) window.clearTimeout(savedToastTimerRef.current);
+      if (sweepNoticeTimerRef.current) window.clearTimeout(sweepNoticeTimerRef.current);
     };
   }, []);
 
   useEffect(() => {
     if (!open) {
+      sweepSeqRef.current += 1;
       if (savedToastTimerRef.current) {
         window.clearTimeout(savedToastTimerRef.current);
         savedToastTimerRef.current = null;
       }
+      if (sweepNoticeTimerRef.current) {
+        window.clearTimeout(sweepNoticeTimerRef.current);
+        sweepNoticeTimerRef.current = null;
+      }
       setEditing(false);
       setCreating(false);
       setConfirmDelete(false);
+      setSweeping(false);
+      setSweepNotice(null);
       setActionError(null);
       setSavedToast(false);
       setSearchQuery('');
@@ -258,17 +314,17 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
     }
   }, [open, initialPath]);
 
-  // Escape key closes modal cleanly when not editing/creating/saving
+  // Escape key closes modal cleanly when not editing/creating/saving/sweeping
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape' && !saving && !editing && !creating) {
+      if (ev.key === 'Escape' && !saving && !sweeping && !editing && !creating) {
         onClose();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, saving, editing, creating, onClose]);
+  }, [open, saving, sweeping, editing, creating, onClose]);
 
   // Keep selectedPath valid when notes reload; if the currently edited note was deleted externally, exit edit mode safely!
   useEffect(() => {
@@ -323,6 +379,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
   if (!open) return null;
 
   const openNewNoteForm = (prefillPath = DEFAULT_NEW_PATH, prefillContent = DEFAULT_NEW_CONTENT) => {
+    if (saving || sweeping) return;
     setCreating(true);
     setEditing(false);
     setConfirmDelete(false);
@@ -363,7 +420,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
   };
 
   const startEdit = () => {
-    if (!selectedNote || selectedNote.readOnly) return;
+    if (!selectedNote || selectedNote.readOnly || saving || sweeping) return;
     setDraftContent(
       selectedNote.path === 'MEMORY.md'
         ? extractScratchpadForEditor(selectedNote.content)
@@ -572,11 +629,34 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
     return elements;
   };
 
+  const handleSweepNow = async () => {
+    if (!onSweepBrain || sweeping || saving || loading || editing || creating) return;
+    const seq = ++sweepSeqRef.current;
+    setSweeping(true);
+    setConfirmDelete(false);
+    setActionError(null);
+    setSweepNotice(null);
+    try {
+      const result = await onSweepBrain();
+      if (seq !== sweepSeqRef.current) return;
+      showSweepNotice(formatSweepSummaryMessage(result));
+    } catch (err) {
+      if (seq !== sweepSeqRef.current) return;
+      setActionError(err instanceof Error ? err.message : 'Could not tidy brain notes right now.');
+    } finally {
+      if (seq === sweepSeqRef.current) {
+        setSweeping(false);
+      }
+    }
+  };
+
+  const lastSweptLabel = formatLastSwept(brain?.lastSweepAt);
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-[#111213]/45 backdrop-blur-[4px] sm:p-4"
       onClick={(e) => {
-        if (e.target === e.currentTarget && !saving && !editing && !creating) {
+        if (e.target === e.currentTarget && !saving && !sweeping && !editing && !creating) {
           onClose();
         }
       }}
@@ -594,17 +674,33 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
               </h2>
               <p className="text-[12px] text-zinc-500 truncate">
                 {brain
-                  ? `${brain.stats.totalNotes} notes · ${brain.stats.totalLinks} connections · Encrypted in your workspace`
+                  ? `${brain.stats.totalNotes} notes · ${brain.stats.totalLinks} connections · ${
+                      lastSweptLabel ? `Tidied ${lastSweptLabel}` : 'Auto-tidied daily'
+                    }`
                   : 'Encrypted Markdown brain notes'}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {onSweepBrain && (
+              <button
+                type="button"
+                onClick={() => void handleSweepNow()}
+                disabled={loading || saving || sweeping || editing || creating}
+                className="min-h-[44px] px-3 sm:px-3.5 rounded-full bg-[#EEF6F1] hover:bg-[#DFEFE5] text-[#146C4B] text-[13px] font-semibold inline-flex items-center gap-1.5 transition disabled:opacity-50"
+                title="Clean up outdated one-off notes and weave connections across related memories"
+                aria-label="Tidy and link brain notes"
+              >
+                <Sparkles className={`w-3.5 h-3.5 shrink-0 ${sweeping ? 'animate-pulse' : ''}`} />
+                <span className="hidden sm:inline">{sweeping ? 'Tidying…' : 'Tidy & link'}</span>
+                <span className="sm:hidden">{sweeping ? '…' : 'Tidy'}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => void onRefresh()}
-              disabled={loading || saving}
+              disabled={loading || saving || sweeping}
               className="h-11 w-11 rounded-full text-zinc-600 hover:bg-[#F4F3EE] hover:text-[#18181B] flex items-center justify-center transition disabled:opacity-50"
               title="Refresh brain notes"
               aria-label="Refresh brain notes"
@@ -636,8 +732,9 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
           </button>
           <button
             type="button"
+            disabled={saving || sweeping}
             onClick={() => openNewNoteForm()}
-            className="min-h-[44px] px-3.5 rounded-xl bg-[#18181B] text-white text-[13.5px] font-semibold inline-flex items-center gap-1 shrink-0"
+            className="min-h-[44px] px-3.5 rounded-xl bg-[#18181B] text-white text-[13.5px] font-semibold inline-flex items-center gap-1 shrink-0 disabled:opacity-50"
           >
             <Plus className="w-4 h-4" />
             <span>New</span>
@@ -665,8 +762,9 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
               </div>
               <button
                 type="button"
+                disabled={saving || sweeping}
                 onClick={() => openNewNoteForm()}
-                className="hidden sm:flex w-full min-h-[44px] px-3.5 rounded-xl bg-[#18181B] hover:bg-[#146C4B] text-white text-[13.5px] font-semibold items-center justify-center gap-1.5 transition"
+                className="hidden sm:flex w-full min-h-[44px] px-3.5 rounded-xl bg-[#18181B] hover:bg-[#146C4B] text-white text-[13.5px] font-semibold items-center justify-center gap-1.5 transition disabled:opacity-50"
               >
                 <Plus className="w-4 h-4" />
                 <span>New Markdown Note</span>
@@ -742,6 +840,12 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
               <div className="mb-4 rounded-xl bg-[#EEF6F1] border border-[#146C4B]/20 px-3.5 py-2 text-[13px] font-semibold text-[#146C4B] inline-flex items-center gap-1.5">
                 <Check className="w-4 h-4" />
                 <span>Saved &amp; encrypted</span>
+              </div>
+            )}
+            {sweepNotice && (
+              <div className="mb-4 rounded-xl bg-[#EEF6F1] border border-[#146C4B]/20 px-3.5 py-2 text-[13px] font-semibold text-[#146C4B] inline-flex items-center gap-1.5">
+                <Sparkles className="w-4 h-4 shrink-0" />
+                <span>{sweepNotice}</span>
               </div>
             )}
 
@@ -829,8 +933,9 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
                     <div className="flex items-center gap-1.5 shrink-0">
                       <button
                         type="button"
+                        disabled={saving || sweeping}
                         onClick={startEdit}
-                        className="min-h-[44px] px-4 rounded-full bg-[#18181B] hover:bg-[#146C4B] text-white text-[13.5px] font-semibold inline-flex items-center gap-1.5 transition"
+                        className="min-h-[44px] px-4 rounded-full bg-[#18181B] hover:bg-[#146C4B] text-white text-[13.5px] font-semibold inline-flex items-center gap-1.5 transition disabled:opacity-50"
                       >
                         <Pencil className="w-3.5 h-3.5" />
                         <span>{selectedNote.path === 'MEMORY.md' ? 'Edit Scratchpad' : 'Edit'}</span>
@@ -839,8 +944,9 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
                         (!confirmDelete ? (
                           <button
                             type="button"
+                            disabled={saving || sweeping}
                             onClick={() => setConfirmDelete(true)}
-                            className="h-11 w-11 rounded-full text-zinc-600 hover:text-rose-700 hover:bg-rose-50 flex items-center justify-center transition"
+                            className="h-11 w-11 rounded-full text-zinc-600 hover:text-rose-700 hover:bg-rose-50 flex items-center justify-center transition disabled:opacity-50"
                             title={selectedNote.path === 'USER.md' ? 'Reset USER.md' : 'Delete note'}
                             aria-label={`Delete ${selectedNote.path}`}
                           >
@@ -850,15 +956,15 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
                           <div className="flex items-center gap-1.5">
                             <button
                               type="button"
-                              disabled={saving}
+                              disabled={saving || sweeping}
                               onClick={() => setConfirmDelete(false)}
-                              className="min-h-[44px] px-3 rounded-full bg-[#F4F3EE] text-[13px] font-medium text-zinc-700"
+                              className="min-h-[44px] px-3 rounded-full bg-[#F4F3EE] text-[13px] font-medium text-zinc-700 disabled:opacity-50"
                             >
                               Keep
                             </button>
                             <button
                               type="button"
-                              disabled={saving}
+                              disabled={saving || sweeping}
                               onClick={() => void handleDeleteCurrent()}
                               className="min-h-[44px] px-3.5 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-[13px] font-semibold disabled:opacity-50"
                             >

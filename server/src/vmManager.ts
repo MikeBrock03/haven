@@ -362,71 +362,78 @@ export class EphemeralVMManager {
           detail: session.isolationLabel,
         });
 
-        // Full SSRF, Service Worker & scheme filter across navigations, redirects, iframes, and subresources
-        await this.context.route('**/*', async (route) => {
-          const req = route.request();
-          const reqUrl = req.url();
-          const resourceType = req.resourceType();
-          try {
-            if (req.headers()['service-worker'] === 'script') {
-              await route.abort('blockedbyclient');
-              return;
-            }
-            const parsed = new URL(reqUrl);
-            if (parsed.protocol === 'data:' || parsed.protocol === 'blob:') {
-              // Allow inline data/blob URLs only for non-document subresources (images/fonts/styles)
-              if (resourceType !== 'document') {
-                await route.continue();
+        // When running locally or on a worker WITHOUT verified OS-level kernel iptables egress blocking,
+        // enforce full SSRF, Service Worker & scheme filtering via Playwright CDP Fetch/WebSocket interception.
+        // On hardened GCE Linux browser VMs (`session.osEgressGuard === true`), kernel iptables/ip6tables on
+        // UID `haven-chrome` + Chrome Enterprise `URLBlocklist` ALREADY block all private/loopback/metadata/RFC1918/
+        // IPv6-private/file/ftp traffic at the OS layer (even defeating DNS rebinding & Service Workers), so skipping
+        // per-subresource CDP interception eliminates 100+ VPC round-trips per bank page and prevents CDP Fetch stalls.
+        if (!session.osEgressGuard) {
+          await this.context.route('**/*', async (route) => {
+            const req = route.request();
+            const reqUrl = req.url();
+            const resourceType = req.resourceType();
+            try {
+              if (req.headers()['service-worker'] === 'script') {
+                await route.abort('blockedbyclient');
                 return;
               }
+              const parsed = new URL(reqUrl);
+              if (parsed.protocol === 'data:' || parsed.protocol === 'blob:') {
+                // Allow inline data/blob URLs only for non-document subresources (images/fonts/styles)
+                if (resourceType !== 'document') {
+                  await route.continue();
+                  return;
+                }
+                await route.abort('blockedbyclient');
+                return;
+              }
+              if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+                this.vault.recordAudit({
+                  category: 'egress_block',
+                  summary: `Blocked restricted URI: ${reqUrl.slice(0, 48)}`,
+                  detail: 'Only public http/https websites are accessible inside the private browser',
+                });
+                await route.abort('blockedbyclient');
+                return;
+              }
+              if (await isBlockedBrowserHost(parsed.hostname)) {
+                this.vault.recordAudit({
+                  category: 'egress_block',
+                  summary: `Blocked internal/private host: ${parsed.hostname}`,
+                  detail: 'Private LAN, loopback, and cloud metadata endpoints are strictly blocked',
+                });
+                await route.abort('blockedbyclient');
+                return;
+              }
+              await route.continue();
+            } catch {
               await route.abort('blockedbyclient');
-              return;
             }
-            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-              this.vault.recordAudit({
-                category: 'egress_block',
-                summary: `Blocked restricted URI: ${reqUrl.slice(0, 48)}`,
-                detail: 'Only public http/https websites are accessible inside the private browser',
-              });
-              await route.abort('blockedbyclient');
-              return;
-            }
-            if (await isBlockedBrowserHost(parsed.hostname)) {
-              this.vault.recordAudit({
-                category: 'egress_block',
-                summary: `Blocked internal/private host: ${parsed.hostname}`,
-                detail: 'Private LAN, loopback, and cloud metadata endpoints are strictly blocked',
-              });
-              await route.abort('blockedbyclient');
-              return;
-            }
-            await route.continue();
-          } catch {
-            await route.abort('blockedbyclient');
-          }
-        });
+          });
 
-        // WebSocket SSRF guard (blocks ws:// / wss:// connections to loopback, LAN, and cloud metadata!)
-        await this.context.routeWebSocket(/.*/, async (wsRoute) => {
-          try {
-            const parsed = new URL(wsRoute.url());
-            if (
-              (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') ||
-              (await isBlockedBrowserHost(parsed.hostname))
-            ) {
-              this.vault.recordAudit({
-                category: 'egress_block',
-                summary: `Blocked private WebSocket: ${parsed.hostname || wsRoute.url().slice(0, 40)}`,
-                detail: 'WebSocket connections to private LAN, loopback, and cloud metadata endpoints are strictly blocked',
-              });
-              await wsRoute.close({ code: 1008, reason: 'Blocked private or internal network address' });
-              return;
+          // WebSocket SSRF guard (blocks ws:// / wss:// connections to loopback, LAN, and cloud metadata!)
+          await this.context.routeWebSocket(/.*/, async (wsRoute) => {
+            try {
+              const parsed = new URL(wsRoute.url());
+              if (
+                (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') ||
+                (await isBlockedBrowserHost(parsed.hostname))
+              ) {
+                this.vault.recordAudit({
+                  category: 'egress_block',
+                  summary: `Blocked private WebSocket: ${parsed.hostname || wsRoute.url().slice(0, 40)}`,
+                  detail: 'WebSocket connections to private LAN, loopback, and cloud metadata endpoints are strictly blocked',
+                });
+                await wsRoute.close({ code: 1008, reason: 'Blocked private or internal network address' });
+                return;
+              }
+              wsRoute.connectToServer();
+            } catch {
+              await wsRoute.close({ code: 1008, reason: 'Blocked invalid WebSocket address' }).catch(() => {});
             }
-            wsRoute.connectToServer();
-          } catch {
-            await wsRoute.close({ code: 1008, reason: 'Blocked invalid WebSocket address' }).catch(() => {});
-          }
-        });
+          });
+        }
 
         const attachPageAudit = (p: Page) => {
           p.on('framenavigated', (frame) => {
@@ -450,6 +457,15 @@ export class EphemeralVMManager {
         // Follow real new tabs seamlessly into the active single view (ignore about:blank helper popups!)
         this.context.on('page', async (newPage) => {
           try {
+            if (this.activeSession && !this.activeSession.osEgressGuard && this.context) {
+              try {
+                const tabCdp = await this.context.newCDPSession(newPage);
+                await tabCdp.send('Network.enable').catch(() => {});
+                await tabCdp.send('Network.setBypassServiceWorker', { bypass: true }).catch(() => {});
+              } catch {
+                // non-fatal
+              }
+            }
             await newPage.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
             const nextUrl = newPage.url();
             if (!nextUrl.startsWith('http://') && !nextUrl.startsWith('https://')) {
@@ -516,35 +532,62 @@ export class EphemeralVMManager {
     }
 
     let redactedCount = 0;
+    const framesToRedact = redactPii ? page.frames() : [];
     if (redactPii) {
-      redactedCount = await page
-        .evaluate(() => {
-          const els = document.querySelectorAll<HTMLElement>(
-            'input[type="password"], input[data-sensitive="true"]'
-          );
-          els.forEach((el) => {
-            el.dataset.havenOrigFilter = el.style.filter || '';
-            el.style.filter = 'blur(6px)';
-          });
-          return els.length;
-        })
-        .catch(() => 0);
+      for (const f of framesToRedact) {
+        const count = await f
+          .evaluate(() => {
+            let n = 0;
+            const roots: Array<Document | ShadowRoot> = [document];
+            while (roots.length > 0) {
+              const r = roots.pop()!;
+              r.querySelectorAll<HTMLInputElement>('input').forEach((el) => {
+                const meta = `${el.autocomplete || ''} ${el.name || ''} ${el.id || ''} ${el.placeholder || ''} ${el.getAttribute('aria-label') || ''}`.toLowerCase();
+                const isSensitiveInput =
+                  el.type === 'password' ||
+                  el.dataset.sensitive === 'true' ||
+                  el.autocomplete === 'one-time-code' ||
+                  el.maxLength === 1 ||
+                  /(otp|passcode|verification.?code|auth.?code|one.?time|security.?code|mfa|2fa|cvv|cvc|ssn)/i.test(meta);
+                if (isSensitiveInput) {
+                  el.dataset.havenOrigFilter = el.style.filter || '';
+                  el.dataset.havenBlurred = '1';
+                  el.style.filter = 'blur(7px)';
+                  n += 1;
+                }
+              });
+              r.querySelectorAll('*').forEach((el) => {
+                if (el.shadowRoot) roots.push(el.shadowRoot);
+              });
+            }
+            return n;
+          })
+          .catch(() => 0);
+        redactedCount += count;
+      }
     }
 
     const buf = await page.screenshot({ type: 'jpeg', quality: 72 });
 
     if (redactPii && redactedCount > 0) {
-      await page
-        .evaluate(() => {
-          const els = document.querySelectorAll<HTMLElement>(
-            'input[type="password"], input[data-sensitive="true"]'
-          );
-          els.forEach((el) => {
-            el.style.filter = el.dataset.havenOrigFilter || '';
-            delete el.dataset.havenOrigFilter;
-          });
-        })
-        .catch(() => {});
+      for (const f of framesToRedact) {
+        await f
+          .evaluate(() => {
+            const roots: Array<Document | ShadowRoot> = [document];
+            while (roots.length > 0) {
+              const r = roots.pop()!;
+              r.querySelectorAll<HTMLElement>('input[data-haven-blurred="1"]').forEach((el) => {
+                el.style.filter = el.dataset.havenOrigFilter || '';
+                delete el.dataset.havenOrigFilter;
+                delete el.dataset.havenBlurred;
+              });
+              r.querySelectorAll('*').forEach((el) => {
+                if (el.shadowRoot) roots.push(el.shadowRoot);
+              });
+            }
+          })
+          .catch(() => {});
+      }
     }
 
     const frame: BrowserFrame = {
@@ -564,7 +607,17 @@ export class EphemeralVMManager {
   async navigate(url: string, stepLabel?: string, timeoutMs = 18000): Promise<BrowserFrame> {
     const raw = url.trim();
     const target = /^[a-z][a-z0-9+.-]*:/i.test(raw) ? raw : `https://${raw}`;
-    const parsedTarget = await assertPublicHttpUrl(target);
+    let parsedTarget: URL;
+    try {
+      parsedTarget = await assertPublicHttpUrl(target);
+    } catch (err) {
+      this.vault.recordAudit({
+        category: 'egress_block',
+        summary: `Blocked restricted navigation: ${target.slice(0, 48)}`,
+        detail: err instanceof Error ? err.message : 'Only public http/https websites are accessible',
+      });
+      throw err;
+    }
     const page = await this.ensureBooted();
     this.touchActivity();
     try {
@@ -1119,6 +1172,7 @@ export class EphemeralVMManager {
   async inspectAuthState(): Promise<{
     state: 'authenticated' | 'login_form' | 'two_factor' | 'interstitial' | 'captcha' | 'waf_blocked' | 'login_error';
     promptHint?: string;
+    twoFactorMode?: 'code' | 'push_or_code';
     url: string;
   }> {
     const page = await this.ensureBooted();
@@ -1184,10 +1238,18 @@ export class EphemeralVMManager {
             const isDashboardPath =
               /(^|\/)(dashboard|accountsummary|accounts|portfolio|overview|home)\b/i.test(path) ||
               /#\/(dashboard|account|overview|home)/i.test(hashLower);
+            const isIntermediateAuthPath = /\/(initiate|callback|redirect|usa\/login)\b/i.test(path);
+            const isChallengePath =
+              !isDashboardPath &&
+              !isIntermediateAuthPath &&
+              /(^|\/)(challenge|challenge-me|step-up|mfa|2fa|two-factor|verify|verification|otp|passcode|mobile-approve|security-check)\b/i.test(
+                path
+              );
             const isLoginUrl =
               !isDashboardPath &&
               (/^(login|logon|signin|auth|verified)\./i.test(host) ||
-                /(^|\/)(login|logon|signin|sign-in|auth|oauth|authorize)\b/i.test(path));
+                /(^|\/)(login|logon|signin|sign-in|auth|oauth|authorize)\b/i.test(path) ||
+                isIntermediateAuthPath);
 
             const hasPassword = inputs.some((el) => el.type === 'password');
 
@@ -1230,16 +1292,69 @@ export class EphemeralVMManager {
               };
             }
 
-            const hasOtpInput = inputs.some((el) => {
+            const hasSignedInMarkers =
+              /\b(sign out|log out|log off|account summary|available balance|current balance|total balance|total value|welcome back|pay bill|transfer money|my accounts|recent transactions)\b/i.test(
+                lower.slice(0, 3000)
+              );
+
+            // Detect active 2FA challenge copy (strictly excluding 2FA settings/enrollment pages, never suppressing real bank phrasing like "To protect your account, verify it's you"!)
+            const isTwoFactorPromoOrSettings =
+              /(?:(?:turn on|set up|enable|enroll in|add|manage)\s+(?:your\s+)?(?:two[-\u2010-\u2015 ]factor|2fa|multi[-\u2010-\u2015 ]factor|mfa|2[-\u2010-\u2015 ]step)|security settings|learn more about\s+(?:two[-\u2010-\u2015 ]factor|2fa))/i.test(
+                lower.slice(0, 2000)
+              );
+            const hasActiveChallengeCopy =
+              !isTwoFactorPromoOrSettings &&
+              /(we need to verify it'?s you|make sure it'?s really you|choose a verification method|choose how you want to authenticate|how would you like to verify|verify with a code|verify with the app|text me a temporary code|temporary code|we sent a (?:code|verification|security|one-time)|we texted|check your phone|enter (?:the )?(?:[468][-\u2010-\u2015 ]digit |security |verification |one-time |temporary )?code|authenticator app code|approve (?:the |this )?(?:push|notification|sign-?in|login)|one-time passcode)/i.test(
+                lower.slice(0, 2400)
+              );
+
+            const hasCardEntryInputs = inputs.some((el) => {
               const meta = `${el.autocomplete || ''} ${el.name || ''} ${el.id || ''} ${el.placeholder || ''} ${el.getAttribute('aria-label') || ''}`.toLowerCase();
+              return /(cc-number|cc-exp|cc-csc|card.?number|expir|\bcvv\b|\bcvc\b|\bcid\b)/i.test(meta);
+            });
+            const hasCardCheckoutCopy =
+              hasCardEntryInputs ||
+              /(enter (?:your )?card number|card number[\s\S]{0,120}expir|\bcvv\b|\bcvc\b|\bcid\b|security code on (?:the )?(?:front|back))/i.test(
+                lower.slice(0, 2200)
+              );
+
+            const hasExplicitOtpInput = inputs.some((el) => {
+              const meta = `${el.autocomplete || ''} ${el.name || ''} ${el.id || ''} ${el.placeholder || ''} ${el.getAttribute('aria-label') || ''}`.toLowerCase();
+              if (
+                /(cvv|cvc|csc|cid|card|cc-|expir|zip|postal|routing|ssn|social|qty|quantity|shares|amount|price|limit|ticker|symbol|search|query|birth|year|month|day|phone)/i.test(
+                  meta
+                )
+              ) {
+                return false;
+              }
               return (
                 el.autocomplete === 'one-time-code' ||
-                /(otp|passcode|security.?code|verification.?code|auth.?code|mfa|2fa|token|pin|code)/i.test(meta) ||
-                (el.maxLength >= 4 && el.maxLength <= 8 && (el.inputMode === 'numeric' || el.type === 'tel' || el.type === 'number'))
+                /(otp|passcode|verification.?code|auth.?code|one.?time|mfa|2fa)/i.test(meta) ||
+                (!hasCardCheckoutCopy && hasActiveChallengeCopy && /security.?code/i.test(meta))
               );
             });
+
+            const hasGenericNumericOtpInput =
+              hasActiveChallengeCopy &&
+              !hasCardCheckoutCopy &&
+              inputs.some((el) => {
+                const meta = `${el.autocomplete || ''} ${el.name || ''} ${el.id || ''} ${el.placeholder || ''} ${el.getAttribute('aria-label') || ''}`.toLowerCase();
+                if (
+                  /(cvv|cvc|csc|cid|card|cc-|expir|zip|postal|routing|ssn|social|qty|quantity|shares|amount|price|limit|ticker|symbol|search|query|birth|year|month|day|phone)/i.test(
+                    meta
+                  )
+                ) {
+                  return false;
+                }
+                return el.maxLength >= 4 && el.maxLength <= 8 && (el.inputMode === 'numeric' || el.type === 'tel' || el.type === 'number');
+              });
+
             const multiBoxOtp =
+              hasActiveChallengeCopy &&
+              !hasCardCheckoutCopy &&
               inputs.filter((el) => el.maxLength === 1 && (el.inputMode === 'numeric' || el.type === 'tel' || el.type === 'text')).length >= 4;
+
+            const hasOtpInput = hasExplicitOtpInput || hasGenericNumericOtpInput;
 
             // 2. Detect post-login interstitials / upsells FIRST (passkey promo, paperless, trust-device, app promo)
             const isInterstitialUrl = /(passkey-promotion|passkey-enroll|enroll-passkey|paperless|promo|upsell|trust-device|remember-device)/i.test(
@@ -1257,19 +1372,45 @@ export class EphemeralVMManager {
               };
             }
 
-            // 3. Detect REAL 2FA / security code screens using on-screen evidence
-            const hasTwoFactorCopy =
-              /(we need to verify it'?s you|make sure it'?s really you|choose a verification method|choose how you want to authenticate|how would you like to verify|verify your identity|confirm your identity|verify with a code|verify with the app|text me a temporary code|temporary code|check your phone|we sent a code|enter (the )?(6[- ]digit |security |verification |one-time |temporary )?code|two[- ]factor|2[- ]step|authenticator app|approve (the |this )?(push|notification|sign-?in)|one-time passcode)/i.test(
+            // 3. Detect REAL 2FA / security code screens using strong on-screen evidence
+            // Never let bare copy override an authenticated dashboard unless an OTP input or active push-approval prompt is present!
+            // Distinguish a 2FA method-picker screen (e.g. "Choose how you want to authenticate: Verify with the app / Verify with a code")
+            // from an already-sent push approval prompt so Haven automatically picks SMS code entry when a choice is offered!
+            const isMethodPicker =
+              /(choose how you want to authenticate|choose a verification method|how would you like to verify|select a verification method|verify with a code|text me a temporary code)/i.test(
                 lower.slice(0, 2400)
               );
+            const looksLikePushApproval =
+              !hasOtpInput &&
+              !multiBoxOtp &&
+              !isMethodPicker &&
+              /(approve (?:the |this )?(?:push|notification|sign-?in|login)|check your (?:vanguard|chase|bank|mobile) app|sent a (?:push )?notification|tap approve|mobile-approve|open the .* app to approve)/i.test(
+                `${path} ${lower.slice(0, 2000)}`
+              );
 
-            if (!hasPassword && (hasOtpInput || multiBoxOtp || hasTwoFactorCopy)) {
+            if (isIntermediateAuthPath && !hasOtpInput && !multiBoxOtp && !hasActiveChallengeCopy) {
+              return { state: 'login_form' as const };
+            }
+
+            if (
+              !hasPassword &&
+              (hasOtpInput ||
+                multiBoxOtp ||
+                looksLikePushApproval ||
+                (hasActiveChallengeCopy && !hasSignedInMarkers) ||
+                (isChallengePath && !hasSignedInMarkers))
+            ) {
               const hintMatch = text.match(
-                /([^.!?\n]{10,140}(?:code|passcode|authenticator|text message|sms|email|push|phone|authenticate|verify|verification)[^.!?\n]{0,80})/i
+                /([^.!?\n]{10,140}(?:code|passcode|authenticator|text message|sms|email|push|phone|authenticate|verify|verification|approve)[^.!?\n]{0,80})/i
               );
               return {
                 state: 'two_factor' as const,
-                promptHint: hintMatch?.[1]?.trim() || 'Enter the security code sent to your phone or authenticator app.',
+                twoFactorMode: looksLikePushApproval ? ('push_or_code' as const) : ('code' as const),
+                promptHint:
+                  hintMatch?.[1]?.trim() ||
+                  (looksLikePushApproval
+                    ? 'Approve the sign-in notification on your phone, or enter a 6-digit security code below.'
+                    : 'Enter the security code sent to your phone or authenticator app.'),
               };
             }
 
@@ -1292,10 +1433,6 @@ export class EphemeralVMManager {
               };
             }
 
-            const hasSignedInMarkers =
-              /\b(sign out|log out|log off|account summary|available balance|current balance|total balance|total value|welcome back|pay bill|transfer money|my accounts|recent transactions)\b/i.test(
-                lower.slice(0, 3000)
-              );
             const looksLikePublicMarketingHome =
               window === window.top &&
               (path === '/' || path === '' || /^\/(en|us|en-us)\/?$/i.test(path)) &&
@@ -1317,11 +1454,43 @@ export class EphemeralVMManager {
             return { state: 'authenticated' as const };
           });
 
+        // Trust ONLY main frame + same-site HTTPS child frames + exact dedicated IdP auth hosts (blocks data:/blob:/ad/payment/multi-tenant SaaS iframe spoofing!)
+        const topBase = (() => {
+          try {
+            return normalizeBaseDomain(new URL(url).hostname.toLowerCase());
+          } catch {
+            return '';
+          }
+        })();
+        const exactTrustedIdpHosts = new Set([
+          'accounts.google.com',
+          'appleid.apple.com',
+          'idmsa.apple.com',
+          'login.microsoftonline.com',
+          'login.live.com',
+          'api.id.me',
+        ]);
+        const isTrustedFrame = (f: ReturnType<Page['frames']>[number]): boolean => {
+          if (f === page.mainFrame()) return true;
+          try {
+            const fu = new URL(f.url());
+            if (fu.protocol !== 'https:') return false;
+            const fh = fu.hostname.toLowerCase();
+            const fb = normalizeBaseDomain(fh);
+            if (!fb) return false;
+            return fb === topBase || exactTrustedIdpHosts.has(fh) || fh.endsWith('.duosecurity.com');
+          } catch {
+            return false;
+          }
+        };
+
         const frameResults: Array<{
           state: 'authenticated' | 'login_form' | 'two_factor' | 'interstitial' | 'captcha' | 'waf_blocked' | 'login_error';
           promptHint?: string;
+          twoFactorMode?: 'code' | 'push_or_code';
         }> = [];
         for (const f of page.frames()) {
+          if (!isTrustedFrame(f)) continue;
           const r = await evalFrame(f).catch(() => null);
           if (r) frameResults.push(r);
         }
@@ -1583,12 +1752,22 @@ export class EphemeralVMManager {
     }
 
     if (!filledUser && !filledPass) {
-      const authState = await this.inspectAuthState();
+      let authState = await this.inspectAuthState();
+      if (authState.state === 'two_factor' && authState.twoFactorMode !== 'push_or_code') {
+        authState = await this.walkTwoFactorMethodPickerIfNeeded(authState);
+      }
       const frame = await this.captureFrame(`Checked ${params.siteName}`, true);
       return {
-        ok: authState.state === 'authenticated',
+        ok:
+          authState.state === 'authenticated' ||
+          authState.state === 'two_factor' ||
+          authState.state === 'interstitial',
         error:
-          authState.state === 'authenticated' || authState.state === 'waf_blocked' || authState.state === 'captcha'
+          authState.state === 'authenticated' ||
+          authState.state === 'two_factor' ||
+          authState.state === 'interstitial' ||
+          authState.state === 'waf_blocked' ||
+          authState.state === 'captcha'
             ? undefined
             : `Couldn’t locate login fields on ${params.siteName}.`,
         authState,
@@ -1599,99 +1778,69 @@ export class EphemeralVMManager {
     const beforeSubmitUrl = page.url();
     await clickSubmitButton();
 
-    // Wait up to 14s for post-login transition AND spinner hydration (e.g. Vanguard's
-    // /security/challenge-me/initiate -> /mobile-approve multi-step redirect + red spinner!)
-    const settleDeadline = Date.now() + 14000;
+    // Wait up to 22s for post-login transition AND spinner hydration (e.g. Vanguard's
+    // /security/challenge-me/initiate -> /mobile-approve multi-step redirect + spinner);
+    // exits immediately as soon as auth state leaves login_form.
+    const settleDeadline = Date.now() + 22000;
     let authState = await this.inspectAuthState();
     while (Date.now() < settleDeadline) {
       await page.waitForTimeout(950);
       await page.waitForLoadState('domcontentloaded', { timeout: 3000 }).catch(() => {});
       const curUrl = page.url();
-      const bodyLen = await page
-        .evaluate(() => {
-          let total = (document.body?.innerText || '').trim().length;
-          const roots: Array<Document | ShadowRoot> = [document];
-          while (roots.length > 0 && total < 400) {
-            const root = roots.pop()!;
-            if (root !== document) {
-              const tw = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-              let n: Node | null;
-              while ((n = tw.nextNode()) && total < 400) {
-                const tag = n.parentElement?.tagName;
-                if (tag === 'STYLE' || tag === 'SCRIPT' || tag === 'NOSCRIPT') continue;
-                total += (n.textContent || '').trim().length;
+      let bodyLen = 0;
+      for (const f of getAuthFrames()) {
+        const flen = await f
+          .evaluate(() => {
+            let total = (document.body?.innerText || '').trim().length;
+            const roots: Array<Document | ShadowRoot> = [document];
+            while (roots.length > 0 && total < 400) {
+              const root = roots.pop()!;
+              if (root !== document) {
+                const tw = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+                let n: Node | null;
+                while ((n = tw.nextNode()) && total < 400) {
+                  const tag = n.parentElement?.tagName;
+                  if (tag === 'STYLE' || tag === 'SCRIPT' || tag === 'NOSCRIPT') continue;
+                  total += (n.textContent || '').trim().length;
+                }
               }
+              root.querySelectorAll('*').forEach((el) => {
+                if (el.shadowRoot) roots.push(el.shadowRoot);
+              });
             }
-            root.querySelectorAll('*').forEach((el) => {
-              if (el.shadowRoot) roots.push(el.shadowRoot);
-            });
-          }
-          return total;
-        })
-        .catch(() => 0);
+            return total;
+          })
+          .catch(() => 0);
+        bodyLen += flen;
+        if (bodyLen >= 400) break;
+      }
 
-      // Keep waiting while an intermediate OAuth/challenge initiate spinner is still loading!
+      authState = await this.inspectAuthState();
+      // Keep waiting while an intermediate OAuth/challenge initiate spinner is still loading AND auth hasn't reached a terminal/2FA state!
+      const isIntermediateUrl = /\/initiate\b|\/callback\b|\/redirect\b|\/usa\/login\b/i.test(curUrl);
       const stillLoadingSpinner =
-        /\/initiate\b|\/callback\b|\/redirect\b/i.test(curUrl) || bodyLen < 120;
+        bodyLen < 120 ||
+        (isIntermediateUrl &&
+          authState.state !== 'two_factor' &&
+          authState.state !== 'login_error' &&
+          authState.state !== 'waf_blocked' &&
+          authState.state !== 'captcha');
       if (stillLoadingSpinner && Date.now() < settleDeadline - 1500) {
         continue;
       }
 
-      authState = await this.inspectAuthState();
-      if (authState.state !== 'login_form' || (curUrl !== beforeSubmitUrl && bodyLen >= 180)) {
+      if (authState.state !== 'login_form' || (!isIntermediateUrl && curUrl !== beforeSubmitUrl && bodyLen >= 180)) {
         await page.waitForTimeout(900);
         authState = await this.inspectAuthState();
         break;
       }
     }
 
-    // If the site landed on a 2FA method-picker screen (e.g. Vanguard's "Verify with a code ->" card
+    // If the site landed on a 2FA method-picker screen (e.g. Vanguard's "Verify with a code ->"
     // or Capital One's "Text me a temporary code" -> "Send me the code"), walk up to 3 hops to trigger
-    // the SMS code box automatically so the user gets their code immediately and types it in Haven's DM card!
-    if (authState.state === 'two_factor') {
-      for (let hop = 0; hop < 3; hop++) {
-        const hasVisibleCodeInput = await page
-          .locator(
-            'input[autocomplete="one-time-code"], input[inputmode="numeric"], input[maxlength="1"], input[name*="code" i], input[id*="code" i], input[name*="otp" i], input[id*="pin" i], input[type="tel"]'
-          )
-          .first()
-          .isVisible({ timeout: 500 })
-          .catch(() => false);
-        if (hasVisibleCodeInput) break;
-
-        let clickedMethod = false;
-        for (const sendSel of [
-          'button:has-text("Text me a temporary code")',
-          'a:has-text("Text me a temporary code")',
-          '[role="button"]:has-text("Text me a temporary code")',
-          'text="Text me a temporary code"',
-          'a:has-text("Verify with a code")',
-          'button:has-text("Verify with a code")',
-          '[role="button"]:has-text("Verify with a code")',
-          'text="Verify with a code"',
-          'button:has-text("Send me the code")',
-          'button:has-text("Send code")',
-          'button:has-text("Send security code")',
-          'button:has-text("Send text")',
-          'button:has-text("Text me")',
-          'label:has-text("Text")',
-          'button:has-text("Text")',
-          'button:has-text("SMS")',
-          'button:has-text("Get code")',
-          'button:has-text("Continue")',
-        ]) {
-          const btn = page.locator(sendSel).first();
-          if (await btn.isVisible({ timeout: 350 }).catch(() => false)) {
-            await btn.click({ timeout: 5000 }).catch(() => {});
-            await page.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
-            await page.waitForTimeout(2200);
-            authState = await this.inspectAuthState();
-            clickedMethod = true;
-            break;
-          }
-        }
-        if (!clickedMethod) break;
-      }
+    // the SMS code box automatically — NEVER clobber an active mobile-push approval screen!
+    if (authState.state === 'two_factor' && authState.twoFactorMode !== 'push_or_code') {
+      authState = await this.walkTwoFactorMethodPickerIfNeeded(authState);
     }
 
     // Automatically dismiss any post-login upsell / passkey / trust-device interstitials!
@@ -1707,102 +1856,339 @@ export class EphemeralVMManager {
     };
   }
 
+  /**
+   * Walks up to 3 hops on a 2FA method-picker screen (e.g. Vanguard's "Verify with a code ->"
+   * or Capital One's "Text me a temporary code" -> "Send me the code") to trigger the SMS OTP box.
+   * Never clobbers an active push-approval screen or clicks after leaving `two_factor`.
+   */
+  async walkTwoFactorMethodPickerIfNeeded(
+    initialState?: Awaited<ReturnType<EphemeralVMManager['inspectAuthState']>>
+  ): Promise<Awaited<ReturnType<EphemeralVMManager['inspectAuthState']>>> {
+    const page = await this.ensureBooted();
+    let authState = initialState || (await this.inspectAuthState());
+    if (authState.state !== 'two_factor' || authState.twoFactorMode === 'push_or_code') {
+      return authState;
+    }
+    const codeInputSel =
+      'input[autocomplete="one-time-code"], input[inputmode="numeric"], input[maxlength="1"], input[name*="otp" i], input[id*="otp" i], input[name*="code" i], input[id*="code" i], input[type="tel"]';
+    for (let hop = 0; hop < 3; hop++) {
+      if (authState.state !== 'two_factor' || authState.twoFactorMode === 'push_or_code') break;
+      const frames = this.getTrustedAuthFrames(page);
+      let hasVisibleCodeInput = false;
+      for (const f of frames) {
+        if ((await f.locator(`${codeInputSel} >> visible=true`).count().catch(() => 0)) > 0) {
+          hasVisibleCodeInput = true;
+          break;
+        }
+      }
+      if (hasVisibleCodeInput) break;
+
+      let clickedMethod = false;
+      for (const sendSel of [
+        'button:has-text("Text me a temporary code")',
+        'a:has-text("Text me a temporary code")',
+        '[role="button"]:has-text("Text me a temporary code")',
+        'text="Text me a temporary code"',
+        'a:has-text("Verify with a code")',
+        'button:has-text("Verify with a code")',
+        '[role="button"]:has-text("Verify with a code")',
+        'text="Verify with a code"',
+        'text=Verify with a code',
+        'button:has-text("Send me the code")',
+        'button:has-text("Send code")',
+        'button:has-text("Send security code")',
+        'button:has-text("Send text")',
+        'button:has-text("Text me")',
+        'label:has-text("Text message")',
+        'button:has-text("Text message")',
+        'button:text-is("Text")',
+        '[role="button"]:text-is("Text")',
+        'a:text-is("Text")',
+        'text="Text"',
+        'button:has-text("SMS")',
+        'button:has-text("Get code")',
+        'button:has-text("Continue")',
+      ]) {
+        for (const f of frames) {
+          const btn = f.locator(`${sendSel} >> visible=true`).first();
+          if (await btn.isVisible({ timeout: 250 }).catch(() => false)) {
+            await btn.click({ timeout: 5000 }).catch(() => {});
+            await page.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
+            await page.waitForTimeout(2200);
+            authState = await this.inspectAuthState();
+            clickedMethod = true;
+            break;
+          }
+        }
+        if (clickedMethod) break;
+      }
+      if (!clickedMethod || authState.state !== 'two_factor') break;
+    }
+    return authState;
+  }
+
+  private assertLiveTwoFactorDomain(page: Page, expectedBaseDomain?: string, expectedChallengeHost?: string): void {
+    const liveUrl = page.url();
+    if (!liveUrl.startsWith('http://') && !liveUrl.startsWith('https://')) {
+      throw new Error('The verification page closed before the code could be entered.');
+    }
+    if (!expectedBaseDomain && !expectedChallengeHost) return;
+    let liveHost = '';
+    try {
+      liveHost = new URL(liveUrl).hostname.toLowerCase();
+    } catch {
+      liveHost = '';
+    }
+    const base = expectedBaseDomain ? normalizeBaseDomain(expectedBaseDomain.toLowerCase()) : '';
+    const liveBase = normalizeBaseDomain(liveHost);
+    const exactPinned = expectedChallengeHost ? expectedChallengeHost.trim().toLowerCase() : '';
+    const matchesBase = Boolean(base && liveBase === base);
+    const matchesPinnedHost = Boolean(exactPinned && liveHost === exactPinned);
+    if (!matchesBase && !matchesPinnedHost) {
+      throw new Error(
+        `Blocked security verification because the browser moved to "${liveHost || 'another site'}" instead of ${base || exactPinned}.`
+      );
+    }
+  }
+
+  private getTrustedAuthFrames(page: Page): Array<ReturnType<Page['frames']>[number]> {
+    let topBase = '';
+    try {
+      topBase = normalizeBaseDomain(new URL(page.url()).hostname.toLowerCase());
+    } catch {
+      topBase = '';
+    }
+    const exactTrustedIdpHosts = new Set([
+      'accounts.google.com',
+      'appleid.apple.com',
+      'idmsa.apple.com',
+      'login.microsoftonline.com',
+      'login.live.com',
+      'api.id.me',
+    ]);
+    const main = page.mainFrame();
+    const others = page.frames().filter((f) => {
+      if (f === main) return false;
+      try {
+        const fu = new URL(f.url());
+        if (fu.protocol !== 'https:') return false;
+        const fh = fu.hostname.toLowerCase();
+        const fb = normalizeBaseDomain(fh);
+        return Boolean(fb && (fb === topBase || exactTrustedIdpHosts.has(fh) || fh.endsWith('.duosecurity.com')));
+      } catch {
+        return false;
+      }
+    });
+    return [main, ...others];
+  }
+
   async submitTwoFactorCode(
     code: string,
-    trustDevice = true
+    trustDevice = true,
+    expectedBaseDomain?: string,
+    expectedChallengeHost?: string
   ): Promise<{
     authState: Awaited<ReturnType<EphemeralVMManager['inspectAuthState']>>;
     frame: BrowserFrame;
+    filled?: boolean;
   }> {
     const page = await this.ensureBooted();
     this.touchActivity();
-    const cleanCode = code.trim();
+    this.assertLiveTwoFactorDomain(page, expectedBaseDomain, expectedChallengeHost);
 
-    // Support 6-box segmented OTP inputs as well as standard single OTP input
-    const singleBoxes = page.locator('input[maxlength="1"]:visible');
-    const boxCount = await singleBoxes.count().catch(() => 0);
+    const cleanCode = String(code || '').trim().slice(0, 32);
+    if (!cleanCode) {
+      throw new Error('Security code cannot be empty.');
+    }
+    const compactCode = cleanCode.replace(/[\s-]+/g, '');
+    const beforeUrl = page.url();
+    const highStakesBtnRe =
+      /\b(place\s+(?:my\s+)?(?:order|trade)|submit\s+(?:my\s+)?(?:order|payment|transfer|trade)|confirm\s+(?:and\s+)?(?:pay|order|purchase|transfer|trade|booking)|make\s+(?:a\s+)?payment|transfer\s+now|buy\s+now|sell\s+now|send\s+(?:money|payment|wire)|pay\s+now|pay\s+\$|complete\s+(?:purchase|payment|order)|authorize\s+payment|delete\s+account)\b/i;
 
-    if (boxCount >= 4 && boxCount <= 8) {
-      for (let i = 0; i < Math.min(boxCount, cleanCode.length); i++) {
-        await singleBoxes.nth(i).fill(cleanCode[i]).catch(() => {});
+    const findVisibleOtpInput = async (): Promise<{
+      frame: ReturnType<Page['frames']>[number];
+      mode: 'segmented' | 'single';
+      locator: ReturnType<Page['locator']>;
+      boxCount?: number;
+    } | null> => {
+      const frames = this.getTrustedAuthFrames(page);
+      // 1. Segmented single-digit boxes (4-8 inputs)
+      for (const frame of frames) {
+        const singleBoxes = frame.locator('input[maxlength="1"] >> visible=true');
+        const boxCount = await singleBoxes.count().catch(() => 0);
+        if (boxCount >= 4 && boxCount <= 8) {
+          return { frame, mode: 'segmented', locator: singleBoxes, boxCount };
+        }
       }
-    } else {
-      const otpSelectors = [
+      // 2. Inverted selector-outer / frame-inner search so specific OTP fields in an iframe ALWAYS win over generic inputs in mainFrame!
+      const specificSelectors = [
         'input[autocomplete="one-time-code"]',
-        'input[name*="code" i]',
-        'input[id*="code" i]',
         'input[name*="otp" i]',
         'input[id*="otp" i]',
-        'input[name*="token" i]',
-        'input[inputmode="numeric"]',
-        'input[type="tel"]',
-        'input[type="text"]',
+        'input[aria-label*="otp" i]',
+        'input[name*="passcode" i]',
+        'input[id*="passcode" i]',
+        'input[name*="verification" i]',
+        'input[id*="verification" i]',
+        'input[name*="code" i]:not([name*="zip" i]):not([name*="postal" i]):not([name*="cvv" i]):not([name*="cvc" i]):not([name*="card" i])',
+        'input[id*="code" i]:not([id*="zip" i]):not([id*="postal" i]):not([id*="cvv" i]):not([id*="cvc" i]):not([id*="card" i])',
+        'input[inputmode="numeric"]:not([name*="zip" i]):not([name*="card" i]):not([name*="cvv" i]):not([name*="qty" i]):not([name*="amount" i])',
+        'input[type="tel"]:not([name*="phone" i]):not([id*="phone" i])',
+        'input[type="text"]:not([name="q"]):not([type="search"]):not([placeholder*="Search" i]):not([aria-label*="Search" i]):not([name*="search" i]):not([id*="search" i]):not([name*="zip" i]):not([name*="cvv" i]):not([name*="card" i])',
       ];
-      for (const sel of otpSelectors) {
-        const loc = page.locator(sel).first();
-        if (await loc.isVisible({ timeout: 400 }).catch(() => false)) {
-          await loc.click({ timeout: 3000 }).catch(() => {});
-          await loc.fill('');
-          await page.keyboard.type(cleanCode, { delay: 18 });
-          break;
+      for (const sel of specificSelectors) {
+        for (const frame of frames) {
+          const loc = frame.locator(`${sel} >> visible=true`).first();
+          if (await loc.isVisible({ timeout: 220 }).catch(() => false)) {
+            return { frame, mode: 'single', locator: loc };
+          }
         }
+      }
+      return null;
+    };
+
+    let target = await findVisibleOtpInput();
+
+    // If user toggled "Or enter a security code instead" on a push-approval screen, switch the site to code-entry first!
+    if (!target) {
+      for (const switchSel of [
+        'a:has-text("Verify with a code")',
+        'button:has-text("Verify with a code")',
+        '[role="button"]:has-text("Verify with a code")',
+        'button:has-text("Use a code")',
+        'a:has-text("Use a code")',
+        'button:has-text("Enter a code")',
+        'a:has-text("Enter a code")',
+        'button:has-text("Text me a temporary code")',
+        'a:has-text("Text me a temporary code")',
+      ]) {
+        let switched = false;
+        for (const frame of this.getTrustedAuthFrames(page)) {
+          const btn = frame.locator(`${switchSel} >> visible=true`).first();
+          if (await btn.isVisible({ timeout: 220 }).catch(() => false)) {
+            await btn.click({ timeout: 4000 }).catch(() => {});
+            await page.waitForLoadState('domcontentloaded', { timeout: 4000 }).catch(() => {});
+            await page.waitForTimeout(1600);
+            switched = true;
+            break;
+          }
+        }
+        if (switched) break;
+      }
+      this.assertLiveTwoFactorDomain(page, expectedBaseDomain, expectedChallengeHost);
+      target = await findVisibleOtpInput();
+    }
+
+    // Fail safely without clicking any unrelated button if no OTP input exists on the page!
+    if (!target) {
+      const authState = await this.inspectAuthState();
+      const frame = await this.captureFrame('Security code box not found', true);
+      return { authState, frame, filled: false };
+    }
+
+    const otpFrame = target.frame;
+    let firstBoxLoc = target.locator;
+
+    if (target.mode === 'segmented' && target.boxCount) {
+      firstBoxLoc = target.locator.nth(0);
+      for (let i = 0; i < Math.min(target.boxCount, compactCode.length); i++) {
+        const box = target.locator.nth(i);
+        await box.evaluate((el) => el.setAttribute('data-sensitive', 'true')).catch(() => {});
+        await box.click({ timeout: 2000 }).catch(() => {});
+        await box.fill(compactCode[i]).catch(() => {});
+      }
+    } else {
+      await target.locator.evaluate((el) => el.setAttribute('data-sensitive', 'true')).catch(() => {});
+      await target.locator.click({ timeout: 3000 }).catch(() => {});
+      await target.locator.fill('').catch(() => {});
+      await page.keyboard.type(cleanCode, { delay: 18 });
+      const curVal = await target.locator.inputValue().catch(() => '');
+      if (curVal.replace(/[\s-]/g, '') !== compactCode) {
+        await target.locator.fill(cleanCode).catch(() => {});
       }
     }
 
-    if (trustDevice) {
-      const trustSelectors = [
-        'input[type="checkbox"][name*="remember" i]',
-        'input[type="checkbox"][id*="remember" i]',
-        'input[type="checkbox"][name*="trust" i]',
-        'input[type="checkbox"][id*="trust" i]',
+    // Brief pause for banks/modals that auto-submit immediately upon receiving the final digit!
+    await page.waitForTimeout(380);
+
+    const urlChangedAlready = page.url() !== beforeUrl;
+    const otpStillVisible = !urlChangedAlready && (await firstBoxLoc.isVisible({ timeout: 250 }).catch(() => false));
+
+    if (otpStillVisible) {
+      if (trustDevice) {
+        const trustSelectors = [
+          'input[type="checkbox"][name*="remember" i]',
+          'input[type="checkbox"][id*="remember" i]',
+          'input[type="checkbox"][name*="trust" i]',
+          'input[type="checkbox"][id*="trust" i]',
+        ];
+        for (const sel of trustSelectors) {
+          const cb = otpFrame.locator(`${sel} >> visible=true`).first();
+          if (await cb.isVisible({ timeout: 220 }).catch(() => false)) {
+            await cb.check().catch(() => {});
+            break;
+          }
+        }
+      }
+
+      // Scope submit strictly to the OTP input's enclosing <form> or modal dialog before falling back to otpFrame — NEVER click a financial order/transfer button!
+      const scopedForm = firstBoxLoc.locator('xpath=ancestor::form[1]');
+      const hasScopedForm = (await scopedForm.count().catch(() => 0)) > 0;
+      const scopedDialog = !hasScopedForm
+        ? firstBoxLoc.locator('xpath=ancestor::*[@role="dialog" or @aria-modal="true"][1]')
+        : null;
+      const hasScopedDialog = scopedDialog ? (await scopedDialog.count().catch(() => 0)) > 0 : false;
+      const submitRoot = hasScopedForm ? scopedForm.first() : hasScopedDialog && scopedDialog ? scopedDialog.first() : otpFrame;
+
+      const submitSelectors = [
+        'button[type="submit"]',
+        'input[type="submit"]',
+        'button:has-text("Verify")',
+        'button:has-text("Continue")',
+        'button:has-text("Submit")',
+        'button:has-text("Confirm")',
+        'button:has-text("Next")',
+        'button:has-text("Log in")',
+        'button:has-text("Sign in")',
       ];
-      for (const sel of trustSelectors) {
-        const cb = page.locator(sel).first();
-        if (await cb.isVisible({ timeout: 250 }).catch(() => false)) {
-          await cb.check().catch(() => {});
+      let clicked = false;
+      for (const sel of submitSelectors) {
+        const btn = submitRoot.locator(`${sel} >> visible=true`).first();
+        if (await btn.isVisible({ timeout: 250 }).catch(() => false)) {
+          const btnLabel = await btn
+            .evaluate((el) => `${(el as HTMLElement).innerText || ''} ${el.getAttribute('aria-label') || ''} ${(el as HTMLInputElement).value || ''}`)
+            .catch(() => '');
+          if (highStakesBtnRe.test(btnLabel)) {
+            continue;
+          }
+          await btn.click({ timeout: 5000 }).catch(() => {});
+          clicked = true;
           break;
         }
       }
-    }
-
-    const submitSelectors = [
-      'button[type="submit"]',
-      'input[type="submit"]',
-      'button:has-text("Verify")',
-      'button:has-text("Continue")',
-      'button:has-text("Submit")',
-      'button:has-text("Confirm")',
-    ];
-    let clicked = false;
-    for (const sel of submitSelectors) {
-      const btn = page.locator(sel).first();
-      if (await btn.isVisible({ timeout: 300 }).catch(() => false)) {
-        await btn.click({ timeout: 5000 }).catch(() => {});
-        clicked = true;
-        break;
+      if (!clicked && (await firstBoxLoc.isVisible({ timeout: 200 }).catch(() => false))) {
+        await firstBoxLoc.press('Enter').catch(() => {});
       }
-    }
-    if (!clicked) {
-      await page.keyboard.press('Enter').catch(() => {});
     }
 
     await page.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
-    // Wait up to 20s for post-2FA redirect, auto-dismiss any passkey/upsell interstitials,
-    // and wait for authenticated SPA dashboard hydration (e.g. Vanguard Personal Advisor balances)!
+    // Wait up to 20s for post-2FA redirect & hydration; break IMMEDIATELY on errors/blocks or ready content (works for banks AND non-banks!)
     const afterDeadline = Date.now() + 20000;
     let authState = await this.inspectAuthState();
+    let interstitialDismissals = 0;
+    let authenticatedTicks = 0;
     while (Date.now() < afterDeadline) {
-      await page.waitForTimeout(1000);
-      await page.waitForLoadState('domcontentloaded', { timeout: 3000 }).catch(() => {});
-      authState = await this.inspectAuthState();
-
-      if (authState.state === 'interstitial') {
+      if (authState.state === 'login_error' || authState.state === 'waf_blocked' || authState.state === 'captcha' || authState.state === 'login_form') {
+        break;
+      }
+      if (authState.state === 'interstitial' && interstitialDismissals < 3) {
+        interstitialDismissals += 1;
         authState = await this.dismissPostLoginInterstitials();
+        await page.waitForTimeout(800);
         continue;
       }
-
       if (authState.state === 'authenticated') {
-        // Wait for SPA financial dashboard to actually paint balances / account content (not just a loading spinner!)
+        authenticatedTicks += 1;
         const dashReady = await page
           .evaluate(() => {
             const parts: string[] = [];
@@ -1816,19 +2202,83 @@ export class EphemeralVMManager {
               });
             }
             const combined = parts.join(' ').replace(/\s+/g, ' ').trim();
-            return (
-              combined.length > 180 &&
-              (/\$[\d,]+/.test(combined) || /total assets|balance|holdings|accounts|welcome|secure/i.test(combined))
-            );
+            return {
+              len: combined.length,
+              hasFinancial: /\$[\d,]+/.test(combined) || /total assets|balance|holdings|accounts|welcome|secure/i.test(combined),
+            };
           })
-          .catch(() => false);
-        if (dashReady) {
-          await page.waitForTimeout(1200);
+          .catch(() => ({ len: 0, hasFinancial: false }));
+        if ((dashReady.len > 180 && dashReady.hasFinancial) || (dashReady.len > 220 && authenticatedTicks >= 2)) {
+          await page.waitForTimeout(900);
           break;
         }
       }
+      await page.waitForTimeout(1000);
+      await page.waitForLoadState('domcontentloaded', { timeout: 3000 }).catch(() => {});
+      authState = await this.inspectAuthState();
     }
     const frame = await this.captureFrame('Submitted security code', true);
+    return { authState, frame, filled: true };
+  }
+
+  /**
+   * Waits cleanly after the user taps "I approved it on my phone" on a mobile-push 2FA challenge
+   * (e.g. Vanguard app push approval), dismisses post-login interstitials, and waits for dashboard paint.
+   */
+  async waitForPushTwoFactorApproval(
+    trustDevice = true,
+    expectedBaseDomain?: string,
+    expectedChallengeHost?: string
+  ): Promise<{
+    authState: Awaited<ReturnType<EphemeralVMManager['inspectAuthState']>>;
+    frame: BrowserFrame;
+  }> {
+    const page = await this.ensureBooted();
+    this.touchActivity();
+    this.assertLiveTwoFactorDomain(page, expectedBaseDomain, expectedChallengeHost);
+
+    if (trustDevice) {
+      let checked = false;
+      for (const sel of [
+        'input[type="checkbox"][name*="remember" i]',
+        'input[type="checkbox"][id*="remember" i]',
+        'input[type="checkbox"][name*="trust" i]',
+        'input[type="checkbox"][id*="trust" i]',
+      ]) {
+        for (const frame of this.getTrustedAuthFrames(page)) {
+          const cb = frame.locator(`${sel} >> visible=true`).first();
+          if (await cb.isVisible({ timeout: 200 }).catch(() => false)) {
+            await cb.check().catch(() => {});
+            checked = true;
+            break;
+          }
+        }
+        if (checked) break;
+      }
+    }
+
+    await page.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
+    const deadline = Date.now() + 18000;
+    let authState = await this.inspectAuthState();
+    let interstitialAttempts = 0;
+    while (Date.now() < deadline) {
+      if (authState.state === 'interstitial' && interstitialAttempts < 3) {
+        interstitialAttempts += 1;
+        authState = await this.dismissPostLoginInterstitials();
+        await page.waitForTimeout(900);
+        continue;
+      }
+      if (authState.state === 'authenticated') {
+        await page.waitForTimeout(1000);
+        break;
+      }
+      if (authState.state !== 'two_factor') break;
+      await page.waitForTimeout(1000);
+      await page.waitForLoadState('domcontentloaded', { timeout: 2500 }).catch(() => {});
+      authState = await this.inspectAuthState();
+    }
+
+    const frame = await this.captureFrame('Confirmed mobile approval', true);
     return { authState, frame };
   }
 
@@ -2322,8 +2772,10 @@ export class EphemeralVMManager {
         const isSensitive =
           type === 'password' ||
           el.dataset.sensitive === 'true' ||
-          /card|cvv|ssn|pass|email|phone|plate/i.test(
-            `${el.id || ''} ${inputEl.name || ''} ${inputEl.placeholder || ''}`
+          inputEl.autocomplete === 'one-time-code' ||
+          inputEl.maxLength === 1 ||
+          /card|cvv|cvc|ssn|pass|email|phone|plate|otp|mfa|2fa|one.?time|verification.?code|security.?code|auth.?code|pin\b|token/i.test(
+            `${el.id || ''} ${inputEl.name || ''} ${inputEl.placeholder || ''} ${ariaLabel || ''} ${resolvedFormLabel || ''}`
           );
 
         el.setAttribute('data-haven-idx', String(idx));
