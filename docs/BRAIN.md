@@ -116,9 +116,10 @@
 ## 6. Live Auto-Synced State
 
 <!-- AUTO-SYNC:START -->
-> Auto-synced from git on `main` (`71c2dad`, 2026-12-04) via `scripts/sync-brain.mjs`.
+> Auto-synced from git on `main` (`41fae33`, 2026-12-04) via `scripts/sync-brain.mjs`.
 
 ### Recent Shipped Commits (All Tracks)
+- `41fae33` (2026-12-04) — Add workspace-wide docs/LESSONS_LEARNED.md and wire into AGENTS, BRAIN, hooks, and blind-review skill _[sync-hooks, docs, scripts]_
 - `71c2dad` (2026-12-04) — Format clean human-readable 2FA prompts without raw page nav chrome _[docs, server, tests]_
 - `c955b25` (2026-12-04) — Enable native OS-guarded Chrome networking, universal secure 2FA card, and brain consolidation _[browser-worker, client, docs, server-brain]_
 - `19e8313` (2026-12-04) — Enable Qwen3.8-27B vision for browser actions and route saved bank logins to desktop VM _[docs, server, tests]_
@@ -133,7 +134,6 @@
 - `7d01f7c` (2026-11-30) — Add Haven project brain (AGENTS.md, docs/BRAIN.md, browser architecture) and workspace skills _[sync-hooks, docs]_
 - `b0a8b40` (2026-11-30) — Harden trade submit safety gate, dropdown account matching, and LLM timeout fallbacks _[server]_
 - `c271ea1` (2026-11-30) — Upgrade brokerage Buy/Sell trade staging, safety gates, and Groq multi-model fallback _[server]_
-- `781221c` (2026-11-30) — Persist Plaid holdings on reload, guard NaN/iframe WAF checks, and refine WAF handoff _[client, server]_
 
 ### Live Codebase Inventory (Tracked / Staged)
 - **Server (`server/src/`, 19):** `agentOrchestrator.ts`, `brainStore.ts`, `browserDriver.ts`, `connectors.ts`, `cryptoHelper.ts`, `feedbackStore.ts`, `index.ts`, `linkSafety.ts`, `llmProviders.ts`, `locationService.ts`, `memoryStore.ts`, `profileStore.ts`, `pushService.ts`, `realIntegrations.ts`, `timeUtils.ts`, `types.ts`, `vault.ts`, `vmManager.ts`, `workspaceManager.ts`

@@ -1,6 +1,6 @@
 # Haven — Workspace Lessons Learned
 
-*Battle-tested engineering, security, reliability, and product lessons distilled from building, blind-reviewing, and deploying Haven. Consult this alongside `AGENTS.md` and `docs/BRAIN.md` before designing or modifying memory, proactivity, LLM write pipelines, encrypted persistence, or client auth flows.*
+*Battle-tested engineering, security, reliability, and product lessons distilled from building, blind-reviewing, and deploying Haven. Consult this alongside `AGENTS.md` and `docs/BRAIN.md` before designing or modifying memory, proactivity, LLM write pipelines, encrypted persistence, client auth flows, desktop Chrome VM networking, VLM browser routing, or cross-site 2FA.*
 
 ---
 
@@ -94,3 +94,47 @@
   - Before editing or committing shared files, run `git status --short` and `git log -n 5 --oneline`, re-read from disk, and stage ONLY your own files explicitly.
   - Never send test chat messages into Michael's `owner` workspace — always test live against disposable tester accounts (`POST /api/auth/register`) and delete them unconditionally in a `finally` block (`DELETE /api/admin/testers/:id`).
   - Always run a fresh unanchored blind adversarial review (`.agents/skills/haven-blind-review/SKILL.md`) until **`APPROVE (SHIP-READY)` (`0 P0 / 0 P1`)** before deploying to Cloud Run / GitHub Pages.
+
+---
+
+## 7. Dedicated Desktop Chrome VM, OS Egress Guard & Bank Networking
+- **Skip per-subresource Playwright CDP interception when kernel `iptables` egress guard is verified active (`osEgressGuard: true`):**
+  - Running `context.route('**/*', ...)`, `context.routeWebSocket(/.*/, ...)`, and `Network.setBypassServiceWorker` over remote VPC CDP adds 100+ VPC round-trips per bank page (doubling Capital One login time from `25.2s` to `49.4s`) and breaks multi-hop Auth0/SSO redirect chains (caused Vanguard's infinite post-login spinner).
+  - Enforce private-CIDR/SSRF egress blocking at the Linux kernel level (`iptables -w 5` + `ip6tables -w 5` scoped to the `haven-chrome` UID) in `browser-worker/provision-vm.sh` and skip Playwright subresource routing **only** when fail-closed verification passes (`lstatSync` on `/run/haven-browser/egress-guard.active` confirming `isFile() && uid === 0`, matching `uid=<id>`, `RUN_AS_USER === 'haven-chrome'`, `process.platform === 'linux'`, and `HAVEN_OS_EGRESS_GUARD=1`).
+  - Always remove the marker file *before* flushing chains and write it *only* after all IPv4 + IPv6 rules succeed (including full CIDR parity: `198.18.0.0/15`, `192.0.0.0/24`, `::/96`, `64:ff9b:1::/48`, `100::/64`). Keep full Playwright interception enabled on local/fallback sessions, and always enforce `assertPublicHttpUrl` in `navigate()`.
+- **Never block `chrome://*` or `devtools://*` in Chrome Enterprise `URLBlocklist`:**
+  - Including `"chrome://*"` or `"devtools://*"` in `/etc/opt/chrome/policies/managed/haven.json` breaks Playwright `connectOverCDP` target attachment (`cdp_pipe_broken` / `booting` hang). Keep `URLBlocklist` strictly at `["file://*", "ftp://*", "filesystem:*"]`.
+- **Route saved bank logins to the dedicated desktop Chrome VM (`haven-browser-vm`):**
+  - Headless Cloud Run Chrome hits Akamai/WAF blocks (`errors.edgesuite.net`) on major financial sites; routing through the persistent desktop Chrome GCE VM (`10.128.0.3:8787` via Direct VPC Egress) eliminates datacenter WAF blocks and keeps sessions fast.
+
+---
+
+## 8. Model Architecture — Voice & Brain vs. Eyes & Hands (VLM Routing)
+- **Separate conversational voice from browser execution:**
+  - Keep `openai/gpt-oss-120b` as Haven's **Voice & Brain** (warm DM conversation, memory/reflection, Calendar/Gmail/Plaid reasoning, `browser_search`) so Haven's human tone never degrades.
+  - Use **`qwen/qwen3.8-27b` with native vision enabled** as Haven's **Eyes & Hands** (`planBrowserStep`), where speed (`~1s` on Groq LPU) and screenshot + indexed-DOM accuracy matter most. This also cuts `gpt-oss-120b` Groq TPM contention and 429 bursts during multi-step browser loops.
+- **Never blindfold vision models with narrow regex allowlists — and always strip images on text-only fallbacks:**
+  - `modelSupportsVision(model)` must explicitly match `qwen3.8` / `qwen-3.8` / `qwen3.5` (not just `/vl|vision|llava/`).
+  - Always pass payloads through `stripImageContentForTextModel(...)` when falling back to text-only models (`openai/gpt-oss-120b`, `openai/gpt-oss-20b`) so fallback calls never fail with HTTP 400 invalid image-part errors.
+- **Protect sensitive pixels AND DOM text before external VLM calls:**
+  - Apply `blur(7px)` to password and OTP inputs across light DOM, open Shadow DOM, and all iframes before capturing screenshots.
+  - Mark OTP/PIN inputs as `isSensitive` in `extractPageContext` and redact `ctx.elements` (`text`, `placeholder`, `ariaLabel`, `valuePreview`) with `vault.redactTextForModel(...)` before sending context to any external model.
+
+---
+
+## 9. Universal Cross-Website Auth, Shadow DOM & Secure 2FA
+- **Persistent browser profiles can skip the password screen and land straight on 2FA:**
+  - Reusing per-workspace Chrome profiles means sites like Vanguard may remember the password session and open directly on `/security/challenge-me/mobile-approve`. Check `inspectAuthState()` on initial load in `executeSiteSignIn` / `performDirectVaultLogin` and branch into `two_factor` / `interstitial` immediately rather than throwing `"Couldn't locate login fields"`.
+- **Never misclassify intermediate OAuth or challenge URLs as `authenticated`:**
+  - Guard `/initiate`, `/callback`, `/redirect`, `/usa/login`, and `/security/challenge-me/*` in `inspectAuthState()`, wait for redirects to settle (`settleDeadline`), and re-check for delayed-redirect 2FA inside `continueAuthenticatedGoal`.
+- **Format 2FA prompts cleanly in Node.js — never leak raw DOM navigation chrome:**
+  - Flattening `document.body.innerText` glues header/button chrome (`"Back Check your phone We sent a code to ***-***-1064"`, `"United States English ... Submit Code"`) onto the 2FA card. Run `formatCleanTwoFactorHint` on the Node.js side to emit clean human copy (`"Enter the security code sent to •••-•••-1064."`), and capture a fresh blurred screenshot *after* walking any 2FA method picker so the progress card displays the code entry screen rather than the prior picker.
+- **Avoid two classic JS/browser traps (`\b` on masks & named helpers in `page.evaluate`):**
+  - `\b` before `[*•xX]` NEVER matches `*` or `•` after whitespace because mask punctuation is `\W`. Use `(?:^|[^\w*•●])` for masked phone numbers (`***-***-1064`, `(***) ***-1064`, `+1 ••• ••• 1064`) and masked emails (`***@icloud.com`), and test against exact real-site strings.
+  - Never define named helper functions inside `page.evaluate(...)` under `tsx`/esbuild — esbuild injects `__name(...)` helpers that throw `ReferenceError: __name is not defined` inside Chromium. Keep browser callbacks anonymous or process data in Node.js.
+- **Harden cross-site 2FA method walking, host pinning, submit scoping & error recovery:**
+  - Use exact-match selectors (`:text-is("Text")` / `text="Text"`) rather than substring `button:has-text("Text")` when walking SMS pickers so unrelated buttons (`"Text size"`, `"Context"`) are never clicked.
+  - Pin both `expectedBaseDomain` and exact `expectedChallengeHost` before typing an OTP; restrict cross-origin OTP iframes to same-site plus an exact dedicated IdP allowlist (`accounts.google.com`, `appleid.apple.com`, `idmsa.apple.com`, `login.microsoftonline.com`, `login.live.com`, `api.id.me`, `*.duosecurity.com`).
+  - Wait briefly (~380ms) after typing an OTP to detect auto-submit before clicking submit, scope submit searches to the OTP `<form>` or `[role="dialog"]`, and exclude high-stakes financial buttons (`highStakesBtnRe`) so 2FA submission can never bypass Haven's Yes/No approval gate.
+  - Only suppress mid-session step-up 2FA detection on genuine payment-card checkout fields (`card number`, `CVV/CVC/CID`, expiration) — never on broad banking nav words like `"Credit Cards"`.
+  - Validate `POST /api/two-factor/:id` strictly (string `1..32` chars, `stale` checks, `409` busy lock, `.catch` handler, outer `try/finally` preventing `isBusy` deadlocks, auto-cancel pending cards on VM shred/sleep). In `InlineTwoFactorCard`, wire `autoComplete="one-time-code"` for iOS/Android SMS AutoFill, auto-expand flexibly for 7–8+ digit/alphanumeric codes without losing keyboard focus, clear OTP React state immediately on submit/cancel, and always allow clean retry/dismiss on stale/network/401 errors.
