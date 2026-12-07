@@ -83,6 +83,17 @@
   - Verified clean HTTP 200 login loads on **Vanguard, Capital One, Fidelity, Schwab, and United** from `haven-browser-vm` (zero Akamai `Access Denied`).
   - Covered by automated unit tests (`server/tests/browserDriver.test.ts`) and deploy helper (`scripts/deploy-browser-worker.sh`).
 
+### G. Conversational Context Resilience & Autonomous Resourcefulness
+- **Zero-Amnesia Multi-Turn Context & Outage Handling (`llmProviders.ts`, `agentOrchestrator.ts`):**
+  - Preserves substantive multi-turn history (`extractSubstantiveHistory`, filtering welcome/card noise and preventing queued-message off-by-one), memory, connectors, and 30-minute TTL `RecentAuthenticatedSiteContext` across structured JSON retries, plain-text fallback (`buildFallbackChatMessages` + `synthesizeContextPreservingChatReply`), and longer anaphoric follow-ups (`resolveEffectiveGoal`).
+  - Deterministically rescues context-amnesia replies and surfaces explicit connection-hiccup messages (`fallbackFailed`) instead of blank or generic placeholders during upstream LLM outages; supports generous `num_ctx: 8192` on `local_ollama`.
+- **Resourceful Before Asking (`SOUL.md`, `REFLECTION.md`, `connectors.ts`, `agentOrchestrator.ts`):**
+  - Always surfaces `SAVED WEBSITES & ACCOUNTS ON THIS DEVICE` in connector context alongside Plaid (so Plaid never masks saved websites).
+  - Automatically reopens recently authenticated sessions for strictly read-only deep navigation (`assessAuthenticatedPageSufficiency` + `readOnlyNavigation`) when an overview lacks requested detail (e.g., clicking into Balances & Holdings on Vanguard instead of asking the user for their allocation), deterministically rescues lazy replies that ask the human for fetchable site data, and presents a 1-tap confirmation card on cold post-restart sessions.
+- **Universal Multi-Tenant & ccTLD Domain Pinning + Hardened Approval & VM Lifecycle (`vault.ts`, `vmManager.ts`, `agentOrchestrator.ts`, `index.ts`, `App.tsx`, `BrowserModal.tsx`, `MessageCards.tsx`, `RealConnectModal.tsx`):**
+  - Exact-host pinning at arbitrary subdomain depth across cloud/PaaS/SaaS/IdP platforms (`MULTI_TENANT_PLATFORM_ROOTS`, `SHARED_MULTI_TENANT_SUFFIX_RE`, regional `blogspot.*`), global 2-part and 3-part ccTLD public-suffix isolation, bare-TLD rejection, and IPv4/IPv6 literal safety.
+  - Strictly read-only navigation firewall (`isWriteOrTransactionalClick`, `isAllowedReadOnlyUrl`, form/toggle/select/input blocks), action-mode domain pinning & `$`-qualified payment/transfer approval gates (`isHighStakesSubmitClick`), `<untrusted_external_context>` fence preservation across truncation (`truncatePreservingUntrustedFences`), synchronized `/api/vm/takeover` / `/api/vm/input` / `/api/vm/shred` / backup-restore locking, and deadlock-free message-queue draining — verified by **30 automated tests** in `server/tests/conversationalResilience.test.ts` (81/81 tests passing alongside `memoryAndProactive.test.ts`).
+
 ---
 
 ## 4. Active Workstreams & Roadmap (Synced Across Parallel Conversations)
@@ -116,9 +127,10 @@
 ## 6. Live Auto-Synced State
 
 <!-- AUTO-SYNC:START -->
-> Auto-synced from git on `main` (`41fae33`, 2026-12-04) via `scripts/sync-brain.mjs`.
+> Auto-synced from git on `main` (`89ddd7b`, 2026-12-04) via `scripts/sync-brain.mjs`.
 
 ### Recent Shipped Commits (All Tracks)
+- `89ddd7b` (2026-12-04) — Add Track A browser VM, VLM vision routing, and cross-site 2FA lessons to docs/LESSONS_LEARNED.md _[docs]_
 - `41fae33` (2026-12-04) — Add workspace-wide docs/LESSONS_LEARNED.md and wire into AGENTS, BRAIN, hooks, and blind-review skill _[sync-hooks, docs, scripts]_
 - `71c2dad` (2026-12-04) — Format clean human-readable 2FA prompts without raw page nav chrome _[docs, server, tests]_
 - `c955b25` (2026-12-04) — Enable native OS-guarded Chrome networking, universal secure 2FA card, and brain consolidation _[browser-worker, client, docs, server-brain]_
@@ -133,14 +145,13 @@
 - `855651c` (2026-11-30) — Upgrade personal memory and autonomous Calendar/Gmail proactive outreach _[client, root, server, tests]_
 - `7d01f7c` (2026-11-30) — Add Haven project brain (AGENTS.md, docs/BRAIN.md, browser architecture) and workspace skills _[sync-hooks, docs]_
 - `b0a8b40` (2026-11-30) — Harden trade submit safety gate, dropdown account matching, and LLM timeout fallbacks _[server]_
-- `c271ea1` (2026-11-30) — Upgrade brokerage Buy/Sell trade staging, safety gates, and Groq multi-model fallback _[server]_
 
 ### Live Codebase Inventory (Tracked / Staged)
 - **Server (`server/src/`, 19):** `agentOrchestrator.ts`, `brainStore.ts`, `browserDriver.ts`, `connectors.ts`, `cryptoHelper.ts`, `feedbackStore.ts`, `index.ts`, `linkSafety.ts`, `llmProviders.ts`, `locationService.ts`, `memoryStore.ts`, `profileStore.ts`, `pushService.ts`, `realIntegrations.ts`, `timeUtils.ts`, `types.ts`, `vault.ts`, `vmManager.ts`, `workspaceManager.ts`
 - **Server (`server/brain/`, 3):** `PROACTIVE.md`, `REFLECTION.md`, `SOUL.md`
 - **Client UI (`client/src/components/`, 13):** `BrainInspectorModal.tsx`, `BrowserModal.tsx`, `EditorialBackdrop.tsx`, `FeedbackModal.tsx`, `HavenAvatar.tsx`, `MemoryView.tsx`, `MessageCards.tsx`, `NavMenuDrawer.tsx`, `OnboardingFlow.tsx`, `PersonalizeView.tsx`, `PrivacyDrawer.tsx`, `RealConnectModal.tsx`, `RichText.tsx`
 - **Desktop Chrome VM Worker (`browser-worker/`):** `package.json`, `provision-vm.sh`, `server.mjs`
-- **Automated Tests (`server/tests/`):** `browserDriver.test.ts`, `memoryAndProactive.test.ts`
+- **Automated Tests (`server/tests/`):** `browserDriver.test.ts`, `conversationalResilience.test.ts`, `memoryAndProactive.test.ts`
 - **Scripts (`scripts/`):** `deploy-browser-worker.sh`, `deploy-cloud-run.sh`, `dev.mjs`, `haven-supervisor.mjs`, `setup-permanent-tunnel.sh`, `sync-brain.mjs`
 - **Brain Docs (`docs/`):** `BRAIN.md`, `BROWSER_EXECUTION_ARCHITECTURE.md`, `LESSONS_LEARNED.md`
 - **Workspace Skills (`.agents/skills/`):** `haven-blind-review`, `haven-deploy-and-verify`

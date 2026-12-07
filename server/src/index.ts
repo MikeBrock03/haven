@@ -30,6 +30,7 @@ import {
   syncGoogleCalendarAndGmail,
 } from './realIntegrations.js';
 import type { EngineConfig } from './types.js';
+import { isSharedMultiTenantDomain, normalizeBaseDomain } from './vault.js';
 import { WorkspaceManager, type WorkspaceRuntime } from './workspaceManager.js';
 
 const PORT = Number(process.env.PORT || 4310);
@@ -770,6 +771,7 @@ app.get('/api/bootstrap', async (req, res) => {
   res.json({
     account: workspaces.getAccountSummary(ws.id),
     messages: ws.agent.getMessages(),
+    agentBusy: ws.agent.isBusyNow(),
     vm: ws.vm.getState(),
     vault: ws.vault.listMasked(),
     audit: ws.vault.getAuditLog(),
@@ -839,25 +841,43 @@ app.post('/api/connect-prompt/:id', async (req, res) => {
   const ws = getReqWorkspace(res);
   const { decision } = req.body as { decision?: 'allow' | 'dismiss' };
   if (decision !== 'allow' && decision !== 'dismiss') {
-    res.status(400).json({ error: 'decision must be allow or dismiss' });
+    res.status(400).json({ ok: false, error: 'decision must be allow or dismiss' });
     return;
   }
-  const hasPending = ws.agent.hasPendingConnectPrompt(req.params.id);
-  res.json({ ok: true, stale: !hasPending });
-  if (hasPending) {
-    void ws.agent.resolveConnectPrompt(req.params.id, decision);
+  if (!ws.agent.hasPendingConnectPrompt(req.params.id)) {
+    res.json({ ok: true, stale: true });
+    return;
   }
+  if (ws.agent.isBusyNow()) {
+    res.status(409).json({ ok: false, error: 'Haven is finishing another step — please retry in a moment.' });
+    return;
+  }
+  res.json({ ok: true, stale: false });
+  void ws.agent.resolveConnectPrompt(req.params.id, decision).catch((err) => {
+    console.error('[Connect] Unhandled resolveConnectPrompt error:', err instanceof Error ? err.message : String(err));
+  });
 });
 
 app.post('/api/approval/:id', async (req, res) => {
   const ws = getReqWorkspace(res);
   const { decision } = req.body as { decision?: 'approve' | 'reject' };
   if (decision !== 'approve' && decision !== 'reject') {
-    res.status(400).json({ error: 'decision must be approve or reject' });
+    res.status(400).json({ ok: false, error: 'decision must be approve or reject' });
     return;
   }
-  res.json({ ok: true });
-  void ws.agent.resolveApproval(req.params.id, decision);
+  if (!ws.agent.hasPendingApproval(req.params.id)) {
+    const existing = ws.agent.getMessages().find((m) => m.approval?.id === req.params.id)?.approval;
+    res.json({ ok: true, stale: true, status: existing?.status || 'rejected' });
+    return;
+  }
+  if (ws.agent.isBusyNow()) {
+    res.status(409).json({ ok: false, error: 'Haven is finishing another step — please retry in a moment.' });
+    return;
+  }
+  res.json({ ok: true, stale: false });
+  void ws.agent.resolveApproval(req.params.id, decision).catch((err) => {
+    console.error('[Approval] Unhandled resolveApproval error:', err instanceof Error ? err.message : String(err));
+  });
 });
 
 app.post('/api/proactive/:messageId/action', async (req, res) => {
@@ -940,16 +960,32 @@ app.post('/api/credential-prompt/:id', async (req, res) => {
     rememberSession?: boolean;
   };
   if (decision !== 'approve' && decision !== 'reject') {
-    res.status(400).json({ error: 'decision must be approve or reject' });
+    res.status(400).json({ ok: false, error: 'decision must be approve or reject' });
     return;
   }
-  res.json({ ok: true });
-  void ws.agent.resolveCredentialPrompt(req.params.id, {
-    decision,
-    username,
-    password,
-    rememberSession: rememberSession !== false,
-  });
+  if (!ws.agent.hasPendingCredentialPrompt(req.params.id)) {
+    const existing = ws.agent.getMessages().find((m) => m.credentialPrompt?.id === req.params.id)?.credentialPrompt;
+    res.json({ ok: true, stale: true, status: existing?.status || 'rejected' });
+    return;
+  }
+  if (ws.agent.isBusyNow()) {
+    res.status(409).json({ ok: false, error: 'Haven is finishing another step — please retry in a moment.' });
+    return;
+  }
+  res.json({ ok: true, stale: false });
+  void ws.agent
+    .resolveCredentialPrompt(req.params.id, {
+      decision,
+      username,
+      password,
+      rememberSession: rememberSession !== false,
+    })
+    .catch((err) => {
+      console.error(
+        '[Credential] Unhandled resolveCredentialPrompt error:',
+        err instanceof Error ? err.message : String(err)
+      );
+    });
 });
 
 app.post('/api/two-factor/:id', async (req, res) => {
@@ -1882,20 +1918,22 @@ app.post('/api/connect/bank', (req, res) => {
     username?: string;
     password?: string;
   };
-  if (!siteName?.trim() || !domain?.trim() || !username?.trim() || !password?.trim()) {
-    res.status(400).json({ error: 'Please enter your bank name, username, and password.' });
+  const cleanSite = siteName?.trim() || '';
+  const cleanDomain = normalizeBaseDomain(domain || '');
+  if (!cleanSite || !cleanDomain || isSharedMultiTenantDomain(cleanDomain) || !username?.trim() || !password?.trim()) {
+    res.status(400).json({ error: 'Please enter a valid website domain, username, and password.' });
     return;
   }
   ws.vault.upsertSiteLogin({
-    siteName: siteName.trim(),
-    domain: domain.trim(),
+    siteName: cleanSite,
+    domain: domain!.trim(),
     username: username.trim(),
     password,
   });
   ws.vault.recordAudit({
     category: 'vault_inject',
-    summary: `Locked ${siteName.trim()} sign-in in your private workspace`,
-    detail: `Domain-pinned strictly to ${domain.trim()}`,
+    summary: `Locked ${cleanSite} sign-in in your private workspace`,
+    detail: `Domain-pinned strictly to ${cleanDomain}`,
   });
   res.json({ ok: true, entries: ws.vault.listMasked() });
 });
@@ -1909,19 +1947,29 @@ app.post('/api/connect/bank/interactive-open', async (req, res) => {
     viewport?: 'mobile' | 'desktop';
     credentialPromptId?: string;
   };
-  const cleanDomain = (domain || '')
-    .trim()
-    .replace(/^https?:\/\//i, '')
-    .replace(/^www\./i, '')
-    .split('/')[0];
+  const cleanDomain = normalizeBaseDomain(domain || '');
+  const trimmedLoginUrl = loginUrl?.trim() || '';
   const targetUrl =
-    loginUrl && /^https?:\/\//i.test(loginUrl.trim())
-      ? loginUrl.trim()
+    trimmedLoginUrl &&
+    /^https?:\/\//i.test(trimmedLoginUrl) &&
+    normalizeBaseDomain(trimmedLoginUrl) === cleanDomain
+      ? trimmedLoginUrl
       : cleanDomain
         ? `https://${cleanDomain}`
         : '';
-  if (!siteName?.trim() || !cleanDomain || !targetUrl) {
-    res.status(400).json({ error: 'Please choose a bank to sign in.' });
+  if (!siteName?.trim() || !cleanDomain || isSharedMultiTenantDomain(cleanDomain) || !targetUrl) {
+    res.status(400).json({ error: 'Please choose a valid bank website to sign in.' });
+    return;
+  }
+  if (
+    !ws.agent.tryBeginInteractiveBrowserLock({
+      cancelExistingVmPrompts: true,
+      preserveCredentialPromptId: credentialPromptId,
+    })
+  ) {
+    res.status(409).json({
+      error: 'Haven is finishing another step right now — please tap again in a moment.',
+    });
     return;
   }
   try {
@@ -1945,6 +1993,8 @@ app.post('/api/connect/bank/interactive-open', async (req, res) => {
     // Always shred on failure so a failed bank open NEVER leaves a zombie "Checking online..." browser in the header!
     await ws.vm.shred('Cancelled after error').catch(() => {});
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  } finally {
+    ws.agent.endInteractiveBrowserLock();
   }
 });
 
@@ -1952,13 +2002,15 @@ app.post('/api/connect/bank/interactive-save', async (req, res) => {
   const ws = getReqWorkspace(res);
   const { siteName, domain } = req.body as { siteName?: string; domain?: string };
   const cleanSite = (siteName || '').trim();
-  const cleanDomain = (domain || '')
-    .trim()
-    .replace(/^https?:\/\//i, '')
-    .replace(/^www\./i, '')
-    .split('/')[0];
-  if (!cleanSite || !cleanDomain) {
-    res.status(400).json({ error: 'Missing bank details.' });
+  const cleanDomain = normalizeBaseDomain(domain || '');
+  if (!cleanSite || !cleanDomain || isSharedMultiTenantDomain(cleanDomain)) {
+    res.status(400).json({ error: 'Missing or invalid bank website domain.' });
+    return;
+  }
+  if (!ws.agent.tryBeginInteractiveBrowserLock()) {
+    res.status(409).json({
+      error: 'Haven is finishing another step right now — please tap Save again in a moment.',
+    });
     return;
   }
   try {
@@ -1970,12 +2022,28 @@ app.post('/api/connect/bank/interactive-save', async (req, res) => {
       });
       return;
     }
-    if (authState.state === 'login_form' || authState.state === 'login_error' || authState.state === 'captcha') {
+    if (
+      authState.state === 'login_form' ||
+      authState.state === 'login_error' ||
+      authState.state === 'captcha' ||
+      authState.state === 'two_factor' ||
+      authState.state === 'interstitial'
+    ) {
       res.status(400).json({
         error:
           authState.state === 'captcha'
             ? `${cleanSite} is still showing a security check — finish that first, then tap Save.`
-            : `Looks like you’re still on ${cleanSite}’s sign-in screen. Finish signing in first, then tap Save.`,
+            : authState.state === 'two_factor'
+              ? `${cleanSite} is still waiting for security verification — finish 2FA first, then tap Save.`
+              : authState.state === 'interstitial'
+                ? `Finish the prompt on ${cleanSite} until your account dashboard appears, then tap Save.`
+                : `Looks like you’re still on ${cleanSite}’s sign-in screen. Finish signing in first, then tap Save.`,
+      });
+      return;
+    }
+    if (!authState.url || normalizeBaseDomain(authState.url) !== cleanDomain) {
+      res.status(400).json({
+        error: `Wait until you’re signed in on ${cleanSite} (${cleanDomain}) before tapping Save.`,
       });
       return;
     }
@@ -1986,13 +2054,7 @@ app.post('/api/connect/bank/interactive-save', async (req, res) => {
       });
       return;
     }
-    const existing = ws.vault
-      .listMasked()
-      .some((e) =>
-        e.pinnedDomains.some(
-          (d) => d.toLowerCase() === cleanDomain.toLowerCase() || d.toLowerCase().endsWith(`.${cleanDomain.toLowerCase()}`)
-        )
-      );
+    const existing = ws.vault.findByDomain(cleanDomain);
     if (!existing) {
       const slug = cleanSite.toLowerCase().replace(/[^a-z0-9]+/g, '_');
       ws.vault.upsertEntry({
@@ -2011,6 +2073,8 @@ app.post('/api/connect/bank/interactive-save', async (req, res) => {
     res.json({ ok: true, entries: ws.vault.listMasked(), vm: ws.vm.getState() });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  } finally {
+    ws.agent.endInteractiveBrowserLock();
   }
 });
 
@@ -2074,6 +2138,7 @@ const BACKUP_FILE_NAMES = [
   '.haven-sessions.enc',
   '.haven-connectors-v2.enc',
   '.haven-google-oauth.enc',
+  '.haven-plaid-items.enc',
   '.haven-messages.enc',
 ] as const;
 
@@ -2140,12 +2205,19 @@ app.post('/api/backup/export', async (req, res) => {
 
 app.post('/api/backup/restore', async (req, res) => {
   const ws = getReqWorkspace(res);
+  if (ws.agent.isBusyNow()) {
+    res.status(409).json({
+      error: 'Haven is finishing a task right now — please wait a moment before restoring a backup.',
+    });
+    return;
+  }
   const { passphrase, backupJson } = req.body as { passphrase?: string; backupJson?: string };
   const cleanPhrase = (passphrase || '').trim();
   if (!cleanPhrase || !backupJson?.trim()) {
     res.status(400).json({ error: 'Please choose your .haven backup file and enter your recovery phrase.' });
     return;
   }
+  let restoreLockAcquired = false;
   try {
     const parsed = JSON.parse(backupJson) as {
       format?: string;
@@ -2172,30 +2244,35 @@ app.post('/api/backup/restore', async (req, res) => {
       return;
     }
 
+    if (!ws.agent.tryBeginRestoreLock()) {
+      res.status(409).json({
+        error: 'Haven is finishing a task right now — please wait a moment before restoring a backup.',
+      });
+      return;
+    }
+    restoreLockAcquired = true;
+
     await ws.vm.wipePersistentProfile().catch(() => {});
 
     // Cancel any trailing deferred writes AFTER awaiting VM wipe (zero async yield before writing/unlinking files!)
     ws.agent.cancelPendingMessageWrites();
     cancelPendingWritesUnder(ws.dataDir);
 
-    const allowed = new Set<string>(BACKUP_FILE_NAMES);
-    for (const [name, content] of Object.entries(bundle.files)) {
-      if (allowed.has(name) && typeof content === 'string') {
-        const dest = path.resolve(ws.dataDir, name);
+    // Write every file included in the backup AND remove any stale workspace files absent from the backup
+    // (so restoring an older/pre-session backup NEVER leaves stale .haven-sessions.enc, OAuth tokens, or messages on disk!).
+    for (const name of BACKUP_FILE_NAMES) {
+      const dest = path.resolve(ws.dataDir, name);
+      const content = bundle.files[name];
+      if (typeof content === 'string') {
         fs.writeFileSync(dest, content, { mode: 0o600 });
-        recordFileWriteNow(dest);
-      }
-    }
-    if (typeof bundle.files['.haven-brain.enc'] !== 'string') {
-      const staleBrain = path.resolve(ws.dataDir, '.haven-brain.enc');
-      if (fs.existsSync(staleBrain)) {
+      } else if (fs.existsSync(dest)) {
         try {
-          fs.unlinkSync(staleBrain);
+          fs.unlinkSync(dest);
         } catch {
           // ignore
         }
       }
-      recordFileWriteNow(staleBrain);
+      recordFileWriteNow(dest);
     }
 
     const restoredProfile = ws.profile.reloadFromDisk();
@@ -2210,6 +2287,8 @@ app.post('/api/backup/restore', async (req, res) => {
       summary: 'Restored Haven from Recovery Backup',
       detail: 'Profile, memories, linked brain notes, saved logins, and connected feeds restored on this device',
     });
+    // Ensure any post-reload migration writes (e.g. legacy stripping or slug migration) flush durably before HTTP 200!
+    await flushAllPendingFileWritesAsync();
 
     res.json({
       ok: true,
@@ -2224,6 +2303,10 @@ app.post('/api/backup/restore', async (req, res) => {
     res.status(400).json({
       error: 'That recovery phrase didn’t unlock this backup file. Double-check the phrase and try again.',
     });
+  } finally {
+    if (restoreLockAcquired) {
+      ws.agent.endRestoreLock();
+    }
   }
 });
 
@@ -2241,10 +2324,22 @@ app.post('/api/vm/viewport', async (req, res) => {
   }
 });
 
-app.post('/api/vm/shred', async (_req, res) => {
+app.post('/api/vm/shred', async (req, res) => {
   const ws = getReqWorkspace(res);
+  const keepSavedSessions = Boolean((req.body as { keepSavedSessions?: boolean } | undefined)?.keepSavedSessions);
+  if (!ws.agent.tryBeginInteractiveBrowserLock({ cancelExistingVmPrompts: true })) {
+    res.status(409).json({
+      ok: false,
+      error: 'Haven is finishing another step — please tap Erase again in a moment.',
+    });
+    return;
+  }
   try {
-    const wiped = await ws.vm.shred('Erased by user', { wipeProfile: true });
+    ws.agent.clearRecentSiteSessions(undefined, { deferQueueDrain: true });
+    if (!keepSavedSessions) {
+      ws.vault.clearAllSiteSessions();
+    }
+    const wiped = await ws.vm.shred('Erased by user', { wipeProfile: !keepSavedSessions });
     if (!wiped) {
       res.status(502).json({
         ok: false,
@@ -2256,11 +2351,19 @@ app.post('/api/vm/shred', async (_req, res) => {
     res.json({ ok: true, vm: ws.vm.getState() });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  } finally {
+    ws.agent.endInteractiveBrowserLock();
   }
 });
 
 app.post('/api/vm/resume-after-signin', async (_req, res) => {
   const ws = getReqWorkspace(res);
+  if (ws.agent.isBusyNow()) {
+    res.status(409).json({
+      error: 'Haven is finishing another step — please tap again in a moment.',
+    });
+    return;
+  }
   try {
     const result = await ws.agent.resumeAfterManualSignIn();
     if (!result.ok) {
@@ -2278,17 +2381,37 @@ app.post('/api/vm/takeover', async (req, res) => {
   try {
     const { active } = req.body as { active?: boolean };
     if (active) {
-      await ws.vm.ensureBooted();
-      ws.vm.setStatus('takeover');
-      const frame = await ws.vm.captureFrame('Direct user control');
-      res.json({ ok: true, frame, vm: ws.vm.getState() });
+      if (!ws.agent.tryBeginInteractiveBrowserLock()) {
+        res.status(409).json({
+          ok: false,
+          error: 'Haven is finishing a browser step — please tap Step in again in a moment.',
+        });
+        return;
+      }
+      try {
+        // Taking manual control invalidates any pending live-VM click approval so stale element indices cannot fire later!
+        ws.agent.invalidateLiveVmApprovalOnTakeover();
+        await ws.vm.ensureBooted();
+        ws.vm.setStatus('takeover');
+        const frame = await ws.vm.captureFrame('Direct user control');
+        res.json({ ok: true, frame, vm: ws.vm.getState() });
+      } finally {
+        ws.agent.endInteractiveBrowserLock();
+      }
     } else {
-      ws.vm.setStatus('active');
-      const frame = await ws.vm.captureFrame('Returned control to Haven');
-      res.json({ ok: true, frame, vm: ws.vm.getState() });
+      // Never re-boot a sleeping/shredded browser when returning control!
+      if (!ws.vm.isRunning()) {
+        ws.agent.notifyTakeoverEnded();
+        res.json({ ok: true, vm: ws.vm.getState() });
+        return;
+      }
+      ws.vm.setStatus(ws.agent.hasWaitingVmPrompt() ? 'waiting_approval' : 'active');
+      const frame = await ws.vm.captureFrame('Returned control to Haven').catch(() => undefined);
+      ws.agent.notifyTakeoverEnded();
+      res.json({ ok: true, ...(frame ? { frame } : {}), vm: ws.vm.getState() });
     }
   } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
   }
 });
 
@@ -2301,7 +2424,28 @@ app.post('/api/vm/input', async (req, res) => {
     | { type: 'scroll'; deltaY: number }
     | { type: 'navigate'; url: string };
 
+  if (!ws.vm.isRunning() || ws.vm.getState().status !== 'takeover') {
+    res.status(409).json({
+      ok: false,
+      error: 'Tap Step in first to control the private browser directly.',
+    });
+    return;
+  }
+  if (!ws.agent.tryBeginInteractiveBrowserLock()) {
+    res.status(409).json({
+      ok: false,
+      error: 'Haven is currently using the browser — please try again in a moment.',
+    });
+    return;
+  }
   try {
+    if (!ws.vm.isRunning() || ws.vm.getState().status !== 'takeover') {
+      res.status(409).json({
+        ok: false,
+        error: 'Tap Step in first to control the private browser directly.',
+      });
+      return;
+    }
     let frame;
     if (body.type === 'click') {
       frame = await ws.vm.userClick(body.xRatio, body.yRatio);
@@ -2312,11 +2456,26 @@ app.post('/api/vm/input', async (req, res) => {
     } else if (body.type === 'scroll') {
       frame = await ws.vm.scrollPage(body.deltaY);
     } else if (body.type === 'navigate') {
-      frame = await ws.vm.navigate(body.url, `Opened ${body.url}`);
+      let safeNavUrl = '';
+      try {
+        const raw = String(body.url || '').trim();
+        const parsed = new URL(raw.includes('://') ? raw : `https://${raw}`);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          res.status(400).json({ ok: false, error: 'Only http:// and https:// URLs are allowed.' });
+          return;
+        }
+        safeNavUrl = parsed.toString();
+      } catch {
+        res.status(400).json({ ok: false, error: 'Please enter a valid website URL.' });
+        return;
+      }
+      frame = await ws.vm.navigate(safeNavUrl, `Opened ${safeNavUrl}`);
     }
     res.json({ ok: true, frame });
   } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+  } finally {
+    ws.agent.endInteractiveBrowserLock();
   }
 });
 
@@ -2339,11 +2498,22 @@ app.post('/api/vault', (req, res) => {
     res.status(400).json({ error: 'label and vaultRef required' });
     return;
   }
+  const rawDomains = Array.isArray(pinnedDomains)
+    ? pinnedDomains.map((d) => String(d || '').trim()).filter(Boolean)
+    : [];
+  const validDomains = rawDomains.filter((d) => {
+    const base = normalizeBaseDomain(d);
+    return Boolean(base) && !isSharedMultiTenantDomain(base);
+  });
+  if (rawDomains.length > 0 && validDomains.length === 0) {
+    res.status(400).json({ error: 'Please specify a valid website domain (not a shared hosting root).' });
+    return;
+  }
   const saved = ws.vault.upsertEntry({
     id,
     label,
     vaultRef,
-    pinnedDomains: pinnedDomains || [],
+    pinnedDomains: validDomains,
     fields: fields || {},
   });
   res.json({ ok: true, entry: saved, entries: ws.vault.listMasked() });

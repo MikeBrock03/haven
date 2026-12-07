@@ -83,6 +83,69 @@ const DEFAULT_STARTERS = [
 
 type MainView = 'chat' | 'memory' | 'personalize';
 
+const PENDING_CONNECT_PROMPT_STORAGE_KEY = 'haven_pending_connect_prompt';
+const PENDING_CONNECT_PROMPT_TTL_MS = 15 * 60_000;
+
+function writeStoredPendingConnectPrompt(id: string, connectorId: ConnectorId): void {
+  const payload = JSON.stringify({ id, connectorId, ts: Date.now() });
+  try {
+    window.sessionStorage.setItem(PENDING_CONNECT_PROMPT_STORAGE_KEY, payload);
+  } catch {
+    // ignore storage restrictions
+  }
+  try {
+    window.localStorage.setItem(PENDING_CONNECT_PROMPT_STORAGE_KEY, payload);
+  } catch {
+    // ignore storage restrictions
+  }
+}
+
+function readStoredPendingConnectPrompt(allowedConnectors: ConnectorId[]): string | null {
+  const parseStored = (raw: string | null): string | null => {
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as { id?: unknown; connectorId?: unknown; ts?: unknown };
+      if (
+        typeof parsed?.id === 'string' &&
+        parsed.id &&
+        typeof parsed.connectorId === 'string' &&
+        allowedConnectors.includes(parsed.connectorId as ConnectorId) &&
+        typeof parsed.ts === 'number' &&
+        Date.now() - parsed.ts < PENDING_CONNECT_PROMPT_TTL_MS
+      ) {
+        return parsed.id;
+      }
+    } catch {
+      // Ignore legacy/untyped raw IDs so a stale entry from another connector can never hijack this flow
+    }
+    return null;
+  };
+  try {
+    const rawSession = window.sessionStorage.getItem(PENDING_CONNECT_PROMPT_STORAGE_KEY);
+    if (rawSession) return parseStored(rawSession);
+  } catch {
+    // ignore
+  }
+  try {
+    return parseStored(window.localStorage.getItem(PENDING_CONNECT_PROMPT_STORAGE_KEY));
+  } catch {
+    return null;
+  }
+}
+
+function clearStoredPendingConnectPrompt(): void {
+  try {
+    window.sessionStorage.removeItem(PENDING_CONNECT_PROMPT_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+  try {
+    window.localStorage.removeItem(PENDING_CONNECT_PROMPT_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
 interface BrowserSpeechRecognition {
   lang: string;
   interimResults: boolean;
@@ -236,6 +299,8 @@ export default function App() {
   activeViewRef.current = activeView;
   const pinRequiredRef = useRef<boolean>(pinRequired);
   pinRequiredRef.current = pinRequired;
+  const waitingReplyRef = useRef<boolean>(waitingReply);
+  waitingReplyRef.current = waitingReply;
   const assistantNameRef = useRef<string>(profile.assistantName || 'Haven');
   assistantNameRef.current = profile.assistantName || 'Haven';
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -243,6 +308,12 @@ export default function App() {
   const speechRef = useRef<BrowserSpeechRecognition | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const sessionEpochRef = useRef(0);
+  const inFlightCardIdsRef = useRef<Set<string>>(new Set());
+  const retryableConnectedPromptIdsRef = useRef<Set<string>>(new Set());
+  const closingBrowserModalRef = useRef(false);
+  const resolveConnectRef = useRef<
+    ((promptId: string, decision: 'allow' | 'dismiss') => Promise<{ ok: boolean; stale?: boolean; error?: string }>) | null
+  >(null);
   const brainEpochRef = useRef(0);
   const brainFetchSeqRef = useRef(0);
   const activeWsRef = useRef<WebSocket | null>(null);
@@ -364,6 +435,9 @@ export default function App() {
       ws.onopen = () => {
         retryDelay = 1500;
         setServerOffline(false);
+        if (waitingReplyRef.current) {
+          refreshBootstrap();
+        }
       };
 
       ws.onclose = (ev) => {
@@ -501,6 +575,26 @@ export default function App() {
           setServerOffline(false);
           if (data.account) setAccount(data.account);
           setMessages(data.messages || []);
+          if (waitingReplyRef.current) {
+            const latestMsg = Array.isArray(data.messages) ? data.messages[data.messages.length - 1] : null;
+            const vmSleeping = !data.vm || data.vm.status === 'sleeping';
+            const isIncompleteBrowserProgress = Boolean(
+              latestMsg &&
+                latestMsg.kind === 'browser_progress' &&
+                !latestMsg.browserCompleted &&
+                !latestMsg.manualSignInSite
+            );
+            if (
+              data.agentBusy === false &&
+              inFlightCardIdsRef.current.size === 0 &&
+              vmSleeping &&
+              latestMsg &&
+              latestMsg.sender === 'haven' &&
+              !isIncompleteBrowserProgress
+            ) {
+              setWaitingReply(false);
+            }
+          }
           if (data.vm) setVm(data.vm);
           setVault(data.vault || []);
           setAudit(data.audit || []);
@@ -637,19 +731,35 @@ export default function App() {
           // If returning from full-tab iOS Safari Google OAuth triggered from an in-chat connect card, resume it automatically!
           if (returnedGoogleSuccess) {
             returnedGoogleSuccess = false;
-            try {
-              const savedPromptId = window.sessionStorage.getItem('haven_pending_connect_prompt');
-              if (savedPromptId) {
-                window.sessionStorage.removeItem('haven_pending_connect_prompt');
-                setWaitingReply(true);
-                void apiFetch(`/api/connect-prompt/${savedPromptId}`, {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ decision: 'allow' }),
-                });
+            const savedPromptId = readStoredPendingConnectPrompt(['calendar', 'gmail']);
+            if (savedPromptId) {
+              const oauthEpoch = sessionEpochRef.current;
+              const fireConnectResume = () => {
+                if (isStale() || oauthEpoch !== sessionEpochRef.current || pinRequiredRef.current) return;
+                void resolveConnectRef.current?.(savedPromptId, 'allow');
+              };
+
+              // Wait for the fresh WebSocket to finish opening (up to 1.5s) before resuming the connect card
+              // so the server's WS broadcast never arrives before the socket registers and wedges waitingReply!
+              const liveWs = activeWsRef.current;
+              if (liveWs && liveWs.readyState === WebSocket.CONNECTING) {
+                let fired = false;
+                const triggerOnce = () => {
+                  if (fired) return;
+                  fired = true;
+                  window.clearTimeout(wsWaitTimer);
+                  liveWs.removeEventListener('open', triggerOnce);
+                  liveWs.removeEventListener('error', triggerOnce);
+                  liveWs.removeEventListener('close', triggerOnce);
+                  fireConnectResume();
+                };
+                const wsWaitTimer = window.setTimeout(triggerOnce, 1500);
+                liveWs.addEventListener('open', triggerOnce);
+                liveWs.addEventListener('error', triggerOnce);
+                liveWs.addEventListener('close', triggerOnce);
+              } else {
+                fireConnectResume();
               }
-            } catch {
-              // ignore storage restrictions
             }
           }
         })
@@ -794,6 +904,7 @@ export default function App() {
           token: savedToken,
           receivedRedirectUri,
           onSuccess: async (publicToken, metadata) => {
+            const oauthEpoch = sessionEpochRef.current;
             try {
               clearStoredPlaidToken();
               const ex = await apiFetch('/api/plaid/exchange', {
@@ -804,7 +915,19 @@ export default function App() {
                   institution: metadata?.institution || undefined,
                 }),
               });
+              if (disposed || oauthEpoch !== sessionEpochRef.current || pinRequiredRef.current) return;
+              if (ex.status === 401) {
+                clearStoredPendingConnectPrompt();
+                sessionEpochRef.current += 1;
+                clearSessionAuth();
+                closeActiveWs();
+                resetBrainState();
+                setWaitingReply(false);
+                setPinLocked(true);
+                return;
+              }
               const exData = await ex.json().catch(() => ({}));
+              if (disposed || oauthEpoch !== sessionEpochRef.current || pinRequiredRef.current) return;
               if (!ex.ok) {
                 showBanner(
                   assistantNameRef.current,
@@ -820,35 +943,32 @@ export default function App() {
                   assistantNameRef.current,
                   `${exData.institutionName || 'Account'} connected via Plaid! Loaded ${exData.accountsCount ?? 0} ${exData.accountsCount === 1 ? 'account' : 'accounts'}${holdPart}.`
                 );
-                // Resume any pending in-chat Connect card that triggered this bank OAuth flow
-                try {
-                  let savedPromptId = window.sessionStorage.getItem('haven_pending_connect_prompt') || '';
-                  if (!savedPromptId) {
-                    const rawP = window.localStorage.getItem('haven_pending_connect_prompt');
-                    if (rawP) {
-                      const parsedP = JSON.parse(rawP) as { id?: string; ts?: number };
-                      if (parsedP?.id && typeof parsedP.ts === 'number' && Date.now() - parsedP.ts < 15 * 60_000) {
-                        savedPromptId = parsedP.id;
-                      }
-                    }
+                // Resume any pending in-chat Plaid Connect card via handleResolveConnect (full 401/409/429/stale/dedup parity!)
+                const savedPromptId = readStoredPendingConnectPrompt(['plaid']);
+                if (savedPromptId) {
+                  const firePlaidResume = () => {
+                    if (disposed || oauthEpoch !== sessionEpochRef.current || pinRequiredRef.current) return;
+                    void resolveConnectRef.current?.(savedPromptId, 'allow');
+                  };
+                  const liveWs = activeWsRef.current;
+                  if (liveWs && liveWs.readyState === WebSocket.CONNECTING) {
+                    let fired = false;
+                    const triggerOnce = () => {
+                      if (fired) return;
+                      fired = true;
+                      window.clearTimeout(wsWaitTimer);
+                      liveWs.removeEventListener('open', triggerOnce);
+                      liveWs.removeEventListener('error', triggerOnce);
+                      liveWs.removeEventListener('close', triggerOnce);
+                      firePlaidResume();
+                    };
+                    const wsWaitTimer = window.setTimeout(triggerOnce, 1500);
+                    liveWs.addEventListener('open', triggerOnce);
+                    liveWs.addEventListener('error', triggerOnce);
+                    liveWs.addEventListener('close', triggerOnce);
+                  } else {
+                    firePlaidResume();
                   }
-                  window.sessionStorage.removeItem('haven_pending_connect_prompt');
-                  window.localStorage.removeItem('haven_pending_connect_prompt');
-                  if (savedPromptId) {
-                    setWaitingReply(true);
-                    apiFetch(`/api/connect-prompt/${savedPromptId}`, {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ decision: 'allow' }),
-                    })
-                      .then((r) => (r.ok ? r.json().catch(() => ({})) : { stale: true }))
-                      .then((d) => {
-                        if (d?.stale) setWaitingReply(false);
-                      })
-                      .catch(() => setWaitingReply(false));
-                  }
-                } catch {
-                  // ignore storage errors
                 }
               }
             } catch {
@@ -1123,7 +1243,9 @@ export default function App() {
 
   const sendMessage = async (textOverride?: string) => {
     const body = (textOverride ?? input).trim();
-    if (!body || waitingReply) return;
+    if (!body || waitingReply || inFlightCardIdsRef.current.has('__chat_send__')) return;
+    inFlightCardIdsRef.current.add('__chat_send__');
+    const epoch = sessionEpochRef.current;
     setWaitingReply(true);
     setActiveView('chat');
     const viewport = window.innerWidth < 640 ? 'mobile' : 'desktop';
@@ -1139,13 +1261,24 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text: body, viewport, ...(timeZone ? { timeZone } : {}) }),
       });
+      if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return;
       if (res.status === 401) {
         sessionEpochRef.current += 1;
         clearSessionAuth();
         closeActiveWs();
         resetBrainState();
         setWaitingReply(false);
+        setBrowserModalOpen(false);
+        setInteractiveConnectSession(null);
         setPinLocked(true);
+        return;
+      }
+      if (res.status === 429) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string; pinRequired?: boolean };
+        if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return;
+        setWaitingReply(false);
+        const friendly = resolveBrain429Error(data);
+        if (!data.pinRequired) showBanner(assistantNameRef.current, friendly);
         return;
       }
       if (!res.ok) {
@@ -1155,9 +1288,12 @@ export default function App() {
       }
       if (textOverride === undefined) setInput('');
     } catch {
+      if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return;
       setWaitingReply(false);
       setServerOffline(true);
       showBanner(assistantNameRef.current, 'Connection paused — your message is still in the box.');
+    } finally {
+      inFlightCardIdsRef.current.delete('__chat_send__');
     }
   };
 
@@ -1189,14 +1325,20 @@ export default function App() {
     rec.start();
   };
 
-  const handleResolveConnect = async (promptId: string, decision: 'allow' | 'dismiss') => {
-    setPendingConnectPrompt(null);
-    try {
-      window.sessionStorage.removeItem('haven_pending_connect_prompt');
-      window.localStorage.removeItem('haven_pending_connect_prompt');
-    } catch {
-      // ignore
+  const handleResolveConnect = async (
+    promptId: string,
+    decision: 'allow' | 'dismiss'
+  ): Promise<{ ok: boolean; stale?: boolean; error?: string }> => {
+    if (inFlightCardIdsRef.current.has(promptId)) {
+      return { ok: true };
     }
+    inFlightCardIdsRef.current.add(promptId);
+    const clearPendingConnectState = () => {
+      retryableConnectedPromptIdsRef.current.delete(promptId);
+      setPendingConnectPrompt(null);
+      clearStoredPendingConnectPrompt();
+    };
+    const epoch = sessionEpochRef.current;
     if (decision === 'allow') setWaitingReply(true);
     try {
       const res = await apiFetch(`/api/connect-prompt/${promptId}`, {
@@ -1204,30 +1346,92 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ decision }),
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || data?.stale) {
+      if (res.status === 401) {
+        inFlightCardIdsRef.current.delete(promptId);
+        if (epoch !== sessionEpochRef.current || pinRequiredRef.current) {
+          return { ok: false, error: 'Session expired' };
+        }
+        clearPendingConnectState();
+        sessionEpochRef.current += 1;
+        clearSessionAuth();
+        closeActiveWs();
+        resetBrainState();
         setWaitingReply(false);
+        setPinLocked(true);
+        return { ok: false, error: 'Session expired' };
       }
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        stale?: boolean;
+        status?: 'connected' | 'dismissed' | 'pending';
+        error?: string;
+        pinRequired?: boolean;
+      };
+      inFlightCardIdsRef.current.delete(promptId);
+      if (epoch !== sessionEpochRef.current || pinRequiredRef.current) {
+        return { ok: false };
+      }
+      if (res.status === 429) {
+        setWaitingReply(false);
+        const friendly = resolveBrain429Error(data);
+        if (!data.pinRequired) showBanner(assistantNameRef.current, friendly);
+        return { ok: false, error: friendly };
+      }
+      if (res.status === 409) {
+        // Preserve pendingConnectPrompt + storage and remember this exact promptId already finished connecting
+        // so tapping the card again retries handleResolveConnect cleanly without reopening RealConnectModal!
+        if (decision === 'allow') {
+          retryableConnectedPromptIdsRef.current.add(promptId);
+        }
+        setWaitingReply(false);
+        const errText = data?.error || 'Haven is finishing another step — please tap again in a moment.';
+        showBanner(assistantNameRef.current, errText);
+        return { ok: false, error: errText };
+      }
+      if (!res.ok || data?.ok === false) {
+        setWaitingReply(false);
+        const errText = data?.error || 'Haven is finishing another step — please tap again in a moment.';
+        showBanner(assistantNameRef.current, errText);
+        return { ok: false, error: errText };
+      }
+      clearPendingConnectState();
+      if (data?.stale) {
+        const terminalStatus: 'connected' | 'dismissed' =
+          data.status === 'connected' ? 'connected' : 'dismissed';
+        setWaitingReply(false);
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.connectPrompt?.id === promptId
+              ? { ...m, connectPrompt: { ...m.connectPrompt, status: terminalStatus } }
+              : m
+          )
+        );
+        return { ok: true, stale: true };
+      }
+      return { ok: true, stale: false };
     } catch {
+      inFlightCardIdsRef.current.delete(promptId);
+      if (epoch !== sessionEpochRef.current || pinRequiredRef.current) {
+        return { ok: false };
+      }
       setWaitingReply(false);
+      return { ok: false, error: 'Could not reach Haven right now — please tap again.' };
     }
   };
+  resolveConnectRef.current = handleResolveConnect;
 
   const handleOpenRealConnectFromCard = (card: ConnectPromptCard) => {
     if (card.connectorId === 'calendar' || card.connectorId === 'gmail' || card.connectorId === 'plaid') {
-      setPendingConnectPrompt(card);
-      try {
-        window.sessionStorage.setItem('haven_pending_connect_prompt', card.id);
-        window.localStorage.setItem(
-          'haven_pending_connect_prompt',
-          JSON.stringify({ id: card.id, ts: Date.now() })
-        );
-      } catch {
-        // ignore
+      // ONLY bypass RealConnectModal when THIS exact connect prompt already completed OAuth/Plaid/bank sign-in
+      // and merely hit a 409 busy conflict while resuming — NEVER bypass for expired OAuth or adding a 2nd bank!
+      if (retryableConnectedPromptIdsRef.current.has(card.id)) {
+        return handleResolveConnect(card.id, 'allow');
       }
+      setPendingConnectPrompt(card);
+      writeStoredPendingConnectPrompt(card.id, card.connectorId);
       setConnectModalMode(card.connectorId);
     } else {
-      void handleResolveConnect(card.id, 'allow');
+      return handleResolveConnect(card.id, 'allow');
     }
   };
 
@@ -1239,22 +1443,116 @@ export default function App() {
     connectors: ConnectorsSnapshot;
     messages?: ChatMessage[];
   }) => {
+    sessionEpochRef.current += 1;
+    brainEpochRef.current += 1;
     if (data.profile) setProfile(data.profile);
     if (data.memory) setMemory(data.memory);
+    inFlightCardIdsRef.current.clear();
+    retryableConnectedPromptIdsRef.current.clear();
     brainFetchSeqRef.current += 1;
     setBrainLoading(false);
     setBrainSnapshot(data.brain || null);
+    setModalFrame(null);
+    setBrowserModalOpen(false);
+    setInteractiveConnectSession(null);
+    setWaitingReply(false);
+    setActivityStatus({ active: false, text: '' });
+    setPendingConnectPrompt(null);
+    setConnectModalMode(null);
+    setVm((prev) => ({
+      ...prev,
+      vmId: null,
+      status: 'sleeping',
+      bootedAt: null,
+      idleSecondsRemaining: null,
+      currentUrl: null,
+      currentTitle: null,
+      activeDomains: [],
+      lastFrame: null,
+    }));
+    clearStoredPendingConnectPrompt();
     if (data.vault) setVault(data.vault);
     if (data.connectors) setConnectors(data.connectors);
     if (Array.isArray(data.messages)) setMessages(data.messages);
   };
 
-  const handleResolveApproval = async (approvalId: string, decision: 'approve' | 'reject') => {
-    await apiFetch(`/api/approval/${approvalId}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ decision }),
-    });
+  const handleResolveApproval = async (
+    approvalId: string,
+    decision: 'approve' | 'reject'
+  ): Promise<{ ok: boolean; stale?: boolean; error?: string }> => {
+    if (inFlightCardIdsRef.current.has(approvalId)) {
+      return { ok: true };
+    }
+    inFlightCardIdsRef.current.add(approvalId);
+    const epoch = sessionEpochRef.current;
+    if (decision === 'approve') setWaitingReply(true);
+    try {
+      const res = await apiFetch(`/api/approval/${approvalId}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision }),
+      });
+      if (res.status === 401) {
+        inFlightCardIdsRef.current.delete(approvalId);
+        if (epoch !== sessionEpochRef.current || pinRequiredRef.current) {
+          return { ok: false, error: 'Session expired' };
+        }
+        sessionEpochRef.current += 1;
+        clearSessionAuth();
+        closeActiveWs();
+        resetBrainState();
+        setWaitingReply(false);
+        setPinLocked(true);
+        return { ok: false, error: 'Session expired' };
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        stale?: boolean;
+        status?: 'approved' | 'rejected' | 'pending';
+        error?: string;
+        pinRequired?: boolean;
+      };
+      inFlightCardIdsRef.current.delete(approvalId);
+      if (epoch !== sessionEpochRef.current || pinRequiredRef.current) {
+        return { ok: false };
+      }
+      if (res.status === 429) {
+        setWaitingReply(false);
+        const friendly = resolveBrain429Error(data);
+        if (!data.pinRequired) showBanner(assistantNameRef.current, friendly);
+        return { ok: false, error: friendly };
+      }
+      if (!res.ok || data.ok === false) {
+        setWaitingReply(false);
+        const errText = data.error || 'Haven is finishing another step — please tap again in a moment.';
+        showBanner(assistantNameRef.current, errText);
+        return { ok: false, error: errText };
+      }
+      if (data.stale) {
+        const terminalStatus: 'approved' | 'rejected' =
+          data.status === 'approved' ? 'approved' : 'rejected';
+        // No new server job was started on stale:true — always release waitingReply so Send never wedges!
+        setWaitingReply(false);
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.approval?.id === approvalId
+              ? { ...m, approval: { ...m.approval, status: terminalStatus } }
+              : m
+          )
+        );
+        return { ok: true, stale: true };
+      }
+      return { ok: true, stale: false };
+    } catch {
+      inFlightCardIdsRef.current.delete(approvalId);
+      if (epoch !== sessionEpochRef.current || pinRequiredRef.current) {
+        return { ok: false };
+      }
+      setWaitingReply(false);
+      const errText = 'Could not reach Haven right now — please tap again.';
+      showBanner(assistantNameRef.current, errText);
+      return { ok: false, error: errText };
+    }
   };
 
   const handleProactiveAction = async (messageId: string, actionId: string) => {
@@ -1272,6 +1570,7 @@ export default function App() {
     } catch {
       // ignore
     }
+    const epoch = sessionEpochRef.current;
     try {
       const res = await apiFetch(`/api/proactive/${encodeURIComponent(messageId)}/action`, {
         method: 'POST',
@@ -1279,6 +1578,7 @@ export default function App() {
         body: JSON.stringify({ actionId, viewport, ...(timeZone ? { timeZone } : {}) }),
       });
       if (res.status === 401) {
+        if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return;
         sessionEpochRef.current += 1;
         clearSessionAuth();
         closeActiveWs();
@@ -1290,10 +1590,18 @@ export default function App() {
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         error?: string;
+        pinRequired?: boolean;
         message?: ChatMessage;
         startedTurn?: boolean;
         connectors?: ConnectorsSnapshot;
       };
+      if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return;
+      if (res.status === 429) {
+        if (isPromptAction) setWaitingReply(false);
+        const friendly = resolveBrain429Error(data);
+        if (!data.pinRequired) showBanner(assistantNameRef.current, friendly);
+        return;
+      }
       if (data.message) {
         const updated = data.message;
         setMessages((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
@@ -1313,12 +1621,14 @@ export default function App() {
         setWaitingReply(false);
       }
     } catch {
+      if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return;
       if (isPromptAction) setWaitingReply(false);
       showBanner(assistantNameRef.current, 'Could not complete that action right now — please try again.');
     }
   };
 
   const handleUnmuteProactiveSender = async (target: string) => {
+    const epoch = sessionEpochRef.current;
     try {
       const res = await apiFetch(`/api/proactive/muted?target=${encodeURIComponent(target)}`, {
         method: 'DELETE',
@@ -1326,6 +1636,7 @@ export default function App() {
         body: JSON.stringify({ target }),
       });
       if (res.status === 401) {
+        if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return;
         sessionEpochRef.current += 1;
         clearSessionAuth();
         closeActiveWs();
@@ -1335,8 +1646,15 @@ export default function App() {
       }
       const data = (await res.json().catch(() => ({}))) as {
         error?: string;
+        pinRequired?: boolean;
         connectors?: ConnectorsSnapshot;
       };
+      if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return;
+      if (res.status === 429) {
+        const friendly = resolveBrain429Error(data);
+        if (!data.pinRequired) showBanner(assistantNameRef.current, friendly);
+        return;
+      }
       if (!res.ok) {
         showBanner(assistantNameRef.current, data.error || 'Could not unmute that sender right now.');
         return;
@@ -1345,6 +1663,7 @@ export default function App() {
         setConnectors(data.connectors);
       }
     } catch {
+      if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return;
       showBanner(assistantNameRef.current, 'Could not unmute that sender right now.');
     }
   };
@@ -1352,19 +1671,91 @@ export default function App() {
   const handleResolveCredential = async (
     promptId: string,
     payload: { decision: 'approve' | 'reject'; username?: string; password?: string; rememberSession: boolean }
-  ) => {
+  ): Promise<{ ok: boolean; stale?: boolean; error?: string }> => {
+    if (inFlightCardIdsRef.current.has(promptId)) {
+      return { ok: true };
+    }
+    inFlightCardIdsRef.current.add(promptId);
+    const epoch = sessionEpochRef.current;
     if (payload.decision === 'approve') setWaitingReply(true);
-    await apiFetch(`/api/credential-prompt/${promptId}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
+    try {
+      const res = await apiFetch(`/api/credential-prompt/${promptId}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (res.status === 401) {
+        inFlightCardIdsRef.current.delete(promptId);
+        if (epoch !== sessionEpochRef.current || pinRequiredRef.current) {
+          return { ok: false, error: 'Session expired' };
+        }
+        sessionEpochRef.current += 1;
+        clearSessionAuth();
+        closeActiveWs();
+        resetBrainState();
+        setWaitingReply(false);
+        setPinLocked(true);
+        return { ok: false, error: 'Session expired' };
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        stale?: boolean;
+        status?: 'approved' | 'rejected' | 'pending';
+        error?: string;
+        pinRequired?: boolean;
+      };
+      inFlightCardIdsRef.current.delete(promptId);
+      if (epoch !== sessionEpochRef.current || pinRequiredRef.current) {
+        return { ok: false };
+      }
+      if (res.status === 429) {
+        setWaitingReply(false);
+        const friendly = resolveBrain429Error(data);
+        if (!data.pinRequired) showBanner(assistantNameRef.current, friendly);
+        return { ok: false, error: friendly };
+      }
+      if (!res.ok || data.ok === false) {
+        setWaitingReply(false);
+        const errText = data.error || 'Haven is finishing another step — please tap again in a moment.';
+        showBanner(assistantNameRef.current, errText);
+        return { ok: false, error: errText };
+      }
+      if (data.stale) {
+        const terminalStatus: 'approved' | 'rejected' =
+          data.status === 'approved' ? 'approved' : 'rejected';
+        // No new server job was started on stale:true — always release waitingReply so Send never wedges!
+        setWaitingReply(false);
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.credentialPrompt?.id === promptId
+              ? { ...m, credentialPrompt: { ...m.credentialPrompt, status: terminalStatus } }
+              : m
+          )
+        );
+        return { ok: true, stale: true };
+      }
+      return { ok: true, stale: false };
+    } catch {
+      inFlightCardIdsRef.current.delete(promptId);
+      if (epoch !== sessionEpochRef.current || pinRequiredRef.current) {
+        return { ok: false };
+      }
+      setWaitingReply(false);
+      const errText = 'Could not reach Haven right now — please tap again.';
+      showBanner(assistantNameRef.current, errText);
+      return { ok: false, error: errText };
+    }
   };
 
   const handleResolveTwoFactor = async (
     promptId: string,
     payload: { decision: 'submit' | 'approved_push' | 'cancel'; code?: string; trustDevice: boolean }
   ): Promise<{ ok: boolean; stale?: boolean; error?: string }> => {
+    if (inFlightCardIdsRef.current.has(promptId)) {
+      return { ok: true };
+    }
+    inFlightCardIdsRef.current.add(promptId);
+    const epoch = sessionEpochRef.current;
     if (payload.decision === 'submit' || payload.decision === 'approved_push') setWaitingReply(true);
     try {
       const res = await apiFetch(`/api/two-factor/${promptId}`, {
@@ -1372,11 +1763,31 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
+      if (res.status === 401) {
+        if (epoch === sessionEpochRef.current && !pinRequiredRef.current) {
+          sessionEpochRef.current += 1;
+          clearSessionAuth();
+          closeActiveWs();
+          resetBrainState();
+          setWaitingReply(false);
+          setPinLocked(true);
+        }
+        return { ok: false, error: 'Your session expired — please unlock Haven and try again.' };
+      }
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         stale?: boolean;
         error?: string;
+        pinRequired?: boolean;
       };
+      if (epoch !== sessionEpochRef.current || pinRequiredRef.current) {
+        return { ok: false };
+      }
+      if (res.status === 429) {
+        setWaitingReply(false);
+        const friendly = resolveBrain429Error(data);
+        return { ok: false, error: friendly };
+      }
       if (!res.ok || data.ok === false) {
         setWaitingReply(false);
         return {
@@ -1405,51 +1816,190 @@ export default function App() {
       }
       return { ok: true };
     } catch {
+      if (epoch !== sessionEpochRef.current || pinRequiredRef.current) {
+        return { ok: false };
+      }
       setWaitingReply(false);
       return { ok: false, error: 'Network hiccup — please check your connection and try again.' };
+    } finally {
+      inFlightCardIdsRef.current.delete(promptId);
     }
   };
 
-  const handleToggleTakeover = async (active: boolean) => {
-    const res = await apiFetch('/api/vm/takeover', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ active }),
-    });
-    const data = await res.json();
-    if (data.frame) setModalFrame(data.frame);
-    if (data.vm) setVm(data.vm);
+  const toggleTakeoverInternal = async (active: boolean): Promise<boolean> => {
+    const epoch = sessionEpochRef.current;
+    try {
+      const res = await apiFetch('/api/vm/takeover', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ active }),
+      });
+      if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return false;
+      if (res.status === 401) {
+        sessionEpochRef.current += 1;
+        clearSessionAuth();
+        closeActiveWs();
+        resetBrainState();
+        setWaitingReply(false);
+        setBrowserModalOpen(false);
+        setInteractiveConnectSession(null);
+        setPinLocked(true);
+        return false;
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        frame?: BrowserFrame;
+        vm?: VMState;
+        error?: string;
+        pinRequired?: boolean;
+      };
+      if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return false;
+      if (res.status === 429) {
+        const friendly = resolveBrain429Error(data);
+        if (!data.pinRequired) showBanner(assistantNameRef.current, friendly);
+        return false;
+      }
+      if (!res.ok || data.ok === false) {
+        showBanner(assistantNameRef.current, data.error || 'Could not switch browser control right now.');
+        return false;
+      }
+      if (data.frame) setModalFrame(data.frame);
+      if (data.vm) setVm(data.vm);
+      return true;
+    } catch {
+      if (epoch === sessionEpochRef.current && !pinRequiredRef.current) {
+        showBanner(assistantNameRef.current, 'Could not reach Haven to switch browser control right now.');
+      }
+      return false;
+    }
+  };
+
+  const handleToggleTakeover = async (active: boolean): Promise<void> => {
+    await toggleTakeoverInternal(active);
   };
 
   const handleSendVmInput = async (payload: Record<string, unknown>) => {
-    const res = await apiFetch('/api/vm/input', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    if (data.frame) setModalFrame(data.frame);
+    const epoch = sessionEpochRef.current;
+    try {
+      const res = await apiFetch('/api/vm/input', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return;
+      if (res.status === 401) {
+        sessionEpochRef.current += 1;
+        clearSessionAuth();
+        closeActiveWs();
+        resetBrainState();
+        setWaitingReply(false);
+        setBrowserModalOpen(false);
+        setInteractiveConnectSession(null);
+        setPinLocked(true);
+        return;
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        frame?: BrowserFrame;
+        error?: string;
+        pinRequired?: boolean;
+      };
+      if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return;
+      if (res.status === 429) {
+        const friendly = resolveBrain429Error(data);
+        if (!data.pinRequired) showBanner(assistantNameRef.current, friendly);
+        return;
+      }
+      if (res.ok && data.frame) setModalFrame(data.frame);
+    } catch {
+      // transient input failure; user can tap/type again
+    }
   };
 
   const handleShredVm = async () => {
-    const res = await apiFetch('/api/vm/shred', { method: 'POST' });
-    const data = await res.json();
-    if (data.vm) setVm(data.vm);
-    setModalFrame(null);
-    setInteractiveConnectSession(null);
-    setBrowserModalOpen(false);
+    const epoch = sessionEpochRef.current;
+    const wasInteractiveConnect = interactiveConnectSession?.mode === 'connect';
+    try {
+      const res = await apiFetch('/api/vm/shred', { method: 'POST' });
+      if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return;
+      if (res.status === 401) {
+        sessionEpochRef.current += 1;
+        clearSessionAuth();
+        closeActiveWs();
+        resetBrainState();
+        setWaitingReply(false);
+        setBrowserModalOpen(false);
+        setInteractiveConnectSession(null);
+        setPinLocked(true);
+        return;
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        vm?: VMState;
+        error?: string;
+        pinRequired?: boolean;
+      };
+      if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return;
+      if (res.status === 429) {
+        const friendly = resolveBrain429Error(data);
+        if (!data.pinRequired) showBanner(assistantNameRef.current, friendly);
+        return;
+      }
+      if (data.vm) setVm(data.vm);
+      if (!res.ok || data.ok === false) {
+        showBanner(
+          assistantNameRef.current,
+          data.error || 'Could not confirm full browser erase — please try again.'
+        );
+        return;
+      }
+      if (wasInteractiveConnect) {
+        setPendingConnectPrompt(null);
+        clearStoredPendingConnectPrompt();
+      }
+      setModalFrame(null);
+      setInteractiveConnectSession(null);
+      setBrowserModalOpen(false);
+    } catch {
+      if (epoch === sessionEpochRef.current && !pinRequiredRef.current) {
+        showBanner(assistantNameRef.current, 'Could not reach Haven to erase the browser — please try again.');
+      }
+    }
   };
 
   const handleStartInteractiveBank = async (
     bank: InteractiveBankTarget & { credentialPromptId?: string }
   ) => {
+    const epoch = sessionEpochRef.current;
     const viewport = window.innerWidth < 640 ? 'mobile' : 'desktop';
     const res = await apiFetch('/api/connect/bank/interactive-open', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...bank, viewport }),
     });
-    const data = await res.json();
+    if (res.status === 401) {
+      if (epoch !== sessionEpochRef.current || pinRequiredRef.current) {
+        throw new Error('Your session expired — please unlock Haven and try again.');
+      }
+      sessionEpochRef.current += 1;
+      clearSessionAuth();
+      closeActiveWs();
+      resetBrainState();
+      setWaitingReply(false);
+      setPinLocked(true);
+      throw new Error('Your session expired — please unlock Haven and try again.');
+    }
+    const data = (await res.json().catch(() => ({}))) as {
+      error?: string;
+      pinRequired?: boolean;
+      vm?: VMState;
+      frame?: BrowserFrame;
+      resumeMode?: boolean;
+    };
+    if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return;
+    if (res.status === 429) {
+      const friendly = resolveBrain429Error(data);
+      throw new Error(friendly);
+    }
     if (!res.ok) {
       throw new Error(data.error || `Could not open ${bank.siteName} right now.`);
     }
@@ -1468,9 +2018,29 @@ export default function App() {
   const handleCompleteInteractiveBank = async (): Promise<string | null> => {
     if (!interactiveConnectSession) return null;
     const target = interactiveConnectSession;
+    const epoch = sessionEpochRef.current;
     if (target.mode === 'resume') {
       const res = await apiFetch('/api/vm/resume-after-signin', { method: 'POST' });
-      const data = await res.json();
+      if (res.status === 401) {
+        if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return null;
+        sessionEpochRef.current += 1;
+        clearSessionAuth();
+        closeActiveWs();
+        resetBrainState();
+        setWaitingReply(false);
+        setPinLocked(true);
+        return 'Your session expired — please unlock Haven and try again.';
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        pinRequired?: boolean;
+        entries?: VaultEntryMeta[];
+        vm?: VMState;
+      };
+      if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return null;
+      if (res.status === 429) {
+        return resolveBrain429Error(data);
+      }
       if (!res.ok) {
         return data.error || `Finish signing in to ${target.siteName} first, then tap again.`;
       }
@@ -1485,7 +2055,26 @@ export default function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ siteName: target.siteName, domain: target.domain }),
     });
-    const data = await res.json();
+    if (res.status === 401) {
+      if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return null;
+      sessionEpochRef.current += 1;
+      clearSessionAuth();
+      closeActiveWs();
+      resetBrainState();
+      setWaitingReply(false);
+      setPinLocked(true);
+      return 'Your session expired — please unlock Haven and try again.';
+    }
+    const data = (await res.json().catch(() => ({}))) as {
+      error?: string;
+      pinRequired?: boolean;
+      entries?: VaultEntryMeta[];
+      vm?: VMState;
+    };
+    if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return null;
+    if (res.status === 429) {
+      return resolveBrain429Error(data);
+    }
     if (!res.ok) {
       return data.error || `Finish signing in to ${target.siteName} first, then tap Save.`;
     }
@@ -1497,34 +2086,89 @@ export default function App() {
       assistantNameRef.current,
       `${target.siteName} connected privately in your workspace — zero password stored.`
     );
-    // If interactive bank connect was opened from an in-chat connect card, automatically resolve it & resume!
+    // If interactive bank connect was opened from an in-chat Plaid connect card, automatically resolve it & resume!
+    // (handleResolveConnect clears pendingConnectPrompt & storage ONLY once the server accepts!)
     const pendingId =
       pendingConnectPrompt?.connectorId === 'plaid'
         ? pendingConnectPrompt.id
-        : (() => {
-            try {
-              return window.sessionStorage.getItem('haven_pending_connect_prompt');
-            } catch {
-              return null;
-            }
-          })();
+        : readStoredPendingConnectPrompt(['plaid']);
     if (pendingId) {
-      try {
-        window.sessionStorage.removeItem('haven_pending_connect_prompt');
-      } catch {
-        // ignore
-      }
       void handleResolveConnect(pendingId, 'allow');
     }
     return null;
   };
 
-  const handleCloseBrowserModal = () => {
+  const handleCloseBrowserModal = async () => {
+    if (closingBrowserModalRef.current) return;
     const wasTakeover = vm.status === 'takeover';
-    setBrowserModalOpen(false);
-    setInteractiveConnectSession(null);
-    if (wasTakeover) {
-      void handleToggleTakeover(false).catch(() => {});
+    const wasInteractiveConnect = interactiveConnectSession?.mode === 'connect';
+    if (!wasInteractiveConnect && !wasTakeover) {
+      setBrowserModalOpen(false);
+      setInteractiveConnectSession(null);
+      return;
+    }
+    closingBrowserModalRef.current = true;
+    const epoch = sessionEpochRef.current;
+    try {
+      if (wasInteractiveConnect) {
+        const res = await apiFetch('/api/vm/shred', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ keepSavedSessions: true }),
+        });
+        if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return;
+        if (res.status === 401) {
+          sessionEpochRef.current += 1;
+          clearSessionAuth();
+          closeActiveWs();
+          resetBrainState();
+          setWaitingReply(false);
+          setBrowserModalOpen(false);
+          setInteractiveConnectSession(null);
+          setPinLocked(true);
+          return;
+        }
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          vm?: VMState;
+          error?: string;
+          pinRequired?: boolean;
+        };
+        if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return;
+        if (res.status === 429) {
+          const friendly = resolveBrain429Error(data);
+          if (!data.pinRequired) showBanner(assistantNameRef.current, friendly);
+          return;
+        }
+        if (data.vm) setVm(data.vm);
+        if (!res.ok || data.ok === false) {
+          showBanner(
+            assistantNameRef.current,
+            data.error || 'Could not close the private sign-in window yet — please try again.'
+          );
+          return;
+        }
+        setPendingConnectPrompt(null);
+        clearStoredPendingConnectPrompt();
+        setModalFrame(null);
+        setInteractiveConnectSession(null);
+        setBrowserModalOpen(false);
+        return;
+      }
+      const returned = await toggleTakeoverInternal(false);
+      if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return;
+      if (!returned) return;
+      setInteractiveConnectSession(null);
+      setBrowserModalOpen(false);
+    } catch {
+      if (epoch === sessionEpochRef.current && !pinRequiredRef.current) {
+        showBanner(
+          assistantNameRef.current,
+          'Could not reach Haven to close the private browser — please try again.'
+        );
+      }
+    } finally {
+      closingBrowserModalRef.current = false;
     }
   };
 
@@ -1532,20 +2176,24 @@ export default function App() {
     site: { siteName: string; domain: string },
     frame?: BrowserFrame
   ) => {
-    if (frame) setModalFrame(frame);
+    const ok = await toggleTakeoverInternal(true);
+    if (!ok) return;
+    if (frame) setModalFrame((prev) => prev || frame);
     setDrawerOpen(false);
     setInteractiveConnectSession({ siteName: site.siteName, domain: site.domain, mode: 'resume' });
     setBrowserModalOpen(true);
-    await handleToggleTakeover(true);
   };
 
   const handleOpenBrowser = async (frame?: BrowserFrame, startTakeover = false) => {
-    if (frame) setModalFrame(frame);
+    if (startTakeover) {
+      const ok = await toggleTakeoverInternal(true);
+      if (!ok) return;
+      if (frame) setModalFrame((prev) => prev || frame);
+    } else if (frame) {
+      setModalFrame(frame);
+    }
     setDrawerOpen(false);
     setBrowserModalOpen(true);
-    if (startTakeover) {
-      await handleToggleTakeover(true);
-    }
   };
 
   const handleToggleConnector = async (id: ConnectorId, enabled: boolean) => {
@@ -1667,6 +2315,7 @@ export default function App() {
       sessionEpochRef.current += 1;
       closeActiveWs();
       resetBrainState();
+      setWaitingReply(false);
       setPinError(friendly);
       setPinLocked(true);
     }
@@ -2050,12 +2699,35 @@ export default function App() {
       // always complete sign-out cleanly
     }
     sessionEpochRef.current += 1;
+    inFlightCardIdsRef.current.clear();
+    retryableConnectedPromptIdsRef.current.clear();
     clearSessionAuth();
     closeActiveWs();
     syncedPushKeyRef.current = '';
     setNotificationsEnabled(false);
     setDrawerOpen(false);
     setMenuOpen(false);
+    setModalFrame(null);
+    setBrowserModalOpen(false);
+    setInteractiveConnectSession(null);
+    setWaitingReply(false);
+    setActivityStatus({ active: false, text: '' });
+    setPendingConnectPrompt(null);
+    setConnectModalMode(null);
+    setVm({
+      vmId: null,
+      status: 'sleeping',
+      region: 'local-isolated',
+      isolationType: 'Private browser session',
+      bootedAt: null,
+      idleSecondsRemaining: null,
+      currentUrl: null,
+      currentTitle: null,
+      activeDomains: [],
+      memoryWipedCount: 0,
+      lastFrame: null,
+    });
+    clearStoredPendingConnectPrompt();
     setAccount(null);
     setProfile({
       userName: '',
@@ -2184,7 +2856,7 @@ export default function App() {
             setToast(null);
             setActiveView('chat');
           }}
-          className="animate-msg fixed top-3 sm:top-5 left-1/2 -translate-x-1/2 z-[60] w-[calc(100%-24px)] max-w-[390px] rounded-[22px] bg-[#18181B]/95 backdrop-blur-xl text-white px-4 py-3 shadow-[0_20px_50px_rgba(0,0,0,0.34)] border border-white/10 flex items-start gap-3 text-left"
+          className="animate-msg fixed top-3 sm:top-5 left-1/2 -translate-x-1/2 z-[90] w-[calc(100%-24px)] max-w-[390px] rounded-[22px] bg-[#18181B]/95 backdrop-blur-xl text-white px-4 py-3 shadow-[0_20px_50px_rgba(0,0,0,0.34)] border border-white/10 flex items-start gap-3 text-left"
         >
           <HavenAvatar size="sm" styleVariant={profile.avatarStyle} />
           <div className="min-w-0 flex-1">
@@ -2354,7 +3026,7 @@ export default function App() {
                       onResolveCredential={handleResolveCredential}
                       onResolveTwoFactor={handleResolveTwoFactor}
                       onRequestPermissionSheet={handleOpenRealConnectFromCard}
-                      onDismissConnect={(id) => void handleResolveConnect(id, 'dismiss')}
+                      onDismissConnect={(id) => handleResolveConnect(id, 'dismiss')}
                       onOpenPrivacy={() => openPrivacyTo('story')}
                       hasLocation={Boolean(profile.currentLocation || profile.homeLocation?.trim())}
                       onShareLocation={() => handleShareLocation({ resumeInChat: true })}
@@ -2514,6 +3186,7 @@ export default function App() {
         onClose={() => {
           setConnectModalMode(null);
           setPendingConnectPrompt(null);
+          clearStoredPendingConnectPrompt();
         }}
         onConnectorsUpdated={setConnectors}
         onVaultUpdated={setVault}
@@ -2528,13 +3201,7 @@ export default function App() {
                 (pendingConnectPrompt.connectorId === 'calendar' || pendingConnectPrompt.connectorId === 'gmail'));
             if (match) {
               const promptId = pendingConnectPrompt.id;
-              setPendingConnectPrompt(null);
               setConnectModalMode(null);
-              try {
-                window.sessionStorage.removeItem('haven_pending_connect_prompt');
-              } catch {
-                // ignore
-              }
               void handleResolveConnect(promptId, 'allow');
             }
           }

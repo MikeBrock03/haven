@@ -9,7 +9,7 @@ import {
   type AcquiredBrowserSession,
 } from './browserDriver.js';
 import type { BrowserFrame, DOMElementSnapshot, VMState, VMStatus } from './types.js';
-import { normalizeBaseDomain, type EncryptedVault } from './vault.js';
+import { isSharedMultiTenantDomain, isUnderMultiTenantPlatform, normalizeBaseDomain, type EncryptedVault } from './vault.js';
 
 const DESKTOP_VIEWPORT = { width: 1200, height: 760 };
 const MOBILE_VIEWPORT = { width: 412, height: 780 };
@@ -176,12 +176,46 @@ export function formatCleanTwoFactorHint(
   return `Enter the ${codeWord} sent to your phone or authenticator app.`;
 }
 
+const TRUSTED_IDP_AUTH_HOSTS = new Set([
+  'accounts.google.com',
+  'appleid.apple.com',
+  'idmsa.apple.com',
+  'login.microsoftonline.com',
+  'login.live.com',
+  'api.id.me',
+]);
+
+/**
+ * Validates that an auth / 2FA / interstitial URL stays strictly on the expected site's
+ * public-suffix base domain OR an explicitly allowlisted HTTPS identity provider (Google, Apple, Microsoft, ID.me, Duo).
+ * Prevents open/compromised redirects from hijacking 2FA method pickers or pinning attacker OTP pages!
+ */
+export function isAllowedAuthHost(rawUrl: string, expectedBaseDomain: string): boolean {
+  const cleanUrl = (rawUrl || '').trim();
+  const expectedBase = normalizeBaseDomain(expectedBaseDomain || '');
+  if (!cleanUrl || !expectedBase || isSharedMultiTenantDomain(expectedBase)) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(cleanUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+  const host = parsed.hostname.toLowerCase();
+  if (normalizeBaseDomain(host) === expectedBase) return true;
+  if (parsed.protocol === 'https:' && (TRUSTED_IDP_AUTH_HOSTS.has(host) || host.endsWith('.duosecurity.com'))) {
+    return true;
+  }
+  return false;
+}
+
 export class EphemeralVMManager {
   private browser: Browser | null = null;
   private context: BrowserContext | null = null;
   private page: Page | null = null;
   private activeSession: AcquiredBrowserSession | null = null;
   private sessionEphemeral = false;
+  private sessionSilentMode = false;
   private forceEphemeral = false;
   private lifecycleChain: Promise<unknown> = Promise.resolve();
   private lifecycleGen = 0;
@@ -350,11 +384,16 @@ export class EphemeralVMManager {
         throw new Error('Browser session was closed while starting.');
       }
 
-      const wantEphemeral = Boolean(this.state.silent || this.forceEphemeral);
-      // Symmetrically swap between persistent and ephemeral profiles whenever isolation mode changes
-      // (prevents silent untrusted web lookups from EVER running inside a persistent banking profile!).
+      const wantSilent = Boolean(this.state.silent);
+      const wantEphemeral = Boolean(wantSilent || this.forceEphemeral);
+      // Symmetrically swap / recycle contexts whenever isolation or silent mode changes
+      // (prevents silent untrusted web lookups from EVER sharing cookies/profile with authenticated banking sessions,
+      // both on remote dedicated desktop workers AND local Playwright fallback!).
       if (this.page && !this.page.isClosed()) {
-        if (this.remoteWorker && this.sessionEphemeral !== wantEphemeral) {
+        const needsRecycle =
+          (this.remoteWorker && this.sessionEphemeral !== wantEphemeral) ||
+          this.sessionSilentMode !== wantSilent;
+        if (needsRecycle) {
           const savedSilent = Boolean(this.state.silent);
           const savedForceEphemeral = this.forceEphemeral;
           await this.shredUnlocked(
@@ -411,6 +450,7 @@ export class EphemeralVMManager {
 
         this.activeSession = session;
         this.sessionEphemeral = !session.persistentProfile;
+        this.sessionSilentMode = wantSilent;
         this.browser = session.browser;
         this.context = session.context;
         this.page = session.page;
@@ -559,6 +599,7 @@ export class EphemeralVMManager {
         }
         this.activeSession = null;
         this.sessionEphemeral = false;
+        this.sessionSilentMode = false;
         this.browser = null;
         this.context = null;
         this.page = null;
@@ -1107,25 +1148,30 @@ export class EphemeralVMManager {
     try {
       const curUrl = this.page.url();
       const parsed = new URL(curUrl);
+      const curHost = parsed.hostname.toLowerCase();
       const isChaseDashboard =
-        parsed.hostname.toLowerCase().endsWith('chase.com') &&
+        (curHost === 'chase.com' || curHost.endsWith('.chase.com')) &&
         (/\/dashboard/i.test(parsed.pathname) || /#\/dashboard/i.test(parsed.hash));
-      // NEVER save pre-login OAuth state cookies from login/logon/signin pages (causes Auth0 CSRF bounces!)
+      // NEVER save pre-login OAuth state or mid-2FA cookies from login/challenge/OTP pages!
       if (
         !isChaseDashboard &&
         (/^(login|logon|signin|auth|verified)\./i.test(parsed.hostname) ||
-          /(^|\/)(login|logon|signin|sign-in|challenge-me)\b/i.test(parsed.pathname))
+          /(^|\/)(login|logon|signin|sign-in|challenge-me|challenge|step-up|mfa|2fa|two-factor|verify|verification|otp|passcode)\b/i.test(
+            parsed.pathname
+          ))
       ) {
         return false;
       }
       const storage = await this.context.storageState();
-      const base = domainOrUrl.toLowerCase().replace(/^www\./, '').split('.').slice(-2).join('.');
+      const base = normalizeBaseDomain(domainOrUrl);
+      if (!base || isSharedMultiTenantDomain(base)) return false;
+      const exactOnly = isUnderMultiTenantPlatform(base);
       const matchingCookies = storage.cookies.filter((c) => {
         const cd = c.domain.replace(/^\./, '').toLowerCase();
-        return cd === base || cd.endsWith(`.${base}`);
+        return exactOnly ? cd === base : cd === base || cd.endsWith(`.${base}`);
       });
       if (!matchingCookies.length) return false;
-      this.vault.saveSiteSession(
+      return this.vault.saveSiteSession(
         domainOrUrl,
         storage.cookies.map((c) => ({
           name: c.name,
@@ -1139,7 +1185,6 @@ export class EphemeralVMManager {
         })),
         storage.origins || []
       );
-      return true;
     } catch {
       return false;
     }
@@ -1531,7 +1576,7 @@ export class EphemeralVMManager {
             if (fu.protocol !== 'https:') return false;
             const fh = fu.hostname.toLowerCase();
             const fb = normalizeBaseDomain(fh);
-            if (!fb) return false;
+            if (!fb || isSharedMultiTenantDomain(fb)) return false;
             return fb === topBase || exactTrustedIdpHosts.has(fh) || fh.endsWith('.duosecurity.com');
           } catch {
             return false;
@@ -1586,14 +1631,27 @@ export class EphemeralVMManager {
    * Automatically dismisses benign post-login interstitials (passkey promotions, "Maybe later",
    * "Not now", "Go paperless", "Stay signed in?") across any real website — up to 3 sequential hops.
    */
-  async dismissPostLoginInterstitials(): Promise<Awaited<ReturnType<EphemeralVMManager['inspectAuthState']>>> {
+  async dismissPostLoginInterstitials(
+    expectedBaseDomain?: string
+  ): Promise<Awaited<ReturnType<EphemeralVMManager['inspectAuthState']>>> {
     const page = await this.ensureBooted();
     let state = await this.inspectAuthState();
 
     for (let hop = 0; hop < 3 && state.state === 'interstitial'; hop++) {
-      const lowerBody = await page
-        .evaluate(() => (document.body?.innerText || '').toLowerCase().slice(0, 1500))
-        .catch(() => '');
+      if (expectedBaseDomain && !isAllowedAuthHost(page.url(), expectedBaseDomain)) {
+        break;
+      }
+      const trustedFrames = this.getTrustedAuthFrames(page).filter(
+        (f) => f === page.mainFrame() || !expectedBaseDomain || isAllowedAuthHost(f.url(), expectedBaseDomain)
+      );
+      const bodyParts: string[] = [];
+      for (const f of trustedFrames) {
+        const txt = await f
+          .evaluate(() => (document.body?.innerText || '').toLowerCase().slice(0, 1500))
+          .catch(() => '');
+        if (txt) bodyParts.push(txt);
+      }
+      const lowerBody = bodyParts.join('\n').slice(0, 2500);
 
       const isTrustDevicePrompt = /(trust this (device|browser)|remember this (device|browser)|stay signed in)/i.test(
         lowerBody
@@ -1621,16 +1679,22 @@ export class EphemeralVMManager {
 
       let clicked = false;
       for (const sel of selectors) {
-        const btn = page.locator(sel).first();
-        if (await btn.isVisible({ timeout: 500 }).catch(() => false)) {
-          const box = await btn.boundingBox().catch(() => null);
-          if (box) {
-            await this.animateCursorTo(page, Math.round(box.x + box.width / 2), Math.round(box.y + box.height / 2), true);
+        for (const f of trustedFrames) {
+          const btn = f.locator(sel).first();
+          if (await btn.isVisible({ timeout: 500 }).catch(() => false)) {
+            if (expectedBaseDomain && !isAllowedAuthHost(page.url(), expectedBaseDomain)) {
+              break;
+            }
+            const box = await btn.boundingBox().catch(() => null);
+            if (box) {
+              await this.animateCursorTo(page, Math.round(box.x + box.width / 2), Math.round(box.y + box.height / 2), true);
+            }
+            await btn.click({ timeout: 5000 }).catch(() => {});
+            clicked = true;
+            break;
           }
-          await btn.click({ timeout: 5000 }).catch(() => {});
-          clicked = true;
-          break;
         }
+        if (clicked) break;
       }
 
       if (!clicked) break;
@@ -1670,8 +1734,15 @@ export class EphemeralVMManager {
     } catch {
       currentHost = '';
     }
-    const base = params.expectedBaseDomain.toLowerCase().replace(/^www\./, '');
-    if (params.strictPinning && !(currentHost === base || currentHost.endsWith(`.${base}`))) {
+    const base = normalizeBaseDomain(params.expectedBaseDomain);
+    const exactMultiTenant = isUnderMultiTenantPlatform(base);
+    const matchesPinnedHost = (rawHost: string): boolean => {
+      const host = rawHost.replace(/^\[|\]$/g, '');
+      if (!host || !base || isSharedMultiTenantDomain(base)) return false;
+      if (exactMultiTenant) return host === base;
+      return host === base || host.endsWith(`.${base}`) || normalizeBaseDomain(host) === base;
+    };
+    if (params.strictPinning && !matchesPinnedHost(currentHost)) {
       const frame = await this.captureFrame('Blocked untrusted domain', true);
       return {
         ok: false,
@@ -1681,12 +1752,29 @@ export class EphemeralVMManager {
       };
     }
 
-    // Helper: pick the active frame holding the login form (supports both top-level forms like Capital One / Vanguard
-    // AND cross-frame bank login boxes like Chase's #logonbox iframe!)
-    const getAuthFrames = () => {
-      const all = page.frames();
-      return all.length > 1 ? [page.mainFrame(), ...all.filter((f) => f !== page.mainFrame())] : [page.mainFrame()];
+    // Strict frame pinning for credential injection: ONLY main frame + same-site HTTPS child iframes
+    // (supports bank login boxes like Chase's #logonbox iframe while BLOCKING third-party/ad/attacker iframes!).
+    const isPinnedCredentialFrame = (f: ReturnType<Page['frames']>[number]): boolean => {
+      try {
+        const fu = new URL(f.url());
+        if (fu.protocol !== 'https:' && fu.protocol !== 'http:') return false;
+        const fh = fu.hostname.toLowerCase();
+        if (f === page.mainFrame()) {
+          return !params.strictPinning || matchesPinnedHost(fh);
+        }
+        // Child iframes must ALWAYS be HTTPS and strictly same base domain!
+        if (fu.protocol !== 'https:') return false;
+        if (params.strictPinning) {
+          return matchesPinnedHost(fh);
+        }
+        const topHost = new URL(page.url()).hostname.toLowerCase();
+        return normalizeBaseDomain(fh) === normalizeBaseDomain(topHost);
+      } catch {
+        return false;
+      }
     };
+    const getAuthFrames = () =>
+      this.getTrustedAuthFrames(page).filter((f) => isPinnedCredentialFrame(f));
 
     const findAndFillUsername = async (): Promise<boolean> => {
       const selectors = [
@@ -1715,13 +1803,15 @@ export class EphemeralVMManager {
         for (const sel of selectors) {
           const loc = frame.locator(sel).first();
           if (await loc.isVisible({ timeout: 350 }).catch(() => false)) {
+            if (!isPinnedCredentialFrame(frame)) continue;
             const box = await loc.boundingBox().catch(() => null);
             if (box) {
               await this.animateCursorTo(page, Math.round(box.x + box.width / 2), Math.round(box.y + box.height / 2), true);
             }
+            if (!isPinnedCredentialFrame(frame)) return false;
             await loc.click({ timeout: 4000 }).catch(() => {});
             await loc.fill('');
-            await page.keyboard.type(params.username, { delay: 20 });
+            await loc.pressSequentially(params.username, { delay: 20 });
             const curVal = await loc.inputValue().catch(() => '');
             if (curVal !== params.username) {
               await loc.fill(params.username).catch(() => {});
@@ -1737,13 +1827,15 @@ export class EphemeralVMManager {
       for (const frame of getAuthFrames()) {
         const loc = frame.locator('input[type="password"]').first();
         if (await loc.isVisible({ timeout: 500 }).catch(() => false)) {
+          if (!isPinnedCredentialFrame(frame)) continue;
           const box = await loc.boundingBox().catch(() => null);
           if (box) {
             await this.animateCursorTo(page, Math.round(box.x + box.width / 2), Math.round(box.y + box.height / 2), true);
           }
+          if (!isPinnedCredentialFrame(frame)) return false;
           await loc.click({ timeout: 4000 }).catch(() => {});
           await loc.fill('');
-          await page.keyboard.type(params.password, { delay: 20 });
+          await loc.pressSequentially(params.password, { delay: 20 });
           const curVal = await loc.inputValue().catch(() => '');
           if (curVal !== params.password) {
             await loc.fill(params.password).catch(() => {});
@@ -1764,6 +1856,7 @@ export class EphemeralVMManager {
         ]) {
           const cb = frame.locator(sel).first();
           if (await cb.isVisible({ timeout: 200 }).catch(() => false)) {
+            if (!isPinnedCredentialFrame(frame)) continue;
             await cb.check().catch(() => {});
             return;
           }
@@ -1785,19 +1878,24 @@ export class EphemeralVMManager {
         'button:has-text("Continue")',
         'button:has-text("Next")',
       ];
-      for (const frame of getAuthFrames()) {
+      const frames = getAuthFrames();
+      if (frames.length === 0) return false;
+      for (const frame of frames) {
         for (const sel of btnSelectors) {
           const btn = frame.locator(sel).first();
           if (await btn.isVisible({ timeout: 350 }).catch(() => false)) {
+            if (!isPinnedCredentialFrame(frame)) continue;
             const box = await btn.boundingBox().catch(() => null);
             if (box) {
               await this.animateCursorTo(page, Math.round(box.x + box.width / 2), Math.round(box.y + box.height / 2), true);
             }
+            if (!isPinnedCredentialFrame(frame)) return false;
             await btn.click({ timeout: 6000 }).catch(() => {});
             return true;
           }
         }
       }
+      if (!isPinnedCredentialFrame(page.mainFrame())) return false;
       await page.keyboard.press('Enter').catch(() => {});
       return true;
     };
@@ -1813,13 +1911,36 @@ export class EphemeralVMManager {
       await clickSubmitButton();
       await page.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
       await page.waitForTimeout(1600);
+      if (params.strictPinning && !isPinnedCredentialFrame(page.mainFrame())) {
+        const blockedFrame = await this.captureFrame(`Stopped off-domain redirect from ${params.siteName}`, true);
+        return {
+          ok: false,
+          error: `I stopped signing into ${params.siteName} because the page redirected to an unexpected domain instead of ${params.expectedBaseDomain}.`,
+          authState: { state: 'login_form', url: page.url() },
+          frame: blockedFrame,
+        };
+      }
       filledPass = await findAndFillPassword();
     }
 
     if (!filledUser && !filledPass) {
       let authState = await this.inspectAuthState();
+      if (
+        params.strictPinning &&
+        params.expectedBaseDomain &&
+        authState.url &&
+        !isAllowedAuthHost(authState.url, params.expectedBaseDomain)
+      ) {
+        const blockedFrame = await this.captureFrame(`Stopped off-domain redirect from ${params.siteName}`, true);
+        return {
+          ok: false,
+          error: `I stopped signing into ${params.siteName} because the page redirected to an unexpected domain instead of ${params.expectedBaseDomain}.`,
+          authState,
+          frame: blockedFrame,
+        };
+      }
       if (authState.state === 'two_factor' && authState.twoFactorMode !== 'push_or_code') {
-        authState = await this.walkTwoFactorMethodPickerIfNeeded(authState);
+        authState = await this.walkTwoFactorMethodPickerIfNeeded(authState, params.expectedBaseDomain);
       }
       const frame = await this.captureFrame(`Checked ${params.siteName}`, true);
       return {
@@ -1853,7 +1974,7 @@ export class EphemeralVMManager {
       await page.waitForLoadState('domcontentloaded', { timeout: 3000 }).catch(() => {});
       const curUrl = page.url();
       let bodyLen = 0;
-      for (const f of getAuthFrames()) {
+      for (const f of this.getTrustedAuthFrames(page)) {
         const flen = await f
           .evaluate(() => {
             let total = (document.body?.innerText || '').trim().length;
@@ -1901,16 +2022,32 @@ export class EphemeralVMManager {
       }
     }
 
+    // Strict domain pinning BEFORE touching any post-login 2FA method picker or interstitial button!
+    if (
+      params.strictPinning &&
+      params.expectedBaseDomain &&
+      authState.url &&
+      !isAllowedAuthHost(authState.url, params.expectedBaseDomain)
+    ) {
+      const blockedFrame = await this.captureFrame(`Stopped off-domain redirect from ${params.siteName}`, true);
+      return {
+        ok: false,
+        error: `I stopped signing into ${params.siteName} because the page redirected to an unexpected domain instead of ${params.expectedBaseDomain}.`,
+        authState,
+        frame: blockedFrame,
+      };
+    }
+
     // If the site landed on a 2FA method-picker screen (e.g. Vanguard's "Verify with a code ->"
     // or Capital One's "Text me a temporary code" -> "Send me the code"), walk up to 3 hops to trigger
     // the SMS code box automatically — NEVER clobber an active mobile-push approval screen!
     if (authState.state === 'two_factor' && authState.twoFactorMode !== 'push_or_code') {
-      authState = await this.walkTwoFactorMethodPickerIfNeeded(authState);
+      authState = await this.walkTwoFactorMethodPickerIfNeeded(authState, params.expectedBaseDomain);
     }
 
     // Automatically dismiss any post-login upsell / passkey / trust-device interstitials!
     if (authState.state === 'interstitial') {
-      authState = await this.dismissPostLoginInterstitials();
+      authState = await this.dismissPostLoginInterstitials(params.expectedBaseDomain);
     }
 
     const frame = await this.captureFrame(`Signing into ${params.siteName}`, true);
@@ -1927,7 +2064,8 @@ export class EphemeralVMManager {
    * Never clobbers an active push-approval screen or clicks after leaving `two_factor`.
    */
   async walkTwoFactorMethodPickerIfNeeded(
-    initialState?: Awaited<ReturnType<EphemeralVMManager['inspectAuthState']>>
+    initialState?: Awaited<ReturnType<EphemeralVMManager['inspectAuthState']>>,
+    expectedBaseDomain?: string
   ): Promise<Awaited<ReturnType<EphemeralVMManager['inspectAuthState']>>> {
     const page = await this.ensureBooted();
     let authState = initialState || (await this.inspectAuthState());
@@ -1938,7 +2076,10 @@ export class EphemeralVMManager {
       'input[autocomplete="one-time-code"], input[inputmode="numeric"], input[maxlength="1"], input[name*="otp" i], input[id*="otp" i], input[name*="code" i], input[id*="code" i], input[type="tel"]';
     for (let hop = 0; hop < 3; hop++) {
       if (authState.state !== 'two_factor' || authState.twoFactorMode === 'push_or_code') break;
-      const frames = this.getTrustedAuthFrames(page);
+      if (expectedBaseDomain && !isAllowedAuthHost(page.url(), expectedBaseDomain)) break;
+      const frames = this.getTrustedAuthFrames(page).filter(
+        (f) => f === page.mainFrame() || !expectedBaseDomain || isAllowedAuthHost(f.url(), expectedBaseDomain)
+      );
       let hasVisibleCodeInput = false;
       for (const f of frames) {
         if ((await f.locator(`${codeInputSel} >> visible=true`).count().catch(() => 0)) > 0) {
@@ -1977,6 +2118,7 @@ export class EphemeralVMManager {
         for (const f of frames) {
           const btn = f.locator(`${sendSel} >> visible=true`).first();
           if (await btn.isVisible({ timeout: 250 }).catch(() => false)) {
+            if (expectedBaseDomain && !isAllowedAuthHost(page.url(), expectedBaseDomain)) break;
             await btn.click({ timeout: 5000 }).catch(() => {});
             await page.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
             await page.waitForTimeout(2200);
@@ -2248,7 +2390,7 @@ export class EphemeralVMManager {
       }
       if (authState.state === 'interstitial' && interstitialDismissals < 3) {
         interstitialDismissals += 1;
-        authState = await this.dismissPostLoginInterstitials();
+        authState = await this.dismissPostLoginInterstitials(expectedBaseDomain);
         await page.waitForTimeout(800);
         continue;
       }
@@ -2329,7 +2471,7 @@ export class EphemeralVMManager {
     while (Date.now() < deadline) {
       if (authState.state === 'interstitial' && interstitialAttempts < 3) {
         interstitialAttempts += 1;
-        authState = await this.dismissPostLoginInterstitials();
+        authState = await this.dismissPostLoginInterstitials(expectedBaseDomain);
         await page.waitForTimeout(900);
         continue;
       }
@@ -2819,11 +2961,15 @@ export class EphemeralVMManager {
           }
         }
 
-        const isTextualInput = tag === 'input' || tag === 'select' || tag === 'textarea';
+        const isButtonInput = tag === 'input' && /^(?:submit|button|image|reset)$/i.test(type || '');
+        const isTextualInput = !isButtonInput && (tag === 'input' || tag === 'select' || tag === 'textarea');
+        const imgAlt = tag === 'input' && type === 'image' ? (inputEl.alt || '').trim() : '';
         const rawLabel = (
-          isTextualInput
-            ? resolvedFormLabel || ariaLabel || inputEl.placeholder || inputEl.name || el.id || ''
-            : el.innerText || ariaLabel || resolvedFormLabel || inputEl.placeholder || inputEl.value || ''
+          isButtonInput
+            ? imgAlt || (inputEl.value || '').trim() || ariaLabel || resolvedFormLabel || inputEl.name || el.id || ''
+            : isTextualInput
+              ? resolvedFormLabel || ariaLabel || inputEl.placeholder || inputEl.name || el.id || ''
+              : el.innerText || ariaLabel || resolvedFormLabel || inputEl.placeholder || inputEl.value || ''
         )
           .replace(/\s+/g, ' ')
           .trim()
@@ -2834,14 +2980,17 @@ export class EphemeralVMManager {
         if (href && href.startsWith('javascript:')) continue;
         if (rawLabel && NOISE_LABEL.test(rawLabel)) continue;
 
+        // Never mark clickable submit/button/image inputs as sensitive — their visible value is the button label
+        // (e.g. <input type="submit" id="card_action" value="Pay $500 Now">), which MUST remain readable for approval & read-only safety gates!
         const isSensitive =
-          type === 'password' ||
-          el.dataset.sensitive === 'true' ||
-          inputEl.autocomplete === 'one-time-code' ||
-          inputEl.maxLength === 1 ||
-          /card|cvv|cvc|ssn|pass|email|phone|plate|otp|mfa|2fa|one.?time|verification.?code|security.?code|auth.?code|pin\b|token/i.test(
-            `${el.id || ''} ${inputEl.name || ''} ${inputEl.placeholder || ''} ${ariaLabel || ''} ${resolvedFormLabel || ''}`
-          );
+          !isButtonInput &&
+          (type === 'password' ||
+            el.dataset.sensitive === 'true' ||
+            inputEl.autocomplete === 'one-time-code' ||
+            inputEl.maxLength === 1 ||
+            /card|cvv|cvc|ssn|pass|email|phone|plate|otp|mfa|2fa|one.?time|verification.?code|security.?code|auth.?code|pin\b|token/i.test(
+              `${el.id || ''} ${inputEl.name || ''} ${inputEl.placeholder || ''} ${ariaLabel || ''} ${resolvedFormLabel || ''}`
+            ));
 
         el.setAttribute('data-haven-idx', String(idx));
 
@@ -2875,12 +3024,13 @@ export class EphemeralVMManager {
           index: idx++,
           tag,
           type,
+          ...(role ? { role } : {}),
           text: rawLabel,
-          href: href ? href.slice(0, 120) : undefined,
+          href: href ? href.slice(0, 1024) : undefined,
           placeholder: inputEl.placeholder || undefined,
           ariaLabel,
           isSensitive,
-          valuePreview: isSensitive && rawVal ? '[SEALED]' : rawVal.slice(0, 40),
+          valuePreview: isSensitive && rawVal ? '[SEALED]' : rawVal.slice(0, isButtonInput ? 95 : 40),
           options,
         });
 
@@ -2973,6 +3123,7 @@ export class EphemeralVMManager {
     } finally {
       this.activeSession = null;
       this.sessionEphemeral = false;
+      this.sessionSilentMode = false;
       this.browser = null;
       this.page = null;
       this.context = null;

@@ -357,7 +357,6 @@ export const BrowserModal: React.FC<BrowserModalProps> = ({
               onClick={async () => {
                 setConnectErr(null);
                 await onShred();
-                onClose();
               }}
               className="h-11 w-11 rounded-full text-zinc-500 hover:text-rose-600 hover:bg-rose-50 flex items-center justify-center transition shrink-0"
               title="Close & erase browser"

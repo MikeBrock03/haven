@@ -44,17 +44,20 @@ interface MessageBubbleProps {
   onOpenBrowser: (frame?: BrowserFrame, startTakeover?: boolean) => void;
   onOpenManualSignIn?: (site: { siteName: string; domain: string }, frame?: BrowserFrame) => void;
   onLaunchInteractiveSite?: (site: { siteName: string; domain: string; loginUrl: string; credentialPromptId?: string }) => void;
-  onResolveApproval: (approvalId: string, decision: 'approve' | 'reject') => void;
+  onResolveApproval: (
+    approvalId: string,
+    decision: 'approve' | 'reject'
+  ) => Promise<{ ok?: boolean; stale?: boolean; error?: string } | void> | void;
   onResolveCredential: (
     promptId: string,
     payload: { decision: 'approve' | 'reject'; username?: string; password?: string; rememberSession: boolean }
-  ) => void;
+  ) => Promise<{ ok?: boolean; stale?: boolean; error?: string } | void> | void;
   onResolveTwoFactor: (
     promptId: string,
     payload: { decision: 'submit' | 'approved_push' | 'cancel'; code?: string; trustDevice: boolean }
   ) => Promise<{ ok: boolean; stale?: boolean; error?: string } | void> | void;
-  onRequestPermissionSheet: (card: ConnectPromptCard) => void;
-  onDismissConnect: (promptId: string) => void;
+  onRequestPermissionSheet: (card: ConnectPromptCard) => Promise<unknown> | void;
+  onDismissConnect: (promptId: string) => Promise<unknown> | void;
   onOpenPrivacy: () => void;
   hasLocation?: boolean;
   onShareLocation?: () => Promise<{ ok: boolean; label?: string; error?: string }>;
@@ -73,9 +76,28 @@ const InlineCredentialCard: React.FC<{
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [rememberSession, setRememberSession] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
 
   const isSaveMode = card.mode === 'save_and_login';
-  const canSubmit = !isSaveMode || (username.trim().length > 0 && password.length > 0);
+  const canSubmit = !submitting && (!isSaveMode || (username.trim().length > 0 && password.length > 0));
+
+  const submitDecision = async (payload: {
+    decision: 'approve' | 'reject';
+    username?: string;
+    password?: string;
+    rememberSession: boolean;
+  }) => {
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      const res = await onResolve(card.id, payload);
+      if (res && res.ok === false) {
+        setSubmitting(false);
+      }
+    } catch {
+      setSubmitting(false);
+    }
+  };
 
   return (
     <div className="rounded-[24px] bg-white border border-black/[0.08] shadow-[0_14px_38px_-14px_rgba(24,24,27,0.13)] overflow-hidden">
@@ -100,7 +122,7 @@ const InlineCredentialCard: React.FC<{
             onSubmit={(e) => {
               e.preventDefault();
               if (!canSubmit) return;
-              onResolve(card.id, {
+              void submitDecision({
                 decision: 'approve',
                 username: username.trim(),
                 password,
@@ -156,8 +178,9 @@ const InlineCredentialCard: React.FC<{
             <div className="grid grid-cols-2 gap-2.5 pt-1">
               <button
                 type="button"
-                onClick={() => onResolve(card.id, { decision: 'reject', rememberSession: false })}
-                className="min-h-[46px] px-3 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] text-[#18181B] text-[14.5px] font-semibold whitespace-nowrap transition"
+                disabled={submitting}
+                onClick={() => void submitDecision({ decision: 'reject', rememberSession: false })}
+                className="min-h-[46px] px-3 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] disabled:opacity-50 text-[#18181B] text-[14.5px] font-semibold whitespace-nowrap transition"
               >
                 No, cancel
               </button>
@@ -166,12 +189,13 @@ const InlineCredentialCard: React.FC<{
                 disabled={!canSubmit}
                 className="min-h-[46px] px-3 rounded-full bg-[#18181B] hover:bg-[#1D6F52] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[14.5px] font-semibold whitespace-nowrap shadow-[0_4px_14px_rgba(24,24,27,0.18)] transition"
               >
-                Yes, sign in
+                {submitting ? 'Signing in…' : 'Yes, sign in'}
               </button>
             </div>
             {onLaunchInteractiveSite && (
               <button
                 type="button"
+                disabled={submitting}
                 onClick={() =>
                   onLaunchInteractiveSite({
                     siteName: card.siteName,
@@ -180,7 +204,7 @@ const InlineCredentialCard: React.FC<{
                     credentialPromptId: card.id,
                   })
                 }
-                className="w-full min-h-[44px] px-3 rounded-full bg-[#EEF6F1] hover:bg-[#DFEFE5] text-[#0F4D36] text-[13.5px] font-semibold transition"
+                className="w-full min-h-[44px] px-3 rounded-full bg-[#EEF6F1] hover:bg-[#DFEFE5] disabled:opacity-50 disabled:cursor-not-allowed text-[#0F4D36] text-[13.5px] font-semibold transition"
               >
                 Or sign in on {card.siteName}’s website (no password in Haven)
               </button>
@@ -189,6 +213,14 @@ const InlineCredentialCard: React.FC<{
         ) : !isSaveMode && card.status === 'pending' ? (
           <div className="space-y-3">
             <div className="space-y-2 text-[14px]">
+              {card.actionSummary?.trim() && (
+                <div className="flex items-baseline justify-between gap-3">
+                  <span className="text-zinc-600 shrink-0">Purpose</span>
+                  <span className="text-[#18181B] font-medium text-right line-clamp-2">
+                    {card.actionSummary.trim()}
+                  </span>
+                </div>
+              )}
               <div className="flex items-baseline justify-between gap-3">
                 <span className="text-zinc-600 shrink-0">Account</span>
                 <span className="font-mono text-[#18181B] font-medium text-right truncate">
@@ -216,19 +248,25 @@ const InlineCredentialCard: React.FC<{
             <div className="grid grid-cols-2 gap-2.5 pt-1">
               <button
                 type="button"
-                onClick={() => onResolve(card.id, { decision: 'reject', rememberSession: false })}
-                className="min-h-[46px] px-3 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] text-[#18181B] text-[14.5px] font-semibold whitespace-nowrap transition"
+                disabled={submitting}
+                onClick={() => void submitDecision({ decision: 'reject', rememberSession: false })}
+                className="min-h-[46px] px-3 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] disabled:opacity-50 text-[#18181B] text-[14.5px] font-semibold whitespace-nowrap transition"
               >
                 No, cancel
               </button>
               <button
                 type="button"
-                onClick={() => onResolve(card.id, { decision: 'approve', rememberSession: true })}
-                className="min-h-[46px] px-3 rounded-full bg-[#18181B] hover:bg-[#1D6F52] text-white text-[14.5px] font-semibold whitespace-nowrap shadow-[0_4px_14px_rgba(24,24,27,0.18)] transition flex items-center justify-center gap-1.5"
+                disabled={submitting}
+                onClick={() => void submitDecision({ decision: 'approve', rememberSession: true })}
+                className="min-h-[46px] px-3 rounded-full bg-[#18181B] hover:bg-[#1D6F52] disabled:opacity-50 text-white text-[14.5px] font-semibold whitespace-nowrap shadow-[0_4px_14px_rgba(24,24,27,0.18)] transition flex items-center justify-center gap-1.5"
               >
                 <Check className="w-4 h-4 stroke-[2.3] shrink-0" />
                 <span>
-                  {card.hasStoredPassword === false && card.hasSavedSession ? 'Yes, open' : 'Yes, sign in'}
+                  {submitting
+                    ? 'Opening…'
+                    : card.hasStoredPassword === false && card.hasSavedSession
+                      ? 'Yes, open'
+                      : 'Yes, sign in'}
                 </span>
               </button>
             </div>
@@ -623,6 +661,8 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   const [copiedText, setCopiedText] = useState(false);
   const [sharingLoc, setSharingLoc] = useState(false);
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
+  const [approvalSubmitting, setApprovalSubmitting] = useState(false);
+  const [connectSubmitting, setConnectSubmitting] = useState(false);
 
   const handleCopyReply = async () => {
     if (!message.text) return;
@@ -992,15 +1032,33 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                   <div className="pt-1 space-y-2">
                     <button
                       type="button"
-                      onClick={() => onRequestPermissionSheet(card)}
-                      className="w-full min-h-[46px] px-4 rounded-full bg-[#18181B] hover:bg-[#146C4B] active:scale-[0.99] text-white text-[14.5px] font-semibold shadow-[0_4px_14px_rgba(24,24,27,0.16)] transition"
+                      disabled={connectSubmitting}
+                      onClick={async () => {
+                        if (connectSubmitting) return;
+                        setConnectSubmitting(true);
+                        try {
+                          await onRequestPermissionSheet(card);
+                        } finally {
+                          setConnectSubmitting(false);
+                        }
+                      }}
+                      className="w-full min-h-[46px] px-4 rounded-full bg-[#18181B] hover:bg-[#146C4B] disabled:opacity-50 disabled:cursor-not-allowed active:scale-[0.99] text-white text-[14.5px] font-semibold shadow-[0_4px_14px_rgba(24,24,27,0.16)] transition"
                     >
                       Connect {card.name}
                     </button>
                     <button
                       type="button"
-                      onClick={() => onDismissConnect(card.id)}
-                      className="w-full min-h-[44px] rounded-full text-[13.5px] font-medium text-zinc-600 hover:text-zinc-900 hover:bg-[#F5F4F0] transition"
+                      disabled={connectSubmitting}
+                      onClick={async () => {
+                        if (connectSubmitting) return;
+                        setConnectSubmitting(true);
+                        try {
+                          await onDismissConnect(card.id);
+                        } finally {
+                          setConnectSubmitting(false);
+                        }
+                      }}
+                      className="w-full min-h-[44px] rounded-full text-[13.5px] font-medium text-zinc-600 hover:text-zinc-900 hover:bg-[#F5F4F0] disabled:opacity-50 disabled:cursor-not-allowed transition"
                     >
                       Not now
                     </button>
@@ -1214,19 +1272,43 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                       <div className="grid grid-cols-2 gap-2.5">
                         <button
                           type="button"
-                          onClick={() => onResolveApproval(appr.id, 'reject')}
-                          className="min-h-[46px] px-3 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] text-[#18181B] text-[14.5px] font-semibold transition"
+                          disabled={approvalSubmitting}
+                          onClick={async () => {
+                            if (approvalSubmitting) return;
+                            setApprovalSubmitting(true);
+                            try {
+                              const res = await onResolveApproval(appr.id, 'reject');
+                              if (res && res.ok === false) setApprovalSubmitting(false);
+                            } catch {
+                              setApprovalSubmitting(false);
+                            }
+                          }}
+                          className="min-h-[46px] px-3 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] disabled:opacity-50 text-[#18181B] text-[14.5px] font-semibold transition"
                         >
                           No, cancel
                         </button>
                         <button
                           type="button"
-                          onClick={() => onResolveApproval(appr.id, 'approve')}
-                          className="min-h-[46px] px-3 rounded-full bg-[#18181B] hover:bg-[#1D6F52] active:scale-[0.99] text-white text-[14.5px] font-semibold tracking-[-0.01em] shadow-[0_4px_14px_rgba(24,24,27,0.2)] transition flex items-center justify-center gap-1.5"
+                          disabled={approvalSubmitting}
+                          onClick={async () => {
+                            if (approvalSubmitting) return;
+                            setApprovalSubmitting(true);
+                            try {
+                              const res = await onResolveApproval(appr.id, 'approve');
+                              if (res && res.ok === false) setApprovalSubmitting(false);
+                            } catch {
+                              setApprovalSubmitting(false);
+                            }
+                          }}
+                          className="min-h-[46px] px-3 rounded-full bg-[#18181B] hover:bg-[#1D6F52] disabled:opacity-50 active:scale-[0.99] text-white text-[14.5px] font-semibold tracking-[-0.01em] shadow-[0_4px_14px_rgba(24,24,27,0.2)] transition flex items-center justify-center gap-1.5"
                         >
                           <Check className="w-4 h-4 stroke-[2.2]" />
                           <span>
-                            {isRealPayment ? `Yes · ${appr.amount}` : 'Yes, confirm'}
+                            {approvalSubmitting
+                              ? 'Confirming…'
+                              : isRealPayment
+                                ? `Yes · ${appr.amount}`
+                                : 'Yes, confirm'}
                           </span>
                         </button>
                       </div>

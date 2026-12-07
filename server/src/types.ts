@@ -271,6 +271,7 @@ export interface DOMElementSnapshot {
   index: number;
   tag: string;
   type?: string;
+  role?: string;
   text: string;
   href?: string;
   placeholder?: string;

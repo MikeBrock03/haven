@@ -12,17 +12,317 @@ import type {
 
 const LOCAL_SALT = 'haven-local-prototype-salt-v2';
 
-export function normalizeBaseDomain(domainOrUrl: string): string {
-  const clean = domainOrUrl.trim().toLowerCase();
-  let host = clean;
+const CC_TLD_PUBLIC_SUFFIXES = new Set([
+  // Explicit 2-part ccTLD public suffixes (including non-standard registry SLDs beyond standard co/com/org/net/edu/gov)
+  'co.uk',
+  'org.uk',
+  'ac.uk',
+  'gov.uk',
+  'me.uk',
+  'ltd.uk',
+  'plc.uk',
+  'sch.uk',
+  'nhs.uk',
+  'mod.uk',
+  'police.uk',
+  'parliament.uk',
+  'mil.uk',
+  'com.au',
+  'net.au',
+  'org.au',
+  'edu.au',
+  'gov.au',
+  'asn.au',
+  'id.au',
+  'gc.ca',
+  'gouv.fr',
+  'asso.fr',
+  'nom.fr',
+  'tm.fr',
+  'presse.fr',
+  'prd.fr',
+  'co.nz',
+  'org.nz',
+  'net.nz',
+  'ac.nz',
+  'govt.nz',
+  'mil.nz',
+  'gen.nz',
+  'geek.nz',
+  'kiwi.nz',
+  'iwi.nz',
+  'maori.nz',
+  'school.nz',
+  'cri.nz',
+  'health.nz',
+  'parliament.nz',
+  'co.jp',
+  'ne.jp',
+  'or.jp',
+  'ac.jp',
+  'go.jp',
+  'ed.jp',
+  'gr.jp',
+  'ad.jp',
+  'lg.jp',
+  'com.br',
+  'org.br',
+  'gov.br',
+  'com.mx',
+  'gob.mx',
+  'gob.es',
+  'com.es',
+  'nom.es',
+  'org.es',
+  'edu.es',
+  'gob.ar',
+  'gob.pe',
+  'gob.cl',
+  'gob.co',
+  'gob.ec',
+  'gob.ve',
+  'gv.at',
+  'co.at',
+  'co.de',
+  'co.in',
+  'org.in',
+  'gov.in',
+  'nic.in',
+  'firm.in',
+  'gen.in',
+  'ind.in',
+  'res.in',
+  'ernet.in',
+  'co.il',
+  'co.id',
+  'com.tr',
+  'av.tr',
+  'dr.tr',
+  'pol.tr',
+  'bel.tr',
+  'k12.tr',
+  'gen.tr',
+  'web.tr',
+  'bbs.tr',
+  'tel.tr',
+  'name.tr',
+  'com.ar',
+  'com.sg',
+  'gov.sg',
+  'edu.sg',
+  'org.sg',
+  'com.hk',
+  'co.za',
+  'org.za',
+  'gov.za',
+  'web.za',
+  'law.za',
+  'ngo.za',
+  'nom.za',
+  'school.za',
+  'com.cn',
+  'co.kr',
+  'go.kr',
+  'or.kr',
+  'com.tw',
+  'idv.tw',
+  'ebiz.tw',
+  'club.tw',
+  'game.tw',
+  'off.ai',
+  'priv.me',
+  'its.me',
+  'fed.us',
+  'state.us',
+  'k12.us',
+  'gov.it',
+  'edu.it',
+]);
+
+// Universal standard 2-part ccTLD public-suffix rule (covers .co.th, .com.pl, .com.co, .com.pe, .co.ke,
+// .com.my, .com.ph, .com.vn, .com.ng, .co.hu, .com.pt, .gov.*, .edu.*, .org.*, .ac.*, etc. while
+// excluding vanity/flat ccTLDs that do not partition 2nd-level registry spaces like .io/.tv/.sh/.to).
+const CC_TLD_SECOND_LEVEL_RE =
+  /^(?:co|com|org|net|edu|gov|govt|gouv|gob|gv|ac|mil|ne|or|go|gr|ed|ad|lg|re|sch|ltd|plc|nom|asso|biz|info|fin|med|int|per|tur|jus|leg)\.(?!(?:io|tv|sh|to|ly|fm|am|cc|ws|so|nu)$)[a-z]{2}$/;
+
+// Common 3-part ccTLD public suffixes (Australian state edu/gov, Isle of Man ltd/plc, Canadian provincial gov, US k12/state)
+const THREE_PART_CC_TLD_PUBLIC_SUFFIX_RE =
+  /^(?:(?:act|nsw|nt|qld|sa|tas|vic|wa)\.(?:edu|gov)\.au|(?:ltd|plc)\.co\.im|(?:gov|gouv)\.[a-z]{2}\.ca|(?:k12|state)\.[a-z]{2}\.us)$/;
+
+function isTwoPartCcTldPublicSuffix(suffix: string): boolean {
+  return CC_TLD_PUBLIC_SUFFIXES.has(suffix) || CC_TLD_SECOND_LEVEL_RE.test(suffix);
+}
+
+function isThreePartCcTldPublicSuffix(suffix: string): boolean {
+  return THREE_PART_CC_TLD_PUBLIC_SUFFIX_RE.test(suffix);
+}
+
+// Regional Blogger hosting roots (blogspot.com, blogspot.co.uk, blogspot.de, blogspot.com.au, etc.)
+const BLOGSPOT_MULTI_TENANT_ROOT_RE = /^blogspot\.[a-z]{2,3}(?:\.[a-z]{2})?$/;
+
+// Multi-tenant hosting, PaaS, cloud, and IdP platforms: subdomains at ANY depth (3, 4, 5+ labels,
+// e.g. <app>.scm.azurewebsites.net, <repl>.<cluster>.replit.dev, <vm>.<region>.cloudapp.azure.com)
+// can belong to mutually untrusted tenants. Concrete tenant hosts ALWAYS normalize to their exact
+// hostname (never collapsing to a shared parent suffix) and require exact-host equality on injection.
+const MULTI_TENANT_PLATFORM_ROOTS = new Set([
+  'herokuapp.com',
+  'github.io',
+  'gitlab.io',
+  'bitbucket.io',
+  'run.app',
+  'vercel.app',
+  'netlify.app',
+  'pages.dev',
+  'workers.dev',
+  'r2.dev',
+  'appspot.com',
+  'web.app',
+  'firebaseapp.com',
+  'googleusercontent.com',
+  'cloudfunctions.net',
+  'cloud.goog',
+  'cloudfront.net',
+  'amplifyapp.com',
+  'elasticbeanstalk.com',
+  'awsapprunner.com',
+  'amazoncognito.com',
+  'amazonaws.com',
+  'on.aws',
+  'azurewebsites.net',
+  'azurestaticapps.net',
+  'azurecontainerapps.io',
+  'azurecontainer.io',
+  'azurefd.net',
+  'azureedge.net',
+  'trafficmanager.net',
+  'cloudapp.azure.com',
+  'windows.net',
+  'cloudapp.net',
+  'b2clogin.com',
+  'auth0.com',
+  'okta.com',
+  'oktapreview.com',
+  'myshopify.com',
+  'webflow.io',
+  'wixsite.com',
+  'notion.site',
+  'blogspot.com',
+  'myportfolio.com',
+  'fly.dev',
+  'onrender.com',
+  'railway.app',
+  'replit.app',
+  'replit.dev',
+  'ngrok-free.app',
+  'ngrok.io',
+  'trycloudflare.com',
+  'deno.dev',
+  'glitch.me',
+  'pythonanywhere.com',
+  'koyeb.app',
+  'surge.sh',
+  'stackblitz.io',
+  'codesandbox.io',
+  'hf.space',
+  'streamlit.app',
+  'b-cdn.net',
+]);
+
+const SHARED_MULTI_TENANT_SUFFIX_RE =
+  /^(?:on\.aws|lambda-url\.[a-z0-9-]+\.on\.aws|up\.railway\.app|[a-z0-9-]{1,32}\.run\.app|r\.appspot\.com|[a-z0-9-]{1,32}\.r\.appspot\.com|(?:us|eu|au|jp|uk|ca)\.auth0\.com|scm\.azurewebsites\.net|[a-z0-9-]{1,32}\.replit\.dev|[a-z0-9-]{1,32}\.(?:cloudapp\.azure\.com|elasticbeanstalk\.com|awsapprunner\.com|azurecontainerapps\.io|azurecontainer\.io|cloudfunctions\.net)|auth\.[a-z0-9-]+\.amazoncognito\.com|(?:core|(?:blob|web|dfs|file|queue|table)\.core|z\d+\.web\.core|database|servicebus|vault|azurecr)\.windows\.net|(?:s3(?:-[a-z0-9-]+)?|s3-website(?:-[a-z0-9-]+)?|s3-accesspoint(?:-[a-z0-9-]+)?|compute(?:-\d+)?|elb|rds|vpce|es|aoss)\.amazonaws\.com|(?:s3(?:[-.]website|-accesspoint)?|execute-api|compute|rds|vpce)\.[a-z0-9-]+\.amazonaws\.com|[a-z]{2}(?:-[a-z]+)+-\d\.(?:elb|compute|rds|vpce)\.amazonaws\.com|s3\.dualstack\.[a-z0-9-]+\.amazonaws\.com)$/i;
+
+function extractHostname(domainOrUrl: string): string {
+  const clean = (domainOrUrl || '').trim().toLowerCase();
+  if (!clean) return '';
   try {
-    if (clean.includes('://')) host = new URL(clean).hostname.toLowerCase();
-    else host = clean.split('/')[0];
+    const withScheme = clean.includes('://') ? clean : `https://${clean}`;
+    const parsed = new URL(withScheme);
+    return parsed.hostname
+      .toLowerCase()
+      .replace(/^\[|\]$/g, '')
+      .replace(/^www\./, '')
+      .replace(/\.+$/, '');
   } catch {
-    host = clean.split('/')[0];
+    let host = clean.split('/')[0];
+    if (host.startsWith('[')) {
+      const end = host.indexOf(']');
+      if (end > 0) host = host.slice(1, end);
+    } else if ((host.match(/:/g) || []).length === 1) {
+      host = host.split(':')[0];
+    }
+    return host.replace(/^www\./, '').replace(/\.+$/, '');
   }
-  host = host.replace(/^www\./, '');
+}
+
+export function isUnderMultiTenantPlatform(domainOrUrl: string): boolean {
+  const host = extractHostname(domainOrUrl);
+  if (!host) return false;
   const parts = host.split('.').filter(Boolean);
+  if (parts.length < 2) return false;
+  const lastTwo = parts.slice(-2).join('.');
+  const lastThree = parts.length >= 3 ? parts.slice(-3).join('.') : '';
+  return (
+    MULTI_TENANT_PLATFORM_ROOTS.has(lastTwo) ||
+    MULTI_TENANT_PLATFORM_ROOTS.has(lastThree) ||
+    BLOGSPOT_MULTI_TENANT_ROOT_RE.test(lastTwo) ||
+    (Boolean(lastThree) && BLOGSPOT_MULTI_TENANT_ROOT_RE.test(lastThree))
+  );
+}
+
+export function isSharedMultiTenantDomain(domainOrUrl: string): boolean {
+  const norm = normalizeBaseDomain(domainOrUrl);
+  if (!norm) return true;
+  const isIpLiteral = /^\d{1,3}(?:\.\d{1,3}){3}$/.test(norm) || norm.includes(':');
+  // Reject bare single-label TLDs / non-FQDN strings (e.g. "com", "org", "net", "io") except explicit "localhost"!
+  if (!isIpLiteral && !norm.includes('.') && norm !== 'localhost') {
+    return true;
+  }
+  return (
+    isTwoPartCcTldPublicSuffix(norm) ||
+    isThreePartCcTldPublicSuffix(norm) ||
+    MULTI_TENANT_PLATFORM_ROOTS.has(norm) ||
+    SHARED_MULTI_TENANT_SUFFIX_RE.test(norm) ||
+    BLOGSPOT_MULTI_TENANT_ROOT_RE.test(norm)
+  );
+}
+
+export function normalizeBaseDomain(domainOrUrl: string): string {
+  const host = extractHostname(domainOrUrl);
+  if (!host) return '';
+  // Preserve IPv4 / IPv6 literals intact (never collapse 1.2.3.4 -> 3.4 or [::1]:8080 -> [!)
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(':')) {
+    return host;
+  }
+  // Preserve bare public / shared multi-tenant suffixes intact so they NEVER collapse into a broad
+  // parent domain and are cleanly rejected by isSharedMultiTenantDomain()!
+  if (
+    isTwoPartCcTldPublicSuffix(host) ||
+    isThreePartCcTldPublicSuffix(host) ||
+    MULTI_TENANT_PLATFORM_ROOTS.has(host) ||
+    SHARED_MULTI_TENANT_SUFFIX_RE.test(host) ||
+    BLOGSPOT_MULTI_TENANT_ROOT_RE.test(host)
+  ) {
+    return host;
+  }
+  // Universal multi-tenant isolation rule: ANY concrete host at ANY depth under a multi-tenant cloud,
+  // PaaS, SaaS, or IdP platform preserves its EXACT hostname (never collapses 4+ labels like
+  // victim-app.scm.azurewebsites.net, victim.picard.replit.dev, or victim.eastus.cloudapp.azure.com)!
+  if (isUnderMultiTenantPlatform(host)) {
+    return host;
+  }
+  const parts = host.split('.').filter(Boolean);
+  if (parts.length >= 4) {
+    const lastThree = parts.slice(-3).join('.');
+    if (isThreePartCcTldPublicSuffix(lastThree)) {
+      return parts.slice(-4).join('.');
+    }
+  }
+  if (parts.length >= 3) {
+    const lastTwo = parts.slice(-2).join('.');
+    if (isTwoPartCcTldPublicSuffix(lastTwo)) {
+      return parts.slice(-3).join('.');
+    }
+  }
   if (parts.length >= 2) {
     return parts.slice(-2).join('.');
   }
@@ -81,12 +381,30 @@ export class EncryptedVault {
       if (fs.existsSync(this.vaultFile)) {
         const raw = fs.readFileSync(this.vaultFile, 'utf8');
         const loaded = decryptJson<VaultEntrySecret[]>(raw);
-        // Strip old hardcoded Alex Morgan SFO sample entry while preserving all real user logins
-        const cleaned = loaded.filter(
-          (e) => !(e.id === 'vault-sfo' && e.fields?.email === 'alex.morgan@private.example')
-        );
+        // Strip old hardcoded Alex Morgan SFO sample entry and sanitize legacy pinnedDomains (strip shared roots/TLDs)
+        let dirty = false;
+        const cleaned = loaded
+          .filter((e) => !(e.id === 'vault-sfo' && e.fields?.email === 'alex.morgan@private.example'))
+          .map((e) => {
+            const rawList = Array.isArray(e.pinnedDomains) ? e.pinnedDomains : [];
+            const sanitized = Array.from(
+              new Set(
+                rawList
+                  .map((d) => extractHostname(d))
+                  .filter((h) => Boolean(h) && !isSharedMultiTenantDomain(h))
+              )
+            );
+            if (
+              sanitized.length !== rawList.length ||
+              sanitized.some((d, i) => d !== rawList[i])
+            ) {
+              dirty = true;
+              return { ...e, pinnedDomains: sanitized };
+            }
+            return e;
+          });
         this.entries = cleaned;
-        if (cleaned.length !== loaded.length) {
+        if (cleaned.length !== loaded.length || dirty) {
           this.persist();
         }
         return;
@@ -106,12 +424,26 @@ export class EncryptedVault {
   }
 
   private loadSessions() {
+    this.siteSessions = {};
     try {
       if (fs.existsSync(this.sessionsFile)) {
         const raw = fs.readFileSync(this.sessionsFile, 'utf8');
-        this.siteSessions = decryptJson<
+        const loaded = decryptJson<
           Record<string, { updatedAt: string; cookies: StoredSiteCookie[]; origins?: StoredSiteOrigin[] }>
         >(raw);
+        let dirty = false;
+        const cleaned: typeof this.siteSessions = {};
+        for (const [key, val] of Object.entries(loaded || {})) {
+          if (!key || isSharedMultiTenantDomain(key)) {
+            dirty = true;
+            continue;
+          }
+          cleaned[key] = val;
+        }
+        this.siteSessions = cleaned;
+        if (dirty) {
+          this.persistSessions();
+        }
       }
     } catch {
       this.siteSessions = {};
@@ -183,12 +515,14 @@ export class EncryptedVault {
 
   findByDomain(domainOrUrl: string): VaultEntrySecret | null {
     const base = normalizeBaseDomain(domainOrUrl);
-    if (!base) return null;
+    if (!base || isSharedMultiTenantDomain(base)) return null;
+    const rawHost = extractHostname(domainOrUrl);
     return (
       this.entries.find((e) =>
         e.pinnedDomains.some((d) => {
           const pb = normalizeBaseDomain(d);
-          return pb === base || d === domainOrUrl.toLowerCase();
+          if (!pb || isSharedMultiTenantDomain(pb)) return false;
+          return pb === base || (Boolean(rawHost) && extractHostname(d) === rawHost);
         })
       ) || null
     );
@@ -207,10 +541,13 @@ export class EncryptedVault {
     password: string;
   }): { meta: VaultEntryMeta; vaultRef: string } {
     const baseDomain = normalizeBaseDomain(input.domain);
-    const fullDomain = input.domain.trim().toLowerCase().replace(/^www\./, '');
-    const pinnedDomains = Array.from(new Set([baseDomain, fullDomain].filter(Boolean)));
-    const existing = this.findByDomain(baseDomain);
-    const slug = baseDomain.replace(/[^a-z0-9]+/g, '_');
+    const fullDomain = extractHostname(input.domain);
+    const pinnedDomains = Array.from(
+      new Set([baseDomain, fullDomain].filter((d) => Boolean(d) && !isSharedMultiTenantDomain(d)))
+    );
+    const effectiveDomain = pinnedDomains[0] || fullDomain || baseDomain;
+    const existing = this.findByDomain(effectiveDomain);
+    const slug = effectiveDomain.replace(/[^a-z0-9]+/g, '_');
     const vaultRef = existing?.vaultRef || `vault://login_${slug}`;
 
     const meta = this.upsertEntry({
@@ -227,18 +564,19 @@ export class EncryptedVault {
     return { meta, vaultRef };
   }
 
-  saveSiteSession(domainOrUrl: string, cookies: StoredSiteCookie[], origins: StoredSiteOrigin[] = []) {
+  saveSiteSession(domainOrUrl: string, cookies: StoredSiteCookie[], origins: StoredSiteOrigin[] = []): boolean {
     const base = normalizeBaseDomain(domainOrUrl);
-    if (!base || !cookies.length) return;
+    if (!base || !cookies.length || isSharedMultiTenantDomain(base)) return false;
+    const exactOnly = isUnderMultiTenantPlatform(base);
     const filtered = cookies.filter((c) => {
       const cd = c.domain.replace(/^\./, '').toLowerCase();
-      return cd === base || cd.endsWith(`.${base}`);
+      return exactOnly ? cd === base : cd === base || cd.endsWith(`.${base}`);
     });
-    if (!filtered.length) return;
+    if (!filtered.length) return false;
     const filteredOrigins = origins.filter((o) => {
       try {
-        const host = new URL(o.origin).hostname.toLowerCase();
-        return host === base || host.endsWith(`.${base}`);
+        const host = new URL(o.origin).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+        return exactOnly ? host === base : host === base || host.endsWith(`.${base}`);
       } catch {
         return false;
       }
@@ -254,6 +592,7 @@ export class EncryptedVault {
       summary: `Saved encrypted sign-in session for ${base}`,
       detail: `${filtered.length} domain-scoped cookies locked with AES-256-GCM on your device`,
     });
+    return true;
   }
 
   loadSiteSession(domainOrUrl: string): StoredSiteCookie[] {
@@ -284,6 +623,17 @@ export class EncryptedVault {
     }
   }
 
+  clearAllSiteSessions() {
+    if (Object.keys(this.siteSessions).length === 0) return;
+    this.siteSessions = {};
+    this.persistSessions();
+    this.recordAudit({
+      category: 'vm_lifecycle',
+      summary: 'Cleared all saved sign-in sessions',
+      detail: 'All encrypted site cookies and storage removed from device',
+    });
+  }
+
   getPromptManifest(): string {
     if (!this.entries.length) return '(no saved vault entries)';
     return this.entries
@@ -306,11 +656,18 @@ export class EncryptedVault {
       ? input.vaultRef
       : `vault://${input.vaultRef.toLowerCase().replace(/[^a-z0-9_]+/g, '_')}`;
 
+    const normalizedPinned = Array.from(
+      new Set(
+        input.pinnedDomains
+          .map((d) => extractHostname(d))
+          .filter((h) => Boolean(h) && !isSharedMultiTenantDomain(h))
+      )
+    );
     const entry: VaultEntrySecret = {
       id: existingIdx >= 0 ? this.entries[existingIdx].id : `vault-${uuid().slice(0, 8)}`,
       label: input.label,
       vaultRef: normalizedRef,
-      pinnedDomains: input.pinnedDomains.map((d) => d.trim().toLowerCase()).filter(Boolean),
+      pinnedDomains: normalizedPinned,
       fields: input.fields,
       updatedAt: new Date().toISOString(),
     };
@@ -360,14 +717,21 @@ export class EncryptedVault {
 
     let hostname = '';
     try {
-      hostname = new URL(currentUrl).hostname.toLowerCase();
+      hostname = new URL(currentUrl).hostname.toLowerCase().replace(/^\[|\]$/g, '');
     } catch {
       return { ok: false, error: 'Cannot verify website domain for autofill.' };
     }
 
     const domainAllowed =
       !strictPinning ||
-      entry.pinnedDomains.some((pinned) => hostname === pinned || hostname.endsWith(`.${pinned}`));
+      entry.pinnedDomains.some((rawPinned) => {
+        const pinned = rawPinned.trim().toLowerCase().replace(/^\[|\]$/g, '');
+        if (!pinned || isSharedMultiTenantDomain(pinned)) return false;
+        if (isUnderMultiTenantPlatform(pinned)) {
+          return hostname === pinned;
+        }
+        return hostname === pinned || hostname.endsWith(`.${pinned}`);
+      });
 
     if (!domainAllowed) {
       this.recordAudit({

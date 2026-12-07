@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   X,
   Calendar,
@@ -227,6 +227,13 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const googlePopupPollRef = useRef<number | null>(null);
+  const clearGooglePopupPoll = () => {
+    if (googlePopupPollRef.current !== null) {
+      window.clearInterval(googlePopupPollRef.current);
+      googlePopupPollRef.current = null;
+    }
+  };
 
   const savedBanks = useMemo(() => countSavedBanksInVault(vault), [vault]);
   const calConnector = connectors.find((c) => c.id === 'calendar');
@@ -252,6 +259,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
         error?: string;
       } | null;
       if (!data || data.type !== 'haven-google-connected') return;
+      clearGooglePopupPoll();
       setBusy(false);
       if (data.ok) {
         setError(null);
@@ -265,11 +273,15 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
       }
     };
     window.addEventListener('message', onMsg);
-    return () => window.removeEventListener('message', onMsg);
+    return () => {
+      window.removeEventListener('message', onMsg);
+      clearGooglePopupPoll();
+    };
   }, [onConnectedSuccess]);
 
   // Reset transient feedback whenever modal mode changes
   useEffect(() => {
+    clearGooglePopupPoll();
     setError(null);
     setSuccessMsg(null);
     setCalPreview(null);
@@ -323,9 +335,10 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
       window.location.href = fullTabUrl;
     } else {
       setBusy(true);
-      const poll = window.setInterval(async () => {
+      clearGooglePopupPoll();
+      googlePopupPollRef.current = window.setInterval(async () => {
         if (popup.closed) {
-          window.clearInterval(poll);
+          clearGooglePopupPoll();
           setBusy(false);
           // COOP-proof sync: even if accounts.google.com severed window.opener, refresh live connectors now!
           try {
