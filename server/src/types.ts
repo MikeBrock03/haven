@@ -205,12 +205,28 @@ export interface ProactiveActionState {
   mutedSender?: string;
 }
 
+export interface MessageCitation {
+  id: string;
+  url: string;
+  title: string;
+  domain: string;
+  publisher?: string;
+  snippet?: string;
+}
+
+export interface InlineCitationMark {
+  charOffset: number;
+  citationIds: string[];
+}
+
 export interface ChatMessage {
   id: string;
   sender: 'user' | 'haven' | 'system';
   text: string;
   timestamp: string;
   reaction?: string;
+  citations?: MessageCitation[];
+  citationMarks?: InlineCitationMark[];
   kind?:
     | 'text'
     | 'browser_progress'
@@ -233,6 +249,8 @@ export interface ChatMessage {
   proactiveActions?: ProactiveAction[];
   proactiveActionState?: ProactiveActionState;
   proactiveMeta?: ProactiveMeta;
+  /** Persisted flag set when the user moves past an unsolicited proactive alert without engaging (or after an in-place action), so it stays excluded from history/compaction/memory-sync/reflection across restarts while remaining clickable in the UI. */
+  proactiveSuperseded?: boolean;
   memoryUpdates?: Array<{ op: 'added' | 'updated' | 'deleted'; id: string; title: string }>;
   browserSteps?: Array<{
     id: string;

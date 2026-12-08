@@ -208,12 +208,28 @@ export interface ProactiveActionState {
   mutedSender?: string;
 }
 
+export interface MessageCitation {
+  id: string;
+  url: string;
+  title: string;
+  domain: string;
+  publisher?: string;
+  snippet?: string;
+}
+
+export interface InlineCitationMark {
+  charOffset: number;
+  citationIds: string[];
+}
+
 export interface ChatMessage {
   id: string;
   sender: 'user' | 'haven' | 'system';
   text: string;
   timestamp: string;
   reaction?: string;
+  citations?: MessageCitation[];
+  citationMarks?: InlineCitationMark[];
   kind?:
     | 'text'
     | 'browser_progress'

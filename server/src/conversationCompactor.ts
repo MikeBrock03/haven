@@ -290,8 +290,12 @@ export function messageToCompactionTurn(
 ): { id: string; timestamp: string; role: 'user' | 'assistant'; content: string } | null {
   if (!m || m.id.startsWith('welcome-')) return null;
   if (m.sender !== 'user' && m.sender !== 'haven') return null;
-  // Never fold explicitly ignored proactive nudges into rolling compaction (matches extractSubstantiveHistory)!
-  if (m.isProactive && m.proactiveSource !== 'correction' && m.proactiveActionState?.status === 'ignored') {
+  // Never fold explicitly ignored or superseded proactive nudges into rolling compaction (matches extractSubstantiveHistory)!
+  if (
+    m.isProactive &&
+    m.proactiveSource !== 'correction' &&
+    (m.proactiveSuperseded || m.proactiveActionState?.status === 'ignored')
+  ) {
     return null;
   }
   const role: 'user' | 'assistant' = m.sender === 'user' ? 'user' : 'assistant';

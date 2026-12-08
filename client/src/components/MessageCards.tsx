@@ -834,7 +834,12 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                 isIgnoredProactive ? 'opacity-65' : ''
               }`}
             >
-              <RichText text={message.text} />
+              <RichText
+                text={message.text}
+                citations={message.citations}
+                citationMarks={message.citationMarks}
+                largeText={largeText}
+              />
             </div>
           )}
 

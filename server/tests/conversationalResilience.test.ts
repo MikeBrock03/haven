@@ -17,6 +17,7 @@ import {
 } from '../src/agentOrchestrator.js';
 import { EncryptedBrainStore } from '../src/brainStore.js';
 import { LocalConnectorsStore } from '../src/connectors.js';
+import { messageToCompactionTurn } from '../src/conversationCompactor.js';
 import { encryptAesGcmJson } from '../src/cryptoHelper.js';
 import {
   assessAuthenticatedPageSufficiency,
@@ -12503,6 +12504,931 @@ describe('Autonomous resourcefulness — deep read-only navigation, rescue & sec
     } finally {
       globalThis.fetch = origFetchR13;
       agentR13.shutdown({ discardPendingWrites: true });
+    }
+  });
+
+  it('Single-topic Round-14 blind-review regressions: post-ignored-alert Oakwood HOA / Chase transactions / Fidelity breakdown continuity, persisted proactiveSuperseded across restart & restore, morning_brief Review my day full-brief preservation, Plaid Walgreens/Comcast merchant collision isolation, correction Tell-me-more feed inference, and common-word financial collocations', async () => {
+    const dirR14 = makeTmpDir();
+    const vmR14 = makeMockVm({ overview: { url: 'about:blank', title: '', text: '', elements: [] } });
+    const { agent: agentR14, vault: vaultR14 } = makeOrchestrator(dirR14, vmR14.vm);
+    const origFetchR14 = globalThis.fetch;
+
+    const privR14 = agentR14 as unknown as {
+      isFollowingUpOnProactiveAlert: (u: string, p: string) => boolean;
+      deriveProactiveAllowedFeeds: (
+        s: ChatMessage['proactiveSource'] | undefined,
+        f: string,
+        u: string
+      ) => Set<'calendar' | 'gmail' | 'plaid' | 'reminders'>;
+      extractFocusedProactiveSourceText: (msg: ChatMessage, prompt: string) => string | undefined;
+      buildRecentSitePromptContext: (opts: {
+        maxBodyChars: number;
+        userText: string;
+        history: Array<{ role: 'user' | 'assistant'; content: string }>;
+        lastAssistantIsProactive?: boolean;
+        scopeStrictlyToProactive?: boolean;
+      }) => string;
+      resolveSiteCheckTarget: (
+        sc: { siteName: string; domain?: string; goal: string; isActionIntent: boolean; needsNavigation: boolean },
+        u: string,
+        h: Array<{ role: 'user' | 'assistant'; content: string }>,
+        opts?: { lastAssistantIsProactive?: boolean; scopeStrictlyToProactive?: boolean }
+      ) => { target: { siteName: string; domain: string } } | null;
+      findSiteForLazyAskRescue: (
+        u: string,
+        h: Array<{ role: 'user' | 'assistant'; content: string }>,
+        opts?: { lastAssistantIsProactive?: boolean; scopeStrictlyToProactive?: boolean }
+      ) => { target: { siteName: string; domain: string } } | null;
+      recordAuthenticatedSiteContext: (p: {
+        site: { siteName: string; domain: string; loginUrl: string; actionSummary: string; isActionIntent: boolean };
+        vaultRef: string;
+        rememberSession: boolean;
+        pages: Array<{ url: string; title: string; text: string }>;
+        elements: DOMElementSnapshot[];
+      }) => void;
+      pushMessage: (m: Omit<ChatMessage, 'id' | 'timestamp'>) => ChatMessage;
+      getConversationHistory: (beforeOrExclude?: string | Set<string> | null) => Array<{ role: 'user' | 'assistant'; content: string }>;
+      pendingMemorySync: Promise<void> | null;
+      pendingReflection: Promise<void> | null;
+    };
+
+    try {
+      // 1. P1-1: Post-ignored-alert continuity (`lastAssistantIsProactive: true, scopeStrictlyToProactive: false`)
+      //    for Oakwood HOA (custom portal), Chase transactions, and Fidelity breakdown / fund fees!
+      vaultR14.upsertSiteLogin({ siteName: 'Oakwood HOA', domain: 'oakwoodhoa.org', username: 'u', password: 'HoaPassword1!' });
+      vaultR14.upsertSiteLogin({ siteName: 'Chase', domain: 'chase.com', username: 'u', password: 'ChasePassword1!' });
+      vaultR14.upsertSiteLogin({ siteName: 'Fidelity', domain: 'fidelity.com', username: 'u', password: 'FidPassword1!' });
+      privR14.recordAuthenticatedSiteContext({
+        site: { siteName: 'Oakwood HOA', domain: 'oakwoodhoa.org', loginUrl: 'https://oakwoodhoa.org', actionSummary: 'Check HOA', isActionIntent: false },
+        vaultRef: vaultR14.findByDomain('oakwoodhoa.org')?.vaultRef || 'hoa-r14',
+        rememberSession: true,
+        pages: [{ url: 'https://oakwoodhoa.org/account', title: 'Oakwood HOA', text: 'Dues Balance: $185.00; Late fee: $25 after 15th' }],
+        elements: [],
+      });
+      privR14.recordAuthenticatedSiteContext({
+        site: { siteName: 'Chase', domain: 'chase.com', loginUrl: 'https://chase.com', actionSummary: 'Check Chase', isActionIntent: false },
+        vaultRef: vaultR14.findByDomain('chase.com')?.vaultRef || 'ch-r14',
+        rememberSession: true,
+        pages: [{ url: 'https://chase.com/home', title: 'Chase', text: 'Checking Balance: $4,200.00' }],
+        elements: [],
+      });
+      privR14.recordAuthenticatedSiteContext({
+        site: { siteName: 'Fidelity', domain: 'fidelity.com', loginUrl: 'https://fidelity.com', actionSummary: 'Check Fidelity', isActionIntent: false },
+        vaultRef: vaultR14.findByDomain('fidelity.com')?.vaultRef || 'fid-r14',
+        rememberSession: true,
+        pages: [{ url: 'https://fidelity.com/portfolio', title: 'Fidelity', text: '401(k) Balance: $85,000.00; FXAIX 0.015%' }],
+        elements: [],
+      });
+
+      const postIgnored = { lastAssistantIsProactive: true, scopeStrictlyToProactive: false };
+      const oakHist = [
+        { role: 'user' as const, content: 'Check my Oakwood HOA balance' },
+        { role: 'assistant' as const, content: 'Your Oakwood HOA dues balance is $185.00.' },
+      ];
+      for (const q of ['Check payment history', 'Check my payment history', 'What about late fees?']) {
+        assert.match(
+          privR14.buildRecentSitePromptContext({ maxBodyChars: 1200, userText: q, history: oakHist, ...postIgnored }),
+          /Oakwood HOA/,
+          `P1-1: buildRecentSitePromptContext must preserve Oakwood HOA for "${q}" after ignored proactive alert`
+        );
+        assert.equal(
+          privR14.resolveSiteCheckTarget(
+            { siteName: 'Oakwood HOA', domain: 'oakwoodhoa.org', goal: q, isActionIntent: false, needsNavigation: true },
+            q,
+            oakHist,
+            postIgnored
+          )?.target.domain,
+          'oakwoodhoa.org',
+          `P1-1: resolveSiteCheckTarget must resolve Oakwood HOA for "${q}" after ignored proactive alert`
+        );
+        assert.equal(
+          privR14.findSiteForLazyAskRescue(q, oakHist, postIgnored)?.target.domain,
+          'oakwoodhoa.org',
+          `P1-1: findSiteForLazyAskRescue must rescue Oakwood HOA for "${q}" after ignored proactive alert`
+        );
+      }
+
+      const chaseHist = [
+        { role: 'user' as const, content: 'Check my Chase checking account' },
+        { role: 'assistant' as const, content: 'Your Chase checking balance is $4,200.00.' },
+      ];
+      assert.match(
+        privR14.buildRecentSitePromptContext({ maxBodyChars: 1200, userText: 'Show my recent transactions', history: chaseHist, ...postIgnored }),
+        /Chase \(chase\.com\)/,
+        'P1-1: buildRecentSitePromptContext must preserve Chase for "Show my recent transactions" after ignored alert'
+      );
+      assert.equal(
+        privR14.resolveSiteCheckTarget(
+          { siteName: 'Chase', domain: 'chase.com', goal: 'Show recent transactions', isActionIntent: false, needsNavigation: true },
+          'Show my recent transactions',
+          chaseHist,
+          postIgnored
+        )?.target.domain,
+        'chase.com',
+        'P1-1: resolveSiteCheckTarget must resolve Chase for "Show my recent transactions" after ignored alert'
+      );
+      assert.equal(
+        privR14.findSiteForLazyAskRescue('Show my recent transactions', chaseHist, postIgnored)?.target.domain,
+        'chase.com',
+        'P1-1: findSiteForLazyAskRescue must rescue Chase for "Show my recent transactions" after ignored alert'
+      );
+
+      const fidHist = [
+        { role: 'user' as const, content: 'Check my Fidelity 401k balance' },
+        { role: 'assistant' as const, content: 'Your Fidelity 401(k) balance is $85,000.00.' },
+      ];
+      for (const q of ['Break it down by account type', 'What are the fund fees?']) {
+        assert.match(
+          privR14.buildRecentSitePromptContext({ maxBodyChars: 1200, userText: q, history: fidHist, ...postIgnored }),
+          /Fidelity \(fidelity\.com\)/,
+          `P1-1: buildRecentSitePromptContext must preserve Fidelity for "${q}" after ignored alert`
+        );
+        assert.equal(
+          privR14.resolveSiteCheckTarget(
+            { siteName: 'Fidelity', domain: 'fidelity.com', goal: q, isActionIntent: false, needsNavigation: true },
+            q,
+            fidHist,
+            postIgnored
+          )?.target.domain,
+          'fidelity.com',
+          `P1-1: resolveSiteCheckTarget must resolve Fidelity for "${q}" after ignored alert`
+        );
+        assert.equal(
+          privR14.findSiteForLazyAskRescue(q, fidHist, postIgnored)?.target.domain,
+          'fidelity.com',
+          `P1-1: findSiteForLazyAskRescue must rescue Fidelity for "${q}" after ignored alert`
+        );
+      }
+      // Bare ambiguous asks MUST still stay blocked after ignored alert!
+      assert.equal(
+        privR14.buildRecentSitePromptContext({ maxBodyChars: 1200, userText: 'Break it down', history: fidHist, ...postIgnored }),
+        '',
+        'Bare "Break it down" after ignored alert must still stay blocked'
+      );
+
+      // 2. P1-3: Built-in morning_brief "Review my day" prompt ("Walk me through today's schedule and priorities")
+      //    MUST preserve ALL bullets and feed categories (calendar + gmail + reminders)!
+      const mbMsg: ChatMessage = {
+        id: 'mb-r14',
+        sender: 'haven',
+        kind: 'text',
+        isProactive: true,
+        proactiveSource: 'morning_brief',
+        text: "Good morning! Here's your Tuesday:\n- 10:00 AM: Dentist appointment at 525 Guerrero St\n- Reply to Lauren about lease renewal email\n- Reminder due today: Cancel streaming trial",
+        timestamp: new Date().toISOString(),
+      };
+      const reviewDayPrompt = "Walk me through today's schedule and priorities";
+      const reviewDayText = privR14.extractFocusedProactiveSourceText(mbMsg, reviewDayPrompt) || '';
+      assert.match(reviewDayText, /Dentist appointment/i, 'P1-3: Review my day must preserve calendar bullet');
+      assert.match(reviewDayText, /Lauren about lease renewal/i, 'P1-3: Review my day must preserve email bullet');
+      assert.match(reviewDayText, /Cancel streaming trial/i, 'P1-3: Review my day must preserve reminder bullet');
+      const reviewDayFeeds = privR14.deriveProactiveAllowedFeeds('morning_brief', reviewDayText, reviewDayPrompt);
+      assert.equal(reviewDayFeeds.has('calendar'), true, 'P1-3: Review my day feeds must include calendar');
+      assert.equal(reviewDayFeeds.has('gmail'), true, 'P1-3: Review my day feeds must include gmail');
+      assert.equal(reviewDayFeeds.has('reminders'), true, 'P1-3: Review my day feeds must include reminders');
+      assert.equal(reviewDayFeeds.has('plaid'), false, 'P1-3: Review my day without finance bullet must omit plaid');
+
+      // 3. P1-4: Plaid duplicate-charge alerts mentioning Health/Utility merchants must NOT trap portal asks!
+      assert.equal(
+        privR14.isFollowingUpOnProactiveAlert(
+          'Check my Walgreens prescriptions',
+          'Possible duplicate charge spotted on Chase Sapphire: Walgreens charged $45.00 twice.'
+        ),
+        false,
+        'P1-4: Chase duplicate charge at Walgreens must NOT trap "Check my Walgreens prescriptions"'
+      );
+      assert.equal(
+        privR14.isFollowingUpOnProactiveAlert(
+          'Check my Comcast internet bill',
+          'Possible duplicate charge spotted on Chase Sapphire: Comcast charged $89.00 twice.'
+        ),
+        false,
+        'P1-4: Chase duplicate charge at Comcast must NOT trap "Check my Comcast internet bill"'
+      );
+      assert.equal(
+        privR14.isFollowingUpOnProactiveAlert(
+          'Check my Comcast bill',
+          'Possible duplicate charge spotted on Chase Sapphire: Comcast charged $89.00 twice.'
+        ),
+        false,
+        'P1-4: Chase duplicate charge at Comcast must NOT trap "Check my Comcast bill"'
+      );
+      assert.equal(
+        privR14.isFollowingUpOnProactiveAlert(
+          'Check my PG&E electric bill',
+          'Possible duplicate charge spotted on Chase Sapphire: PG&E charged $142.00 twice.'
+        ),
+        false,
+        'P1-4: Chase duplicate charge at PG&E must NOT trap "Check my PG&E electric bill"'
+      );
+      assert.equal(
+        privR14.isFollowingUpOnProactiveAlert(
+          'I authorized that Walgreens charge',
+          'Possible duplicate charge spotted on Chase Sapphire: Walgreens charged $45.00 twice.'
+        ),
+        true,
+        'P1-4: Legitimate charge authorization follow-up MUST stay bound to the Chase alert'
+      );
+
+      // 4. P1-5 & P2-1: Built-in 'correction' "Tell me more" button infers relevant feeds AND explicit plaid cross-feed works!
+      const corrCalFeeds = privR14.deriveProactiveAllowedFeeds(
+        'correction',
+        'Quick correction — I checked your calendar and you actually have a 2 PM meeting conflict today.',
+        'Tell me more'
+      );
+      assert.equal(corrCalFeeds.has('calendar'), true, 'P1-5: correction "Tell me more" must infer calendar feed');
+      assert.equal(corrCalFeeds.has('plaid'), false, 'P1-5: calendar correction must NOT bleed unrelated plaid feed');
+      const corrFinFeeds = privR14.deriveProactiveAllowedFeeds(
+        'correction',
+        'Quick correction — I see you have $63,974.63 in your Vanguard Personal Advisor account.',
+        'Tell me more'
+      );
+      assert.equal(corrFinFeeds.has('plaid'), true, 'P1-5: Vanguard correction "Tell me more" must infer plaid feed');
+      assert.equal(corrFinFeeds.has('gmail'), false, 'P1-5: Vanguard correction must NOT bleed unrelated gmail feed');
+      const remPlaidFeeds = privR14.deriveProactiveAllowedFeeds(
+        'reminder',
+        'Reminder: Review annual retirement plan.',
+        'Check my 401k balance too'
+      );
+      assert.equal(remPlaidFeeds.has('reminders'), true, 'P2-1: Reminder source preserves reminders feed');
+      assert.equal(remPlaidFeeds.has('plaid'), true, 'P2-1: Explicit 401k ask on reminder adds plaid feed');
+
+      // 5. P2-2: Everyday English collocations ("financial ally", "cash stash", "ramp up") must NOT false-trigger competing-institution blocking!
+      assert.match(
+        privR14.buildRecentSitePromptContext({
+          maxBodyChars: 1200,
+          userText: 'Can I ramp up my 401k contributions?',
+          history: fidHist,
+        }),
+        /Fidelity \(fidelity\.com\)/,
+        'P2-2: Everyday phrase "ramp up" must NOT block Fidelity as competing institution Ramp'
+      );
+      assert.match(
+        privR14.buildRecentSitePromptContext({
+          maxBodyChars: 1200,
+          userText: 'Should I move my emergency cash stash into my checking account?',
+          history: chaseHist,
+        }),
+        /Chase \(chase\.com\)/,
+        'P2-2: Everyday phrase "cash stash" must NOT block Chase as competing institution Stash'
+      );
+
+      // 6. P1-2: Persisted `proactiveSuperseded` survives restart / `reloadMessagesFromDisk()` so Turn-3 Fidelity walk-back STILL works!
+      const dirPersist = makeTmpDir();
+      const vmPersist = makeMockVm({ overview: { url: 'about:blank', title: '', text: '', elements: [] } });
+      const { agent: agentPersist, vault: vaultPersist } = makeOrchestrator(dirPersist, vmPersist.vm);
+      const privP = agentPersist as unknown as typeof privR14;
+      vaultPersist.upsertSiteLogin({ siteName: 'Fidelity', domain: 'fidelity.com', username: 'u', password: 'FidPassword1!' });
+
+      globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body || '{}')) as { messages?: Array<{ role: string; content: string }> };
+        const sys = body.messages?.[0]?.content || '';
+        if (sys.includes('ROUTING RULES')) {
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: JSON.stringify({ mode: 'chat', reply: 'Yes, $85,000 is a strong retirement foundation.' }) } }] }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ choices: [{ message: { content: '{"action":"ok","operations":[]}' } }] }), { status: 200 });
+      }) as typeof fetch;
+
+      try {
+        privP.pushMessage({ sender: 'user', kind: 'text', text: 'Check my Fidelity 401k balance' });
+        privP.pushMessage({ sender: 'haven', kind: 'text', text: 'Your Fidelity 401(k) balance is $85,000.' });
+        const pendingFlightAlert = privP.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          isProactive: true,
+          proactiveSource: 'calendar',
+          proactiveActionState: { status: 'pending' },
+          text: 'Heads up — your flight to San Francisco departs at 12:29 PM from LAX.',
+        });
+
+        // Turn 2: User ignores flight alert and asks Fidelity follow-up -> marks alert proactiveSuperseded=true on disk!
+        await agentPersist.handleUserMessage('Is that a good amount?');
+        if (privP.pendingMemorySync) await privP.pendingMemorySync;
+        if (privP.pendingReflection) await privP.pendingReflection;
+
+        const savedFlag = agentPersist.getMessages().find((m) => m.id === pendingFlightAlert.id)?.proactiveSuperseded;
+        assert.equal(savedFlag, true, 'P1-2: Ignored trailing proactive alert must be marked proactiveSuperseded=true');
+
+        // Simulate Cloud Run restart / backup restore via reloadMessagesFromDisk()!
+        agentPersist.reloadMessagesFromDisk();
+
+        const postRestartHist = privP.getConversationHistory();
+        const postRestartJoined = postRestartHist.map((m) => m.content).join('\n');
+        assert.doesNotMatch(
+          postRestartJoined,
+          /San Francisco|12:29 PM/,
+          'P1-2: Superseded proactive alert MUST stay excluded from getConversationHistory after reloadMessagesFromDisk()'
+        );
+        const reloadedAlertMsg = agentPersist.getMessages().find((m) => m.id === pendingFlightAlert.id)!;
+        assert.equal(
+          messageToCompactionTurn(reloadedAlertMsg),
+          null,
+          'P1-2: Reloaded proactiveSuperseded alert MUST also stay excluded from rolling compaction'
+        );
+        assert.equal(
+          reloadedAlertMsg.proactiveActionState?.status,
+          'pending',
+          'P1-2: Reloaded alert card remains clickable in UI (status still pending)'
+        );
+        const postRestartWalkback = privP.resolveSiteCheckTarget(
+          { siteName: 'Fidelity', domain: 'fidelity.com', goal: 'Break down by account type', isActionIntent: false, needsNavigation: true },
+          'Break it down by account type',
+          postRestartHist
+        );
+        assert.equal(
+          postRestartWalkback?.target.domain,
+          'fidelity.com',
+          'P1-2: Turn-3 Fidelity walk-back MUST still succeed after restart / reloadMessagesFromDisk()'
+        );
+      } finally {
+        globalThis.fetch = origFetchR14;
+        agentPersist.shutdown({ discardPendingWrites: true });
+      }
+    } finally {
+      globalThis.fetch = origFetchR14;
+      agentR14.shutdown({ discardPendingWrites: true });
+    }
+  });
+
+  it('Single-topic Round-15 blind-review regressions: Turn-3+ Fidelity & Oakwood HOA continuity after ignored proactive alert, unengaged sibling proactive alert superseding across chat & button taps, morning_brief travel-times isolation + non-undefined fallback + Turn-2 bullet isolation, Gmail meeting alert vs airport/SFO travel isolation, and deterministic content-match tie-breaking across same-vertical cached sites', async () => {
+    const dirR15 = makeTmpDir();
+    const vmR15 = makeMockVm({ overview: { url: 'about:blank', title: '', text: '', elements: [] } });
+    const { agent: agentR15, vault: vaultR15 } = makeOrchestrator(dirR15, vmR15.vm);
+    const origFetchR15 = globalThis.fetch;
+
+    const privR15 = agentR15 as unknown as {
+      isFollowingUpOnProactiveAlert: (u: string, p: string) => boolean;
+      deriveProactiveAllowedFeeds: (
+        s: ChatMessage['proactiveSource'] | undefined,
+        f: string,
+        u: string
+      ) => Set<'calendar' | 'gmail' | 'plaid' | 'reminders'>;
+      extractFocusedProactiveSourceText: (msg: ChatMessage, prompt: string) => string | undefined;
+      buildRecentSitePromptContext: (opts: {
+        maxBodyChars?: number;
+        userText: string;
+        history: Array<{ role: 'user' | 'assistant'; content: string }>;
+        lastAssistantIsProactive?: boolean;
+        scopeStrictlyToProactive?: boolean;
+      }) => string;
+      resolveSiteCheckTarget: (
+        sc: { siteName: string; domain?: string; goal: string; isActionIntent: boolean; needsNavigation: boolean },
+        u: string,
+        h: Array<{ role: 'user' | 'assistant'; content: string }>,
+        opts?: { lastAssistantIsProactive?: boolean; scopeStrictlyToProactive?: boolean }
+      ) => { target: { siteName: string; domain: string } } | null;
+      findSiteForLazyAskRescue: (
+        u: string,
+        h: Array<{ role: 'user' | 'assistant'; content: string }>,
+        opts?: { lastAssistantIsProactive?: boolean; scopeStrictlyToProactive?: boolean }
+      ) => { target: { siteName: string; domain: string } } | null;
+      recordAuthenticatedSiteContext: (p: {
+        site: { siteName: string; domain: string; loginUrl: string; actionSummary: string; isActionIntent: boolean };
+        vaultRef: string;
+        rememberSession: boolean;
+        pages: Array<{ url: string; title: string; text: string }>;
+        elements: DOMElementSnapshot[];
+      }) => void;
+      pushMessage: (m: Omit<ChatMessage, 'id' | 'timestamp'>) => ChatMessage;
+      getConversationHistory: (beforeOrExclude?: string | Set<string> | null) => Array<{ role: 'user' | 'assistant'; content: string }>;
+      pendingMemorySync: Promise<void> | null;
+      pendingReflection: Promise<void> | null;
+    };
+
+    try {
+      // 1. P1-1: Turn-3+ Fidelity & Oakwood HOA continuity after ignored proactive alert when Turn-2 omitted brand & "my"!
+      vaultR15.upsertSiteLogin({ siteName: 'Fidelity', domain: 'fidelity.com', username: 'u', password: 'FidPassword1!' });
+      vaultR15.upsertSiteLogin({ siteName: 'Oakwood HOA', domain: 'oakwoodhoa.org', username: 'u', password: 'HoaPassword1!' });
+      privR15.recordAuthenticatedSiteContext({
+        site: { siteName: 'Fidelity', domain: 'fidelity.com', loginUrl: 'https://fidelity.com', actionSummary: 'Check', isActionIntent: false },
+        vaultRef: vaultR15.findByDomain('fidelity.com')?.vaultRef || 'fid-r15',
+        rememberSession: true,
+        pages: [{ url: 'https://fidelity.com/portfolio', title: 'Fidelity', text: '401(k) $85,000; FXAIX 0.015%' }],
+        elements: [],
+      });
+      privR15.recordAuthenticatedSiteContext({
+        site: { siteName: 'Oakwood HOA', domain: 'oakwoodhoa.org', loginUrl: 'https://oakwoodhoa.org', actionSummary: 'Check', isActionIntent: false },
+        vaultRef: vaultR15.findByDomain('oakwoodhoa.org')?.vaultRef || 'hoa-r15',
+        rememberSession: true,
+        pages: [{ url: 'https://oakwoodhoa.org/account', title: 'Oakwood HOA', text: 'Dues: $185; Late fee: $25' }],
+        elements: [],
+      });
+
+      const postIgnored = { lastAssistantIsProactive: true, scopeStrictlyToProactive: false };
+      const fidTurn3Hist = [
+        { role: 'user' as const, content: 'Check my Fidelity 401k balance' },
+        { role: 'assistant' as const, content: 'Your Fidelity 401(k) balance is $85,000.' },
+        { role: 'user' as const, content: 'Is that a good amount?' },
+        { role: 'assistant' as const, content: 'Yes, $85,000 is a solid foundation depending on your timeline.' },
+      ];
+      for (const q of ['What are the fund fees?', 'Break it down by account type', 'Break it down by type']) {
+        assert.match(
+          privR15.buildRecentSitePromptContext({ maxBodyChars: 1200, userText: q, history: fidTurn3Hist, ...postIgnored }),
+          /Fidelity \(fidelity\.com\)/,
+          `P1-1: Turn-3 buildRecentSitePromptContext must preserve Fidelity for "${q}" after ignored alert`
+        );
+        assert.equal(
+          privR15.resolveSiteCheckTarget(
+            { siteName: 'Fidelity', domain: 'fidelity.com', goal: q, isActionIntent: false, needsNavigation: true },
+            q,
+            fidTurn3Hist,
+            postIgnored
+          )?.target.domain,
+          'fidelity.com',
+          `P1-1: Turn-3 resolveSiteCheckTarget must resolve Fidelity for "${q}" after ignored alert`
+        );
+        assert.equal(
+          privR15.findSiteForLazyAskRescue(q, fidTurn3Hist, postIgnored)?.target.domain,
+          'fidelity.com',
+          `P1-1: Turn-3 findSiteForLazyAskRescue must rescue Fidelity for "${q}" after ignored alert`
+        );
+      }
+
+      const oakTurn3Hist = [
+        { role: 'user' as const, content: 'Check my Oakwood HOA balance' },
+        { role: 'assistant' as const, content: 'Your Oakwood HOA dues balance is $185.' },
+        { role: 'user' as const, content: 'When is that due?' },
+        { role: 'assistant' as const, content: "It's due on the 1st of each month." },
+      ];
+      for (const q of ['Check payment history', 'What about late fees?']) {
+        assert.match(
+          privR15.buildRecentSitePromptContext({ maxBodyChars: 1200, userText: q, history: oakTurn3Hist, ...postIgnored }),
+          /Oakwood HOA/,
+          `P1-1: Turn-3 buildRecentSitePromptContext must preserve Oakwood HOA for "${q}" after ignored alert`
+        );
+        assert.equal(
+          privR15.resolveSiteCheckTarget(
+            { siteName: 'Oakwood HOA', domain: 'oakwoodhoa.org', goal: q, isActionIntent: false, needsNavigation: true },
+            q,
+            oakTurn3Hist,
+            postIgnored
+          )?.target.domain,
+          'oakwoodhoa.org',
+          `P1-1: Turn-3 resolveSiteCheckTarget must resolve Oakwood HOA for "${q}" after ignored alert`
+        );
+        assert.equal(
+          privR15.findSiteForLazyAskRescue(q, oakTurn3Hist, postIgnored)?.target.domain,
+          'oakwoodhoa.org',
+          `P1-1: Turn-3 findSiteForLazyAskRescue must rescue Oakwood HOA for "${q}" after ignored alert`
+        );
+      }
+
+      // 2. P1-4: Gmail alert mentioning "meeting tomorrow at 3 PM" MUST NOT trap airport/flight asks!
+      const gmailMeetingAlert = 'New email from Lauren: Are we still meeting tomorrow at 3 PM?';
+      assert.equal(
+        privR15.isFollowingUpOnProactiveAlert('When should I leave for the airport?', gmailMeetingAlert),
+        false,
+        'P1-4: Gmail meeting alert must NOT trap "When should I leave for the airport?"'
+      );
+      assert.equal(
+        privR15.isFollowingUpOnProactiveAlert("How's traffic to SFO?", gmailMeetingAlert),
+        false,
+        'P1-4: Gmail meeting alert must NOT trap "How\'s traffic to SFO?"'
+      );
+      assert.equal(
+        privR15.isFollowingUpOnProactiveAlert('Tell her yes for 3 PM', gmailMeetingAlert),
+        true,
+        'P1-4: Legitimate Gmail reply follow-up "Tell her yes for 3 PM" must still stay bound'
+      );
+
+      // 3. P1-3a: morning_brief "Check travel times today" isolates calendar bullet AND unmatched prompt never returns undefined!
+      const briefMsg: ChatMessage = {
+        id: 'mb-r15',
+        sender: 'haven',
+        kind: 'text',
+        isProactive: true,
+        proactiveSource: 'morning_brief',
+        text: "Good morning! Here's your Tuesday:\n- 10:00 AM: Dentist appointment at 525 Guerrero St\n- Email from Lauren: Lease renewal\n- Reminder: Cancel streaming trial",
+        timestamp: new Date().toISOString(),
+      };
+      const travelBtn = privR15.extractFocusedProactiveSourceText(briefMsg, 'Check travel times today') || '';
+      assert.match(travelBtn, /Dentist appointment/i, 'P1-3a: "Check travel times today" must isolate calendar bullet');
+      assert.doesNotMatch(travelBtn, /Lauren|streaming trial/i, 'P1-3a: "Check travel times today" must exclude unrelated email/reminder bullets');
+      assert.equal(
+        privR15.deriveProactiveAllowedFeeds('morning_brief', travelBtn, 'Check travel times today').has('calendar'),
+        true,
+        'P1-3a: "Check travel times today" must include calendar feed'
+      );
+      const novelBtn = privR15.extractFocusedProactiveSourceText(briefMsg, 'Help me prioritize everything cleanly') || '';
+      assert.ok(novelBtn.includes('Dentist appointment') && novelBtn.includes('Lauren'), 'P1-3a: Unmatched morning_brief prompt must fall back to full brief (never undefined)');
+
+      // 4. P1-5: Deterministic content-match tie-breaking when Target is recorded strictly AFTER Amazon!
+      const dirTie = makeTmpDir();
+      const vmTie = makeMockVm({ overview: { url: 'about:blank', title: '', text: '', elements: [] } });
+      const { agent: agentTie } = makeOrchestrator(dirTie, vmTie.vm);
+      const privTie = agentTie as unknown as typeof privR15;
+      try {
+        privTie.recordAuthenticatedSiteContext({
+          site: { siteName: 'Amazon', domain: 'amazon.com', loginUrl: 'https://amazon.com', actionSummary: 'Check', isActionIntent: false },
+          vaultRef: 'amz-tie',
+          rememberSession: true,
+          pages: [{ url: 'https://amazon.com/orders', title: 'Amazon', text: 'Coffee order arriving Tuesday' }],
+          elements: [],
+        });
+        await new Promise((r) => setTimeout(r, 15));
+        privTie.recordAuthenticatedSiteContext({
+          site: { siteName: 'Target', domain: 'target.com', loginUrl: 'https://target.com', actionSummary: 'Check', isActionIntent: false },
+          vaultRef: 'tgt-tie',
+          rememberSession: true,
+          pages: [{ url: 'https://target.com/orders', title: 'Target', text: 'Order #555 delivered' }],
+          elements: [],
+        });
+        assert.match(
+          privTie.buildRecentSitePromptContext({ userText: 'Check my coffee order', history: [] }),
+          /Amazon \(amazon\.com\)/,
+          'P1-5: Content-match tie-breaker must pick Amazon ("Coffee order") over newer Target ("Order #555")'
+        );
+      } finally {
+        agentTie.shutdown({ discardPendingWrites: true });
+      }
+
+      // 5. P1-2 & P1-3b: Unengaged sibling proactive alerts & narrowed multi-bullet morning_brief stay excluded on Turn 2+ (and across restart)!
+      const dirSib = makeTmpDir();
+      const vmSib = makeMockVm({ overview: { url: 'about:blank', title: '', text: '', elements: [] } });
+      const { agent: agentSib } = makeOrchestrator(dirSib, vmSib.vm);
+      const privSib = agentSib as unknown as typeof privR15;
+      let turn2HistorySent = '';
+      globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body || '{}')) as { messages?: Array<{ role: string; content: string }> };
+        const sys = body.messages?.[0]?.content || '';
+        const usr = body.messages?.[1]?.content || '';
+        if (sys.includes('ROUTING RULES')) {
+          turn2HistorySent = usr;
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: JSON.stringify({ mode: 'chat', reply: 'Got it — handled cleanly.' }) } }] }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ choices: [{ message: { content: '{"action":"ok","operations":[]}' } }] }), { status: 200 });
+      }) as typeof fetch;
+
+      try {
+        // Case 5a: Sibling proactive alerts P1 (Lauren email) + P2 (LAX flight) -> user engages P2 -> Turn 2 Uber MUST NOT see P1!
+        const sibP1 = privSib.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          isProactive: true,
+          proactiveSource: 'gmail',
+          proactiveActionState: { status: 'pending' },
+          text: 'New email from Lauren: Are we still meeting at 3 PM?',
+        });
+        privSib.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          isProactive: true,
+          proactiveSource: 'calendar',
+          proactiveActionState: { status: 'pending' },
+          text: 'Heads up — your flight to San Francisco departs at 12:29 PM from LAX.',
+        });
+        await agentSib.handleUserMessage('When should I leave for LAX?');
+        if (privSib.pendingMemorySync) await privSib.pendingMemorySync;
+        if (privSib.pendingReflection) await privSib.pendingReflection;
+
+        assert.equal(
+          agentSib.getMessages().find((m) => m.id === sibP1.id)?.proactiveSuperseded,
+          true,
+          'P1-2: Unengaged sibling Lauren email alert must be marked proactiveSuperseded=true when user engages LAX alert'
+        );
+        agentSib.reloadMessagesFromDisk();
+        turn2HistorySent = '';
+        await agentSib.handleUserMessage('What if I take Uber instead?');
+        if (privSib.pendingMemorySync) await privSib.pendingMemorySync;
+        if (privSib.pendingReflection) await privSib.pendingReflection;
+        assert.doesNotMatch(
+          turn2HistorySent,
+          /Lauren|meeting at 3 PM/i,
+          'P1-2: Turn 2 Uber follow-up (even after restart!) must NOT leak unengaged sibling Lauren email alert'
+        );
+
+        // Case 5b: Multi-bullet morning_brief -> Turn 1 "Draft a reply to Lauren" -> Turn 2 "Also tell her Friday at 2 PM works" MUST NOT bleed dentist/streaming bullets!
+        const mbTurn = privSib.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          isProactive: true,
+          proactiveSource: 'morning_brief',
+          proactiveActionState: { status: 'pending' },
+          text: "Good morning! Here's your Tuesday:\n- 10:00 AM: Dentist appointment at 525 Guerrero St\n- Email from Lauren: Lease renewal\n- Reminder: Cancel streaming trial",
+        });
+        await agentSib.handleUserMessage('Draft a reply to Lauren');
+        if (privSib.pendingMemorySync) await privSib.pendingMemorySync;
+        if (privSib.pendingReflection) await privSib.pendingReflection;
+
+        assert.equal(
+          agentSib.getMessages().find((m) => m.id === mbTurn.id)?.proactiveSuperseded,
+          true,
+          'P1-3b: Narrowed multi-bullet morning_brief must be marked proactiveSuperseded=true so unrelated bullets stay out of Turn 2+'
+        );
+        turn2HistorySent = '';
+        await agentSib.handleUserMessage('Also tell her Friday at 2 PM works');
+        if (privSib.pendingMemorySync) await privSib.pendingMemorySync;
+        if (privSib.pendingReflection) await privSib.pendingReflection;
+        assert.doesNotMatch(
+          turn2HistorySent,
+          /Dentist|525 Guerrero|streaming trial/i,
+          'P1-3b: Turn 2 Lauren follow-up must NOT bleed dentist or streaming trial bullets from morning_brief'
+        );
+      } finally {
+        globalThis.fetch = origFetchR15;
+        agentSib.shutdown({ discardPendingWrites: true });
+      }
+    } finally {
+      globalThis.fetch = origFetchR15;
+      agentR15.shutdown({ discardPendingWrites: true });
+    }
+  });
+
+  it('Single-topic Round-16 blind-review regressions: single-topic kind:prompt action buttons stay preserved on Turn-2+ & compaction, unbranded checking/401k generic-balance replies never cross-bleed Vanguard/Chase, Turn-2 omitted-brand Oakwood HOA & MyChart messages/meetings/appointments bypass isInboxOrCalendarQueryText while Gmail/Calendar stay protected, Turn-2 "When is that due?"/"How much is that?" preserve Oakwood HOA, and implicit email queries with non-stopword flight destinations stay unbound', async () => {
+    const dirR16 = makeTmpDir();
+    const vmR16 = makeMockVm({ overview: { url: 'about:blank', title: '', text: '', elements: [] } });
+    const { agent: agentR16, vault: vaultR16 } = makeOrchestrator(dirR16, vmR16.vm);
+    const origFetchR16 = globalThis.fetch;
+
+    const privR16 = agentR16 as unknown as {
+      isFollowingUpOnProactiveAlert: (u: string, p: string) => boolean;
+      buildRecentSitePromptContext: (opts: {
+        maxBodyChars?: number;
+        userText: string;
+        history: Array<{ role: 'user' | 'assistant'; content: string }>;
+        lastAssistantIsProactive?: boolean;
+        scopeStrictlyToProactive?: boolean;
+      }) => string;
+      resolveSiteCheckTarget: (
+        sc: { siteName: string; domain?: string; goal: string; isActionIntent: boolean; needsNavigation: boolean },
+        u: string,
+        h: Array<{ role: 'user' | 'assistant'; content: string }>,
+        opts?: { lastAssistantIsProactive?: boolean; scopeStrictlyToProactive?: boolean }
+      ) => { target: { siteName: string; domain: string } } | null;
+      findSiteForLazyAskRescue: (
+        u: string,
+        h: Array<{ role: 'user' | 'assistant'; content: string }>,
+        opts?: { lastAssistantIsProactive?: boolean; scopeStrictlyToProactive?: boolean }
+      ) => { target: { siteName: string; domain: string } } | null;
+      recordAuthenticatedSiteContext: (p: {
+        site: { siteName: string; domain: string; loginUrl: string; actionSummary: string; isActionIntent: boolean };
+        vaultRef: string;
+        rememberSession: boolean;
+        pages: Array<{ url: string; title: string; text: string }>;
+        elements: DOMElementSnapshot[];
+      }) => void;
+      pushMessage: (m: Omit<ChatMessage, 'id' | 'timestamp'>) => ChatMessage;
+      getConversationHistory: (beforeOrExclude?: string | Set<string> | null) => Array<{ role: 'user' | 'assistant'; content: string }>;
+      pendingMemorySync: Promise<void> | null;
+      pendingReflection: Promise<void> | null;
+    };
+
+    try {
+      // 1. P1-2: Unbranded checking balance -> generic "Your balance is $4,200.00" -> "Yes"/"Check deeper" MUST NOT bleed Vanguard (and vice versa for 401k -> Chase)!
+      vaultR16.upsertSiteLogin({ siteName: 'Vanguard', domain: 'vanguard.com', username: 'u', password: 'VgPassword1!' });
+      privR16.recordAuthenticatedSiteContext({
+        site: { siteName: 'Vanguard', domain: 'vanguard.com', loginUrl: 'https://vanguard.com', actionSummary: 'Check', isActionIntent: false },
+        vaultRef: vaultR16.findByDomain('vanguard.com')?.vaultRef || 'vg-r16',
+        rememberSession: true,
+        pages: [{ url: 'https://investor.vanguard.com/home', title: 'Vanguard', text: '401(k) $180,000' }],
+        elements: [],
+      });
+      const unbrandedCheckingHist = [
+        { role: 'user' as const, content: "What's my checking account balance?" },
+        { role: 'assistant' as const, content: 'Your balance is $4,200.00. Want me to check recent activity?' },
+      ];
+      assert.equal(
+        privR16.buildRecentSitePromptContext({ userText: 'Yes', history: unbrandedCheckingHist }),
+        '',
+        'P1-2: Unbranded checking balance + generic "Your balance is $4,200.00" -> "Yes" must NOT bleed Vanguard'
+      );
+      assert.equal(
+        privR16.buildRecentSitePromptContext({ userText: 'Check deeper', history: unbrandedCheckingHist }),
+        '',
+        'P1-2: Unbranded checking balance + generic reply -> "Check deeper" must NOT bleed Vanguard'
+      );
+      assert.equal(
+        privR16.resolveSiteCheckTarget(
+          { siteName: 'Vanguard', domain: 'vanguard.com', goal: 'Check deeper', isActionIntent: false, needsNavigation: true },
+          'Check deeper',
+          unbrandedCheckingHist
+        ),
+        null,
+        'P1-2: resolveSiteCheckTarget must NOT ground Vanguard on unbranded checking balance exchange'
+      );
+
+      // Reverse: Chase cached + unbranded 401k balance -> generic "Your balance is $180,000." -> "Yes" must NOT bleed Chase!
+      const dirChaseR16 = makeTmpDir();
+      const vmChaseR16 = makeMockVm({ overview: { url: 'about:blank', title: '', text: '', elements: [] } });
+      const { agent: agentChaseR16 } = makeOrchestrator(dirChaseR16, vmChaseR16.vm);
+      const privChR16 = agentChaseR16 as unknown as typeof privR16;
+      try {
+        privChR16.recordAuthenticatedSiteContext({
+          site: { siteName: 'Chase', domain: 'chase.com', loginUrl: 'https://chase.com', actionSummary: 'Check', isActionIntent: false },
+          vaultRef: 'ch-r16',
+          rememberSession: true,
+          pages: [{ url: 'https://chase.com/home', title: 'Chase', text: 'Checking $4,200' }],
+          elements: [],
+        });
+        const unbranded401kHist = [
+          { role: 'user' as const, content: "What's my 401k balance?" },
+          { role: 'assistant' as const, content: 'Your balance is $180,000.' },
+        ];
+        assert.equal(
+          privChR16.buildRecentSitePromptContext({ userText: 'Yes', history: unbranded401kHist }),
+          '',
+          'P1-2: Unbranded 401(k) balance + generic "Your balance is $180,000." -> "Yes" must NOT bleed Chase'
+        );
+      } finally {
+        agentChaseR16.shutdown({ discardPendingWrites: true });
+      }
+
+      // 2. P1-3 & P1-4: Omitted-brand Turn-2 Oakwood HOA & MyChart messages/meetings/notifications/appointments AND "When is that due?"/"How much is that?"
+      vaultR16.upsertSiteLogin({ siteName: 'Oakwood HOA', domain: 'oakwoodhoa.org', username: 'u', password: 'HoaPassword1!' });
+      vaultR16.upsertSiteLogin({ siteName: 'MyChart', domain: 'mychart.org', username: 'u', password: 'McPassword1!' });
+      privR16.recordAuthenticatedSiteContext({
+        site: { siteName: 'Oakwood HOA', domain: 'oakwoodhoa.org', loginUrl: 'https://oakwoodhoa.org', actionSummary: 'Check HOA', isActionIntent: false },
+        vaultRef: vaultR16.findByDomain('oakwoodhoa.org')?.vaultRef || 'hoa-r16',
+        rememberSession: true,
+        pages: [{ url: 'https://oakwoodhoa.org/home', title: 'Oakwood HOA', text: 'Sections: Notices, Messages, Meetings; Pending special assessment' }],
+        elements: [],
+      });
+      privR16.recordAuthenticatedSiteContext({
+        site: { siteName: 'MyChart', domain: 'mychart.org', loginUrl: 'https://mychart.org', actionSummary: 'Check MyChart', isActionIntent: false },
+        vaultRef: vaultR16.findByDomain('mychart.org')?.vaultRef || 'mc-r16',
+        rememberSession: true,
+        pages: [{ url: 'https://mychart.org/labs', title: 'MyChart', text: 'Lab results normal; 1 unread message' }],
+        elements: [],
+      });
+
+      const oakPortalHist = [
+        { role: 'user' as const, content: 'Check my Oakwood HOA balance' },
+        { role: 'assistant' as const, content: 'Your Oakwood HOA portal shows Notices, Messages, and Meetings tabs.' },
+      ];
+      for (const q of ['Any new messages or upcoming meetings?', 'Any new notifications?']) {
+        assert.match(
+          privR16.buildRecentSitePromptContext({ userText: q, history: oakPortalHist }),
+          /Oakwood HOA/,
+          `P1-3: Turn-2 "${q}" after Oakwood HOA must preserve Oakwood HOA context`
+        );
+        assert.equal(
+          privR16.resolveSiteCheckTarget(
+            { siteName: 'Oakwood HOA', domain: 'oakwoodhoa.org', goal: q, isActionIntent: false, needsNavigation: true },
+            q,
+            oakPortalHist
+          )?.target.domain,
+          'oakwoodhoa.org',
+          `P1-3: resolveSiteCheckTarget must resolve Oakwood HOA for Turn-2 "${q}"`
+        );
+        assert.equal(
+          privR16.findSiteForLazyAskRescue(q, oakPortalHist)?.target.domain,
+          'oakwoodhoa.org',
+          `P1-3: findSiteForLazyAskRescue must rescue Oakwood HOA for Turn-2 "${q}"`
+        );
+      }
+      // Explicit Gmail / Google Calendar asks MUST STILL stay blocked even right after Oakwood HOA!
+      assert.equal(
+        privR16.buildRecentSitePromptContext({ userText: 'Check my Gmail messages', history: oakPortalHist }),
+        '',
+        'P1-3 safety: Explicit "Check my Gmail messages" after Oakwood HOA must still route to Gmail'
+      );
+      assert.equal(
+        privR16.buildRecentSitePromptContext({ userText: "What's on my calendar?", history: oakPortalHist }),
+        '',
+        'P1-3 safety: Explicit "What\'s on my calendar?" after Oakwood HOA must still route to Google Calendar'
+      );
+
+      const myChartHist = [
+        { role: 'user' as const, content: 'Check my MyChart lab results' },
+        { role: 'assistant' as const, content: 'Your MyChart lab results are normal.' },
+      ];
+      for (const q of ['Any new messages?', 'Check my upcoming appointments']) {
+        assert.match(
+          privR16.buildRecentSitePromptContext({ userText: q, history: myChartHist }),
+          /MyChart/,
+          `P1-3: Turn-2 "${q}" after MyChart must preserve MyChart context`
+        );
+        assert.equal(
+          privR16.resolveSiteCheckTarget(
+            { siteName: 'MyChart', domain: 'mychart.org', goal: q, isActionIntent: false, needsNavigation: true },
+            q,
+            myChartHist
+          )?.target.domain,
+          'mychart.org',
+          `P1-3: resolveSiteCheckTarget must resolve MyChart for Turn-2 "${q}"`
+        );
+      }
+
+      // P1-4: Turn-2 "When is that due?" / "How much is that?" after Oakwood HOA special assessment
+      const oakAssessHist = [
+        { role: 'user' as const, content: 'Check my Oakwood HOA account' },
+        { role: 'assistant' as const, content: 'Your Oakwood HOA portal shows a pending special assessment.' },
+      ];
+      for (const q of ['When is that due?', 'How much is that?']) {
+        assert.match(
+          privR16.buildRecentSitePromptContext({ userText: q, history: oakAssessHist }),
+          /Oakwood HOA/,
+          `P1-4: Turn-2 "${q}" after Oakwood HOA assessment must preserve Oakwood HOA context`
+        );
+        assert.equal(
+          privR16.resolveSiteCheckTarget(
+            { siteName: 'Oakwood HOA', domain: 'oakwoodhoa.org', goal: q, isActionIntent: false, needsNavigation: true },
+            q,
+            oakAssessHist
+          )?.target.domain,
+          'oakwoodhoa.org',
+          `P1-4: resolveSiteCheckTarget must resolve Oakwood HOA for Turn-2 "${q}"`
+        );
+      }
+
+      // 3. P1-5: Implicit Gmail follow-ups mentioning non-stopword flight destinations MUST NOT trap onto flight alerts!
+      assert.equal(
+        privR16.isFollowingUpOnProactiveAlert(
+          'Did Lauren get back to me about San Diego?',
+          'Heads up — your flight to San Diego leaves tomorrow at 9:00 AM.'
+        ),
+        false,
+        'P1-5: San Diego flight alert must NOT trap "Did Lauren get back to me about San Diego?"'
+      );
+      assert.equal(
+        privR16.isFollowingUpOnProactiveAlert(
+          'Heard from Mark about London?',
+          'Heads up — your flight to London departs Friday at 6:00 PM.'
+        ),
+        false,
+        'P1-5: London flight alert must NOT trap "Heard from Mark about London?"'
+      );
+      assert.equal(
+        privR16.isFollowingUpOnProactiveAlert(
+          'Updates from Lauren about San Diego?',
+          'Heads up — your flight to San Diego leaves tomorrow at 9:00 AM.'
+        ),
+        false,
+        'P1-5: San Diego flight alert must NOT trap "Updates from Lauren about San Diego?"'
+      );
+
+      // 4. P1-1: Clicking a single-topic `kind: 'prompt'` proactive action button MUST keep the engaged card
+      //    out of `proactiveSuperseded` so Turn-2+ history and post-restart compaction retain flight details!
+      const dirBtn = makeTmpDir();
+      const vmBtn = makeMockVm({ overview: { url: 'about:blank', title: '', text: '', elements: [] } });
+      const { agent: agentBtn } = makeOrchestrator(dirBtn, vmBtn.vm);
+      const privBtn = agentBtn as unknown as typeof privR16;
+      let turn2PromptAfterBtn = '';
+      globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body || '{}')) as { messages?: Array<{ role: string; content: string }> };
+        const sys = body.messages?.[0]?.content || '';
+        const usr = body.messages?.[1]?.content || '';
+        if (sys.includes('ROUTING RULES')) {
+          turn2PromptAfterBtn = usr;
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: JSON.stringify({ mode: 'chat', reply: 'Leave by 1:15 PM for traffic.' }) } }] }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ choices: [{ message: { content: '{"action":"ok","operations":[]}' } }] }), { status: 200 });
+      }) as typeof fetch;
+
+      try {
+        const flightCard = privBtn.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          isProactive: true,
+          proactiveSource: 'calendar',
+          proactiveActionState: { status: 'pending' },
+          proactiveActions: [
+            { id: 'act-leave', label: 'Check leave-by time', kind: 'prompt', prompt: 'When should I leave for SFO for United UA 123?' },
+            { id: 'act-ignore', label: 'Ignore', kind: 'ignore' },
+          ],
+          text: 'Quick heads up — United UA 123 to Denver leaves SFO at 3:15 PM.',
+        });
+
+        await agentBtn.resolveProactiveAction(flightCard.id, 'act-leave');
+        if (privBtn.pendingMemorySync) await privBtn.pendingMemorySync;
+        if (privBtn.pendingReflection) await privBtn.pendingReflection;
+
+        const updatedCard = agentBtn.getMessages().find((m) => m.id === flightCard.id)!;
+        assert.notEqual(
+          updatedCard.proactiveSuperseded,
+          true,
+          'P1-1: Single-topic kind:prompt card MUST NOT be marked proactiveSuperseded after clicking its action button'
+        );
+        const compactTurn = messageToCompactionTurn(updatedCard);
+        assert.ok(compactTurn && compactTurn.content.includes('UA 123'), 'P1-1: Engaged single-topic card must remain eligible for compaction');
+
+        // Verify post-restart Turn-2 follow-up STILL sees United UA 123!
+        agentBtn.reloadMessagesFromDisk();
+        turn2PromptAfterBtn = '';
+        await agentBtn.handleUserMessage('What flight number or airline was that again?');
+        if (privBtn.pendingMemorySync) await privBtn.pendingMemorySync;
+        if (privBtn.pendingReflection) await privBtn.pendingReflection;
+        assert.match(
+          turn2PromptAfterBtn,
+          /United UA 123/,
+          'P1-1: Turn-2 follow-up after kind:prompt button tap (and restart!) must still see United UA 123'
+        );
+      } finally {
+        globalThis.fetch = origFetchR16;
+        agentBtn.shutdown({ discardPendingWrites: true });
+      }
+    } finally {
+      globalThis.fetch = origFetchR16;
+      agentR16.shutdown({ discardPendingWrites: true });
     }
   });
 });

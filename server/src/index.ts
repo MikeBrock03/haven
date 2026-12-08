@@ -927,6 +927,7 @@ app.post('/api/proactive/:messageId/action', async (req, res) => {
     void ws.agent
       .handleUserMessage(result.promptToRun, {
         fromProactiveAction: true,
+        proactiveMessageId: req.params.messageId,
         ...(result.proactiveSourceText ? { proactiveSourceText: result.proactiveSourceText } : {}),
         ...(result.proactiveSource ? { proactiveSource: result.proactiveSource } : {}),
       })
