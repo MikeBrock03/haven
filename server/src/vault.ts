@@ -762,7 +762,10 @@ export class EncryptedVault {
     return { ok: true, value, masked };
   }
 
-  redactTextForModel(text: string, opts?: { preserveEmails?: boolean }): { redacted: string; count: number } {
+  redactTextForModel(
+    text: string,
+    opts?: { preserveEmails?: boolean; silent?: boolean }
+  ): { redacted: string; count: number } {
     let out = text;
     let count = 0;
 
@@ -779,10 +782,11 @@ export class EncryptedVault {
       ...(opts?.preserveEmails
         ? ([] as Array<[RegExp, string]>)
         : ([
-            [/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b/g, '[REDACTED_EMAIL]'],
+            [/(?<![A-Za-z0-9])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9])/g, '[REDACTED_EMAIL]'],
           ] as Array<[RegExp, string]>)),
-      [/\b(?:\d[ -]*?){13,16}\b/g, '[REDACTED_CARD]'],
-      [/\b\d{3}[-.\s]?\d{2}[-.\s]?\d{4}\b/g, '[REDACTED_SSN]'],
+      [/(?<![A-Za-z0-9])(?:\d[ -]*?){13,16}(?![A-Za-z0-9])/g, '[REDACTED_CARD]'],
+      [/(?<![A-Za-z0-9])\d{3}[-.\s]?\d{2}[-.\s]?\d{4}(?![A-Za-z0-9])/g, '[REDACTED_SSN]'],
+      [/(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{16,}|gsk_[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,})(?![A-Za-z0-9])/g, '[REDACTED_API_KEY]'],
     ];
 
     for (const [re, token] of patterns) {
@@ -793,7 +797,7 @@ export class EncryptedVault {
       }
     }
 
-    if (count > 0) {
+    if (count > 0 && !opts?.silent) {
       this.recordAudit({
         category: 'pii_redacted',
         summary: `Hid ${count} personal detail${count === 1 ? '' : 's'} before AI inspection`,
@@ -802,5 +806,30 @@ export class EncryptedVault {
     }
 
     return { redacted: out, count };
+  }
+
+  /**
+   * Non-auditing secret scrubber for encrypted workspace persistence (e.g. `.haven-context.enc`):
+   * replaces all active vault secret field values (passwords, PINs, CVVs, cards, SSNs, tokens, security answers,
+   * account/routing numbers, etc.) plus card/SSN patterns without polluting the privacy audit log or falsely
+   * wiping ordinary display identifiers like usernames/emails.
+   */
+  redactSecretsForPersistence(text: string): string {
+    let out = String(text || '');
+    if (!out) return out;
+    const NON_SECRET_IDENTIFIERS = new Set(['username', 'email', 'login', 'userid', 'label', 'sitename', 'url', 'domain']);
+    for (const entry of this.entries) {
+      for (const [field, value] of Object.entries(entry.fields)) {
+        if (NON_SECRET_IDENTIFIERS.has(field.toLowerCase())) continue;
+        if (value && value.length >= 4 && out.includes(value)) {
+          out = out.split(value).join(`[SEALED::${entry.vaultRef}.${field}]`);
+        }
+      }
+    }
+    out = out
+      .replace(/(?<![A-Za-z0-9])(?:\d[ -]*?){13,16}(?![A-Za-z0-9])/g, '[REDACTED_CARD]')
+      .replace(/(?<![A-Za-z0-9])\d{3}[-.\s]?\d{2}[-.\s]?\d{4}(?![A-Za-z0-9])/g, '[REDACTED_SSN]')
+      .replace(/(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{16,}|gsk_[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,})(?![A-Za-z0-9])/g, '[REDACTED_API_KEY]');
+    return out;
   }
 }

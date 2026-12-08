@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowUp,
   Lock,
@@ -17,6 +17,8 @@ import type {
   ConnectorsSnapshot,
   EngineConfigClient,
   FeedbackItem,
+  GoalArea,
+  HavenIdea,
   IntegrationReadiness,
   MemoryCategory,
   MemoryItem,
@@ -207,6 +209,10 @@ export default function App() {
   const [toast, setToast] = useState<{ title: string; body: string } | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [memory, setMemory] = useState<MemoryItem[]>([]);
+  const [ideas, setIdeas] = useState<HavenIdea[]>([]);
+  const [ideasLoading, setIdeasLoading] = useState(false);
+  const [ideasError, setIdeasError] = useState<string | null>(null);
+  const [ideasInvalidationSeq, setIdeasInvalidationSeq] = useState(0);
   const [bootstrapped, setBootstrapped] = useState(false);
   const [profile, setProfile] = useState<UserProfile>({
     userName: '',
@@ -297,6 +303,14 @@ export default function App() {
 
   const activeViewRef = useRef<MainView>(activeView);
   activeViewRef.current = activeView;
+  const memoryRef = useRef<MemoryItem[]>(memory);
+  memoryRef.current = memory;
+  const vaultRef = useRef<VaultEntryMeta[]>(vault);
+  vaultRef.current = vault;
+  const connectorsRef = useRef<ConnectorsSnapshot>(connectors);
+  connectorsRef.current = connectors;
+  const profileRef = useRef<UserProfile>(profile);
+  profileRef.current = profile;
   const pinRequiredRef = useRef<boolean>(pinRequired);
   pinRequiredRef.current = pinRequired;
   const waitingReplyRef = useRef<boolean>(waitingReply);
@@ -316,6 +330,7 @@ export default function App() {
   >(null);
   const brainEpochRef = useRef(0);
   const brainFetchSeqRef = useRef(0);
+  const ideasFetchSeqRef = useRef(0);
   const activeWsRef = useRef<WebSocket | null>(null);
   const wsReconnectTimerRef = useRef<number | null>(null);
   const prevAccountIdRef = useRef<string | null>(null);
@@ -345,6 +360,16 @@ export default function App() {
     }
   };
 
+  const clearIdeasUiState = (opts?: { retriggerIfActive?: boolean }) => {
+    ideasFetchSeqRef.current += 1;
+    setIdeas([]);
+    setIdeasLoading(false);
+    setIdeasError(null);
+    if (opts?.retriggerIfActive !== false) {
+      setIdeasInvalidationSeq((n) => n + 1);
+    }
+  };
+
   const resetBrainState = () => {
     brainEpochRef.current += 1;
     brainFetchSeqRef.current += 1;
@@ -353,6 +378,7 @@ export default function App() {
     setBrainInitialPath(null);
     setBrainError(null);
     setBrainLoading(false);
+    clearIdeasUiState({ retriggerIfActive: false });
   };
 
   useEffect(() => {
@@ -495,7 +521,17 @@ export default function App() {
             setActivityStatus(st);
             if (!st.active) setWaitingReply(false);
           } else if (msg.type === 'profile_update') {
-            setProfile(msg.payload as UserProfile);
+            const nextProfile = msg.payload as UserProfile;
+            const prevProfile = profileRef.current;
+            const profileIdeaSignalChanged =
+              prevProfile.homeLocation !== nextProfile.homeLocation ||
+              prevProfile.userName !== nextProfile.userName ||
+              prevProfile.assistantName !== nextProfile.assistantName ||
+              (prevProfile.currentLocation?.label || '') !== (nextProfile.currentLocation?.label || '');
+            setProfile(nextProfile);
+            if (profileIdeaSignalChanged) {
+              clearIdeasUiState();
+            }
           } else if (msg.type === 'notification') {
             const n = msg.payload as { title: string; body: string };
             showBanner(n.title || assistantNameRef.current, n.body);
@@ -511,17 +547,79 @@ export default function App() {
             const entry = msg.payload as PrivacyAuditEntry;
             setAudit((prev) => [entry, ...prev].slice(0, 120));
           } else if (msg.type === 'vault_update') {
-            setVault(msg.payload as VaultEntryMeta[]);
+            const nextVault = msg.payload as VaultEntryMeta[];
+            const prevVaultSig = vaultRef.current
+              .map((v) => `${v.id}:${v.label}`)
+              .sort()
+              .join('|');
+            const nextVaultSig = nextVault
+              .map((v) => `${v.id}:${v.label}`)
+              .sort()
+              .join('|');
+            setVault(nextVault);
+            if (prevVaultSig !== nextVaultSig) {
+              clearIdeasUiState();
+            }
           } else if (msg.type === 'memory_update') {
-            setMemory(msg.payload as MemoryItem[]);
+            const nextMem = msg.payload as MemoryItem[];
+            const prevMem = memoryRef.current;
+            const nextById = new Map(nextMem.map((m) => [m.id, m]));
+            const removedOrEdited = prevMem.some((old) => {
+              const cur = nextById.get(old.id);
+              return (
+                !cur ||
+                cur.title !== old.title ||
+                cur.detail !== old.detail ||
+                cur.status !== old.status ||
+                cur.category !== old.category ||
+                cur.goalArea !== old.goalArea ||
+                cur.relevantDate !== old.relevantDate ||
+                cur.updatedAt !== old.updatedAt
+              );
+            });
+            setMemory(nextMem);
+            if (removedOrEdited) {
+              clearIdeasUiState();
+            }
           } else if (msg.type === 'brain_update') {
             if (!pinRequiredRef.current) {
               brainFetchSeqRef.current += 1;
               setBrainLoading(false);
               setBrainSnapshot(msg.payload as BrainSnapshot);
             }
+          } else if (msg.type === 'ideas_update') {
+            if (!pinRequiredRef.current) {
+              const raw = msg.payload as { ideas?: HavenIdea[]; invalidated?: boolean } | HavenIdea[];
+              const nextIdeas = Array.isArray(raw)
+                ? raw
+                : Array.isArray(raw?.ideas)
+                  ? raw.ideas
+                  : [];
+              const invalidated = !Array.isArray(raw) && Boolean(raw?.invalidated);
+              ideasFetchSeqRef.current += 1;
+              setIdeas(nextIdeas);
+              setIdeasLoading(false);
+              setIdeasError(null);
+              if (invalidated) {
+                setIdeasInvalidationSeq((n) => n + 1);
+              }
+            }
           } else if (msg.type === 'connectors_update') {
-            setConnectors(msg.payload as ConnectorsSnapshot);
+            const nextSnap = msg.payload as ConnectorsSnapshot;
+            const prevConnSig = (connectorsRef.current.connectors || [])
+              .filter((c) => c.connected)
+              .map((c) => c.id)
+              .sort()
+              .join('|');
+            const nextConnSig = (nextSnap.connectors || [])
+              .filter((c) => c.connected)
+              .map((c) => c.id)
+              .sort()
+              .join('|');
+            setConnectors(nextSnap);
+            if (prevConnSig !== nextConnSig) {
+              clearIdeasUiState();
+            }
           } else if (msg.type === 'integrations_update') {
             setIntegrations(msg.payload as IntegrationReadiness);
           }
@@ -533,6 +631,7 @@ export default function App() {
 
     const refreshBootstrap = (attempt = 0) => {
       const reqEpoch = sessionEpochRef.current;
+      const ideasSeqAtStart = ideasFetchSeqRef.current;
       const isStale = () => disposed || reqEpoch !== sessionEpochRef.current;
       apiFetch('/api/bootstrap')
         .then(async (r) => {
@@ -599,6 +698,9 @@ export default function App() {
           setVault(data.vault || []);
           setAudit(data.audit || []);
           setMemory(data.memory || []);
+          if (ideasSeqAtStart === ideasFetchSeqRef.current) {
+            setIdeas(Array.isArray(data.ideas) ? data.ideas : []);
+          }
           if (data.profile) setProfile(data.profile);
           if (data.connectors) setConnectors(data.connectors);
           if (data.integrations) setIntegrations(data.integrations);
@@ -1048,6 +1150,13 @@ export default function App() {
       }
       const data = await res.json();
       if (data.profile) setProfile(data.profile);
+      if (
+        patch.homeLocation !== undefined ||
+        patch.userName !== undefined ||
+        patch.assistantName !== undefined
+      ) {
+        clearIdeasUiState();
+      }
     } catch (err) {
       if (isStaticOnboardingPreview) {
         // Allow testing onboarding cleanly even on static GitHub Pages preview when local Mac server is offline
@@ -1194,7 +1303,10 @@ export default function App() {
               resolve({ ok: false, error: msg });
               return;
             }
-            if (data.profile) setProfile(data.profile);
+            if (data.profile) {
+              setProfile(data.profile);
+              clearIdeasUiState();
+            }
             const label = data.profile?.currentLocation?.label || 'your current area';
             showBanner(assistantNameRef.current, `Location updated — near ${label}.`);
             if (opts?.resumeInChat) {
@@ -1234,6 +1346,7 @@ export default function App() {
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.profile) {
         setProfile(data.profile);
+        clearIdeasUiState();
         showBanner(assistantNameRef.current, 'Cleared your live location.');
       }
     } catch {
@@ -1439,14 +1552,23 @@ export default function App() {
     profile: UserProfile;
     memory: MemoryItem[];
     brain?: BrainSnapshot;
+    ideas?: HavenIdea[];
     vault: VaultEntryMeta[];
     connectors: ConnectorsSnapshot;
     messages?: ChatMessage[];
   }) => {
     sessionEpochRef.current += 1;
     brainEpochRef.current += 1;
+    ideasFetchSeqRef.current += 1;
     if (data.profile) setProfile(data.profile);
     if (data.memory) setMemory(data.memory);
+    const restoredIdeas = Array.isArray(data.ideas) ? data.ideas : [];
+    setIdeas(restoredIdeas);
+    setIdeasLoading(false);
+    setIdeasError(null);
+    if (restoredIdeas.length === 0) {
+      setIdeasInvalidationSeq((n) => n + 1);
+    }
     inFlightCardIdsRef.current.clear();
     retryableConnectedPromptIdsRef.current.clear();
     brainFetchSeqRef.current += 1;
@@ -2078,7 +2200,10 @@ export default function App() {
     if (!res.ok) {
       return data.error || `Finish signing in to ${target.siteName} first, then tap Save.`;
     }
-    if (data.entries) setVault(data.entries);
+    if (data.entries) {
+      setVault(data.entries);
+      clearIdeasUiState();
+    }
     if (data.vm) setVm(data.vm);
     setInteractiveConnectSession(null);
     setBrowserModalOpen(false);
@@ -2204,6 +2329,9 @@ export default function App() {
     });
     const data = await res.json();
     if (data.connectors) setConnectors(data.connectors);
+    if (!enabled && res.ok) {
+      clearIdeasUiState();
+    }
   };
 
   const handleSaveConfig = async (patch: Partial<EngineConfigClient>) => {
@@ -2238,29 +2366,58 @@ export default function App() {
     });
     const data = await res.json();
     if (data.entries) setVault(data.entries);
+    if (res.ok && data.ok) {
+      clearIdeasUiState();
+    }
   };
 
   const handleDeleteVaultEntry = async (id: string) => {
     const res = await apiFetch(`/api/vault/${id}`, { method: 'DELETE' });
     const data = await res.json();
     if (data.entries) setVault(data.entries);
+    if (res.ok && data.ok) {
+      clearIdeasUiState();
+    }
   };
 
   const handleAddMemory = async (item: {
     category: MemoryCategory;
     title: string;
     detail: string;
+    goalArea?: GoalArea;
     subject?: string;
     relevantDate?: string;
   }) => {
-    const res = await apiFetch('/api/memory', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(item),
-    });
+    const epoch = brainEpochRef.current;
+    let res: Response;
+    try {
+      res = await apiFetch('/api/memory', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(item),
+      });
+    } catch (err) {
+      throw new Error(formatBrainNetworkError(err, 'Could not save that goal.'));
+    }
     const data = await res.json().catch(() => ({}));
+    if (epoch !== brainEpochRef.current || pinRequiredRef.current) {
+      throw new Error('Your session changed — please sign in again.');
+    }
+    if (res.status === 401) {
+      sessionEpochRef.current += 1;
+      clearSessionAuth();
+      closeActiveWs();
+      resetBrainState();
+      setWaitingReply(false);
+      setPinError('Your session expired — please sign in again.');
+      setPinLocked(true);
+      throw new Error('Your session expired — please sign in again.');
+    }
+    if (res.status === 429) {
+      throw new Error(resolveBrain429Error(data));
+    }
     if (!res.ok) {
-      throw new Error(data.error || 'Could not save that note.');
+      throw new Error(data.error || 'Could not save that goal.');
     }
     if (data.items) setMemory(data.items);
   };
@@ -2271,32 +2428,258 @@ export default function App() {
       category?: MemoryCategory;
       title?: string;
       detail?: string;
+      goalArea?: GoalArea | null;
       subject?: string | null;
       relevantDate?: string | null;
       status?: 'active' | 'done' | null;
       needsDetail?: string | null;
     }
   ) => {
-    const res = await apiFetch(`/api/memory/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-    });
+    const epoch = brainEpochRef.current;
+    let res: Response;
+    try {
+      res = await apiFetch(`/api/memory/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+    } catch (err) {
+      throw new Error(formatBrainNetworkError(err, 'Could not update that goal.'));
+    }
     const data = await res.json().catch(() => ({}));
+    if (epoch !== brainEpochRef.current || pinRequiredRef.current) {
+      throw new Error('Your session changed — please sign in again.');
+    }
+    if (res.status === 401) {
+      sessionEpochRef.current += 1;
+      clearSessionAuth();
+      closeActiveWs();
+      resetBrainState();
+      setWaitingReply(false);
+      setPinError('Your session expired — please sign in again.');
+      setPinLocked(true);
+      throw new Error('Your session expired — please sign in again.');
+    }
+    if (res.status === 429) {
+      throw new Error(resolveBrain429Error(data));
+    }
     if (!res.ok) {
-      throw new Error(data.error || 'Could not update that note.');
+      throw new Error(data.error || 'Could not update that goal.');
     }
     if (data.items) setMemory(data.items);
+    clearIdeasUiState();
   };
 
   const handleDeleteMemory = async (id: string) => {
-    const res = await apiFetch(`/api/memory/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    const epoch = brainEpochRef.current;
+    let res: Response;
+    try {
+      res = await apiFetch(`/api/memory/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    } catch (err) {
+      throw new Error(formatBrainNetworkError(err, 'Could not remove that goal.'));
+    }
     const data = await res.json().catch(() => ({}));
+    if (epoch !== brainEpochRef.current || pinRequiredRef.current) {
+      throw new Error('Your session changed — please sign in again.');
+    }
+    if (res.status === 401) {
+      sessionEpochRef.current += 1;
+      clearSessionAuth();
+      closeActiveWs();
+      resetBrainState();
+      setWaitingReply(false);
+      setPinError('Your session expired — please sign in again.');
+      setPinLocked(true);
+      throw new Error('Your session expired — please sign in again.');
+    }
+    if (res.status === 429) {
+      throw new Error(resolveBrain429Error(data));
+    }
     if (!res.ok) {
-      throw new Error(data.error || 'Could not remove that note.');
+      throw new Error(data.error || 'Could not remove that goal.');
     }
     if (data.items) setMemory(data.items);
+    clearIdeasUiState();
   };
+
+  const handleLoadIdeas = useCallback(async () => {
+    const epoch = brainEpochRef.current;
+    const seq = ++ideasFetchSeqRef.current;
+    setIdeasLoading(true);
+    setIdeasError(null);
+    try {
+      const res = await apiFetch('/api/ideas');
+      if (epoch !== brainEpochRef.current || pinRequiredRef.current) return;
+      if (res.status === 401) {
+        sessionEpochRef.current += 1;
+        clearSessionAuth();
+        closeActiveWs();
+        resetBrainState();
+        setWaitingReply(false);
+        setPinError('Your session expired — please sign in again.');
+        setPinLocked(true);
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (epoch !== brainEpochRef.current || seq !== ideasFetchSeqRef.current || pinRequiredRef.current) return;
+      if (res.status === 429) {
+        const friendly = resolveBrain429Error(data);
+        if (!data.pinRequired) setIdeasError(friendly);
+        return;
+      }
+      if (!res.ok) {
+        setIdeasError(typeof data.error === 'string' ? data.error : 'Could not load ideas right now.');
+        return;
+      }
+      if (Array.isArray(data.ideas)) {
+        setIdeas(data.ideas as HavenIdea[]);
+      }
+    } catch {
+      if (epoch !== brainEpochRef.current || seq !== ideasFetchSeqRef.current) return;
+      setIdeasError('Couldn’t reach Haven right now — please check your connection and try again.');
+    } finally {
+      if (epoch === brainEpochRef.current && seq === ideasFetchSeqRef.current) {
+        setIdeasLoading(false);
+      }
+    }
+  }, []);
+
+  const handleRefreshIdeas = useCallback(async () => {
+    const epoch = brainEpochRef.current;
+    const seq = ++ideasFetchSeqRef.current;
+    setIdeasLoading(true);
+    setIdeasError(null);
+    try {
+      const res = await apiFetch('/api/ideas/refresh', { method: 'POST' });
+      if (epoch !== brainEpochRef.current || pinRequiredRef.current) return;
+      if (res.status === 401) {
+        sessionEpochRef.current += 1;
+        clearSessionAuth();
+        closeActiveWs();
+        resetBrainState();
+        setWaitingReply(false);
+        setPinError('Your session expired — please sign in again.');
+        setPinLocked(true);
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (epoch !== brainEpochRef.current || seq !== ideasFetchSeqRef.current || pinRequiredRef.current) return;
+      if (res.status === 429) {
+        const friendly = resolveBrain429Error(data);
+        if (!data.pinRequired) setIdeasError(friendly);
+        return;
+      }
+      if (!res.ok) {
+        setIdeasError(typeof data.error === 'string' ? data.error : 'Could not refresh ideas right now.');
+        return;
+      }
+      if (Array.isArray(data.ideas)) {
+        setIdeas(data.ideas as HavenIdea[]);
+      }
+    } catch {
+      if (epoch !== brainEpochRef.current || seq !== ideasFetchSeqRef.current) return;
+      setIdeasError('Couldn’t reach Haven right now — please check your connection and try again.');
+    } finally {
+      if (epoch === brainEpochRef.current && seq === ideasFetchSeqRef.current) {
+        setIdeasLoading(false);
+      }
+    }
+  }, []);
+
+  const handleDismissIdea = useCallback(async (id: string) => {
+    const epoch = brainEpochRef.current;
+    const seq = ++ideasFetchSeqRef.current;
+    setIdeasError(null);
+    try {
+      const res = await apiFetch(`/api/ideas/${encodeURIComponent(id)}/dismiss`, {
+        method: 'POST',
+      });
+      if (epoch !== brainEpochRef.current || pinRequiredRef.current) return;
+      if (res.status === 401) {
+        sessionEpochRef.current += 1;
+        clearSessionAuth();
+        closeActiveWs();
+        resetBrainState();
+        setWaitingReply(false);
+        setPinError('Your session expired — please sign in again.');
+        setPinLocked(true);
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (epoch !== brainEpochRef.current || seq !== ideasFetchSeqRef.current || pinRequiredRef.current) return;
+      if (res.status === 429) {
+        const friendly = resolveBrain429Error(data);
+        if (!data.pinRequired) setIdeasError(friendly);
+        return;
+      }
+      if (!res.ok) {
+        setIdeasError(typeof data.error === 'string' ? data.error : 'Could not dismiss that idea right now.');
+        return;
+      }
+      if (Array.isArray(data.ideas)) {
+        setIdeasLoading(false);
+        setIdeas(data.ideas as HavenIdea[]);
+      }
+    } catch {
+      if (epoch !== brainEpochRef.current || seq !== ideasFetchSeqRef.current) return;
+      setIdeasError('Couldn’t reach Haven right now — please check your connection and try again.');
+    }
+  }, []);
+
+  const handleRunIdea = useCallback(async (idea: HavenIdea) => {
+    const epoch = sessionEpochRef.current;
+    const alreadyWaiting = waitingReplyRef.current;
+    if (!alreadyWaiting) setWaitingReply(true);
+    const viewport = window.innerWidth < 640 ? 'mobile' : 'desktop';
+    let timeZone: string | undefined;
+    try {
+      timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    } catch {
+      // ignore
+    }
+    let res: Response;
+    try {
+      res = await apiFetch(`/api/ideas/${encodeURIComponent(idea.id)}/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ viewport, ...(timeZone ? { timeZone } : {}) }),
+      });
+    } catch (err) {
+      if (!alreadyWaiting && epoch === sessionEpochRef.current) setWaitingReply(false);
+      throw new Error(formatBrainNetworkError(err, 'Could not start that idea right now.'));
+    }
+    if (epoch !== sessionEpochRef.current) return;
+    if (pinRequiredRef.current) {
+      if (!alreadyWaiting) setWaitingReply(false);
+      return;
+    }
+    if (res.status === 401) {
+      sessionEpochRef.current += 1;
+      clearSessionAuth();
+      closeActiveWs();
+      resetBrainState();
+      setWaitingReply(false);
+      setPinError('Your session expired — please sign in again.');
+      setPinLocked(true);
+      return;
+    }
+    const data = await res.json().catch(() => ({}));
+    if (epoch !== sessionEpochRef.current) return;
+    if (pinRequiredRef.current) {
+      if (!alreadyWaiting) setWaitingReply(false);
+      return;
+    }
+    if (res.status === 429) {
+      if (!alreadyWaiting) setWaitingReply(false);
+      throw new Error(resolveBrain429Error(data));
+    }
+    if (!res.ok) {
+      if (!alreadyWaiting) setWaitingReply(false);
+      throw new Error(typeof data.error === 'string' ? data.error : 'Could not start that idea right now.');
+    }
+    setActiveView('chat');
+    setUnreadProactive(false);
+  }, []);
 
   const formatBrainNetworkError = (err: unknown, fallback: string): string => {
     if (err instanceof TypeError || (err instanceof Error && /failed to fetch|load failed|networkerror/i.test(err.message))) {
@@ -2403,12 +2786,16 @@ export default function App() {
       setBrainSnapshot(data.brain as BrainSnapshot);
     }
     if (Array.isArray(data.memory)) setMemory(data.memory as MemoryItem[]);
-    return {
+    const sweepCounts = {
       deleted: Number(data.result?.deleted || 0),
       updated: Number(data.result?.updated || 0),
       linked: Number(data.result?.linked || 0),
       merged: Number(data.result?.merged || 0),
     };
+    if (sweepCounts.deleted + sweepCounts.updated + sweepCounts.merged > 0) {
+      clearIdeasUiState();
+    }
+    return sweepCounts;
   };
 
   const handleSaveBrainNote = async (
@@ -2455,6 +2842,7 @@ export default function App() {
       setBrainSnapshot(data.brain as BrainSnapshot);
     }
     if (Array.isArray(data.memory)) setMemory(data.memory as MemoryItem[]);
+    clearIdeasUiState();
   };
 
   const handleDeleteBrainNote = async (notePath: string) => {
@@ -2493,6 +2881,7 @@ export default function App() {
       setBrainSnapshot(data.brain as BrainSnapshot);
     }
     if (Array.isArray(data.memory)) setMemory(data.memory as MemoryItem[]);
+    if (data.deleted) clearIdeasUiState();
   };
 
   const openPrivacyTo = (tab: PrivacyDrawerTab) => {
@@ -2825,8 +3214,14 @@ export default function App() {
           onRegisterWorkspace={handleRegisterWorkspace}
           onSignInWorkspace={handleSignInWorkspace}
           onSaveProfile={handleSaveProfile}
-          onConnectorsUpdated={setConnectors}
-          onVaultUpdated={setVault}
+          onConnectorsUpdated={(next) => {
+            setConnectors(next);
+            clearIdeasUiState();
+          }}
+          onVaultUpdated={(next) => {
+            setVault(next);
+            clearIdeasUiState();
+          }}
           onIntegrationsUpdated={setIntegrations}
           onStartInteractiveBank={handleStartInteractiveBank}
           onBackupRestored={handleBackupRestored}
@@ -3033,7 +3428,14 @@ export default function App() {
                       isLatestMessage={idx === messages.length - 1 && !waitingReply}
                       onQuickReply={(replyText) => void sendMessage(replyText)}
                       onProactiveAction={handleProactiveAction}
-                      onOpenMemory={() => setActiveView('memory')}
+                      onOpenMemory={(memoryId) => {
+                        const target = memoryId ? memory.find((item) => item.id === memoryId) : undefined;
+                        if (target && target.category !== 'goal' && target.category !== 'task') {
+                          void handleOpenBrainInspector(target.slug ? `${target.slug}.md` : 'MEMORY.md');
+                        } else {
+                          setActiveView('memory');
+                        }
+                      }}
                     />
                   );
                 })}
@@ -3139,15 +3541,31 @@ export default function App() {
         ) : (
           <MemoryView
             items={memory}
+            ideas={ideas}
+            ideasLoading={ideasLoading}
+            ideasError={ideasError}
+            ideasInvalidationSeq={ideasInvalidationSeq}
             assistantName={assistantName}
             largeText={isLarge}
             onAdd={handleAddMemory}
             onUpdate={handleUpdateMemory}
             onDelete={handleDeleteMemory}
+            onLoadIdeas={handleLoadIdeas}
+            onRefreshIdeas={handleRefreshIdeas}
+            onDismissIdea={handleDismissIdea}
+            onRunIdea={handleRunIdea}
             onBackToChat={() => setActiveView('chat')}
             onStartChatWithPrompt={(promptText) => {
               setActiveView('chat');
               setInput(promptText);
+            }}
+            onSendChatPrompt={(promptText) => {
+              setActiveView('chat');
+              if (waitingReplyRef.current || inFlightCardIdsRef.current.has('__chat_send__')) {
+                setInput(promptText);
+              } else {
+                void sendMessage(promptText);
+              }
             }}
             onOpenBrainInspector={handleOpenBrainInspector}
           />
@@ -3162,7 +3580,9 @@ export default function App() {
         onNavigate={handleMenuNavigate}
         profile={profile}
         onToggleTextSize={(size) => void handleSaveProfile({ textSize: size })}
-        memoryCount={memory.length}
+        memoryCount={
+          memory.filter((m) => (m.category === 'goal' || m.category === 'task') && m.status !== 'done').length
+        }
         connectedAppsCount={connectedCount}
         savedVaultCount={vault.length}
         unreadChat={unreadProactive}
@@ -3188,8 +3608,14 @@ export default function App() {
           setPendingConnectPrompt(null);
           clearStoredPendingConnectPrompt();
         }}
-        onConnectorsUpdated={setConnectors}
-        onVaultUpdated={setVault}
+        onConnectorsUpdated={(next) => {
+          setConnectors(next);
+          clearIdeasUiState();
+        }}
+        onVaultUpdated={(next) => {
+          setVault(next);
+          clearIdeasUiState();
+        }}
         onDeleteVaultEntry={handleDeleteVaultEntry}
         onIntegrationsUpdated={setIntegrations}
         onStartInteractiveBank={handleStartInteractiveBank}

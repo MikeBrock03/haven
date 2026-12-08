@@ -64,7 +64,7 @@ interface MessageBubbleProps {
   isLatestMessage?: boolean;
   onQuickReply?: (text: string) => void;
   onProactiveAction?: (messageId: string, actionId: string) => Promise<void> | void;
-  onOpenMemory?: () => void;
+  onOpenMemory?: (memoryId?: string) => void;
 }
 
 const InlineCredentialCard: React.FC<{
@@ -848,9 +848,9 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                   <button
                     key={`${upd.id}-${i}`}
                     type="button"
-                    onClick={() => onOpenMemory?.()}
+                    onClick={() => onOpenMemory?.(upd.id)}
                     className="min-h-[44px] sm:min-h-[34px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#EEF6F1] hover:bg-[#DFEFE5] text-[#174A38] text-[12.5px] font-medium transition max-w-full"
-                    title="View in Things I Remember"
+                    title="View saved detail"
                   >
                     <Sparkles className="w-3 h-3 shrink-0 text-[#1D6F52]" />
                     <span className="truncate">

@@ -79,6 +79,7 @@ interface PrivacyDrawerProps {
     profile: UserProfile;
     memory: MemoryItem[];
     brain?: BrainSnapshot;
+    ideas?: import('../types').HavenIdea[];
     vault: VaultEntryMeta[];
     connectors: ConnectorsSnapshot;
     messages?: ChatMessage[];
@@ -312,6 +313,7 @@ export const PrivacyDrawer: React.FC<PrivacyDrawerProps> = ({
         profile: data.profile,
         memory: data.memory || [],
         brain: data.brain,
+        ideas: Array.isArray(data.ideas) ? data.ideas : [],
         vault: data.vault || [],
         connectors: data.connectors || { connectors: [], nudgedKeys: [] },
         messages: Array.isArray(data.messages) ? data.messages : undefined,

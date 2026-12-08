@@ -63,6 +63,7 @@ interface OnboardingFlowProps {
     profile: UserProfile;
     memory: MemoryItem[];
     brain?: import('../types').BrainSnapshot;
+    ideas?: import('../types').HavenIdea[];
     vault: VaultEntryMeta[];
     connectors: ConnectorsSnapshot;
     messages?: ChatMessage[];
@@ -507,6 +508,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
         profile: { ...data.profile, onboardingCompleted: true },
         memory: data.memory || [],
         brain: data.brain,
+        ideas: Array.isArray(data.ideas) ? data.ideas : [],
         vault: data.vault || [],
         connectors: data.connectors || { connectors: [], nudgedKeys: [] },
         messages: Array.isArray(data.messages) ? data.messages : undefined,

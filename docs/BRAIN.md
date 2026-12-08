@@ -127,9 +127,10 @@
 ## 6. Live Auto-Synced State
 
 <!-- AUTO-SYNC:START -->
-> Auto-synced from git on `main` (`89ddd7b`, 2026-12-04) via `scripts/sync-brain.mjs`.
+> Auto-synced from git on `main` (`9fdd8e3`, 2026-12-06) via `scripts/sync-brain.mjs`.
 
 ### Recent Shipped Commits (All Tracks)
+- `9fdd8e3` (2026-12-06) — Harden conversational context resilience, autonomous site resourcefulness, and domain/VM safety _[client, docs, server-brain, server]_
 - `89ddd7b` (2026-12-04) — Add Track A browser VM, VLM vision routing, and cross-site 2FA lessons to docs/LESSONS_LEARNED.md _[docs]_
 - `41fae33` (2026-12-04) — Add workspace-wide docs/LESSONS_LEARNED.md and wire into AGENTS, BRAIN, hooks, and blind-review skill _[sync-hooks, docs, scripts]_
 - `71c2dad` (2026-12-04) — Format clean human-readable 2FA prompts without raw page nav chrome _[docs, server, tests]_
@@ -144,14 +145,13 @@
 - `11fea01` (2026-12-01) — Make proactivity always-on, add active tasks and post-turn self-correction _[client, server, tests]_
 - `855651c` (2026-11-30) — Upgrade personal memory and autonomous Calendar/Gmail proactive outreach _[client, root, server, tests]_
 - `7d01f7c` (2026-11-30) — Add Haven project brain (AGENTS.md, docs/BRAIN.md, browser architecture) and workspace skills _[sync-hooks, docs]_
-- `b0a8b40` (2026-11-30) — Harden trade submit safety gate, dropdown account matching, and LLM timeout fallbacks _[server]_
 
 ### Live Codebase Inventory (Tracked / Staged)
-- **Server (`server/src/`, 19):** `agentOrchestrator.ts`, `brainStore.ts`, `browserDriver.ts`, `connectors.ts`, `cryptoHelper.ts`, `feedbackStore.ts`, `index.ts`, `linkSafety.ts`, `llmProviders.ts`, `locationService.ts`, `memoryStore.ts`, `profileStore.ts`, `pushService.ts`, `realIntegrations.ts`, `timeUtils.ts`, `types.ts`, `vault.ts`, `vmManager.ts`, `workspaceManager.ts`
-- **Server (`server/brain/`, 3):** `PROACTIVE.md`, `REFLECTION.md`, `SOUL.md`
+- **Server (`server/src/`, 21):** `agentOrchestrator.ts`, `brainStore.ts`, `browserDriver.ts`, `connectors.ts`, `conversationCompactor.ts`, `cryptoHelper.ts`, `feedbackStore.ts`, `ideasEngine.ts`, `index.ts`, `linkSafety.ts`, `llmProviders.ts`, `locationService.ts`, `memoryStore.ts`, `profileStore.ts`, `pushService.ts`, `realIntegrations.ts`, `timeUtils.ts`, `types.ts`, `vault.ts`, `vmManager.ts`, `workspaceManager.ts`
+- **Server (`server/brain/`, 4):** `PROACTIVE.md`, `REFLECTION.md`, `SELF.md`, `SOUL.md`
 - **Client UI (`client/src/components/`, 13):** `BrainInspectorModal.tsx`, `BrowserModal.tsx`, `EditorialBackdrop.tsx`, `FeedbackModal.tsx`, `HavenAvatar.tsx`, `MemoryView.tsx`, `MessageCards.tsx`, `NavMenuDrawer.tsx`, `OnboardingFlow.tsx`, `PersonalizeView.tsx`, `PrivacyDrawer.tsx`, `RealConnectModal.tsx`, `RichText.tsx`
 - **Desktop Chrome VM Worker (`browser-worker/`):** `package.json`, `provision-vm.sh`, `server.mjs`
-- **Automated Tests (`server/tests/`):** `browserDriver.test.ts`, `conversationalResilience.test.ts`, `memoryAndProactive.test.ts`
+- **Automated Tests (`server/tests/`):** `browserDriver.test.ts`, `conversationalResilience.test.ts`, `goalsAndIdeas.test.ts`, `memoryAndProactive.test.ts`, `selfAwarenessAndCompaction.test.ts`
 - **Scripts (`scripts/`):** `deploy-browser-worker.sh`, `deploy-cloud-run.sh`, `dev.mjs`, `haven-supervisor.mjs`, `setup-permanent-tunnel.sh`, `sync-brain.mjs`
 - **Brain Docs (`docs/`):** `BRAIN.md`, `BROWSER_EXECUTION_ARCHITECTURE.md`, `LESSONS_LEARNED.md`
 - **Workspace Skills (`.agents/skills/`):** `haven-blind-review`, `haven-deploy-and-verify`

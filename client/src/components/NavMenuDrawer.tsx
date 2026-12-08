@@ -3,7 +3,7 @@ import {
   X,
   MessageCircle,
   Sparkles,
-  BookOpen,
+  Target,
   LayoutGrid,
   KeyRound,
   ShieldCheck,
@@ -82,9 +82,9 @@ export const NavMenuDrawer: React.FC<NavMenuDrawerProps> = ({
     },
     {
       id: 'memory',
-      label: 'Things I Remember',
-      subtitle: 'Your dates, plans & preferences',
-      icon: <BookOpen className="w-5 h-5" />,
+      label: 'Goals & Ideas',
+      subtitle: 'Your goals & ways I can help',
+      icon: <Target className="w-5 h-5" />,
       badge: memoryCount > 0 ? memoryCount : undefined,
     },
     {

@@ -272,11 +272,22 @@ export interface VMState {
 
 export type MemoryCategory = 'task' | 'goal' | 'person' | 'preference' | 'plan' | 'idea' | 'lesson';
 
+export type GoalArea =
+  | 'health'
+  | 'finance'
+  | 'career'
+  | 'home'
+  | 'travel'
+  | 'relationships'
+  | 'interests'
+  | 'everyday';
+
 export interface MemoryItem {
   id: string;
   category: MemoryCategory;
   title: string;
   detail: string;
+  goalArea?: GoalArea;
   subject?: string;
   relevantDate?: string;
   status?: 'active' | 'done';
@@ -288,6 +299,17 @@ export interface MemoryItem {
   source: 'learned' | 'manual';
   createdAt: string;
   updatedAt: string;
+}
+
+export interface HavenIdea {
+  id: string;
+  title: string;
+  whyItFits: string;
+  actionLabel: string;
+  prompt: string;
+  area: GoalArea;
+  source: 'personalized' | 'starter';
+  createdAt: string;
 }
 
 export interface BrainNoteSummary {

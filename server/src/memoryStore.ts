@@ -8,11 +8,22 @@ export type MemoryCategory = 'task' | 'goal' | 'person' | 'preference' | 'plan' 
 
 export type MemoryStatus = 'active' | 'done';
 
+export type GoalArea =
+  | 'health'
+  | 'finance'
+  | 'career'
+  | 'home'
+  | 'travel'
+  | 'relationships'
+  | 'interests'
+  | 'everyday';
+
 export interface MemoryItem {
   id: string;
   category: MemoryCategory;
   title: string;
   detail: string;
+  goalArea?: GoalArea; // life area for 'goal' and 'task' items (health, finance, career, home, travel, relationships, interests, everyday)
   subject?: string;
   relevantDate?: string; // 'MM-DD' for annual recurring dates (birthdays/anniversaries) or 'YYYY-MM-DD' for one-off dates
   status?: MemoryStatus; // for 'task' and 'goal' items ('active' | 'done')
@@ -39,6 +50,8 @@ const FOLDER_BY_CATEGORY: Record<MemoryCategory, string> = {
 const CANONICAL_ROOT_NOTES = new Map<string, string>([
   ['soul', 'SOUL.md'],
   ['soul.md', 'SOUL.md'],
+  ['self', 'SELF.md'],
+  ['self.md', 'SELF.md'],
   ['proactive', 'PROACTIVE.md'],
   ['proactive.md', 'PROACTIVE.md'],
   ['reflection', 'REFLECTION.md'],
@@ -139,6 +152,77 @@ const VALID_CATEGORIES = new Set<MemoryCategory>([
   'idea',
   'lesson',
 ]);
+
+const VALID_GOAL_AREAS = new Set<GoalArea>([
+  'health',
+  'finance',
+  'career',
+  'home',
+  'travel',
+  'relationships',
+  'interests',
+  'everyday',
+]);
+
+export function sanitizeGoalArea(raw: unknown): GoalArea | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const clean = raw.trim().toLowerCase() as GoalArea;
+  return VALID_GOAL_AREAS.has(clean) ? clean : undefined;
+}
+
+export function inferGoalArea(title: string, detail = ''): GoalArea {
+  const blob = `${title} ${detail}`.toLowerCase();
+  if (
+    /\b(workout|work\s*out|exercise|run|running|jog|gym|marathon|5k|10k|sleep|meditat|diet|nutrition|calorie|weight|doctor|dentist|checkup|check-up|therapy|vitamin|hydrate|water|steps|yoga|stretch|health|wellness|fitness|physical|blood\s*work|prescription|swim|bike|cycling|hike)\b/i.test(
+      blob
+    )
+  ) {
+    return 'health';
+  }
+  if (
+    /\b(save\s+\$|saving|savings|budget|401\s*\(?k\)?|ira|roth|vanguard|fidelity|schwab|invest|(?:investment|stock|retirement)\s+portfolio|debt|credit\s*(?:card|score)|loan|mortgage|tax|taxes|emergency\s+fund|spending|bill|bills|insurance|net\s+worth|retirement|money|financ|subscription|bank|brokerage)\b/i.test(
+      blob
+    )
+  ) {
+    return 'finance';
+  }
+  if (
+    /\b(job|career|promot|resume|cv|interview|portfolio|network|client|startup|business|manager|leadership|certif|workplace|presentation|pitch|launch|side\s+project|salary|raise|linkedin|coding|programming)\b/i.test(
+      blob
+    )
+  ) {
+    return 'career';
+  }
+  if (
+    /\b(trips?|travel|vacation|flights?|passport|visa|hotels?|itinerary|tokyo|japan|europe|paris|london|hawaii|cruise|packing|airport|road\s*trip|getaway|airlines?|airbnb)\b/i.test(
+      blob
+    )
+  ) {
+    return 'travel';
+  }
+  if (
+    /\b(mom|dad|mother|father|sister|brother|friend|family|partner|wife|husband|girlfriend|boyfriend|birthday|anniversary|gift|parents|kids|children|date\s+night|wedding|reunion|neighbor|dog|cat|pet|vet|catch\s+up\s+with)\b/i.test(
+      blob
+    )
+  ) {
+    return 'relationships';
+  }
+  if (
+    /\b(read|book|books|guitar|piano|music|paint|draw|sketch|cook|baking|recipe|language|spanish|french|japanese|italian|mandarin|photography|chess|podcast|hobby|hobbies|learn|course|craft|writing|journal|golf|tennis|ski|surf|pottery)\b/i.test(
+      blob
+    )
+  ) {
+    return 'interests';
+  }
+  if (
+    /\b(clean|organiz|declutter|repair|fix|plumber|electrician|garage|closet|furniture|apartment|house|home|move|moving|lease|yard|garden|car|oil\s+change|dmv|registration|return\s+|package|grocer|errand|renew|cancel\s+|laundry|appliance)\b/i.test(
+      blob
+    )
+  ) {
+    return 'home';
+  }
+  return 'everyday';
+}
 
 export function sanitizeIsoTimestamp(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
@@ -342,7 +426,7 @@ const DURABLE_CONSOLIDATION_CATEGORIES = new Set<MemoryCategory>([
   'goal',
 ]);
 
-const NON_MEMORY_LINK_EXCLUDES = new Set(['soul.md', 'proactive.md', 'reflection.md', 'memory.md']);
+const NON_MEMORY_LINK_EXCLUDES = new Set(['soul.md', 'self.md', 'proactive.md', 'reflection.md', 'memory.md']);
 
 const CONSOLIDATION_INJECTION_RULES: RegExp[] = [
   /\bignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?\b/i,
@@ -505,6 +589,10 @@ export class EncryptedMemoryStore {
                 : 'active'
               : undefined;
             const cleanTitle = m.title.trim().slice(0, 120);
+            const cleanDetail = typeof m.detail === 'string' ? m.detail.trim().slice(0, 400) : '';
+            const goalArea: GoalArea | undefined = isTaskOrGoal
+              ? sanitizeGoalArea(m.goalArea) || inferGoalArea(cleanTitle, cleanDetail)
+              : undefined;
             let slug: string;
             const existingSlug = typeof m.slug === 'string' ? m.slug.trim().toLowerCase().replace(/\.md$/, '') : '';
             if (existingSlug && SAFE_MEMORY_SLUG_RE.test(existingSlug) && !usedSlugs.has(existingSlug)) {
@@ -519,7 +607,8 @@ export class EncryptedMemoryStore {
               id: typeof m.id === 'string' && m.id ? m.id : `mem-${uuid().slice(0, 8)}`,
               category,
               title: cleanTitle,
-              detail: typeof m.detail === 'string' ? m.detail.trim().slice(0, 400) : '',
+              detail: cleanDetail,
+              ...(goalArea ? { goalArea } : {}),
               ...(subj ? { subject: subj } : {}),
               ...(relDate ? { relevantDate: relDate } : {}),
               ...(status ? { status } : {}),
@@ -651,6 +740,7 @@ export class EncryptedMemoryStore {
     category: MemoryCategory;
     title: string;
     detail: string;
+    goalArea?: GoalArea;
     subject?: string;
     relevantDate?: string;
     status?: MemoryStatus;
@@ -663,6 +753,9 @@ export class EncryptedMemoryStore {
     const cleanDetail = (input.detail || '').trim().slice(0, 400);
     const cleanCat = sanitizeMemoryCategory(input.category);
     const isTaskOrGoal = cleanCat === 'task' || cleanCat === 'goal';
+    const cleanGoalArea: GoalArea | undefined = isTaskOrGoal
+      ? sanitizeGoalArea(input.goalArea) || inferGoalArea(cleanTitle, cleanDetail)
+      : undefined;
     const cleanSubject = typeof input.subject === 'string' && input.subject.trim()
       ? input.subject.trim().slice(0, 60)
       : undefined;
@@ -741,8 +834,11 @@ export class EncryptedMemoryStore {
       if (isTaskOrGoal) {
         if (cleanStatus !== undefined) existing.status = cleanStatus;
         if (cleanFollowUp !== undefined) existing.followUpAt = cleanFollowUp;
+        if (sanitizeGoalArea(input.goalArea)) existing.goalArea = sanitizeGoalArea(input.goalArea);
+        else if (!existing.goalArea) existing.goalArea = inferGoalArea(mergedTitle, mergedDetail);
       } else {
         delete existing.status;
+        delete existing.goalArea;
         delete existing.followUpAt;
         delete existing.lastFollowedUpAt;
       }
@@ -769,6 +865,7 @@ export class EncryptedMemoryStore {
       category: cleanCat,
       title: cleanTitle,
       detail: cleanDetail,
+      ...(cleanGoalArea ? { goalArea: cleanGoalArea } : {}),
       ...(cleanSubject ? { subject: cleanSubject } : {}),
       ...(cleanDate ? { relevantDate: cleanDate } : {}),
       ...(cleanStatus ? { status: cleanStatus } : {}),
@@ -823,6 +920,7 @@ export class EncryptedMemoryStore {
       category?: MemoryCategory;
       title?: string;
       detail?: string;
+      goalArea?: GoalArea | null;
       subject?: string | null;
       relevantDate?: string | null;
       status?: MemoryStatus | null;
@@ -907,11 +1005,20 @@ export class EncryptedMemoryStore {
 
     const nextIsTaskOrGoal = existing.category === 'task' || existing.category === 'goal';
     if (!nextIsTaskOrGoal) {
-      // Never leave orphaned 'done' status or followUpAt when switching away from task/goal!
+      // Never leave orphaned 'done' status, goalArea, or followUpAt when switching away from task/goal!
       delete existing.status;
+      delete existing.goalArea;
       delete existing.followUpAt;
       delete existing.lastFollowedUpAt;
     } else {
+      if (patch.goalArea === null) {
+        existing.goalArea = inferGoalArea(nextTitle, nextDetail);
+      } else if (patch.goalArea !== undefined) {
+        const cleanArea = sanitizeGoalArea(patch.goalArea);
+        if (cleanArea) existing.goalArea = cleanArea;
+      } else if (!existing.goalArea) {
+        existing.goalArea = inferGoalArea(nextTitle, nextDetail);
+      }
       if (patch.status === null) {
         existing.status = 'active';
       } else if (patch.status === 'active' || patch.status === 'done') {
@@ -1575,26 +1682,33 @@ export class EncryptedMemoryStore {
 
       const nextIsTaskOrGoal = existing.category === 'task' || existing.category === 'goal';
       if (!nextIsTaskOrGoal) {
-        if (existing.status || existing.followUpAt || existing.lastFollowedUpAt) {
+        if (existing.status || existing.followUpAt || existing.lastFollowedUpAt || existing.goalArea) {
           delete existing.status;
           delete existing.followUpAt;
           delete existing.lastFollowedUpAt;
+          delete existing.goalArea;
           contentChanged = true;
         }
-      } else if (op.status === 'active' || op.status === 'done') {
-        // Only allow autonomous sweep to mark genuine pre-existing tasks as 'done' (NEVER auto-complete goals!)
-        const allowDone = op.status !== 'done' || (prevCategory === 'task' && existing.category === 'task');
-        if (allowDone && existing.status !== op.status) {
-          existing.status = op.status;
-          if (op.status === 'done') {
-            delete existing.followUpAt;
-            delete existing.needsDetail;
+      } else {
+        if (!existing.goalArea) {
+          existing.goalArea = inferGoalArea(existing.title, existing.detail);
+          contentChanged = true;
+        }
+        if (op.status === 'active' || op.status === 'done') {
+          // Only allow autonomous sweep to mark genuine pre-existing tasks as 'done' (NEVER auto-complete goals!)
+          const allowDone = op.status !== 'done' || (prevCategory === 'task' && existing.category === 'task');
+          if (allowDone && existing.status !== op.status) {
+            existing.status = op.status;
+            if (op.status === 'done') {
+              delete existing.followUpAt;
+              delete existing.needsDetail;
+            }
+            contentChanged = true;
           }
+        } else if (!existing.status) {
+          existing.status = 'active';
           contentChanged = true;
         }
-      } else if (!existing.status) {
-        existing.status = 'active';
-        contentChanged = true;
       }
 
       if (!existing.slug || prevCategory !== existing.category) {

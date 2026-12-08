@@ -10,9 +10,16 @@ import { RemoteBrowserWorkerClient, getRemoteWorkerConfigFromEnv } from './brows
 import { CONNECTOR_META, type ConnectorId } from './connectors.js';
 import { cancelPendingWritesUnder, flushAllPendingFileWritesAsync, recordFileWriteNow } from './cryptoHelper.js';
 import { FeedbackStore, type FeedbackKind } from './feedbackStore.js';
+import { WorkspaceIdeasRateLimiter } from './ideasEngine.js';
 import { listAvailableModels, testEngineConnection } from './llmProviders.js';
 import { reverseGeocodeLocation } from './locationService.js';
-import { isUnsafeSecretMemory, type MemoryCategory, type MemoryStatus } from './memoryStore.js';
+import {
+  isUnsafeSecretMemory,
+  sanitizeGoalArea,
+  type GoalArea,
+  type MemoryCategory,
+  type MemoryStatus,
+} from './memoryStore.js';
 import {
   buildGoogleOAuthUrl,
   clearGoogleOAuthTokens,
@@ -127,6 +134,7 @@ const feedbackStore = new FeedbackStore(DATA_ROOT);
 const feedbackTimestamps = new Map<string, number[]>();
 const brainSweepTimestamps = new Map<string, number[]>();
 const manualBrainSweepInFlight = new Set<string>();
+const ideasRateLimiter = new WorkspaceIdeasRateLimiter();
 
 function getBrainSweepThrottleError(workspaceId: string): string | null {
   const now = Date.now();
@@ -776,6 +784,7 @@ app.get('/api/bootstrap', async (req, res) => {
     vault: ws.vault.listMasked(),
     audit: ws.vault.getAuditLog(),
     memory: ws.memory.list(),
+    ideas: ws.agent.getIdeasSnapshot().ideas,
     profile: ws.profile.get(),
     connectors: ws.connectors.getSnapshot(),
     integrations: {
@@ -905,6 +914,7 @@ app.post('/api/proactive/:messageId/action', async (req, res) => {
     res.status(404).json({ ok: false, error: result.error || 'Proactive action not found' });
     return;
   }
+  await flushAllPendingFileWritesAsync();
   res.json({
     ok: true,
     stale: Boolean(result.stale),
@@ -914,7 +924,13 @@ app.post('/api/proactive/:messageId/action', async (req, res) => {
     connectors: ws.connectors.getSnapshot(),
   });
   if (result.promptToRun) {
-    void ws.agent.handleUserMessage(result.promptToRun, { fromProactiveAction: true });
+    void ws.agent
+      .handleUserMessage(result.promptToRun, {
+        fromProactiveAction: true,
+        ...(result.proactiveSourceText ? { proactiveSourceText: result.proactiveSourceText } : {}),
+        ...(result.proactiveSource ? { proactiveSource: result.proactiveSource } : {}),
+      })
+      .catch(() => {});
   }
 });
 
@@ -1281,11 +1297,13 @@ app.get('/api/oauth/google/callback', async (req, res) => {
       sentOk,
       markBackgroundSynced: true,
     });
+    ws.agent.clearCachedIdeas();
     ws.vault.recordAudit({
       category: 'egress_allow',
       summary: `Connected Google Calendar & Gmail${email ? ` (${email})` : ''}`,
       detail: `Official Google Sign-In · Loaded ${events.length} events and ${emails.length} recent emails`,
     });
+    await flushAllPendingFileWritesAsync();
     // Quietly run a proactive check shortly after Google connects (skips if user is actively resuming a chat turn!)
     const connectedWid = verifiedState.wid;
     setTimeout(() => {
@@ -1406,11 +1424,13 @@ app.post('/api/plaid/exchange', async (req, res) => {
       synced.institutionNames,
       synced.holdings
     );
+    ws.agent.clearCachedIdeas();
     ws.vault.recordAudit({
       category: 'egress_allow',
       summary: `Connected ${synced.institutionName} via Plaid (read-only)`,
       detail: `Loaded ${synced.accounts.length} accounts, ${synced.holdings.length} holdings, and ${synced.transactions.length} recent transactions`,
     });
+    await flushAllPendingFileWritesAsync();
     res.json({
       ok: true,
       count: synced.transactions.length,
@@ -1461,9 +1481,18 @@ app.get('/api/profile', (_req, res) => {
   res.json({ profile: ws.profile.get() });
 });
 
-app.post('/api/profile', (req, res) => {
+app.post('/api/profile', async (req, res) => {
   const ws = getReqWorkspace(res);
+  const prev = ws.profile.get();
   const updated = ws.profile.update(req.body || {});
+  if (
+    prev.homeLocation !== updated.homeLocation ||
+    prev.userName !== updated.userName ||
+    prev.assistantName !== updated.assistantName
+  ) {
+    ws.agent.clearCachedIdeas();
+  }
+  await flushAllPendingFileWritesAsync();
   res.json({ ok: true, profile: updated });
 });
 
@@ -1503,6 +1532,8 @@ app.post('/api/location', async (req, res) => {
       };
     }
     const updated = ws.profile.update(patch);
+    ws.agent.clearCachedIdeas();
+    await flushAllPendingFileWritesAsync();
     res.json({ ok: true, profile: updated });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
@@ -1515,12 +1546,13 @@ app.get('/api/memory', (_req, res) => {
   res.json({ items: ws.memory.list() });
 });
 
-app.post('/api/memory', (req, res) => {
+app.post('/api/memory', async (req, res) => {
   const ws = getReqWorkspace(res);
   const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
     category?: MemoryCategory;
     title?: unknown;
     detail?: unknown;
+    goalArea?: unknown;
     subject?: unknown;
     relevantDate?: unknown;
     status?: unknown;
@@ -1530,6 +1562,14 @@ app.post('/api/memory', (req, res) => {
   };
   const cleanTitle = typeof body.title === 'string' ? body.title.trim() : '';
   const cleanDetail = typeof body.detail === 'string' ? body.detail.trim() : '';
+  const cleanGoalArea: GoalArea | undefined =
+    body.goalArea !== undefined && body.goalArea !== null && body.goalArea !== ''
+      ? sanitizeGoalArea(body.goalArea)
+      : undefined;
+  if (body.goalArea !== undefined && body.goalArea !== null && body.goalArea !== '' && !cleanGoalArea) {
+    res.status(400).json({ error: 'Invalid goalArea' });
+    return;
+  }
   const cleanSubject = typeof body.subject === 'string' && body.subject.trim() ? body.subject.trim() : undefined;
   const cleanDate =
     typeof body.relevantDate === 'string' && body.relevantDate.trim() ? body.relevantDate.trim() : undefined;
@@ -1565,6 +1605,7 @@ app.post('/api/memory', (req, res) => {
       category: body.category || 'idea',
       title: cleanTitle,
       detail: cleanDetail,
+      ...(cleanGoalArea ? { goalArea: cleanGoalArea } : {}),
       subject: cleanSubject,
       relevantDate: cleanDate,
       status: cleanStatus,
@@ -1574,13 +1615,14 @@ app.post('/api/memory', (req, res) => {
       source: 'manual',
     });
     ws.agent.touchActivity();
+    await flushAllPendingFileWritesAsync();
     res.json({ ok: true, item, items: ws.memory.list() });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Could not save memory note.' });
   }
 });
 
-app.patch('/api/memory/:id', (req, res) => {
+app.patch('/api/memory/:id', async (req, res) => {
   const ws = getReqWorkspace(res);
   const existing = ws.memory.getById(req.params.id);
   if (!existing) {
@@ -1591,6 +1633,7 @@ app.patch('/api/memory/:id', (req, res) => {
     category?: MemoryCategory;
     title?: unknown;
     detail?: unknown;
+    goalArea?: unknown;
     subject?: unknown;
     relevantDate?: unknown;
     status?: unknown;
@@ -1605,6 +1648,17 @@ app.patch('/api/memory/:id', (req, res) => {
   if (body.detail !== undefined && typeof body.detail !== 'string') {
     res.status(400).json({ error: 'detail must be a string' });
     return;
+  }
+  let cleanGoalAreaPatch: GoalArea | null | undefined = undefined;
+  if (body.goalArea === null || body.goalArea === '') {
+    cleanGoalAreaPatch = null;
+  } else if (body.goalArea !== undefined) {
+    const parsedArea = sanitizeGoalArea(body.goalArea);
+    if (!parsedArea) {
+      res.status(400).json({ error: 'Invalid goalArea' });
+      return;
+    }
+    cleanGoalAreaPatch = parsedArea;
   }
   if (body.status !== undefined && body.status !== null && body.status !== 'active' && body.status !== 'done') {
     res.status(400).json({ error: 'status must be active or done' });
@@ -1642,6 +1696,7 @@ app.patch('/api/memory/:id', (req, res) => {
       body.category !== undefined ||
       typeof body.title === 'string' ||
       typeof body.detail === 'string' ||
+      cleanGoalAreaPatch !== undefined ||
       body.subject !== undefined ||
       body.relevantDate !== undefined ||
       body.links !== undefined;
@@ -1649,6 +1704,7 @@ app.patch('/api/memory/:id', (req, res) => {
       ...(body.category !== undefined ? { category: body.category } : {}),
       ...(typeof body.title === 'string' ? { title: body.title } : {}),
       ...(typeof body.detail === 'string' ? { detail: body.detail } : {}),
+      ...(cleanGoalAreaPatch !== undefined ? { goalArea: cleanGoalAreaPatch } : {}),
       ...(body.subject === null || typeof body.subject === 'string' ? { subject: body.subject } : {}),
       ...(body.relevantDate === null || typeof body.relevantDate === 'string'
         ? { relevantDate: body.relevantDate }
@@ -1674,20 +1730,110 @@ app.patch('/api/memory/:id', (req, res) => {
       return;
     }
     ws.agent.touchActivity();
+    ws.agent.clearCachedIdeas();
+    await flushAllPendingFileWritesAsync();
     res.json({ ok: true, item: updated, items: ws.memory.list() });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Could not update memory note.' });
   }
 });
 
-app.delete('/api/memory/:id', (req, res) => {
+app.delete('/api/memory/:id', async (req, res) => {
   const ws = getReqWorkspace(res);
   ws.agent.touchActivity();
   const deleted = ws.memory.delete(req.params.id);
+  if (deleted) {
+    ws.agent.clearCachedIdeas();
+    await flushAllPendingFileWritesAsync();
+  }
   res.json({ ok: deleted, items: ws.memory.list() });
 });
 
-// Encrypted Linked-Markdown Brain API (SOUL.md, PROACTIVE.md, REFLECTION.md + per-user MEMORY.md, USER.md & linked notes)
+// Personalized Ideas API (cached & encrypted per workspace, generated from what Haven privately knows)
+app.get('/api/ideas', async (_req, res) => {
+  const ws = getReqWorkspace(res);
+  ws.agent.touchActivity();
+  try {
+    const allowLlm = ideasRateLimiter.canAutoGenerateLlm(ws.id);
+    const snapshot = await ws.agent.getOrGenerateIdeas({
+      allowLlm,
+      onLlmStart: () => ideasRateLimiter.recordLlmGeneration(ws.id, 'auto'),
+    });
+    await flushAllPendingFileWritesAsync();
+    res.json({ ok: true, ...snapshot });
+  } catch (err) {
+    console.error('[Ideas] fetch error:', err);
+    res.status(502).json({ error: 'Could not load ideas right now — please try again in a moment.' });
+  }
+});
+
+app.post('/api/ideas/refresh', async (_req, res) => {
+  const ws = getReqWorkspace(res);
+  ws.agent.touchActivity();
+  const needsLlm = ws.agent.hasIdeasPersonalizationSignal();
+  if (needsLlm) {
+    const check = ideasRateLimiter.checkManualRefresh(ws.id);
+    if (!check.allowed) {
+      res.status(429).json({
+        error: check.error || 'Please wait a moment before refreshing ideas again.',
+        retryAfterSec: check.retryAfterSec,
+      });
+      return;
+    }
+  }
+  try {
+    const snapshot = await ws.agent.getOrGenerateIdeas({
+      force: true,
+      onLlmStart: () => ideasRateLimiter.recordLlmGeneration(ws.id, 'manual'),
+    });
+    await flushAllPendingFileWritesAsync();
+    res.json({ ok: true, ...snapshot });
+  } catch (err) {
+    console.error('[Ideas] refresh error:', err);
+    res.status(502).json({ error: 'Could not refresh ideas right now — please try again shortly.' });
+  }
+});
+
+app.post('/api/ideas/:id/dismiss', async (req, res) => {
+  const ws = getReqWorkspace(res);
+  ws.agent.touchActivity();
+  const result = ws.agent.dismissIdea(req.params.id);
+  await flushAllPendingFileWritesAsync();
+  res.json({ ok: result.dismissed, ...result.snapshot });
+});
+
+// Server-enforced Idea execution: runs ONLY the persisted, sanitized idea prompt with full
+// indirect-prompt-injection guardrails (`fromProactiveAction: true`: blocks alert muting,
+// DNS/HTTPS probing, site login hijacking, memory deletion/overwrites, and unconfirmed mutations).
+app.post('/api/ideas/:id/run', async (req, res) => {
+  const ws = getReqWorkspace(res);
+  ws.agent.touchActivity();
+  const idea = ws.agent.getIdeaById(req.params.id);
+  if (!idea) {
+    res.status(404).json({ error: 'That idea is no longer available — try refreshing your ideas.' });
+    return;
+  }
+  const { viewport, timeZone } = (req.body || {}) as {
+    viewport?: 'mobile' | 'desktop';
+    timeZone?: string;
+  };
+  if (typeof timeZone === 'string' && timeZone.trim() && timeZone.trim() !== ws.profile.getTimeZone()) {
+    ws.profile.update({ timeZone: timeZone.trim() });
+  }
+  if (viewport === 'mobile' || viewport === 'desktop') {
+    await ws.vm.setViewportMode(viewport);
+  }
+  res.json({ ok: true, ideaId: idea.id });
+  const ideaContext = `${idea.title} — ${idea.whyItFits}`.slice(0, 260);
+  void ws.agent
+    .handleUserMessage(idea.prompt, {
+      fromProactiveAction: true,
+      proactiveSourceText: ideaContext,
+    })
+    .catch(() => {});
+});
+
+// Encrypted Linked-Markdown Brain API (SOUL.md, SELF.md, PROACTIVE.md, REFLECTION.md + per-user MEMORY.md, USER.md & linked notes)
 app.get('/api/brain', (_req, res) => {
   const ws = getReqWorkspace(res);
   ws.agent.touchActivity();
@@ -1773,6 +1919,8 @@ app.put('/api/brain/note', async (req, res) => {
     const result = ws.brain.saveUserNote(body.path, body.content, {
       createOnly: body.createOnly === true,
     });
+    ws.agent.clearCachedIdeas();
+    await flushAllPendingFileWritesAsync();
     res.json({
       ok: true,
       note: result.note,
@@ -1784,7 +1932,7 @@ app.put('/api/brain/note', async (req, res) => {
   }
 });
 
-app.delete('/api/brain/note', (req, res) => {
+app.delete('/api/brain/note', async (req, res) => {
   const ws = getReqWorkspace(res);
   ws.agent.touchActivity();
   const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { path?: unknown };
@@ -1800,6 +1948,10 @@ app.delete('/api/brain/note', (req, res) => {
   }
   try {
     const result = ws.brain.deleteUserNote(rawPath);
+    if (result.deleted) {
+      ws.agent.clearCachedIdeas();
+      await flushAllPendingFileWritesAsync();
+    }
     res.json({
       ok: true,
       deleted: result.deleted,
@@ -1830,11 +1982,13 @@ app.post('/api/connect/calendar/ics', async (req, res) => {
           ? 'Outlook Calendar'
           : host;
     const snap = ws.connectors.connectRealCalendar(events, sourceLabel, normalizedUrl);
+    ws.agent.clearCachedIdeas();
     ws.vault.recordAudit({
       category: 'egress_allow',
       summary: `Connected real calendar (${sourceLabel})`,
       detail: `Loaded ${events.length} real events privately on your device`,
     });
+    await flushAllPendingFileWritesAsync();
     res.json({
       ok: true,
       count: events.length,
@@ -1892,11 +2046,13 @@ app.post('/api/connect/email/imap', async (req, res) => {
       password: appPassword.replace(/\s+/g, ''),
     });
     const snap = ws.connectors.connectRealEmail(result.emails, email.trim());
+    ws.agent.clearCachedIdeas();
     ws.vault.recordAudit({
       category: 'egress_allow',
       summary: `Connected real email (${email.trim()}) strictly read-only`,
       detail: `Loaded ${result.emails.length} recent inbox headers via TLS IMAP (${result.host})`,
     });
+    await flushAllPendingFileWritesAsync();
     res.json({
       ok: true,
       count: result.emails.length,
@@ -1910,7 +2066,7 @@ app.post('/api/connect/email/imap', async (req, res) => {
   }
 });
 
-app.post('/api/connect/bank', (req, res) => {
+app.post('/api/connect/bank', async (req, res) => {
   const ws = getReqWorkspace(res);
   const { siteName, domain, username, password } = req.body as {
     siteName?: string;
@@ -1930,11 +2086,13 @@ app.post('/api/connect/bank', (req, res) => {
     username: username.trim(),
     password,
   });
+  ws.agent.clearCachedIdeas();
   ws.vault.recordAudit({
     category: 'vault_inject',
     summary: `Locked ${cleanSite} sign-in in your private workspace`,
     detail: `Domain-pinned strictly to ${cleanDomain}`,
   });
+  await flushAllPendingFileWritesAsync();
   res.json({ ok: true, entries: ws.vault.listMasked() });
 });
 
@@ -2064,11 +2222,13 @@ app.post('/api/connect/bank/interactive-save', async (req, res) => {
         fields: { signIn: 'Signed in directly (no password stored)' },
       });
     }
+    ws.agent.clearCachedIdeas();
     ws.vault.recordAudit({
       category: 'vault_inject',
       summary: `Saved private browser session for ${cleanSite}`,
       detail: `Signed in directly on ${cleanDomain} — no password entered in Haven`,
     });
+    await flushAllPendingFileWritesAsync();
     await ws.vm.shred(`Saved ${cleanSite} session`);
     res.json({ ok: true, entries: ws.vault.listMasked(), vm: ws.vm.getState() });
   } catch (err) {
@@ -2085,22 +2245,27 @@ app.post('/api/connectors/:id/disconnect', async (req, res) => {
     res.status(400).json({ error: 'Invalid connector id' });
     return;
   }
-  const snap = ws.connectors.disconnect(id);
-  if ((id === 'calendar' || id === 'gmail') && !ws.connectors.isConnected('calendar') && !ws.connectors.isConnected('gmail')) {
-    clearGoogleOAuthTokens(ws.dataDir);
-  }
   if (id === 'plaid') {
     await removeAllPlaidItems(ws.dataDir).catch(() => {});
   }
+  if (
+    (id === 'calendar' || id === 'gmail') &&
+    (id === 'calendar' ? !ws.connectors.isConnected('gmail') : !ws.connectors.isConnected('calendar'))
+  ) {
+    clearGoogleOAuthTokens(ws.dataDir);
+  }
+  const snap = ws.connectors.disconnect(id);
+  ws.agent.clearCachedIdeas();
   ws.vault.recordAudit({
     category: 'vm_lifecycle',
     summary: `Disconnected ${CONNECTOR_META[id].name}`,
     detail: 'Cached items cleared from this device',
   });
+  await flushAllPendingFileWritesAsync();
   res.json({ ok: true, connectors: snap });
 });
 
-app.post('/api/connectors/:id', (req, res) => {
+app.post('/api/connectors/:id', async (req, res) => {
   const ws = getReqWorkspace(res);
   const id = req.params.id as ConnectorId;
   const { enabled } = req.body as { enabled?: boolean };
@@ -2109,13 +2274,18 @@ app.post('/api/connectors/:id', (req, res) => {
     return;
   }
   if (!enabled) {
-    const snap = ws.connectors.disconnect(id);
-    if ((id === 'calendar' || id === 'gmail') && !ws.connectors.isConnected('calendar') && !ws.connectors.isConnected('gmail')) {
+    if (id === 'plaid') {
+      await removeAllPlaidItems(ws.dataDir).catch(() => {});
+    }
+    if (
+      (id === 'calendar' || id === 'gmail') &&
+      (id === 'calendar' ? !ws.connectors.isConnected('gmail') : !ws.connectors.isConnected('calendar'))
+    ) {
       clearGoogleOAuthTokens(ws.dataDir);
     }
-    if (id === 'plaid') {
-      void removeAllPlaidItems(ws.dataDir).catch(() => {});
-    }
+    const snap = ws.connectors.disconnect(id);
+    ws.agent.clearCachedIdeas();
+    await flushAllPendingFileWritesAsync();
     res.json({ ok: true, connectors: snap });
     return;
   }
@@ -2126,6 +2296,7 @@ app.post('/api/connectors/:id', (req, res) => {
     return;
   }
   const snap = ws.connectors.setEnabled(id, true);
+  await flushAllPendingFileWritesAsync();
   res.json({ ok: true, connectors: snap });
 });
 
@@ -2140,6 +2311,8 @@ const BACKUP_FILE_NAMES = [
   '.haven-google-oauth.enc',
   '.haven-plaid-items.enc',
   '.haven-messages.enc',
+  '.haven-context.enc',
+  '.haven-ideas.enc',
 ] as const;
 
 app.post('/api/backup/export', async (req, res) => {
@@ -2298,6 +2471,7 @@ app.post('/api/backup/restore', async (req, res) => {
       vault: restoredVault,
       connectors: restoredConnectors,
       messages: restoredMessages,
+      ideas: ws.agent.getIdeasSnapshot().ideas,
     });
   } catch {
     res.status(400).json({
@@ -2338,6 +2512,8 @@ app.post('/api/vm/shred', async (req, res) => {
     ws.agent.clearRecentSiteSessions(undefined, { deferQueueDrain: true });
     if (!keepSavedSessions) {
       ws.vault.clearAllSiteSessions();
+      ws.agent.clearCachedIdeas();
+      await flushAllPendingFileWritesAsync();
     }
     const wiped = await ws.vm.shred('Erased by user', { wipeProfile: !keepSavedSessions });
     if (!wiped) {
@@ -2485,7 +2661,7 @@ app.get('/api/vault', (_req, res) => {
   res.json({ entries: ws.vault.listMasked() });
 });
 
-app.post('/api/vault', (req, res) => {
+app.post('/api/vault', async (req, res) => {
   const ws = getReqWorkspace(res);
   const { id, label, vaultRef, pinnedDomains, fields } = req.body as {
     id?: string;
@@ -2516,6 +2692,8 @@ app.post('/api/vault', (req, res) => {
     pinnedDomains: validDomains,
     fields: fields || {},
   });
+  ws.agent.clearCachedIdeas();
+  await flushAllPendingFileWritesAsync();
   res.json({ ok: true, entry: saved, entries: ws.vault.listMasked() });
 });
 
@@ -2523,13 +2701,17 @@ app.delete('/api/vault/:id', async (req, res) => {
   const ws = getReqWorkspace(res);
   const existing = ws.vault.listMasked().find((e) => e.id === req.params.id);
   const deleted = ws.vault.deleteEntry(req.params.id);
-  if (deleted && existing && existing.pinnedDomains.length > 0) {
-    for (const d of existing.pinnedDomains) {
-      await ws.vm.clearContextCookies(d).catch(() => {});
+  if (deleted) {
+    ws.agent.clearCachedIdeas();
+    if (existing && existing.pinnedDomains.length > 0) {
+      for (const d of existing.pinnedDomains) {
+        await ws.vm.clearContextCookies(d).catch(() => {});
+      }
+      // Always wipe the remote desktop profile whenever any saved site login is removed so
+      // cookies/localStorage/IndexedDB for that site can never linger on disk (remaining sites auto-restore from vault).
+      await ws.vm.wipePersistentProfile().catch(() => {});
     }
-    // Always wipe the remote desktop profile whenever any saved site login is removed so
-    // cookies/localStorage/IndexedDB for that site can never linger on disk (remaining sites auto-restore from vault).
-    await ws.vm.wipePersistentProfile().catch(() => {});
+    await flushAllPendingFileWritesAsync();
   }
   res.json({ ok: deleted, entries: ws.vault.listMasked() });
 });
