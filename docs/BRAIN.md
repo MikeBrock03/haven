@@ -127,9 +127,10 @@
 ## 6. Live Auto-Synced State
 
 <!-- AUTO-SYNC:START -->
-> Auto-synced from git on `main` (`9fdd8e3`, 2026-12-06) via `scripts/sync-brain.mjs`.
+> Auto-synced from git on `HEAD` (`4fa4d4a`, 2026-12-08) via `scripts/sync-brain.mjs`.
 
 ### Recent Shipped Commits (All Tracks)
+- `4fa4d4a` (2026-12-08) — Add Goals & Ideas experience, Haven self-awareness, encrypted compaction, and single-topic focus _[client, docs, server-brain, server]_
 - `9fdd8e3` (2026-12-06) — Harden conversational context resilience, autonomous site resourcefulness, and domain/VM safety _[client, docs, server-brain, server]_
 - `89ddd7b` (2026-12-04) — Add Track A browser VM, VLM vision routing, and cross-site 2FA lessons to docs/LESSONS_LEARNED.md _[docs]_
 - `41fae33` (2026-12-04) — Add workspace-wide docs/LESSONS_LEARNED.md and wire into AGENTS, BRAIN, hooks, and blind-review skill _[sync-hooks, docs, scripts]_
@@ -144,7 +145,6 @@
 - `56a1a81` (2026-12-01) — Restore standalone server build compatibility on main _[server]_
 - `11fea01` (2026-12-01) — Make proactivity always-on, add active tasks and post-turn self-correction _[client, server, tests]_
 - `855651c` (2026-11-30) — Upgrade personal memory and autonomous Calendar/Gmail proactive outreach _[client, root, server, tests]_
-- `7d01f7c` (2026-11-30) — Add Haven project brain (AGENTS.md, docs/BRAIN.md, browser architecture) and workspace skills _[sync-hooks, docs]_
 
 ### Live Codebase Inventory (Tracked / Staged)
 - **Server (`server/src/`, 21):** `agentOrchestrator.ts`, `brainStore.ts`, `browserDriver.ts`, `connectors.ts`, `conversationCompactor.ts`, `cryptoHelper.ts`, `feedbackStore.ts`, `ideasEngine.ts`, `index.ts`, `linkSafety.ts`, `llmProviders.ts`, `locationService.ts`, `memoryStore.ts`, `profileStore.ts`, `pushService.ts`, `realIntegrations.ts`, `timeUtils.ts`, `types.ts`, `vault.ts`, `vmManager.ts`, `workspaceManager.ts`

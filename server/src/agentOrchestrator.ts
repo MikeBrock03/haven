@@ -3050,7 +3050,7 @@ function isTimeSensitiveLiveQuery(goal: string): boolean {
 
 function friendlyErrorText(err: unknown, fallback = 'Something went wrong — please try again in a moment.'): string {
   const msg = err instanceof Error ? err.message : String(err || '');
-  if (/ECONNREFUSED|fetch failed|Couldn’t reach|timeout|aborted/i.test(msg)) {
+  if (/ECONNREFUSED|fetch failed|Couldn’t reach|timed?\s*out|aborted|\(429\)|rate limit|tokens per minute|\(502\)|\(503\)|\(504\)/i.test(msg)) {
     return 'Haven’s assistant is momentarily busy — give it a second and try again.';
   }
   if (
@@ -5373,6 +5373,28 @@ export class AgentOrchestrator {
   subscribe(fn: (event: { type: string; payload: unknown }) => void): () => void {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
+  }
+
+  private sanitizeErrorForLog(err: unknown): string {
+    const raw = err instanceof Error ? err.message || err.name || 'unknown error' : String(err || 'unknown error');
+    const withoutRawJsonProse = raw
+      .replace(/(Model did not return valid JSON)\s*:[\s\S]*/i, '$1')
+      .replace(/"failed_generation"\s*:[\s\S]*/i, '"failed_generation":"[REDACTED]"');
+    const redacted = this.vault.redactTextForModel(withoutRawJsonProse, {
+      preserveEmails: false,
+      silent: true,
+    }).redacted;
+    return redacted
+      .replace(/(https?:\/\/)[^@\s/]+@/gi, '$1[REDACTED]@')
+      .replace(/(https?:\/\/[^\s?#]+)[?#][^\s]*/gi, '$1?[REDACTED]')
+      .replace(/\bBearer\s+\S+/gi, 'Bearer [REDACTED]')
+      .replace(/\bya29\.[A-Za-z0-9._-]+/g, '[REDACTED_OAUTH]')
+      .replace(/\b1\/\/[A-Za-z0-9._-]+/g, '[REDACTED_REFRESH]')
+      .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]*/g, '[REDACTED_JWT]')
+      .replace(/\baccess-(?:sandbox|development|production)-[A-Za-z0-9-]+/gi, '[REDACTED_PLAID]')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 200);
   }
 
   private broadcast(type: string, payload: unknown) {
@@ -9858,12 +9880,18 @@ export class AgentOrchestrator {
         ? rawHistory.map((m) => ({ ...m, content: redactIfExternal(m.content) }))
         : rawHistory;
 
+      const prevUserTurnText = [...rawHistory].reverse().find((m) => m.role === 'user')?.content || '';
+      const includeFullSelfDoc =
+        isSelfQuestion ||
+        (isShortFollowUpMessage(text) && isHavenSelfQuestion(prevUserTurnText, this.profile.get().assistantName));
+
       const decision = await routeUserTurn(config, {
         history: safeHistory,
         userMessage: safePromptUserMessage,
         currentBrowserUrl: currentUrl,
         recentSiteContext,
         selfAwarenessContext,
+        includeFullSelfDoc,
         compactedSummary,
         immediateLastAssistant,
         memoryContext,
@@ -10076,6 +10104,7 @@ export class AgentOrchestrator {
               currentBrowserUrl: currentUrl,
               recentSiteContext,
               selfAwarenessContext,
+              includeFullSelfDoc,
               compactedSummary,
               immediateLastAssistant,
               memoryContext,
@@ -10138,6 +10167,7 @@ export class AgentOrchestrator {
               currentBrowserUrl: currentUrl,
               recentSiteContext,
               selfAwarenessContext,
+              includeFullSelfDoc,
               compactedSummary,
               immediateLastAssistant,
               memoryContext,
@@ -10259,6 +10289,7 @@ export class AgentOrchestrator {
       });
     } catch (err) {
       skipReflection = true;
+      console.warn('[Orchestrator] handleUserMessage error:', this.sanitizeErrorForLog(err));
       if (
         !this.pendingApproval &&
         this.pendingTwoFactors.size === 0 &&
@@ -10612,6 +10643,10 @@ export class AgentOrchestrator {
             redactFn: shouldRedact ? redactSilent : undefined,
           }) || undefined;
       const selfAwarenessForAudit = redactSilent(this.buildSelfAwarenessContext(params.config));
+      const prevAuditUserTurn = [...recentHistory].reverse().find((m) => m.role === 'user')?.content || '';
+      const includeFullSelfForAudit =
+        isHavenSelfQuestion(params.userMessage, p.assistantName) ||
+        (isShortFollowUpMessage(params.userMessage) && isHavenSelfQuestion(prevAuditUserTurn, p.assistantName));
 
       const audit = await auditTurnForCorrection(params.config, {
         userMessage: redact(params.userMessage),
@@ -10619,6 +10654,7 @@ export class AgentOrchestrator {
         recentHistory,
         compactedSummary: compactedSummaryForAudit,
         selfAwarenessContext: selfAwarenessForAudit,
+        includeFullSelfDoc: includeFullSelfForAudit,
         memoryContext,
         connectorsContext,
         savedSitesContext,

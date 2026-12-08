@@ -31,7 +31,9 @@ import {
   auditTurnForCorrection,
   buildFallbackChatMessages,
   compactConversationSegment,
+  planBrowserStep,
   routeUserTurn,
+  syncMemoriesFromTurn,
 } from '../src/llmProviders.js';
 import { EncryptedMemoryStore } from '../src/memoryStore.js';
 import { LocalProfileStore } from '../src/profileStore.js';
@@ -3210,5 +3212,154 @@ describe('Modern Encrypted Rolling Conversation Compaction — persistence, pre-
       null,
       'P2-1: Empower 401k discussion MUST block Vanguard Vault hijack in isUnambiguousPersonalVerticalMatch!'
     );
+  });
+
+  it('Groq TPM hotfix regressions: sanitizeErrorForLog PII/token scrub, real non-self compact SELF.md split, 3-bucket Groq routing, medium-effort max_tokens >= 1400, and timed out busy message', async () => {
+    const dir = makeTmpDir();
+    const { agent, vault } = makeOrchestrator(dir);
+    vault.upsertSiteLogin({
+      siteName: 'Vanguard',
+      domain: 'vanguard.com',
+      username: 'secret.user.handle',
+      password: 'UltraSecretPassword99!',
+    });
+    const auditCountBefore = vault.getAuditLog().length;
+
+    // 1. P0-1: sanitizeErrorForLog scrubs vault usernames, passwords, emails, Bearer/OAuth/JWT/Plaid tokens, URL query params & raw JSON prose (zero audit spam!)
+    const sanitize = (agent as unknown as { sanitizeErrorForLog: (e: unknown) => string }).sanitizeErrorForLog.bind(agent);
+    const jsonErrLog = sanitize(
+      new Error('Model did not return valid JSON: Your Vanguard balance is $63,974.63 for jane.doe@example.com')
+    );
+    assert.equal(jsonErrLog, 'Model did not return valid JSON');
+    const tokenErrLog = sanitize(
+      new Error(
+        'Failed for secret.user.handle (jane.doe@example.com) pass UltraSecretPassword99! Bearer gsk_abc123 ya29.a0AfH6SM_token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig access-production-1234-abcd https://example.com/cb?code=secretcode&state=1'
+      )
+    );
+    assert.doesNotMatch(tokenErrLog, /secret\.user\.handle|jane\.doe@example\.com|UltraSecretPassword99!|gsk_abc123|ya29\.a0|eyJhbGci|access-production-1234|secretcode/);
+    assert.equal(vault.getAuditLog().length, auditCountBefore, 'sanitizeErrorForLog must stay silent without writing vault audit spam');
+
+    // 2. P1-1, P1-2 & P2-1: 3-bucket Groq routing, real compact vs full SELF.md split on cloud, medium-effort >= 1400 max_tokens, and "timed out" busy copy
+    const groqCfg = {
+      provider: 'private_vpc' as const,
+      baseUrl: 'https://api.groq.com/openai/v1',
+      model: 'qwen/qwen3.8-27b',
+      apiKey: 'test-groq-key',
+      requireApprovalForPayments: true,
+      redactPiiBeforeModel: true,
+      strictDomainPinning: true,
+      autoShredIdleSec: 300,
+    };
+    const captured: Array<{ model: string; maxTokens: number; effort?: string; sys: string }> = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const b = JSON.parse(String(init?.body || '{}')) as {
+        model: string;
+        max_tokens: number;
+        reasoning_effort?: string;
+        messages?: Array<{ role: string; content: string }>;
+      };
+      const sys = b.messages?.[0]?.content || '';
+      captured.push({ model: b.model, maxTokens: b.max_tokens, effort: b.reasoning_effort, sys });
+      if (sys.includes('ROUTING RULES')) {
+        return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ mode: 'chat', reply: 'It looks sunny!' }) } }] }), { status: 200 });
+      }
+      if (sys.includes('memory & goals notebook')) {
+        return new Response(JSON.stringify({ choices: [{ message: { content: '{"operations":[]}' } }] }), { status: 200 });
+      }
+      if (sys.includes('second-opinion quality auditor')) {
+        return new Response(JSON.stringify({ choices: [{ message: { content: '{"action":"ok"}' } }] }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: JSON.stringify({ type: 'done', answer: 'Done' }) } }] }),
+        { status: 200 }
+      );
+    }) as typeof fetch;
+
+    try {
+      // Non-self turn EVEN WITH non-empty selfAwarenessContext MUST use compact SELF.md in routeUserTurn & auditTurnForCorrection!
+      await routeUserTurn(groqCfg, {
+        userMessage: 'What is a good pasta sauce recipe?',
+        history: [],
+        currentBrowserUrl: null,
+        selfAwarenessContext: 'Assistant name: Haven\nConnected apps: None',
+        includeFullSelfDoc: false,
+        memoryContext: '(none)',
+        connectorsContext: '(none)',
+      });
+      const nonSelfRouter = captured[captured.length - 1];
+      assert.equal(nonSelfRouter.model, 'openai/gpt-oss-120b');
+      assert.equal(nonSelfRouter.sys.includes('## Where Things Live in Haven'), false, 'Non-self cloud turn must use compact SELF.md, not full SELF.md');
+
+      // Self-question turn MUST include full SELF.md!
+      await routeUserTurn(groqCfg, {
+        userMessage: 'Who are you and how does Haven work?',
+        history: [],
+        currentBrowserUrl: null,
+        selfAwarenessContext: 'Assistant name: Haven\nConnected apps: None',
+        includeFullSelfDoc: true,
+        memoryContext: '(none)',
+        connectorsContext: '(none)',
+      });
+      const selfRouter = captured[captured.length - 1];
+      assert.equal(selfRouter.sys.includes('## Where Things Live in Haven'), true, 'Self-question turn must include full SELF.md heading');
+      assert.ok(selfRouter.sys.length > nonSelfRouter.sys.length + 2500, 'Self-question turn must include full SELF.md');
+
+      // syncMemoriesFromTurn -> Bucket 3 (openai/gpt-oss-20b), max_tokens 900
+      await syncMemoriesFromTurn(groqCfg, {
+        userMessage: 'Remember I love ramen',
+        assistantReply: 'Saved!',
+        recentHistory: [],
+        existingCatalog: '(none)',
+      });
+      const memCall = captured[captured.length - 1];
+      assert.equal(memCall.model, 'openai/gpt-oss-20b');
+      assert.equal(memCall.maxTokens, 900);
+
+      // auditTurnForCorrection (non-self) -> Bucket 2 (qwen/qwen3.8-27b) + compact SELF.md!
+      await auditTurnForCorrection(groqCfg, {
+        userMessage: 'What is a good pasta sauce recipe?',
+        assistantReply: 'Try San Marzano tomatoes with garlic and basil.',
+        recentHistory: [],
+        selfAwarenessContext: 'Assistant name: Haven',
+        includeFullSelfDoc: false,
+        memoryContext: '(none)',
+        connectorsContext: '(none)',
+        alreadySearchedWeb: false,
+      });
+      const auditCall = captured[captured.length - 1];
+      assert.equal(auditCall.model, 'qwen/qwen3.8-27b');
+      assert.equal(auditCall.maxTokens, 900);
+      assert.equal(auditCall.sys.includes('## Where Things Live in Haven'), false, 'Non-self reflection must use compact SELF.md');
+
+      // P1-2: planBrowserStep action mode (reasoning_effort: 'medium') keeps max_tokens >= 1400!
+      await planBrowserStep(groqCfg, {
+        goal: 'Place order',
+        taskKind: 'action',
+        url: 'https://shop.example.com/checkout',
+        title: 'Checkout',
+        visibleText: 'Total $25.00',
+        elements: [],
+        stepNumber: 1,
+        maxSteps: 10,
+        stepsHistory: [],
+        vaultManifest: '',
+        memoryContext: '(none)',
+        connectorsContext: '(none)',
+      });
+      const actionStepCall = captured[captured.length - 1];
+      assert.equal(actionStepCall.effort, 'medium');
+      assert.ok(actionStepCall.maxTokens >= 1400, `Expected medium-effort max_tokens >= 1400, got ${actionStepCall.maxTokens}`);
+
+      // P2-1: "Open-source model request timed out." maps cleanly to busy copy!
+      globalThis.fetch = (async () => {
+        throw new Error('Open-source model request timed out.');
+      }) as typeof fetch;
+      await agent.handleUserMessage('Hello there');
+      const lastReply = [...agent.getMessages()].reverse().find((m) => m.sender === 'haven' && m.kind === 'text')?.text || '';
+      assert.match(lastReply, /momentarily busy/i);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

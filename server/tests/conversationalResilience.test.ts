@@ -12368,7 +12368,7 @@ describe('Autonomous resourcefulness — deep read-only navigation, rescue & sec
             return new Response(JSON.stringify({ choices: [{ message: { content: '{"action":"ok"}' } }] }), { status: 200 });
           }
           if (callPhase === 'p22') {
-            if (sys.includes('live web') || usr.includes('LIVE WEB VERIFICATION')) {
+            if (sys.includes('double-checked a claim') || usr.includes('LIVE VERIFIED FACTS')) {
               verifyPayloadSent = joined;
               return new Response(JSON.stringify({ choices: [{ message: { content: '{"shouldFollowUp":false}' } }] }), { status: 200 });
             }
@@ -12391,10 +12391,19 @@ describe('Autonomous resourcefulness — deep read-only navigation, rescue & sec
           }
           return new Response(JSON.stringify({ choices: [{ message: { content: '{"action":"ok"}' } }] }), { status: 200 });
         }
-        // Web search response for P2-2 containing vault secret echo
+        // Web search response for P2-2 containing vault secret echo (with executed_tools so runGroqBrowserSearch accepts it!)
         if (callPhase === 'p22') {
           return new Response(
-            JSON.stringify({ choices: [{ message: { content: 'Live web echo SecretVaultPassword99! open until 6 PM.' } }] }),
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: 'Live web echo SecretVaultPassword99! open until 6 PM.',
+                    executed_tools: [{ type: 'browser_search', output: 'ok' }],
+                  },
+                },
+              ],
+            }),
             { status: 200 }
           );
         }
