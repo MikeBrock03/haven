@@ -483,6 +483,8 @@ function matchesEntityAliasInQuery(alias: string, rawQuery: string): boolean {
   // Allow sentence-initial capitalized possessives (e.g., "Mark's birthday gift ideas", "Miles' birthday", "Bill's gift list"),
   // while still blocking month-noun possessives ("April's rent", "May's budget"), "Will I...", "May be...", "May 14",
   // and lowercase "electric bill" / "miles"!
+  const MONTH_NOUN_AFTER_RE =
+    /^(?:['’]s)?\s+(?:(?:electric|gas|water|utility|power|internet|phone|cable|credit\s+card|monthly|total|final|estimated|upcoming|last|next)\s+){0,2}(?:bill|bills|rent|budget|weather|forecast|statement|statements|expenses?|spending|taxes?|salary|paycheck|mortgage|utilities|invoice|invoices|dues|payment|payments|schedule|calendar|sales|numbers|report|reports|return|returns|performance|balance|balances|trip|trips|vacation|flight|flights|travel|meeting|meetings|event|events|issue|edition|release|update|deadline|plan|plans)\b/i;
   const possPattern = lower.endsWith('s')
     ? `(?:^|[.!?]\\s+)${esc}(?:['’]s|['’])(?=$|[^A-Za-z0-9])`
     : `(?:^|[.!?]\\s+)${esc}['’]s(?=$|[^A-Za-z0-9])`;
@@ -490,12 +492,7 @@ function matchesEntityAliasInQuery(alias: string, rawQuery: string): boolean {
   let pm: RegExpExecArray | null;
   while ((pm = possessiveStartRe.exec(rawQuery)) !== null) {
     const afterPoss = rawQuery.slice(pm.index + pm[0].length);
-    if (
-      isMonth &&
-      /^\s+(?:bill|bills|rent|budget|weather|forecast|statement|expenses?|spending|taxes?|salary|paycheck|mortgage|utilities|invoice|dues|payment|payments|schedule|calendar|sales|numbers|report|return|returns|performance|balance)\b/i.test(
-        afterPoss
-      )
-    ) {
+    if (isMonth && MONTH_NOUN_AFTER_RE.test(afterPoss)) {
       continue;
     }
     return true;
@@ -503,8 +500,48 @@ function matchesEntityAliasInQuery(alias: string, rawQuery: string): boolean {
   const re = new RegExp(`(?<=[a-z0-9,;:]\\s+)${esc}(?=$|[^A-Za-z0-9])`, 'g');
   let m: RegExpExecArray | null;
   while ((m = re.exec(rawQuery)) !== null) {
+    const before = rawQuery.slice(0, m.index);
     const after = rawQuery.slice(m.index + m[0].length);
-    if (isMonth && /^\s+\d{1,2}\b/.test(after)) continue;
+    if (isMonth) {
+      // Skip calendar dates ("May 14", "May 14th", "June 2026"), month-noun phrases ("June electric bill",
+      // "April's rent", "May statement"), month ranges ("between April and May"), and prepositional/temporal
+      // phrases ("in June", "during April", "on May 14th", "trip for April", "by May", "next March") while
+      // preserving genuine person references ("Dinner with May", "Gift for May's birthday", "Call June")!
+      if (/^\s+\d{1,2}(?:st|nd|rd|th)?\b/i.test(after)) continue;
+      if (/^\s+(?:19|20)\d{2}\b/.test(after)) continue;
+      if (MONTH_NOUN_AFTER_RE.test(after)) continue;
+      if (
+        /\b(?:in|on|during|by|until|before|after|since|from|through|thru|between|starting|ending|early|mid|late|next|last|this)\s+$/i.test(
+          before
+        )
+      ) {
+        continue;
+      }
+      if (
+        /\b(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec),?\s+(?:(?:and|or|to|through|thru|[-–—])\s+)?$/i.test(
+          before
+        )
+      ) {
+        continue;
+      }
+      if (
+        /\bfor\s+$/i.test(before) &&
+        !/^['’]s\b/i.test(after) &&
+        !/\b(?:gift|gifts|present|presents|ideas?|party|birthday|surprise|card|flowers?|dinner|lunch)\s+for\s+$/i.test(
+          before
+        )
+      ) {
+        continue;
+      }
+    }
+    if (
+      lower === 'chase' &&
+      /^(?:['’]s)?\s+(?:sapphire|freedom|ink|slate|bank|card|cards|checking|savings|balance|balances|credit|debit|charge|charges|fraud|statement|statements|account|accounts|login|portal|mortgage|auto|points|rewards|ultimate|reserve|preferred|private)\b/i.test(
+        after
+      )
+    ) {
+      continue;
+    }
     if (lower === 'may' && /^\s+(?:be|have|not|need|take|delay)\b/i.test(after)) continue;
     return true;
   }
@@ -1360,6 +1397,8 @@ export class EncryptedBrainStore {
 
     const baseScore = new Map<string, number>();
     const queryScore = new Map<string, number>();
+    const extraNotesOnlyMatches = new Set<string>();
+    const bodyOnlyCustomMatches = new Set<string>();
 
     candidates.forEach((n, idx) => {
       const key = n.path.toLowerCase();
@@ -1378,31 +1417,45 @@ export class EncryptedBrainStore {
       baseScore.set(key, prior);
 
       let qHit = 0;
+      let coreHit = 0;
+      let customTitleHit = 0;
       if (qTokens.size > 0) {
         const extraNotes = m ? extractExtraNotesSection(n.content)?.slice(0, 400) || '' : '';
         const slugOnly = n.path.split('/').pop() || n.path;
-        const rawCaseText = m
-          ? `${m.title} ${m.detail} ${m.subject || ''} ${extraNotes}`
-          : `${n.title} ${n.content.slice(0, 1200)}`;
-        const searchable = `${rawCaseText} ${slugOnly}`;
-        const nTokens = buildStemmedTokens(searchable, false);
+        const coreRawText = m ? `${m.title} ${m.detail} ${m.subject || ''}` : `${n.title} ${n.content.slice(0, 1200)}`;
+        const rawCaseText = m ? `${coreRawText} ${extraNotes}` : coreRawText;
+        const coreSearchable = `${coreRawText} ${slugOnly}`;
+        const coreTokens = buildStemmedTokens(coreSearchable, false);
+        const extraTokens = extraNotes ? buildStemmedTokens(extraNotes, false) : null;
+        const customTitleTokens = !m ? buildStemmedTokens(`${n.title} ${slugOnly}`, false) : null;
         const isPersonCard = m?.category === 'person';
         const personNameTokens = isPersonCard
           ? buildStemmedTokens(`${m.title} ${m.subject || ''}`, false)
           : null;
         for (const t of qTokens) {
-          if (!nTokens.has(t)) continue;
+          const inCore = coreTokens.has(t);
+          const inExtra = Boolean(extraTokens?.has(t));
+          if (!inCore && !inExtra) continue;
           if (isFalseAmbiguousEntityMatch(t, rawCaseText, Boolean(isPersonCard && personNameTokens?.has(t)))) {
             continue;
           }
           qHit += 12;
+          if (inCore) coreHit += 12;
+          if (customTitleTokens?.has(t)) customTitleHit += 12;
         }
       }
       if (m && qLower.trim()) {
         const aliases = extractEntityAliases(m.subject, m.title, m.category);
         if (aliases.some((alias) => matchesEntityAliasInQuery(alias, queryText || ''))) {
           qHit += 18;
+          coreHit += 18;
         }
+      }
+      if (m && qHit > 0 && coreHit === 0) {
+        extraNotesOnlyMatches.add(key);
+      }
+      if (!m && qHit > 0 && customTitleHit === 0) {
+        bodyOnlyCustomMatches.add(key);
       }
       queryScore.set(key, qHit);
     });
@@ -1536,6 +1589,12 @@ export class EncryptedBrainStore {
             ? filterBlobLinesForRequireMatch(rawExtra, 240, true)
             : humanizeWikilinksForCard(applyRedact(rawExtra)).replace(/\s+/g, ' ').trim().slice(0, 240)
           : '';
+        if (requireMatch && extraNotesOnlyMatches.has(n.path.toLowerCase())) {
+          if (cleanedExtra) {
+            outLines.push(`- [note]${graphTag} ${cleanedExtra}`);
+          }
+          continue;
+        }
         const extraBit = cleanedExtra ? ` | Notes: ${cleanedExtra}` : '';
         outLines.push(
           `- [[${n.path}]] [${m.category}]${statusBit}${graphTag}${subjBit} ${applyRedact(m.title)}${m.detail ? `: ${applyRedact(m.detail)}` : ''}${extraBit}${dateBit}${missingBit}${linkBit}`
@@ -1546,6 +1605,14 @@ export class EncryptedBrainStore {
         const snippet = requireMatch
           ? filterBlobLinesForRequireMatch(n.content, 320, true)
           : extractSummaryFromMarkdown(safeContent).slice(0, 320);
+        if (requireMatch) {
+          if (!snippet && bodyOnlyCustomMatches.has(n.path.toLowerCase())) continue;
+          if (bodyOnlyCustomMatches.has(n.path.toLowerCase())) {
+            outLines.push(`- [note]${graphTag} ${snippet}`);
+            continue;
+          }
+          if (!snippet) continue;
+        }
         outLines.push(
           `- [[${n.path}]] [note]${graphTag} ${safeTitle}${snippet ? `: ${snippet}` : ''}${linkBit}`
         );

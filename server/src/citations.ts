@@ -1706,6 +1706,21 @@ export function isVerifiablePublicFactQuery(rawText: string): boolean {
   if (/\bwhat\s+did\s+[a-z][a-z' -]{1,28}\s+(?:say|tell|email|text|write|send|mention|ask)\b/i.test(lower)) {
     return false;
   }
+  // Reject unresolved anaphoric follow-ups referencing a prior personal balance/lab/value
+  // (e.g., "Is that a good 401(k) amount?", "Does that exceed the 2026 401(k) limit?", "Is that a normal A1C?",
+  // "Is it too high for normal A1C?", "How does that compare to normal blood pressure?") — contextless search would discard prior turn state!
+  if (
+    /\b(?:is|are|was|were)\s+(?:that|this|those|they)\b/i.test(lower) ||
+    /\b(?:does|do|did|will|would|can|could|should)\s+(?:that|this|those|they)\b/i.test(lower) ||
+    /\b(?:does|did|will|would|can|could|should)\s+it\s+(?!(?:rain|snow|storm|hail|freeze|take|cost|matter|hurt)\b)/i.test(lower) ||
+    /\b(?:is|are|was|were)\s+it\s+(?:(?:too|very|way|pretty|really|still|already|quite|a\s+bit|slightly)\s+){0,2}(?:a\s+)?(?:good|bad|great|high|low|normal|abnormal|healthy|unhealthy|enough|close|over|under|within|above|below|safe|okay|ok|concerning|worrying|on\s+track)\b/i.test(
+      lower
+    ) ||
+    /\b(?:that|this)\s+(?:amount|number|balance|result|results|reading|level|value|score|rate|total|figure)\b/i.test(lower) ||
+    /\bhow\s+(?:does|do)\s+(?:that|it|this|those|they)\b/i.test(lower)
+  ) {
+    return false;
+  }
 
   // 2. Exclude pure arithmetic or simple unit math ("what is 15% of 84", "what is 12 * 14")
   if (/^(?:what(?:'s| is)\s+)?[\d.,$%\s+\-*/^()]+(?:\s+of\s+[\d.,$%]+)?\??$/i.test(lower)) {

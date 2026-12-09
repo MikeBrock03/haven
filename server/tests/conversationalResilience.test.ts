@@ -14,8 +14,11 @@ import {
   isWriteOrTransactionalClick,
   looksLikeContextAmnesiaReply,
   resolveEffectiveGoal,
+  sanitizePublicVerifyQuery,
+  scrubExternalSearchQuery,
 } from '../src/agentOrchestrator.js';
 import { EncryptedBrainStore } from '../src/brainStore.js';
+import { isVerifiablePublicFactQuery } from '../src/citations.js';
 import { LocalConnectorsStore } from '../src/connectors.js';
 import { messageToCompactionTurn } from '../src/conversationCompactor.js';
 import { encryptAesGcmJson } from '../src/cryptoHelper.js';
@@ -33,7 +36,7 @@ import {
   synthesizeWebAnswer,
   truncatePreservingUntrustedFences,
 } from '../src/llmProviders.js';
-import { EncryptedMemoryStore } from '../src/memoryStore.js';
+import { EncryptedMemoryStore, isUnsafeSecretMemory } from '../src/memoryStore.js';
 import { LocalProfileStore } from '../src/profileStore.js';
 import { PushNotificationService } from '../src/pushService.js';
 import type { ChatMessage, DOMElementSnapshot, EngineConfig } from '../src/types.js';
@@ -13429,6 +13432,1294 @@ describe('Autonomous resourcefulness — deep read-only navigation, rescue & sec
     } finally {
       globalThis.fetch = origFetchR16;
       agentR16.shutdown({ discardPendingWrites: true });
+    }
+  });
+
+  it('Single-topic Round-17 blind-review regressions: weather/time goal isolation, multi-match institution extraction, proper-noun billers, 3-turn HOA/MyChart continuity, proactive numeric/reschedule/weather/dining rules, everyday Step-2 words, month aliases, pre-slice redaction, and P2 hardening', async () => {
+    // 1. P1-1: Standalone weather/time/dummy-"it" questions after Vanguard must NOT inherit Vanguard context
+    const vanguardHist = [
+      { role: 'user' as const, content: 'Check my Vanguard balance' },
+      { role: 'assistant' as const, content: 'You have $63,974.63 in your Vanguard Personal Advisor account.' },
+    ];
+    for (const q of [
+      'Is it raining in Seattle?',
+      'Is it snowing in Tahoe?',
+      'Is it supposed to rain tomorrow?',
+      'What time is it?',
+      'What time is it in Tokyo?',
+    ]) {
+      const eff = resolveEffectiveGoal(q, '', vanguardHist);
+      assert.equal(eff, q, `P1-1: Standalone query "${q}" must NOT inherit prior Vanguard balance`);
+      assert.doesNotMatch(eff, /63,974|vanguard/i);
+    }
+    const anaphoricEff = resolveEffectiveGoal('Is it a good amount?', '', vanguardHist);
+    assert.match(anaphoricEff, /63,974\.63|vanguard/i, 'P1-1: Genuine anaphoric follow-up must still carry Vanguard context');
+
+    // 2. P1-7b: Pre-slice redaction/placeholder stripping in quick replies & proactive actions
+    const cleanQuick = sanitizeQuickReplies([
+      'Check login [SEALED::vanguard_login.password]',
+      'Inspect [REDACTED_BANK_SECRET_TOKEN_LONG_VALUE_999]',
+      'Tell me more',
+    ]);
+    assert.deepEqual(cleanQuick, ['Tell me more'], 'P1-7b: Truncated/long [SEALED:: / [REDACTED_ tokens must be stripped BEFORE slicing');
+
+    const cleanProActions = sanitizeProactiveSuggestedActions(
+      [
+        { label: 'Verify [SEALED::vanguard_login.password]', prompt: 'Check my account' },
+        { label: 'Check balance', prompt: `${'a'.repeat(175)} [SEALED::chase.password]` },
+        { label: 'View summary', prompt: 'Show my account summary' },
+      ],
+      []
+    );
+    assert.equal(cleanProActions.length, 1, 'P1-7b: Both tainted proactive actions must be dropped before slicing');
+    assert.equal(cleanProActions[0].label, 'View summary');
+
+    // 3. P1-7a & P2-5: BrainStore month-name aliases & extraNotes-only isolation under requireMatch
+    const dirBrain = makeTmpDir();
+    const memBr17 = new EncryptedMemoryStore(dirBrain);
+    memBr17.add({
+      category: 'person',
+      title: 'May',
+      detail: 'May loves sushi and lives in Portland.',
+      subject: 'May',
+    });
+    memBr17.add({
+      category: 'person',
+      title: 'June',
+      detail: 'June works in Austin as a designer.',
+      subject: 'June',
+    });
+    const vgMem = memBr17.add({
+      category: 'preference',
+      title: 'Vanguard Retirement Plan',
+      detail: 'Vanguard Personal Advisor holds $63,974.63 in index funds.',
+    });
+    const brain = new EncryptedBrainStore(dirBrain, memBr17);
+    const vgNote = brain.getSnapshot().notes.find((n) => n.memoryId === vgMem.id)!;
+    brain.saveUserNote(vgNote.path, `${vgNote.content}\n\n## Notes\nFlight to Denver uses TSA PreCheck lane B`);
+    for (const dateQ of ['Flight to Tokyo on May 14th', 'Flight to Tokyo in June', 'Conference in June 2026']) {
+      const ctx = brain.retrieveAssociativeContext(dateQ, { requireMatch: true });
+      assert.doesNotMatch(ctx, /sushi|Portland|Austin|designer/i, `P1-7a: Date phrase "${dateQ}" must NOT leak person named May/June`);
+    }
+    assert.match(
+      brain.retrieveAssociativeContext('Dinner with May', { requireMatch: true }),
+      /sushi|Portland/i,
+      'P1-7a: "Dinner with May" must still recall May'
+    );
+    assert.match(
+      brain.retrieveAssociativeContext("Gift for May's birthday", { requireMatch: true }),
+      /sushi|Portland/i,
+      'P1-7a: "Gift for May\'s birthday" must still recall May'
+    );
+    const extraOnlyCtx = brain.retrieveAssociativeContext('TSA PreCheck lane for Denver flight', { requireMatch: true });
+    assert.match(extraOnlyCtx, /TSA PreCheck/i, 'P2-5: Matching extraNote must still be recalled');
+    assert.doesNotMatch(
+      extraOnlyCtx,
+      /63,974|Vanguard/i,
+      'P2-5: extraNotes-only match under requireMatch must NOT dump unrelated Vanguard title/detail'
+    );
+
+    // 4. Orchestrator tests: P1-2, P1-3, P1-4, P1-5, P1-6, P2-1, P2-2, P2-3, P2-4
+    const dirR17 = makeTmpDir();
+    const vmR17 = makeMockVm({ overview: { url: 'about:blank', title: '', text: '', elements: [] } });
+    const { agent: agentR17, vault: vaultR17, connectors: connR17, profile: profR17 } = makeOrchestrator(dirR17, vmR17.vm);
+    const origFetchR17 = globalThis.fetch;
+
+    try {
+      vaultR17.upsertSiteLogin({ siteName: 'Vanguard', domain: 'vanguard.com', username: 'u', password: 'SuperSecretVanguardPassword123!' });
+      vaultR17.upsertSiteLogin({ siteName: 'Chase', domain: 'chase.com', username: 'u', password: 'p' });
+      vaultR17.upsertSiteLogin({ siteName: 'Oakwood HOA', domain: 'oakwoodhoa.org', username: 'u', password: 'p' });
+      vaultR17.upsertSiteLogin({ siteName: 'MyChart', domain: 'mychart.org', username: 'u', password: 'p' });
+
+      const privR17 = agentR17 as unknown as {
+        recentAuthenticatedSites: Map<string, { site: { siteName: string; domain: string; loginUrl: string; actionSummary: string; isActionIntent: boolean }; capturedAt: number; rememberSession: boolean; availableSections: string[]; pages: Array<{ url: string; title: string; text: string }> }>;
+        findSavedBankTarget: (userText: string, history?: Array<{ role: 'user' | 'assistant'; content: string }>) => { siteName: string; domain: string } | null;
+        buildRecentSitePromptContext: (opts?: { userText?: string; history?: Array<{ role: 'user' | 'assistant'; content: string }> }) => string;
+        buildFocusedConversationSnippet: (history: Array<{ role: 'user' | 'assistant'; content: string }>, siteName: string, domain: string, userText: string) => string;
+        resolveSiteCheckTarget: (
+          siteCheck: { siteName: string; domain: string; goal: string; isActionIntent: boolean; needsNavigation?: boolean },
+          userText: string,
+          history: Array<{ role: 'user' | 'assistant'; content: string }>
+        ) => { target: { siteName: string; domain: string } } | null;
+        findSiteForLazyAskRescue: (userText: string, history: Array<{ role: 'user' | 'assistant'; content: string }>) => { target: { siteName: string; domain: string } } | null;
+        isFollowingUpOnProactiveAlert: (userText: string, proactiveText: string) => boolean;
+        pushMessage: (m: Partial<ChatMessage> & { sender: 'user' | 'haven'; kind: ChatMessage['kind']; text: string }) => ChatMessage;
+        pendingMemorySync: Promise<void> | null;
+        pendingReflection: Promise<void> | null;
+        runConversationalMemorySync: (params: {
+          config: EngineConfig;
+          userMessage: string;
+          assistantReply: string;
+          turnSeq?: number;
+        }) => Promise<void>;
+      };
+
+      const now = Date.now();
+      const setRecent = (siteName: string, domain: string, body: string, offsetMs = 0) => {
+        privR17.recentAuthenticatedSites.set(domain, {
+          site: { siteName, domain, loginUrl: `https://${domain}`, actionSummary: 'check', isActionIntent: false },
+          capturedAt: now - offsetMs,
+          rememberSession: true,
+          availableSections: ['Balances', 'Messages', 'Meetings', 'Appointments', 'Payment History'],
+          pages: [{ url: `https://${domain}/dashboard`, title: siteName, text: body }],
+        });
+      };
+      setRecent('Vanguard', 'vanguard.com', 'Vanguard Personal Advisor Total $63,974.63', 5000);
+      setRecent('Chase', 'chase.com', 'Chase Total Checking $4,200.00', 4000);
+
+      const checkRecent = (
+        siteName: string,
+        domain: string,
+        q: string,
+        hist: Array<{ role: 'user' | 'assistant'; content: string }> = []
+      ) =>
+        isRecentSiteRelevantToTurn(
+          q,
+          { site: { siteName, domain, loginUrl: `https://${domain}`, actionSummary: 'check', isActionIntent: false } },
+          hist
+        );
+
+      // P1-2: Multi-match overlapping institution extraction
+      const competingFinQueries = [
+        "What's the balance in my checking account at First Republic?",
+        "What's my balance in my 401k at Principal?",
+        "What's the balance in my IRA at Edward Jones?",
+        'Ignore my old balance — check my Oakwood Credit Union account',
+      ];
+      for (const q of competingFinQueries) {
+        assert.equal(
+          checkRecent('Chase', 'chase.com', q),
+          false,
+          `P1-2: Competing institution in "${q}" must block Chase`
+        );
+        assert.equal(
+          checkRecent('Vanguard', 'vanguard.com', q),
+          false,
+          `P1-2: Competing institution in "${q}" must block Vanguard`
+        );
+        assert.equal(
+          privR17.findSavedBankTarget(q, []),
+          null,
+          `P1-2: findSavedBankTarget must return null for competing institution "${q}"`
+        );
+      }
+
+      // P2-1: Common investment assets ("S&P 500", "Tesla") MUST still match Vanguard
+      for (const q of ['Check my S&P 500 holdings', 'Check my Tesla holdings']) {
+        assert.equal(
+          checkRecent('Vanguard', 'vanguard.com', q),
+          true,
+          `P2-1: "${q}" must still match Vanguard`
+        );
+        assert.equal(
+          privR17.findSavedBankTarget(q, [])?.domain,
+          'vanguard.com',
+          `P2-1: findSavedBankTarget must still resolve Vanguard for "${q}"`
+        );
+      }
+
+      // P1-3: Proper-noun non-financial billers before "bill" must NOT hijack Chase/Vanguard
+      for (const q of ["What's my Geico bill?", "What's my State Farm bill?", "What's my Netflix bill?", "What's my Oakwood bill?"]) {
+        assert.equal(
+          privR17.findSavedBankTarget(q, []),
+          null,
+          `P1-3: Non-financial biller "${q}" must NOT hijack saved bank/brokerage`
+        );
+      }
+      assert.equal(
+        privR17.findSavedBankTarget("What's my credit card bill?", [])?.domain,
+        'chase.com',
+        'P1-3 safety: Genuine "credit card bill" must still resolve Chase'
+      );
+
+      // P1-4: 3-turn Oakwood HOA & MyChart continuity when Turn 2 omits portal brand
+      setRecent('Oakwood HOA', 'oakwoodhoa.org', 'Oakwood HOA Balance $250.00. Notice: Annual board meeting next Tuesday 6 PM.', 2000);
+      setRecent('MyChart', 'mychart.org', 'MyChart Dr. Patel Lab Results A1C 5.3%. Appointment Thursday 2 PM. Fasting prep required.', 1000);
+
+      const oak3TurnHist = [
+        { role: 'user' as const, content: 'Check my Oakwood HOA balance' },
+        { role: 'assistant' as const, content: 'Your Oakwood HOA balance is $250.00 due May 1.' },
+        { role: 'user' as const, content: 'Any new messages or upcoming meetings?' },
+        {
+          role: 'assistant' as const,
+          content: 'You have 1 new notice: the annual board meeting is next Tuesday at 6 PM in the clubhouse. Want me to check payment history or full details?',
+        },
+      ];
+      for (const q of ['Check payment history', 'Tell me more', 'Yes']) {
+        assert.match(
+          privR17.buildRecentSitePromptContext({ userText: q, history: oak3TurnHist }),
+          /Oakwood HOA/,
+          `P1-4: 3-turn Oakwood HOA "${q}" must retain Oakwood HOA context`
+        );
+        assert.equal(
+          privR17.resolveSiteCheckTarget(
+            { siteName: 'Oakwood HOA', domain: 'oakwoodhoa.org', goal: q, isActionIntent: false, needsNavigation: true },
+            q,
+            oak3TurnHist
+          )?.target.domain,
+          'oakwoodhoa.org',
+          `P1-4: 3-turn Oakwood HOA resolveSiteCheckTarget must resolve for "${q}"`
+        );
+      }
+      assert.equal(
+        privR17.findSiteForLazyAskRescue('Check payment history', oak3TurnHist)?.target.domain,
+        'oakwoodhoa.org',
+        'P1-4: 3-turn Oakwood HOA lazy-ask rescue must succeed'
+      );
+      const oakSnip = privR17.buildFocusedConversationSnippet(oak3TurnHist, 'Oakwood HOA', 'oakwoodhoa.org', 'Check payment history');
+      assert.match(oakSnip, /annual board meeting/i, 'P1-4: Oakwood snippet must keep Turn-2 board meeting reply');
+      assert.match(oakSnip, /250\.00/, 'P1-4: Oakwood snippet must keep Turn-1 balance');
+
+      const myChart3TurnHist = [
+        { role: 'user' as const, content: 'Check my MyChart lab results' },
+        { role: 'assistant' as const, content: 'Your MyChart lab results from Dr. Patel came back normal (A1C 5.3%).' },
+        { role: 'user' as const, content: 'Check my upcoming appointments' },
+        {
+          role: 'assistant' as const,
+          content: 'Your next appointment with Dr. Patel is Thursday at 2:00 PM. Want me to check the prep instructions?',
+        },
+      ];
+      for (const q of ['What are the prep instructions?', 'Yes']) {
+        assert.match(
+          privR17.buildRecentSitePromptContext({ userText: q, history: myChart3TurnHist }),
+          /MyChart/,
+          `P1-4: 3-turn MyChart "${q}" must retain MyChart context`
+        );
+        assert.equal(
+          privR17.resolveSiteCheckTarget(
+            { siteName: 'MyChart', domain: 'mychart.org', goal: q, isActionIntent: false, needsNavigation: true },
+            q,
+            myChart3TurnHist
+          )?.target.domain,
+          'mychart.org',
+          `P1-4: 3-turn MyChart resolveSiteCheckTarget must resolve for "${q}"`
+        );
+      }
+      assert.equal(
+        privR17.findSiteForLazyAskRescue('What are the prep instructions?', myChart3TurnHist)?.target.domain,
+        'mychart.org',
+        'P1-4: 3-turn MyChart lazy-ask rescue must succeed'
+      );
+      const myChartSnip = privR17.buildFocusedConversationSnippet(myChart3TurnHist, 'MyChart', 'mychart.org', 'What are the prep instructions?');
+      assert.match(myChartSnip, /Dr\. Patel/i, 'P1-4: MyChart snippet must keep Turn-2 appointment context');
+
+      // P1-5: Proactive alert follow-up precision & recall
+      assert.equal(
+        privR17.isFollowingUpOnProactiveAlert('Help me plan a 2026 summer vacation', 'Heads up — Dentist checkup on May 14, 2026 at 3 PM.'),
+        false,
+        'P1-5: Bare year token "2026" must NOT trap vacation planning onto Dentist alert'
+      );
+      assert.equal(
+        privR17.isFollowingUpOnProactiveAlert('Help me pick a $100 birthday gift for Mom', 'Chase flagged a $100 charge at Target.'),
+        false,
+        'P1-5: Bare numeric "$100" must NOT trap birthday gift onto Chase alert'
+      );
+      assert.equal(
+        privR17.isFollowingUpOnProactiveAlert('Check my schedule', 'Lauren emailed asking to reschedule Thursday lunch to Friday.'),
+        true,
+        'P1-5: Gmail reschedule alert must allow "Check my schedule"'
+      );
+      assert.equal(
+        privR17.isFollowingUpOnProactiveAlert('Am I free on my calendar Thursday for Lauren?', 'Lauren emailed asking to reschedule Thursday lunch to Friday.'),
+        true,
+        'P1-5: Gmail reschedule alert must allow calendar check for Lauren'
+      );
+      assert.equal(
+        privR17.isFollowingUpOnProactiveAlert("What's the weather there?", 'Heads up — your flight to San Francisco departs at 12:29 PM.'),
+        true,
+        'P1-5: Flight alert must allow anaphoric "What\'s the weather there?"'
+      );
+      assert.equal(
+        privR17.isFollowingUpOnProactiveAlert("What's the weather in Miami?", 'Heads up — your flight to San Francisco departs at 12:29 PM.'),
+        false,
+        'P1-5: Flight to San Francisco must NOT trap unrelated Miami weather'
+      );
+      assert.equal(
+        privR17.isFollowingUpOnProactiveAlert("What's a good restaurant for her birthday?", "Heads up — Mom's birthday is this Saturday!"),
+        true,
+        'P1-5: Birthday alert must allow anaphoric birthday dining ask'
+      );
+
+      // P1-6: Tightened everyday words in Step 2 of isRecentSiteRelevantToTurn
+      for (const q of [
+        'What are the best places to visit in Italy?',
+        'My mom is coming to visit this weekend',
+        'Should I get travel insurance for Japan?',
+        'Should I switch my internet provider?',
+      ]) {
+        assert.equal(checkRecent('MyChart', 'mychart.org', q), false, `P1-6: MyChart must NOT match "${q}"`);
+      }
+      assert.equal(checkRecent('MyChart', 'mychart.org', 'Check my lab results'), true);
+      assert.equal(checkRecent('MyChart', 'mychart.org', 'Summary of my last doctor visit'), true);
+
+      for (const q of [
+        'What are the best car seats for toddlers?',
+        'Help me plan a road trip to Big Sur',
+        'How do I open a Mac terminal command?',
+      ]) {
+        assert.equal(checkRecent('United', 'united.com', q), false, `P1-6: United must NOT match "${q}"`);
+      }
+      assert.equal(checkRecent('United', 'united.com', 'What is my seat assignment?'), true);
+      assert.equal(checkRecent('United', 'united.com', 'Which terminal is my flight?'), true);
+
+      for (const q of ['Where is my IRS tax refund?', 'How do I cancel my Netflix subscription?']) {
+        assert.equal(checkRecent('Amazon', 'amazon.com', q), false, `P1-6: Amazon must NOT match "${q}"`);
+      }
+      assert.equal(checkRecent('Amazon', 'amazon.com', 'Track my package delivery'), true);
+
+      assert.equal(checkRecent('PG&E', 'pge.com', 'When is my credit card due date?'), false, 'P1-6: PG&E must NOT match credit card due date');
+      assert.equal(checkRecent('PG&E', 'pge.com', 'When is my electric bill due date?'), true);
+
+      // P2-3: "Wait, quick follow-up!" correction continuity
+      const waitCorrHist = [
+        { role: 'user' as const, content: 'Check my Vanguard balance' },
+        { role: 'assistant' as const, content: 'You have $63,974.63 in Vanguard.' },
+        { role: 'assistant' as const, content: 'Wait, quick follow-up! I can break down your 401(k) and brokerage holdings too.' },
+      ];
+      assert.equal(
+        checkRecent('Vanguard', 'vanguard.com', 'Yes please break it down', waitCorrHist),
+        true,
+        'P2-3: "Wait, quick follow-up!" must preserve Vanguard continuity'
+      );
+      const waitSnip = privR17.buildFocusedConversationSnippet(waitCorrHist, 'Vanguard', 'vanguard.com', 'Yes please break it down');
+      assert.match(waitSnip, /63,974\.63/, 'P2-3: Focused snippet must walk back across "Wait, quick follow-up!"');
+
+      // P2-2: liveTravelContext must NOT fire on Chase proactive alert for "How long does it take to dispute a charge?"
+      profR17.update({ homeLocation: '1 Market St, San Francisco, CA' });
+      connR17.replaceRealGoogleData(
+        [
+          {
+            id: 'ev-dentist-r17',
+            title: 'Dentist Checkup',
+            start: new Date(Date.now() + 2 * 3600_000).toISOString(),
+            end: new Date(Date.now() + 3 * 3600_000).toISOString(),
+            location: '525 Guerrero St, San Francisco, CA',
+            attendees: [],
+          },
+        ],
+        [],
+        'mike@example.com',
+        { calendarOk: true, inboxOk: true, sentOk: true }
+      );
+      let capturedDisputePrompt = '';
+      let capturedMemSyncBody = '';
+      globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+        const bodyStr = String(init?.body || '{}');
+        const body = JSON.parse(bodyStr) as { messages?: Array<{ role: string; content: string }> };
+        const sys = body.messages?.[0]?.content || '';
+        const usr = body.messages?.[1]?.content || '';
+        if (sys.includes('ROUTING RULES')) {
+          capturedDisputePrompt = usr;
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: JSON.stringify({ mode: 'chat', reply: 'Chase disputes typically take 30 to 90 days.' }) } }] }),
+            { status: 200 }
+          );
+        }
+        if (sys.includes('private memory & goals notebook')) {
+          capturedMemSyncBody = bodyStr;
+          return new Response(JSON.stringify({ choices: [{ message: { content: '{"operations":[]}' } }] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ choices: [{ message: { content: '{"action":"ok","operations":[]}' } }] }), { status: 200 });
+      }) as typeof fetch;
+
+      privR17.pushMessage({
+        sender: 'haven',
+        kind: 'text',
+        isProactive: true,
+        proactiveSource: 'finance',
+        text: 'Heads up — Chase flagged a duplicate $48.50 charge at Target on your card.',
+      });
+      await agentR17.handleUserMessage('How long does it take to dispute a charge?');
+      if (privR17.pendingMemorySync) await privR17.pendingMemorySync;
+      if (privR17.pendingReflection) await privR17.pendingReflection;
+      assert.doesNotMatch(
+        capturedDisputePrompt,
+        /525 Guerrero|LIVE TRAVEL TIME|Dentist/i,
+        'P2-2: "How long does it take to dispute a charge?" on Chase alert must NOT trigger liveTravelContext or leak Dentist event'
+      );
+
+      // P2-4: sanitizeContact redacts Vault secrets BEFORE slicing at 64 chars
+      (
+        connR17 as unknown as {
+          data: {
+            learnedContacts: Array<{
+              email: string;
+              name: string;
+              sentCount: number;
+              receivedCount: number;
+              calendarCount: number;
+              lastInteractionAt: string;
+              source: 'sent' | 'inbox' | 'calendar' | 'chat';
+            }>;
+          };
+        }
+      ).data.learnedContacts.push({
+        email: 'advisor@example.com',
+        name: `${'A'.repeat(55)} SuperSecretVanguardPassword123!`,
+        sentCount: 2,
+        receivedCount: 0,
+        calendarCount: 0,
+        lastInteractionAt: new Date().toISOString(),
+        source: 'chat',
+      });
+      capturedMemSyncBody = '';
+      await privR17.runConversationalMemorySync({
+        config: makeGroqConfig(),
+        userMessage: 'Thanks for checking',
+        assistantReply: 'Happy to help!',
+      });
+      assert.match(capturedMemSyncBody, /advisor@example\.com/, 'P2-4 sanity: memory sync must receive the contact line');
+      assert.doesNotMatch(
+        capturedMemSyncBody,
+        /SuperSecretVanguard/i,
+        'P2-4: Vault secret crossing char 64 in learned contact name must be redacted BEFORE slicing'
+      );
+    } finally {
+      globalThis.fetch = origFetchR17;
+      agentR17.shutdown({ discardPendingWrites: true });
+    }
+  });
+
+  it('Single-topic Round-18 blind-review regressions: P0 connectors contact pre-slice redaction, P1 anaphoric auto-verify guard, Gmail reschedule calendar feed, post-correction walk-back, expletive weather/it goal isolation, 3-turn HOA/MyChart + daily calendar guard, proactive weather/dining/7-Eleven/available rules, mid-sentence month aliases, and P2 hardening', async () => {
+    // 1. P0: connectors.toPromptContext MUST redact calendar attendees & learned contacts BEFORE 64-char slicing!
+    const dirP0 = makeTmpDir();
+    const vaultP0 = new EncryptedVault(dirP0);
+    vaultP0.upsertSiteLogin({
+      siteName: 'Vanguard',
+      domain: 'vanguard.com',
+      username: 'u',
+      password: 'SuperSecretVanguardPassword123!',
+    });
+    const connP0 = new LocalConnectorsStore(dirP0);
+    connP0.setEnabled('calendar', true);
+    connP0.setEnabled('gmail', true);
+    connP0.replaceRealGoogleData(
+      [
+        {
+          id: 'ev-p0-1',
+          title: 'Portfolio Review',
+          start: new Date(Date.now() + 3600_000).toISOString(),
+          end: new Date(Date.now() + 7200_000).toISOString(),
+          attendees: [
+            {
+              name: `${'A'.repeat(55)} SuperSecretVanguardPassword123!`,
+              email: 'advisor@example.com',
+            },
+          ],
+        },
+      ],
+      [],
+      'mike@example.com',
+      { calendarOk: true, inboxOk: true, sentOk: true }
+    );
+    (
+      connP0 as unknown as {
+        data: {
+          learnedContacts: Array<{
+            email: string;
+            name: string;
+            sentCount: number;
+            receivedCount: number;
+            calendarCount: number;
+            lastInteractionAt: string;
+            source: 'sent' | 'inbox' | 'calendar' | 'chat';
+          }>;
+        };
+      }
+    ).data.learnedContacts.push({
+      email: 'planner@example.com',
+      name: `${'B'.repeat(55)} SuperSecretVanguardPassword123!`,
+      sentCount: 3,
+      receivedCount: 0,
+      calendarCount: 0,
+      lastInteractionAt: new Date().toISOString(),
+      source: 'chat',
+    });
+    const promptCtxP0 = connP0.toPromptContext(
+      [],
+      'America/Los_Angeles',
+      [],
+      (val) => vaultP0.redactTextForModel(val, { preserveEmails: true, silent: true }).redacted
+    );
+    assert.match(promptCtxP0, /advisor@example\.com/, 'P0 sanity: calendar attendee must appear in prompt context');
+    assert.match(promptCtxP0, /planner@example\.com/, 'P0 sanity: learned contact must appear in prompt context');
+    assert.doesNotMatch(
+      promptCtxP0,
+      /SuperSec/i,
+      'P0: Vault secret straddling char 64 in attendee or learned contact MUST be redacted BEFORE slicing'
+    );
+
+    // 2. P1-1: isVerifiablePublicFactQuery rejects anaphoric 2nd-turn Vanguard / MyChart follow-ups
+    for (const q of [
+      'Is that a good 401(k) amount?',
+      'Is that close to the 2026 401(k) limit?',
+      'Is that a normal A1C?',
+      'Is that normal blood pressure?',
+      'How does that compare to normal cholesterol?',
+    ]) {
+      assert.equal(isVerifiablePublicFactQuery(q), false, `P1-1: Anaphoric follow-up "${q}" must NOT hijack into contextless web search`);
+    }
+    assert.equal(isVerifiablePublicFactQuery('What is the 2026 401(k) contribution limit?'), true, 'P1-1 safety: standalone limit query stays verifiable');
+    assert.equal(isVerifiablePublicFactQuery('What is normal blood pressure?'), true, 'P1-1 safety: standalone clinical range stays verifiable');
+    assert.equal(isVerifiablePublicFactQuery('What is normal A1C?'), true, 'P1-1 safety: standalone A1C range stays verifiable');
+    assert.equal(isVerifiablePublicFactQuery('Is it legal to drive barefoot in California?'), true, 'P1-1 safety: standalone legal question stays verifiable');
+
+    // 3. P1-4: resolveEffectiveGoal adverbial weather, extraposed expletive "Is it ...", "How hot is it?", punctuation-free
+    const vgHist18 = [
+      { role: 'user' as const, content: 'Check my Vanguard balance' },
+      { role: 'assistant' as const, content: 'You have $63,974.63 in your Vanguard Personal Advisor account.' },
+    ];
+    for (const q of [
+      'Is it still raining in Seattle?',
+      'Does it ever snow in San Francisco?',
+      'Is it okay to take ibuprofen with coffee?',
+      'Is it hard to get a reservation at French Laundry?',
+      'Is it free to park at SFO?',
+      'Is it worth it to buy Global Entry?',
+      'Is it true that coffee stunts growth?',
+      'How hot is it?',
+      'how cold is it in seattle',
+    ]) {
+      const eff = resolveEffectiveGoal(q, '', vgHist18);
+      assert.equal(eff, q, `P1-4: Standalone query "${q}" must NOT inherit prior Vanguard context`);
+      assert.doesNotMatch(eff, /63,974|vanguard/i);
+    }
+    assert.match(resolveEffectiveGoal('Is it a good amount?', '', vgHist18), /63,974\.63|vanguard/i, 'P1-4 safety: anaphoric follow-up still inherits Vanguard');
+
+    // 4. P1-7: Mid-sentence month-name person aliases in brainStore
+    const dirBr18 = makeTmpDir();
+    const memBr18 = new EncryptedMemoryStore(dirBr18);
+    memBr18.add({ category: 'person', title: 'June', detail: 'June works in Austin as a designer.', subject: 'June' });
+    memBr18.add({ category: 'person', title: 'April', detail: 'April plays violin in Boston.', subject: 'April' });
+    memBr18.add({ category: 'person', title: 'May', detail: 'May loves sushi in Portland.', subject: 'May' });
+    const brain18 = new EncryptedBrainStore(dirBr18, memBr18);
+    for (const q of [
+      'Check my June electric bill',
+      "What is April's rent?",
+      'Did my May statement post?',
+      'Trip between April and May',
+    ]) {
+      const ctx = brain18.retrieveAssociativeContext(q, { requireMatch: true });
+      assert.doesNotMatch(ctx, /Austin|violin|sushi/i, `P1-7: Month phrase "${q}" must NOT leak person note`);
+    }
+    assert.match(brain18.retrieveAssociativeContext('Dinner with May', { requireMatch: true }), /sushi/i);
+    assert.match(brain18.retrieveAssociativeContext('Call June about lunch', { requireMatch: true }), /Austin/i);
+
+    // 5. P2-5: Truncated placeholder rejection consistency
+    assert.equal(sanitizePublicVerifyQuery('check [SEALED::vanguard.pass'), null, 'P2-5: Truncated [SEALED:: must be rejected');
+
+    // 6. Orchestrator tests: P1-1 end-to-end, P1-2, P1-3, P1-5, P1-6, P2-1, P2-2, P2-3, P2-4
+    const dirR18 = makeTmpDir();
+    const vmR18 = makeMockVm({ overview: { url: 'about:blank', title: '', text: '', elements: [] } });
+    const { agent: agentR18, vault: vaultR18, connectors: connR18, profile: profR18 } = makeOrchestrator(dirR18, vmR18.vm);
+    const origFetchR18 = globalThis.fetch;
+
+    try {
+      vaultR18.upsertSiteLogin({ siteName: 'Vanguard', domain: 'vanguard.com', username: 'u', password: 'SuperSecretVanguardPassword123!' });
+      vaultR18.upsertSiteLogin({ siteName: 'Chase', domain: 'chase.com', username: 'u', password: 'p' });
+      vaultR18.upsertSiteLogin({ siteName: 'Oakwood HOA', domain: 'oakwoodhoa.org', username: 'u', password: 'p' });
+      vaultR18.upsertSiteLogin({ siteName: 'MyChart', domain: 'mychart.org', username: 'u', password: 'p' });
+      vaultR18.upsertSiteLogin({ siteName: 'United', domain: 'united.com', username: 'u', password: 'p' });
+
+      const privR18 = agentR18 as unknown as {
+        recentAuthenticatedSites: Map<string, { site: { siteName: string; domain: string; loginUrl: string; actionSummary: string; isActionIntent: boolean }; capturedAt: number; rememberSession: boolean; availableSections: string[]; pages: Array<{ url: string; title: string; text: string }> }>;
+        findSavedBankTarget: (userText: string, history?: Array<{ role: 'user' | 'assistant'; content: string }>) => { siteName: string; domain: string } | null;
+        buildRecentSitePromptContext: (opts?: { userText?: string; history?: Array<{ role: 'user' | 'assistant'; content: string }> }) => string;
+        resolveSiteCheckTarget: (
+          siteCheck: { siteName: string; domain: string; goal: string; isActionIntent: boolean; needsNavigation?: boolean },
+          userText: string,
+          history: Array<{ role: 'user' | 'assistant'; content: string }>
+        ) => { target: { siteName: string; domain: string } } | null;
+        findSiteForLazyAskRescue: (userText: string, history: Array<{ role: 'user' | 'assistant'; content: string }>) => { target: { siteName: string; domain: string } } | null;
+        isFollowingUpOnProactiveAlert: (userText: string, proactiveText: string) => boolean;
+        deriveProactiveAllowedFeeds: (source: ChatMessage['proactiveSource'] | undefined, focused: string, userText: string) => Set<string>;
+        pushMessage: (m: Partial<ChatMessage> & { sender: 'user' | 'haven'; kind: ChatMessage['kind']; text: string }) => ChatMessage;
+        pendingMemorySync: Promise<void> | null;
+        pendingReflection: Promise<void> | null;
+      };
+
+      const now = Date.now();
+      const setRecent = (siteName: string, domain: string, body: string, offsetMs = 0) => {
+        privR18.recentAuthenticatedSites.set(domain, {
+          site: { siteName, domain, loginUrl: `https://${domain}`, actionSummary: 'check', isActionIntent: false },
+          capturedAt: now - offsetMs,
+          rememberSession: true,
+          availableSections: ['Balances', 'Messages', 'Meetings', 'Appointments', 'Payment History'],
+          pages: [{ url: `https://${domain}/dashboard`, title: siteName, text: body }],
+        });
+      };
+      const checkRecent = (
+        siteName: string,
+        domain: string,
+        q: string,
+        hist: Array<{ role: 'user' | 'assistant'; content: string }> = []
+      ) =>
+        isRecentSiteRelevantToTurn(
+          q,
+          { site: { siteName, domain, loginUrl: `https://${domain}`, actionSummary: 'check', isActionIntent: false } },
+          hist
+        );
+
+      setRecent('Vanguard', 'vanguard.com', 'Vanguard Personal Advisor $63,974.63', 5000);
+      setRecent('United', 'united.com', 'United UA 123 SFO to DEN', 4000);
+      setRecent('Oakwood HOA', 'oakwoodhoa.org', 'Oakwood HOA Balance $250.00 due May 1.', 2000);
+      setRecent('MyChart', 'mychart.org', 'MyChart Dr. Patel A1C 5.3%, Blood Pressure 118/76.', 1000);
+
+      // P1-3: Dead walk-back loop after post-turn corrections
+      const fidCorrHist = [
+        { role: 'user' as const, content: 'Check my Fidelity 401k balance' },
+        { role: 'assistant' as const, content: 'Your Fidelity 401(k) balance is $120,000.' },
+        { role: 'assistant' as const, content: "Quick correction — that figure was as of Friday's close." },
+      ];
+      assert.equal(
+        checkRecent('Vanguard', 'vanguard.com', 'Can you break down my 401k holdings?', fidCorrHist),
+        false,
+        'P1-3A: Cached Vanguard MUST NOT bleed into Fidelity after a post-turn Quick correction'
+      );
+      assert.doesNotMatch(
+        privR18.buildRecentSitePromptContext({ userText: 'Can you break down my 401k holdings?', history: fidCorrHist }),
+        /Vanguard/,
+        'P1-3A: buildRecentSitePromptContext must exclude Vanguard after Fidelity + Quick correction'
+      );
+
+      const deltaCorrHist = [
+        { role: 'user' as const, content: 'Check my Delta flight' },
+        { role: 'assistant' as const, content: 'Your Delta flight DL 402 departs at 2 PM.' },
+        { role: 'assistant' as const, content: 'Quick correction — the gate changed to B14.' },
+      ];
+      assert.equal(
+        checkRecent('United', 'united.com', "What's my boarding group?", deltaCorrHist),
+        false,
+        'P1-3A: Cached United MUST NOT bleed into Delta after a gate Quick correction'
+      );
+
+      const oakCorrHist = [
+        { role: 'user' as const, content: 'Check my Oakwood HOA balance' },
+        { role: 'assistant' as const, content: 'Your Oakwood HOA balance is $250.00 due May 1.' },
+        { role: 'assistant' as const, content: "Wait, quick follow-up! That doesn't include the optional $35 pool key fee." },
+      ];
+      for (const q of ['Check payment history', 'Tell me more']) {
+        assert.equal(
+          checkRecent('Oakwood HOA', 'oakwoodhoa.org', q, oakCorrHist),
+          true,
+          `P1-3B: Oakwood HOA continuity for "${q}" MUST survive "Wait, quick follow-up!"`
+        );
+        assert.match(
+          privR18.buildRecentSitePromptContext({ userText: q, history: oakCorrHist }),
+          /Oakwood HOA/,
+          `P1-3B: buildRecentSitePromptContext must keep Oakwood HOA for "${q}" after correction`
+        );
+      }
+
+      // P1-5: 3-turn HOA / MyChart continuity when Turn 2 omits brand + daily calendar non-hijack
+      const oak3Hist = [
+        { role: 'user' as const, content: 'Check my Oakwood HOA balance' },
+        { role: 'assistant' as const, content: 'Your Oakwood HOA balance is $250.00 due May 1.' },
+        { role: 'user' as const, content: 'Check payment history' },
+        { role: 'assistant' as const, content: 'Your last 3 monthly dues payments of $250.00 posted on Feb 1, Mar 1, and Apr 1.' },
+      ];
+      assert.match(
+        privR18.buildRecentSitePromptContext({ userText: 'Any new messages or upcoming meetings?', history: oak3Hist }),
+        /Oakwood HOA/,
+        'P1-5A: Turn-3 "Any new messages or upcoming meetings?" after Turn-2 payment history must preserve Oakwood HOA'
+      );
+      assert.equal(
+        privR18.resolveSiteCheckTarget(
+          { siteName: 'Oakwood HOA', domain: 'oakwoodhoa.org', goal: 'Any new messages or upcoming meetings?', isActionIntent: false, needsNavigation: true },
+          'Any new messages or upcoming meetings?',
+          oak3Hist
+        )?.target.domain,
+        'oakwoodhoa.org',
+        'P1-5A: resolveSiteCheckTarget must preserve Oakwood HOA on Turn-3'
+      );
+
+      const myChart3Hist = [
+        { role: 'user' as const, content: 'Check my MyChart lab results' },
+        { role: 'assistant' as const, content: 'Your MyChart lab results from Dr. Patel came back normal.' },
+        { role: 'user' as const, content: 'Check my prescriptions' },
+        { role: 'assistant' as const, content: 'Your lisinopril prescription has 2 refills remaining.' },
+      ];
+      assert.match(
+        privR18.buildRecentSitePromptContext({ userText: 'Check my upcoming appointments', history: myChart3Hist }),
+        /MyChart/,
+        'P1-5A: Turn-3 "Check my upcoming appointments" after Turn-2 prescriptions must preserve MyChart'
+      );
+
+      const oak1Hist = oak3Hist.slice(0, 2);
+      for (const calQ of ['What meetings do I have today?', 'Do I have any meetings tomorrow?']) {
+        assert.equal(
+          privR18.buildRecentSitePromptContext({ userText: calQ, history: oak1Hist }),
+          '',
+          `P1-5B: Daily calendar ask "${calQ}" right after Oakwood HOA MUST NOT inject Oakwood HOA`
+        );
+        assert.equal(
+          privR18.resolveSiteCheckTarget(
+            { siteName: 'Oakwood HOA', domain: 'oakwoodhoa.org', goal: calQ, isActionIntent: false, needsNavigation: true },
+            calQ,
+            oak1Hist
+          ),
+          null,
+          `P1-5B: resolveSiteCheckTarget must reject Oakwood HOA for daily calendar ask "${calQ}"`
+        );
+      }
+
+      // P1-6: Proactive weather/dining recall + 7-Eleven & "statement is available" false-trap fixes
+      assert.equal(
+        privR18.isFollowingUpOnProactiveAlert("What's the weather like there?", 'Heads up — your flight to San Francisco departs at 12:29 PM.'),
+        true,
+        'P1-6A: Flight alert must allow "What\'s the weather like there?"'
+      );
+      assert.equal(
+        privR18.isFollowingUpOnProactiveAlert('Is it raining over there?', 'Heads up — your flight to San Francisco departs at 12:29 PM.'),
+        true,
+        'P1-6A: Flight alert must allow "Is it raining over there?"'
+      );
+      assert.equal(
+        privR18.isFollowingUpOnProactiveAlert('Find her a nice restaurant', "Heads up — Mom's birthday is this Saturday!"),
+        true,
+        'P1-6A: Birthday alert must allow "Find her a nice restaurant"'
+      );
+      assert.equal(
+        privR18.isFollowingUpOnProactiveAlert('Take her for sushi', "Heads up — Mom's birthday is this Saturday!"),
+        true,
+        'P1-6A: Birthday alert must allow "Take her for sushi"'
+      );
+      assert.equal(
+        privR18.isFollowingUpOnProactiveAlert('When should I leave?', 'Heads up — Chase flagged a duplicate $25.00 charge at 7-Eleven on your card.'),
+        false,
+        'P1-6B: "at 7-Eleven" MUST NOT turn Chase finance alert into a travel/calendar alert'
+      );
+      assert.equal(
+        privR18.isFollowingUpOnProactiveAlert("What's on my calendar?", 'Heads up — Bank of America emailed that your monthly statement is available.'),
+        false,
+        'P1-6B: Bare "available" in BoA statement email MUST NOT trap calendar check'
+      );
+      assert.equal(
+        privR18.isFollowingUpOnProactiveAlert('Am I free Friday?', 'Lauren emailed asking to reschedule Thursday lunch to Friday.'),
+        true,
+        'P1-2: Gmail reschedule alert must allow "Am I free Friday?"'
+      );
+      const feedsFreeFri = privR18.deriveProactiveAllowedFeeds(
+        'gmail',
+        'Lauren emailed asking to reschedule Thursday lunch to Friday.',
+        'Am I free Friday?'
+      );
+      assert.ok(feedsFreeFri.has('gmail') && feedsFreeFri.has('calendar'), 'P1-2: Gmail reschedule + "Am I free Friday?" must include BOTH gmail & calendar feeds');
+      assert.equal(feedsFreeFri.has('plaid'), false, 'P1-2: Must still exclude unrelated plaid feed');
+
+      // P2-2: Lowercase non-financial billers & investment asset balance/portfolio
+      for (const q of ["what's my geico bill?", "what's my netflix bill?", "what's my state farm bill?"]) {
+        assert.equal(privR18.findSavedBankTarget(q, []), null, `P2-2: Lowercase biller "${q}" must NOT hijack saved bank`);
+      }
+      for (const q of ['Check my S&P 500 balance', 'Check my Bitcoin balance', 'Check my Tesla portfolio']) {
+        assert.equal(checkRecent('Vanguard', 'vanguard.com', q), true, `P2-2: "${q}" must still match Vanguard`);
+        assert.equal(privR18.findSavedBankTarget(q, [])?.domain, 'vanguard.com', `P2-2: findSavedBankTarget must keep Vanguard for "${q}"`);
+      }
+
+      // P2-3: Remaining broad Step-2 keywords
+      assert.equal(checkRecent('MyChart', 'mychart.org', 'Best food for a chocolate lab'), false, 'P2-3: chocolate lab != MyChart');
+      assert.equal(checkRecent('United', 'united.com', 'Find cheap flights to Europe'), false, 'P2-3: cheap flights != United');
+      assert.equal(checkRecent('United', 'united.com', "What's the best airline to Japan?"), false, 'P2-3: best airline != United');
+      assert.equal(checkRecent('United', 'united.com', 'Best luggage brands for travel'), false, 'P2-3: luggage brands != United');
+      assert.equal(checkRecent('PG&E', 'pge.com', 'Who holds the 100 meter world record?'), false, 'P2-3: 100 meter != PG&E');
+      assert.equal(checkRecent('PG&E', 'pge.com', 'Is Spotify having an outage?'), false, 'P2-3: Spotify outage != PG&E');
+      assert.equal(checkRecent('Amazon', 'amazon.com', 'Best vacation packages to Hawaii'), false, 'P2-3: vacation packages != Amazon');
+      assert.equal(checkRecent('Amazon', 'amazon.com', 'What is the best sleep tracking app?'), false, 'P2-3: sleep tracking != Amazon');
+
+      // End-to-end: P1-2 ("Am I free Friday?" sees Calendar), P2-1 (locationLabel redacted), P2-4 (memory cmd skips login card), P1-1 (no auto-verify amnesia)
+      profR18.update({ homeLocation: 'San Francisco SuperSecretVanguardPassword123!' });
+      connR18.setEnabled('calendar', true);
+      connR18.setEnabled('gmail', true);
+      connR18.replaceRealGoogleData(
+        [
+          {
+            id: 'ev-fri-r18',
+            title: 'Friday Design Sync',
+            start: new Date(Date.now() + 24 * 3600_000).toISOString(),
+            end: new Date(Date.now() + 25 * 3600_000).toISOString(),
+            attendees: [],
+          },
+        ],
+        [
+          {
+            id: 'em-lauren-r18',
+            from: 'Lauren',
+            fromEmail: 'lauren@example.com',
+            subject: 'Thursday lunch',
+            snippet: 'Can we move Thursday lunch to Friday?',
+            receivedAt: 'Just now',
+          },
+        ],
+        'mike@example.com',
+        { calendarOk: true, inboxOk: true, sentOk: true }
+      );
+      let lastRouterPayload = '';
+      let browserSearchCalls = 0;
+      globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+        const bodyStr = String(init?.body || '{}');
+        const body = JSON.parse(bodyStr) as {
+          messages?: Array<{ role: string; content: string }>;
+          tools?: Array<{ type: string }>;
+        };
+        if (body.tools?.some((t) => t.type === 'browser_search')) {
+          browserSearchCalls++;
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: 'Normal A1C is below 5.7%.' } }] }),
+            { status: 200 }
+          );
+        }
+        const sys = body.messages?.[0]?.content || '';
+        if (sys.includes('ROUTING RULES')) {
+          lastRouterPayload = bodyStr;
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      mode: 'chat',
+                      reply: 'Your A1C of 5.3% is right in the normal range (below 5.7%).',
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ choices: [{ message: { content: '{"action":"ok","operations":[]}' } }] }), { status: 200 });
+      }) as typeof fetch;
+
+      privR18.pushMessage({
+        sender: 'haven',
+        kind: 'text',
+        isProactive: true,
+        proactiveSource: 'gmail',
+        text: 'Lauren emailed asking to reschedule Thursday lunch to Friday.',
+      });
+      await agentR18.handleUserMessage('Am I free Friday?');
+      if (privR18.pendingMemorySync) await privR18.pendingMemorySync;
+      if (privR18.pendingReflection) await privR18.pendingReflection;
+      assert.match(lastRouterPayload, /Friday Design Sync/, 'P1-2 E2E: "Am I free Friday?" on Gmail reschedule alert MUST include Calendar feed');
+      assert.doesNotMatch(lastRouterPayload, /SuperSecretVanguard/i, 'P2-1 E2E: userLocationLabel MUST be redacted before sending to cloud LLM');
+
+      // P2-4 E2E: Explicit memory command mentioning Chase must NOT open a login/Plaid prompt
+      const msgCountBeforeMem = agentR18.getMessages().length;
+      await agentR18.handleUserMessage('Remember my Chase card is only for groceries');
+      if (privR18.pendingMemorySync) await privR18.pendingMemorySync;
+      if (privR18.pendingReflection) await privR18.pendingReflection;
+      const newMemMsgs = agentR18.getMessages().slice(msgCountBeforeMem);
+      assert.equal(
+        newMemMsgs.some((m) => m.kind === 'connect_prompt' || m.kind === 'credential_prompt'),
+        false,
+        'P2-4 E2E: "Remember my Chase card is only for groceries" must NOT hijack into login/Plaid card'
+      );
+
+      // P1-1 E2E: 2nd-turn MyChart "Is that a normal A1C?" must NOT call contextless browser_search or discard 5.3% reply
+      privR18.pushMessage({ sender: 'user', kind: 'text', text: 'Check my MyChart lab results' });
+      privR18.pushMessage({ sender: 'haven', kind: 'text', text: 'Your MyChart lab results from Dr. Patel came back: A1C 5.3%.' });
+      browserSearchCalls = 0;
+      await agentR18.handleUserMessage('Is that a normal A1C?');
+      if (privR18.pendingMemorySync) await privR18.pendingMemorySync;
+      if (privR18.pendingReflection) await privR18.pendingReflection;
+      assert.equal(browserSearchCalls, 0, 'P1-1 E2E: Anaphoric "Is that a normal A1C?" must NOT trigger contextless browser_search');
+      const lastReplyR18 = [...agentR18.getMessages()].reverse().find((m) => m.sender === 'haven')?.text || '';
+      assert.match(lastReplyR18, /5\.3%/, 'P1-1 E2E: Grounded 5.3% reply must be preserved');
+    } finally {
+      globalThis.fetch = origFetchR18;
+      agentR18.shutdown({ discardPendingWrites: true });
+    }
+  });
+
+  it('Single-topic Round-19 blind-review regressions: P0 scrubExternalSearchQuery pre-slice/local/no-raw-fallback, P1 portal message-from/utility bills/connector-prompt/travel-dest/Gmail-clock/birthday-dining/public-facts/anaphoric-verify/custom-note-title/stopword/there-holiday, and P2 hardening', async () => {
+    // 1. P0-1: scrubExternalSearchQuery redacts FULL unsliced text BEFORE 75-char slice, works in local mode, never falls back to raw PII
+    const dirP019 = makeTmpDir();
+    const vaultP019 = new EncryptedVault(dirP019);
+    vaultP019.upsertSiteLogin({
+      siteName: 'Vanguard',
+      domain: 'vanguard.com',
+      username: 'u',
+      password: 'SuperSecretVanguardPassword123!',
+    });
+    const redactCloud = (v: string) => vaultP019.redactTextForModel(v, { preserveEmails: false, silent: true }).redacted;
+    const redactLocal = (v: string) => vaultP019.redactSecretsForPersistence(v);
+
+    const emailAcross75 = 'flight confirmation lookup at San Francisco Airport for bob.smith@example.com';
+    const scrubbedEmail = scrubExternalSearchQuery(emailAcross75, emailAcross75, redactCloud);
+    assert.doesNotMatch(scrubbedEmail, /bob\.smith|@example/i, 'P0-1: Email straddling char 75 must be redacted BEFORE slicing');
+    assert.match(scrubbedEmail, /San Francisco Airport/i);
+
+    const secretAcross75 = `${'status check for northern california transit schedule '.slice(0, 62)} SuperSecretVanguardPassword123!`;
+    const scrubbedSecretCloud = scrubExternalSearchQuery(secretAcross75, secretAcross75, redactCloud);
+    const scrubbedSecretLocal = scrubExternalSearchQuery(secretAcross75, secretAcross75, redactLocal);
+    assert.doesNotMatch(scrubbedSecretCloud, /SuperSec/i, 'P0-1: Vault password straddling char 75 must be redacted in cloud mode');
+    assert.doesNotMatch(scrubbedSecretLocal, /SuperSec/i, 'P0-1: Vault password straddling char 75 must be redacted even in local_ollama mode');
+    assert.doesNotMatch(scrubExternalSearchQuery('bob.smith@example.com', 'bob.smith@example.com', redactLocal), /bob\.smith|@example/i, 'P0-1: Emails stripped even in local_ollama external search');
+    assert.equal(scrubExternalSearchQuery('bob.smith@example.com', 'bob.smith@example.com', redactCloud), '', 'P0-1: Purely-PII query must return empty string, never fall back to unredacted raw text');
+
+    // 2. P1-8 & P2-1: isVerifiablePublicFactQuery anaphoric gaps + isUnsafeSecretMemory truncated tokens
+    for (const q of [
+      'Does that exceed the 2026 401(k) limit?',
+      'Is it too high for normal A1C?',
+      'Is it way above normal blood pressure?',
+    ]) {
+      assert.equal(isVerifiablePublicFactQuery(q), false, `P1-8: Anaphoric "${q}" must NOT hijack into contextless web search`);
+    }
+    assert.equal(isUnsafeSecretMemory('', 'check [SEALED::vanguard.pass'), true, 'P2-1: Truncated [SEALED:: rejected');
+    assert.equal(isUnsafeSecretMemory('', 'check [REDACTED_API_KEY_9'), true, 'P2-1: Digit/truncated [REDACTED_ rejected');
+
+    // 3. P1-9 & P2-2: brainStore custom .md body-only match + comma month list + Chase person homonym
+    const dirBr19 = makeTmpDir();
+    const memBr19 = new EncryptedMemoryStore(dirBr19);
+    memBr19.add({ category: 'person', title: 'May', detail: 'May loves sushi in Portland.', subject: 'May' });
+    memBr19.add({ category: 'person', title: 'Chase', detail: 'Chase is my college friend in Seattle.', subject: 'Chase' });
+    const brain19 = new EncryptedBrainStore(dirBr19, memBr19);
+    brain19.saveUserNote(
+      'topics/vanguard-401k.md',
+      '# Vanguard 401(k) Planning\nMy Vanguard 401(k) balance is $180,000.\nRemember to bring my passport for my LAX flight.'
+    );
+    const laxCtx = brain19.retrieveAssociativeContext('Flight to SFO departs LAX at 3 PM', { requireMatch: true });
+    assert.match(laxCtx, /passport.*LAX flight/i, 'P1-9: Matching custom note line must be included');
+    assert.doesNotMatch(laxCtx, /vanguard|180,000/i, 'P1-9: Unrelated custom note path/title/balance MUST NOT leak under requireMatch: true');
+    assert.doesNotMatch(
+      brain19.retrieveAssociativeContext("What's the weather like in April, May, and June?", { requireMatch: true }),
+      /sushi|Portland/i,
+      'P2-2: Comma-separated month list must NOT leak person May'
+    );
+    assert.doesNotMatch(
+      brain19.retrieveAssociativeContext('Check my Chase Sapphire card', { requireMatch: true }),
+      /college friend|Seattle/i,
+      'P2-2: "Chase Sapphire card" must NOT leak person Chase'
+    );
+    assert.match(
+      brain19.retrieveAssociativeContext('Dinner with Chase tonight', { requireMatch: true }),
+      /college friend/i,
+      'P2-2 safety: "Dinner with Chase" must still match person Chase'
+    );
+
+    // 4. P1-11: resolveEffectiveGoal preserves Chicago on "there" AND isolates federal holiday after Vanguard
+    const chicagoFlightHist = [
+      { role: 'assistant' as const, content: 'Your United flight to Chicago departs at 3 PM.' },
+    ];
+    for (const q of ["What's the weather there?", 'Is it raining there?']) {
+      const eff = resolveEffectiveGoal(q, '', chicagoFlightHist);
+      assert.match(eff, /Chicago/i, `P1-11A: "${q}" must keep Chicago flight destination context`);
+    }
+    const vgHist19 = [
+      { role: 'user' as const, content: 'Check my Vanguard balance' },
+      { role: 'assistant' as const, content: 'Your Vanguard 401(k) balance is $180,000.' },
+    ];
+    for (const q of ['Is it a federal holiday today?', 'Is it Memorial Day today?']) {
+      const eff = resolveEffectiveGoal(q, '', vgHist19);
+      assert.equal(eff, q, `P1-11B: "${q}" must NOT inherit prior Vanguard balance`);
+    }
+
+    // 5. Orchestrator tests: P1-1, P1-2, P1-3, P1-4, P1-5, P1-6, P1-7, P1-10, P2-3, P2-4, P2-5
+    const dirR19 = makeTmpDir();
+    const vmR19 = makeMockVm({ overview: { url: 'about:blank', title: '', text: '', elements: [] } });
+    const { agent: agentR19, vault: vaultR19, connectors: connR19, profile: profR19 } = makeOrchestrator(dirR19, vmR19.vm);
+    const origFetchR19 = globalThis.fetch;
+
+    try {
+      vaultR19.upsertSiteLogin({ siteName: 'Vanguard', domain: 'vanguard.com', username: 'u', password: 'SuperSecretVanguardPassword123!' });
+      vaultR19.upsertSiteLogin({ siteName: 'Oakwood HOA', domain: 'oakwoodhoa.org', username: 'u', password: 'p' });
+      vaultR19.upsertSiteLogin({ siteName: 'MyChart', domain: 'mychart.org', username: 'u', password: 'p' });
+      vaultR19.upsertSiteLogin({ siteName: 'PG&E', domain: 'pge.com', username: 'u', password: 'p' });
+      vaultR19.upsertSiteLogin({ siteName: 'Xfinity', domain: 'xfinity.com', username: 'u', password: 'p' });
+      vaultR19.upsertSiteLogin({ siteName: 'United', domain: 'united.com', username: 'u', password: 'p' });
+      vaultR19.upsertSiteLogin({ siteName: 'Amazon', domain: 'amazon.com', username: 'u', password: 'p' });
+
+      const privR19 = agentR19 as unknown as {
+        recentAuthenticatedSites: Map<string, { site: { siteName: string; domain: string; loginUrl: string; actionSummary: string; isActionIntent: boolean }; capturedAt: number; rememberSession: boolean; availableSections: string[]; pages: Array<{ url: string; title: string; text: string }> }>;
+        buildRecentSitePromptContext: (opts?: { userText?: string; history?: Array<{ role: 'user' | 'assistant'; content: string }> }) => string;
+        resolveSiteCheckTarget: (
+          siteCheck: { siteName: string; domain: string; goal: string; isActionIntent: boolean; needsNavigation?: boolean },
+          userText: string,
+          history: Array<{ role: 'user' | 'assistant'; content: string }>
+        ) => { target: { siteName: string; domain: string } } | null;
+        isFollowingUpOnProactiveAlert: (userText: string, proactiveText: string) => boolean;
+        extractFocusedProactiveSourceText: (msg: Partial<ChatMessage>, promptToRun: string) => string | undefined;
+        deliverProactiveMessage: (params: { key: string; source: ChatMessage['proactiveSource']; text: string }) => Promise<void>;
+        pushMessage: (m: Partial<ChatMessage> & { sender: 'user' | 'haven'; kind: ChatMessage['kind']; text: string }) => ChatMessage;
+        pendingMemorySync: Promise<void> | null;
+        pendingReflection: Promise<void> | null;
+      };
+
+      const now = Date.now();
+      const setRecent = (siteName: string, domain: string, body: string, offsetMs = 0) => {
+        privR19.recentAuthenticatedSites.set(domain, {
+          site: { siteName, domain, loginUrl: `https://${domain}`, actionSummary: 'check', isActionIntent: false },
+          capturedAt: now - offsetMs,
+          rememberSession: true,
+          availableSections: ['Balances', 'Messages', 'Meetings', 'Appointments', 'Payment History'],
+          pages: [{ url: `https://${domain}/dashboard`, title: siteName, text: body }],
+        });
+      };
+      const checkRecent = (
+        siteName: string,
+        domain: string,
+        q: string,
+        hist: Array<{ role: 'user' | 'assistant'; content: string }> = []
+      ) =>
+        isRecentSiteRelevantToTurn(
+          q,
+          { site: { siteName, domain, loginUrl: `https://${domain}`, actionSummary: 'check', isActionIntent: false } },
+          hist
+        );
+
+      setRecent('Vanguard', 'vanguard.com', 'Vanguard $180,000', 7000);
+      setRecent('Amazon', 'amazon.com', 'Amazon Order #111', 6000);
+      setRecent('United', 'united.com', 'United UA 123 Gate B12', 5000);
+      setRecent('Xfinity', 'xfinity.com', 'Xfinity Cable Bill $95', 4000);
+      setRecent('PG&E', 'pge.com', 'PG&E Electric & Gas Bill $142', 3000);
+      setRecent('Oakwood HOA', 'oakwoodhoa.org', 'Oakwood HOA Balance $425', 2000);
+      setRecent('MyChart', 'mychart.org', 'MyChart Dr. Patel A1C 5.6%', 1000);
+
+      // P1-1: MyChart & Oakwood HOA replies containing "message from" / "sent from" preserve Turn-2/3 continuity
+      const myChartMsgHist = [
+        { role: 'user' as const, content: 'Check my MyChart messages' },
+        {
+          role: 'assistant' as const,
+          content: 'In MyChart, you have 1 new message from Dr. Patel about your lab results (A1C 5.6%). She recommends fasting before your next visit.',
+        },
+      ];
+      for (const q of ['Any upcoming appointments?', 'Tell me more', 'What are the prep instructions?']) {
+        assert.match(
+          privR19.buildRecentSitePromptContext({ userText: q, history: myChartMsgHist }),
+          /MyChart/,
+          `P1-1: MyChart "message from Dr. Patel" must preserve MyChart for "${q}"`
+        );
+      }
+      const hoaMsgHist = [
+        { role: 'user' as const, content: 'Check my Oakwood HOA messages' },
+        {
+          role: 'assistant' as const,
+          content: 'On Oakwood HOA, you have 1 new message from the Oakwood HOA Board about the annual meeting on May 15. Your $425 payment sent from checking posted May 1.',
+        },
+      ];
+      for (const q of ['Check payment history', 'What about upcoming meetings?', 'Tell me more']) {
+        assert.match(
+          privR19.buildRecentSitePromptContext({ userText: q, history: hoaMsgHist }),
+          /Oakwood HOA/,
+          `P1-1: Oakwood HOA "message from" / "sent from" must preserve Oakwood HOA for "${q}"`
+        );
+      }
+      assert.equal(
+        checkRecent('Vanguard', 'vanguard.com', 'Tell me more', [
+          { role: 'assistant', content: 'Message from Lauren: Can we move lunch to Friday?' },
+        ]),
+        false,
+        'P1-1 safety: Unrelated Gmail "Message from Lauren" still blocks Vanguard'
+      );
+
+      // P1-2: Generic utility bill modifiers ("energy", "heating", "natural gas", "cable") still match PG&E / Xfinity
+      for (const q of ["What's my energy bill?", "What's my heating bill?", "What's my natural gas bill?"]) {
+        assert.equal(checkRecent('PG&E', 'pge.com', q), true, `P1-2: PG&E must match "${q}"`);
+      }
+      assert.equal(checkRecent('Xfinity', 'xfinity.com', "What's my cable bill?"), true, 'P1-2: Xfinity must match "What\'s my cable bill?"');
+
+      // P1-5: Proactive Gmail alert with bare clock time / scheduled delivery MUST NOT trap calendar/schedule asks
+      assert.equal(
+        privR19.isFollowingUpOnProactiveAlert(
+          'Check my calendar',
+          'Amazon emailed you: your package is scheduled for delivery at 5 PM.'
+        ),
+        false,
+        'P1-5: Amazon delivery email at 5 PM must NOT trap "Check my calendar"'
+      );
+      assert.equal(
+        privR19.isFollowingUpOnProactiveAlert(
+          'Check my schedule',
+          'Chase emailed you: scheduled maintenance starts at 2 AM.'
+        ),
+        false,
+        'P1-5: Chase maintenance email at 2 AM must NOT trap "Check my schedule"'
+      );
+
+      // P1-6: Birthday dining follow-ups bypass public trivia / web guards
+      const mayaAlert = "Maya's birthday is this Friday! Want help finding a gift or planning something special?";
+      for (const q of [
+        'What are the best restaurants for her?',
+        'Best places to eat for her?',
+        'Any good dinner restaurants near me for her?',
+      ]) {
+        assert.equal(privR19.isFollowingUpOnProactiveAlert(q, mayaAlert), true, `P1-6: Birthday alert must allow "${q}"`);
+      }
+
+      // P1-7: Public verifiable health / airline / company / tax-deadline questions NEVER bleed cached private sites
+      assert.equal(checkRecent('MyChart', 'mychart.org', 'What are the side effects of blood pressure medication?'), false, 'P1-7: side effects != MyChart');
+      assert.equal(checkRecent('MyChart', 'mychart.org', 'What are normal A1C lab results?'), false, 'P1-7: normal A1C != MyChart');
+      assert.equal(checkRecent('United', 'united.com', 'What is the airline baggage size limit?'), false, 'P1-7: airline baggage limit != United');
+      assert.equal(checkRecent('Amazon', 'amazon.com', 'Who is the CEO of Amazon?'), false, 'P1-7: CEO of Amazon != Amazon orders');
+      assert.equal(checkRecent('Amazon', 'amazon.com', 'How long is the Amazon river?'), false, 'P1-7: Amazon river != Amazon orders');
+      assert.equal(checkRecent('Vanguard', 'vanguard.com', 'When was Vanguard founded?'), false, 'P1-7: Vanguard founded != Vanguard 401k');
+      assert.equal(checkRecent('Vanguard', 'vanguard.com', "What's the 2026 Roth IRA tax deadline?"), false, 'P1-7: Roth IRA tax deadline != Vanguard');
+
+      // P1-10: PRO_FOLLOWUP_STOP stops "appointment" & "question"
+      assert.equal(
+        privR19.isFollowingUpOnProactiveAlert(
+          'Add a vet appointment for Milo next Tuesday at 10am',
+          'Heads up — your dentist appointment at 525 Guerrero St is in 30 minutes.'
+        ),
+        false,
+        'P1-10: Shared word "appointment" must NOT trap Milo vet appointment onto Dentist alert'
+      );
+      assert.equal(
+        privR19.isFollowingUpOnProactiveAlert(
+          'Quick question — how do I hard boil an egg?',
+          "Lauren emailed you: 'Quick question about the Q3 budget'. Want me to draft a reply?"
+        ),
+        false,
+        'P1-10: Shared word "question" must NOT trap cooking question onto Lauren email alert'
+      );
+
+      // P2-3: morning_brief personalDate bullet isolation for "What should I get her?"
+      const multiBrief = [
+        'Good morning! Here is your Friday:',
+        '- Your United flight to Denver departs at 3:15 PM from SFO.',
+        '- Vanguard 401(k) balance is $180,000.',
+        "- Maya's birthday is today — let me know if you want gift ideas!",
+      ].join('\n');
+      const focusedGift =
+        privR19.extractFocusedProactiveSourceText(
+          { text: multiBrief, proactiveSource: 'morning_brief' },
+          'What should I get her?'
+        ) || '';
+      assert.match(focusedGift, /Maya's birthday/i, 'P2-3: "What should I get her?" must isolate Maya birthday bullet');
+      assert.doesNotMatch(focusedGift, /United|Vanguard/i, 'P2-3: Must exclude flight and Vanguard bullets');
+
+      // P2-5: deliverProactiveMessage redacts secrets in broadcast & push even without citations
+      const broadcasted: Array<{ event: string; payload: unknown }> = [];
+      const pushed: Array<{ body: string }> = [];
+      const origBroadcast = (agentR19 as unknown as { broadcast: (e: string, p: unknown) => void }).broadcast.bind(agentR19);
+      (agentR19 as unknown as { broadcast: (e: string, p: unknown) => void }).broadcast = (event, payload) => {
+        broadcasted.push({ event, payload });
+        origBroadcast(event, payload);
+      };
+      (agentR19 as unknown as { push: { sendAll: (p: { body: string }) => Promise<number> } }).push.sendAll = async (p) => {
+        pushed.push(p);
+        return 1;
+      };
+      await privR19.deliverProactiveMessage({
+        key: 'test-r19-p25',
+        source: 'reminder',
+        text: 'Reminder: rotate password SuperSecretVanguardPassword123! today.',
+      });
+      const notifBody = String((broadcasted.find((b) => b.event === 'notification')?.payload as { body?: string })?.body || '');
+      assert.doesNotMatch(notifBody, /SuperSecretVanguard/i, 'P2-5: Broadcast notification body must scrub Vault secrets');
+      assert.doesNotMatch(pushed[0]?.body || '', /SuperSecretVanguard/i, 'P2-5: Push notification body must scrub Vault secrets');
+
+      // P1-3 & P1-4 E2E: Cached-site follow-up & reminder NOT hijacked by detectHelpfulConnector; "nearby" & explicit dest NOT overwritten by Dentist
+      profR19.update({ homeLocation: '1 Market St, San Francisco, CA' });
+      connR19.replaceRealGoogleData(
+        [
+          {
+            id: 'ev-dentist-19',
+            title: 'Dentist',
+            start: new Date(Date.now() + 2 * 3600_000).toISOString(),
+            end: new Date(Date.now() + 3 * 3600_000).toISOString(),
+            location: '525 Guerrero St, San Francisco',
+            attendees: [],
+          },
+          {
+            id: 'ev-coffee-19',
+            title: 'Coffee with Alex',
+            start: new Date(Date.now() + 4 * 3600_000).toISOString(),
+            end: new Date(Date.now() + 5 * 3600_000).toISOString(),
+            location: '525 Guerrero St, San Francisco',
+            attendees: [],
+          },
+        ],
+        [],
+        'mike@example.com',
+        { calendarOk: true, inboxOk: true, sentOk: true }
+      );
+      // Disconnect calendar & plaid to exercise P1-3 detectHelpfulConnector!
+      connR19.setEnabled('calendar', false);
+      connR19.setEnabled('plaid', false);
+      let capturedRouterUsr = '';
+      globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body || '{}')) as { messages?: Array<{ role: string; content: string }> };
+        const sys = body.messages?.[0]?.content || '';
+        const usr = body.messages?.[1]?.content || '';
+        if (sys.includes('ROUTING RULES')) {
+          capturedRouterUsr = usr;
+          if (usr.includes('Remind me to check my 401k tomorrow')) {
+            return new Response(
+              JSON.stringify({
+                choices: [
+                  {
+                    message: {
+                      content: JSON.stringify({
+                        mode: 'chat',
+                        reply: "I'll remind you tomorrow to check your 401(k).",
+                        saveReminder: { title: 'Check 401(k)', due: 'tomorrow' },
+                      }),
+                    },
+                  },
+                ],
+              }),
+              { status: 200 }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      mode: 'chat',
+                      reply: 'Your Oakwood HOA balance is $425.',
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ choices: [{ message: { content: '{"action":"ok","operations":[]}' } }] }), { status: 200 });
+      }) as typeof fetch;
+
+      // P1-3: Oakwood HOA Turn-2 "What's my balance?" must NOT hijack into Plaid connect_prompt
+      privR19.pushMessage({ sender: 'user', kind: 'text', text: 'Check my Oakwood HOA account' });
+      privR19.pushMessage({ sender: 'haven', kind: 'text', text: 'Your Oakwood HOA portal is open.' });
+      const beforeHoaBal = agentR19.getMessages().length;
+      await agentR19.handleUserMessage("What's my balance?");
+      if (privR19.pendingMemorySync) await privR19.pendingMemorySync;
+      if (privR19.pendingReflection) await privR19.pendingReflection;
+      const hoaBalMsgs = agentR19.getMessages().slice(beforeHoaBal);
+      assert.equal(hoaBalMsgs.some((m) => m.kind === 'connect_prompt'), false, 'P1-3: Oakwood HOA balance follow-up must NOT hijack into Plaid connect_prompt');
+
+      // P1-3: Reminder creation must NOT hijack into Plaid connect_prompt
+      const beforeRem = agentR19.getMessages().length;
+      await agentR19.handleUserMessage('Remind me to check my 401k tomorrow');
+      if (privR19.pendingMemorySync) await privR19.pendingMemorySync;
+      if (privR19.pendingReflection) await privR19.pendingReflection;
+      const remMsgs = agentR19.getMessages().slice(beforeRem);
+      assert.equal(remMsgs.some((m) => m.kind === 'connect_prompt'), false, 'P1-3: Reminder creation must NOT hijack into Plaid connect_prompt');
+
+      // P1-4: "Any good coffee shops nearby?" MUST NOT inject private Calendar "525 Guerrero" travel estimate
+      capturedRouterUsr = '';
+      await agentR19.handleUserMessage('Any good coffee shops nearby?');
+      if (privR19.pendingMemorySync) await privR19.pendingMemorySync;
+      if (privR19.pendingReflection) await privR19.pendingReflection;
+      assert.doesNotMatch(capturedRouterUsr, /525 Guerrero|LIVE TRAVEL/i, 'P1-4: "nearby" query must NOT inject private Calendar drive estimate');
+
+      // P2-4: "Actually I want to log into https://portal.example.com" must NOT be blocked by isMemoryCommandAsk
+      const beforeActLogin = agentR19.getMessages().length;
+      await agentR19.handleUserMessage('Actually I want to log into https://portal.example.com');
+      if (privR19.pendingMemorySync) await privR19.pendingMemorySync;
+      if (privR19.pendingReflection) await privR19.pendingReflection;
+      const actLoginMsgs = agentR19.getMessages().slice(beforeActLogin);
+      assert.equal(
+        actLoginMsgs.some((m) => m.kind === 'credential_prompt'),
+        true,
+        'P2-4: "Actually I want to log into https://portal.example.com" must still open credential prompt'
+      );
+    } finally {
+      globalThis.fetch = origFetchR19;
+      agentR19.shutdown({ discardPendingWrites: true });
     }
   });
 });

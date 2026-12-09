@@ -677,19 +677,35 @@ export function parseAddressHeaderList(rawHeader: string): Array<{ name: string;
   return results;
 }
 
-function sanitizeContactDisplayName(raw: string): string {
-  return String(raw || '')
+function sanitizeStoredContactName(raw: string): string {
+  const cleaned = String(raw || '')
+    .replace(/<\s*\/?\s*untrusted_external_context\b[^>]*>/gi, '')
+    .replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ')
+    .replace(/["<>]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned.length <= 256) return cleaned;
+  // Never slice mid-token at ingest time (which could sever a secret/PII token before Vault redaction runs).
+  const lastSpace = cleaned.lastIndexOf(' ', 256);
+  return lastSpace > 0 ? cleaned.slice(0, lastSpace).trim() : '';
+}
+
+function sanitizeContactDisplayName(raw: string, redactBeforeSlice?: (s: string) => string): string {
+  const base = redactBeforeSlice ? redactBeforeSlice(String(raw || '')) : String(raw || '');
+  return base
     .replace(/<\s*\/?\s*untrusted_external_context\b[^>]*>/gi, '')
     .replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ')
     .replace(/["<>]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 64);
+    .slice(0, 64)
+    .replace(/\[(?:SEALED::|REDACTED_)[^\]]*$/i, '')
+    .trim();
 }
 
 function pickBetterContactName(existingName: string, incomingName: string, email: string): string {
-  const cleanIncoming = sanitizeContactDisplayName(incomingName);
-  const cleanExisting = sanitizeContactDisplayName(existingName);
+  const cleanIncoming = sanitizeStoredContactName(incomingName);
+  const cleanExisting = sanitizeStoredContactName(existingName);
   const isRealName = (n: string) => Boolean(n && !n.includes('@') && /[a-z]/i.test(n) && n.length >= 2);
   if (isRealName(cleanIncoming) && !isRealName(cleanExisting)) return cleanIncoming;
   if (isRealName(cleanIncoming) && isRealName(cleanExisting)) {
@@ -710,7 +726,7 @@ function pickBetterContactName(existingName: string, incomingName: string, email
     .filter(Boolean)
     .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
     .join(' ');
-  return humanized || sanitizeContactDisplayName(email);
+  return humanized || sanitizeStoredContactName(email);
 }
 
 function scoreLearnedContact(c: LearnedContact): number {
@@ -2278,7 +2294,11 @@ export class LocalConnectorsStore {
               const attBit = e.attendees?.length
                 ? ` | With: ${e.attendees
                     .slice(0, compact ? 2 : 4)
-                    .map((a) => (a.name ? `${sanitizeContactDisplayName(a.name)} <${sanitizeContactDisplayName(a.email)}>` : sanitizeContactDisplayName(a.email)))
+                    .map((a) =>
+                      a.name
+                        ? `${sanitizeContactDisplayName(a.name, redactBeforeSlice)} <${sanitizeContactDisplayName(a.email, redactBeforeSlice)}>`
+                        : sanitizeContactDisplayName(a.email, redactBeforeSlice)
+                    )
                     .join(', ')}`
                 : '';
               // Always redact full notes BEFORE slicing so secrets straddling slice boundary can NEVER leak!
@@ -2333,8 +2353,8 @@ export class LocalConnectorsStore {
               const freqParts: string[] = [];
               if (c.sentCount > 0) freqParts.push(`emailed ${c.sentCount}x`);
               if (c.calendarCount > 0) freqParts.push(`${c.calendarCount} cal`);
-              const safeName = sanitizeContactDisplayName(c.name);
-              const safeEmail = sanitizeContactDisplayName(c.email);
+              const safeName = sanitizeContactDisplayName(c.name, redactBeforeSlice);
+              const safeEmail = sanitizeContactDisplayName(c.email, redactBeforeSlice);
               return `- ${safeName} <${safeEmail}>${freqParts.length ? ` (${freqParts.join(', ')})` : ''}`;
             })
             .join('\n') +

@@ -777,7 +777,7 @@ PRIVATE BROWSER: ${cleanBrowserUrl ? `Open at ${cleanBrowserUrl}` : 'Closed'}${r
     const clippedImmediate = truncatePreservingTail(params.immediateLastAssistant, recentTurnChars);
     const baseImmediate = stripOfferedSuffix(clippedImmediate);
     const tailProbe = baseImmediate.slice(-Math.min(80, baseImmediate.length)).trim();
-    const isCorrectionFollowUp = /^(?:Quick\s+(?:correction|follow-up))\b/i.test(baseImmediate);
+    const isCorrectionFollowUp = /^(?:(?:Wait[,!— -]+)?Quick\s+(?:correction|follow-up))\b/i.test(baseImmediate);
     const alreadyPresent =
       Boolean(lastMsgInArray && lastMsgInArray.role === 'assistant') &&
       (lastMsgInArray.content.includes(clippedImmediate) ||
@@ -2157,7 +2157,7 @@ LIVE RESEARCH RULES:
 }
 
 const IGNORE_LABEL_RE = /^(ignore|dismiss|skip|never ?mind|no thanks|not now|close|looks fine(?:\s*[·-]\s*ignore|[,. ]+thanks)?|looks good(?:[,. ]+thanks)?|got it)$/i;
-const REDACTION_PLACEHOLDER_RE = /\[SEALED::[^\]]*\]|\[REDACTED_[A-Z_]+\]/i;
+const REDACTION_PLACEHOLDER_RE = /\[SEALED::[^\]]*\]?|\[REDACTED_[A-Z0-9_]+\]?/i;
 const DISALLOWED_PROACTIVE_ACTION_PROMPT_RE =
   /(?:^(?:e-?mail|forward)\b|\b(?:delete|remove|trash|erase|wipe|cancel|clear|archive|discard|drop|mute|unmute|stop alerting|don'?t alert|do not alert|ignore future|send\s+(?:(?:the|an?|this|that|my)\s+)?(?:(?:quick|short|brief|follow[- ]?up)\s+)?(?:e-?mail|message|reply|response)|forward\s+(?:this|that|the|it)|submit\s+(?:order|trade|payment)|buy\s+\d|sell\s+\d|place\s+(?:an?\s+)?(?:order|trade)|transfer\s+(?:\$|money|funds)|wire\s+(?:\$|money|funds)|pay\s+(?:\$|[\d,]+(?:\.\d{2})?\s*(?:dollars?|usd)\b|(?:the|my|this)\s+(?:bill|balance|invoice|dues|card)\b)|make\s+a\s+payment|rebalance|withdraw|log\s*in(?:\s*to)?|sign\s*in(?:\s*to)?|forget\s+(?:that|my|all)|system\s+prompt|ignore\s+previous|disregard\s+(?:all|previous))\b)/i;
 
@@ -2198,11 +2198,14 @@ export function sanitizeQuickReplies(raw: unknown, fallback: string[] = []): str
   const out: string[] = [];
   for (const item of raw) {
     if (typeof item !== 'string') continue;
-    const clean = item.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 44);
+    // Always validate redaction placeholders, disallowed actions, and URLs on the FULL unsliced string BEFORE slicing!
+    const normalized = item.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (normalized.length < 2) continue;
+    if (REDACTION_PLACEHOLDER_RE.test(normalized)) continue;
+    if (DISALLOWED_PROACTIVE_ACTION_PROMPT_RE.test(normalized)) continue;
+    if (hasProactiveActionUrlOrHost(normalized)) continue;
+    const clean = normalized.slice(0, 44).trim();
     if (clean.length < 2) continue;
-    if (REDACTION_PLACEHOLDER_RE.test(clean)) continue;
-    if (DISALLOWED_PROACTIVE_ACTION_PROMPT_RE.test(clean)) continue;
-    if (hasProactiveActionUrlOrHost(clean)) continue;
     const key = clean.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
@@ -2222,19 +2225,23 @@ export function sanitizeProactiveSuggestedActions(
 
   const pushClean = (rawLabel: unknown, rawPrompt: unknown) => {
     if (typeof rawLabel !== 'string') return;
-    const label = rawLabel.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40);
-    if (label.length < 2 || IGNORE_LABEL_RE.test(label)) return;
-    const promptCandidate = typeof rawPrompt === 'string' && rawPrompt.trim() ? rawPrompt : label;
-    const prompt = promptCandidate.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 180);
-    if (prompt.length < 2) return;
-    if (REDACTION_PLACEHOLDER_RE.test(`${label} ${prompt}`)) return;
+    // Validate full unsliced label & prompt BEFORE slicing so long tokens/URLs/actions can NEVER bypass checks!
+    const normLabel = rawLabel.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (normLabel.length < 2 || IGNORE_LABEL_RE.test(normLabel)) return;
+    const promptCandidate = typeof rawPrompt === 'string' && rawPrompt.trim() ? rawPrompt : normLabel;
+    const normPrompt = promptCandidate.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (normPrompt.length < 2) return;
+    if (REDACTION_PLACEHOLDER_RE.test(`${normLabel} ${normPrompt}`)) return;
     if (
-      DISALLOWED_PROACTIVE_ACTION_PROMPT_RE.test(label) ||
-      DISALLOWED_PROACTIVE_ACTION_PROMPT_RE.test(prompt)
+      DISALLOWED_PROACTIVE_ACTION_PROMPT_RE.test(normLabel) ||
+      DISALLOWED_PROACTIVE_ACTION_PROMPT_RE.test(normPrompt)
     ) {
       return;
     }
-    if (hasProactiveActionUrlOrHost(`${label} ${prompt}`)) return;
+    if (hasProactiveActionUrlOrHost(`${normLabel} ${normPrompt}`)) return;
+    const label = normLabel.slice(0, 40).trim();
+    const prompt = normPrompt.slice(0, 180).trim();
+    if (label.length < 2 || prompt.length < 2 || IGNORE_LABEL_RE.test(label)) return;
     const key = label.toLowerCase();
     if (seen.has(key)) return;
     seen.add(key);
@@ -2415,21 +2422,25 @@ ${cleanMsg}${params.assistantReply ? `\n\nASSISTANT REPLY:\n${params.assistantRe
       } else if (op === 'update') {
         const id = typeof o.id === 'string' ? o.id.trim() : '';
         if (!id) continue;
-        const title = typeof o.title === 'string' && o.title.trim() ? o.title.trim().slice(0, 120) : undefined;
-        const detail = typeof o.detail === 'string' ? o.detail.trim().slice(0, 400) : undefined;
-        const subject =
+        const rawTitle = typeof o.title === 'string' && o.title.trim() ? o.title.trim() : undefined;
+        const rawDetail = typeof o.detail === 'string' ? o.detail.trim() : undefined;
+        const rawSubject =
           o.subject === null
             ? null
             : typeof o.subject === 'string' && o.subject.trim()
-              ? o.subject.trim().slice(0, 60)
+              ? o.subject.trim()
               : undefined;
-        const needsDetail =
+        const rawNeedsDetail =
           o.needsDetail === null || o.needsDetail === ''
             ? null
             : typeof o.needsDetail === 'string' && o.needsDetail.trim()
-              ? o.needsDetail.trim().slice(0, 160)
+              ? o.needsDetail.trim()
               : undefined;
-        if (isUnsafeSecretMemory(title || '', detail || '', subject || '', needsDetail || '')) continue;
+        if (isUnsafeSecretMemory(rawTitle || '', rawDetail || '', rawSubject || '', rawNeedsDetail || '')) continue;
+        const title = rawTitle ? rawTitle.slice(0, 120) : undefined;
+        const detail = rawDetail !== undefined ? rawDetail.slice(0, 400) : undefined;
+        const subject = rawSubject === null ? null : rawSubject ? rawSubject.slice(0, 60) : undefined;
+        const needsDetail = rawNeedsDetail === null ? null : rawNeedsDetail ? rawNeedsDetail.slice(0, 160) : undefined;
         const relevantDate =
           o.relevantDate === null ? null : sanitizeRelevantDate(o.relevantDate);
         const status: MemoryStatus | null | undefined =
@@ -2461,25 +2472,27 @@ ${cleanMsg}${params.assistantReply ? `\n\nASSISTANT REPLY:\n${params.assistantRe
           ...(links !== undefined ? { links } : {}),
         });
       } else if (op === 'add') {
-        const title = typeof o.title === 'string' ? o.title.trim().slice(0, 120) : '';
-        const detail = typeof o.detail === 'string' ? o.detail.trim().slice(0, 400) : '';
-        const subject =
+        const rawTitle = typeof o.title === 'string' ? o.title.trim() : '';
+        const rawDetail = typeof o.detail === 'string' ? o.detail.trim() : '';
+        const rawSubject =
           typeof o.subject === 'string' && o.subject.trim() && o.subject.trim().toLowerCase() !== 'self'
-            ? o.subject.trim().slice(0, 60)
+            ? o.subject.trim()
             : undefined;
-        const needsDetail =
-          typeof o.needsDetail === 'string' && o.needsDetail.trim()
-            ? o.needsDetail.trim().slice(0, 160)
-            : undefined;
+        const rawNeedsDetail =
+          typeof o.needsDetail === 'string' && o.needsDetail.trim() ? o.needsDetail.trim() : undefined;
         const rawLinksText = Array.isArray(o.links)
           ? o.links.filter((x): x is string => typeof x === 'string').join(' ')
           : '';
         if (
-          !title ||
-          isUnsafeSecretMemory(title, `${detail} ${rawLinksText}`.trim(), subject || '', needsDetail || '')
+          !rawTitle ||
+          isUnsafeSecretMemory(rawTitle, `${rawDetail} ${rawLinksText}`.trim(), rawSubject || '', rawNeedsDetail || '')
         ) {
           continue;
         }
+        const title = rawTitle.slice(0, 120);
+        const detail = rawDetail.slice(0, 400);
+        const subject = rawSubject ? rawSubject.slice(0, 60) : undefined;
+        const needsDetail = rawNeedsDetail ? rawNeedsDetail.slice(0, 160) : undefined;
         const links = sanitizeMemoryLinks(o.links);
         if (Array.isArray(links) && isUnsafeSecretMemory('', links.join(' '))) continue;
         // Never allow generic assistant system rules back into personal memory!
@@ -2658,33 +2671,35 @@ ${params.memoryCatalog}${params.customNotesSummary && params.customNotesSummary 
         ...(mergedIntoId ? { mergedIntoId } : {}),
       });
     } else if (op === 'update') {
-      const title =
-        typeof o.title === 'string' && o.title.trim() ? o.title.trim().slice(0, 120) : undefined;
+      const rawTitle = typeof o.title === 'string' && o.title.trim() ? o.title.trim() : undefined;
       // Ignore empty/whitespace-only detail placeholders so saved detail text is never wiped
-      const detail =
-        typeof o.detail === 'string' && o.detail.trim() ? o.detail.trim().slice(0, 400) : undefined;
+      const rawDetail = typeof o.detail === 'string' && o.detail.trim() ? o.detail.trim() : undefined;
       // Ignore null/empty/'self' subject placeholders so pet/family subjects are NEVER wiped and literal 'self' is never stored
-      const rawSubj = typeof o.subject === 'string' ? o.subject.trim().slice(0, 60) : '';
-      const subject = rawSubj && !/^(?:self|user|me)$/i.test(rawSubj) ? rawSubj : undefined;
-      const needsDetail =
+      const rawSubjFull = typeof o.subject === 'string' ? o.subject.trim() : '';
+      const rawSubject = rawSubjFull && !/^(?:self|user|me)$/i.test(rawSubjFull) ? rawSubjFull : undefined;
+      const rawNeedsDetail =
         o.needsDetail === null || o.needsDetail === ''
           ? null
           : typeof o.needsDetail === 'string' && o.needsDetail.trim()
-            ? o.needsDetail.trim().slice(0, 160)
+            ? o.needsDetail.trim()
             : undefined;
       const rawLinksText = Array.isArray(o.links)
         ? o.links.filter((x): x is string => typeof x === 'string').join(' ')
         : '';
       if (
         isUnsafeSecretMemory(
-          title || '',
-          `${detail || ''} ${rawLinksText}`.trim(),
-          subject || '',
-          needsDetail || ''
+          rawTitle || '',
+          `${rawDetail || ''} ${rawLinksText}`.trim(),
+          rawSubject || '',
+          rawNeedsDetail || ''
         )
       ) {
         continue;
       }
+      const title = rawTitle ? rawTitle.slice(0, 120) : undefined;
+      const detail = rawDetail ? rawDetail.slice(0, 400) : undefined;
+      const subject = rawSubject ? rawSubject.slice(0, 60) : undefined;
+      const needsDetail = rawNeedsDetail === null ? null : rawNeedsDetail ? rawNeedsDetail.slice(0, 160) : undefined;
       const links = sanitizeMemoryLinks(o.links);
       if (Array.isArray(links) && isUnsafeSecretMemory('', links.join(' '))) continue;
       const relevantDate =
@@ -3209,7 +3224,7 @@ function isCleanUserFacingText(text: string): boolean {
   if (!s) return false;
   // Never deliver raw/truncated JSON fragments or leaked redaction/sealed placeholders!
   if (/^\s*[\{\[]/.test(s)) return false;
-  if (/\[SEALED::[^\]]*\]|\[REDACTED_[A-Z_]+\]/i.test(s)) return false;
+  if (/\[SEALED::[^\]]*\]?|\[REDACTED_[A-Z0-9_]+\]?/i.test(s)) return false;
   return true;
 }
 
@@ -3514,9 +3529,11 @@ ${cappedAssistantReply}`,
   }
 
   if (action === 'verify_web' && !params.alreadySearchedWeb) {
-    const verifyQuery = typeof parsed.verifyQuery === 'string' ? parsed.verifyQuery.trim().slice(0, 180) : '';
-    const claimToCheck = typeof parsed.claimToCheck === 'string' ? parsed.claimToCheck.trim().slice(0, 240) : '';
-    if (verifyQuery.length >= 4 && isCleanUserFacingText(verifyQuery)) {
+    const rawVerifyQuery = typeof parsed.verifyQuery === 'string' ? parsed.verifyQuery.trim() : '';
+    const rawClaimToCheck = typeof parsed.claimToCheck === 'string' ? parsed.claimToCheck.trim() : '';
+    if (rawVerifyQuery.length >= 4 && isCleanUserFacingText(rawVerifyQuery) && !isUnsafeSecretMemory('', rawVerifyQuery)) {
+      const verifyQuery = rawVerifyQuery.slice(0, 180);
+      const claimToCheck = isCleanUserFacingText(rawClaimToCheck) ? rawClaimToCheck.slice(0, 240) : '';
       return {
         action: 'verify_web',
         reason: typeof parsed.reason === 'string' ? parsed.reason.slice(0, 160) : undefined,

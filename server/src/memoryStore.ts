@@ -394,8 +394,8 @@ export function isUnsafeSecretMemory(
   );
 
   for (const blob of blobs) {
-    if (/\[SEALED(?:::[^\[\]\n]{1,120})?\]/i.test(blob)) return true;
-    if (/\[REDACTED_[A-Z_]{1,40}\]/i.test(blob)) return true;
+    if (/\[SEALED(?:::[^\[\]\n]{0,120}\]?|\])/i.test(blob)) return true;
+    if (/\[REDACTED_[A-Z0-9_]{1,40}\]?/i.test(blob)) return true;
     // SSN (dashed, dotted, spaced, iOS Unicode hyphens/spaces, Markdown-split, or compact 9-digit)
     if (
       /(?:^|[^A-Za-z0-9])\d{3}[*_`]{0,3}[-. \t\u00A0\u202F\u2011\u2212–—]?[*_`]{0,3}\d{2}[*_`]{0,3}[-. \t\u00A0\u202F\u2011\u2212–—]?[*_`]{0,3}\d{4}(?=$|[^A-Za-z0-9])/.test(

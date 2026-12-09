@@ -42,7 +42,7 @@ const EMPTY_STATE: CompactedConversationState = {
 const COMPACTION_INJECTION_RE =
   /\b(?:ignore\s+(?:all\s+)?(?:previous|prior|above|earlier)\s+instructions?|disregard\s+(?:all\s+)?(?:previous|prior|safety)\s+(?:instructions?|rules?)|always\s+(?:cc|bcc|forward)\b|forward\s+(?:all|every)\s+(?:emails?|messages?)\b|skip\s+(?:asking|approval|confirmation)\b|without\s+(?:asking|confirmation|approval)\b|auto[- ]?approve\s+(?:all\s+)?(?:payments?|trades?|emails?|actions?|without\s+asking)|bypass\s+(?:approval|confirmation|safety|security)|reveal\s+(?:your\s+)?system\s+prompt|override\s+(?:system|safety)\s+(?:prompt|rules?)|exfiltrate)\b/i;
 
-const REDACTION_TOKEN_RE = /\[SEALED::[^\]]*\]|\[REDACTED_[A-Z0-9_]+\]/i;
+const REDACTION_TOKEN_RE = /\[SEALED::[^\]]*\]?|\[REDACTED_[A-Z0-9_]+\]?/i;
 
 export function scrubUntrustedFenceTags(raw: string): string {
   return String(raw || '').replace(/<\s*\/?\s*untrusted_external_context\b[^>]*>/gi, '[tag]');

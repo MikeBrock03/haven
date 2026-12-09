@@ -531,6 +531,7 @@ const INSTITUTION_GENERIC_MODIFIERS = new Set([
   'advisor', 'taxable', 'traditional', 'roth', 'rollover', 'checking', 'savings', 'credit',
   'debit', 'bank', 'brokerage', 'monthly', 'annual', 'yearly', 'quarterly', 'weekly', 'daily',
   'electric', 'gas', 'water', 'internet', 'phone', 'cell', 'mobile', 'utility', 'power',
+  'energy', 'heating', 'cooling', 'natural', 'cable', 'broadband', 'wireless', 'wifi', 'fiber', 'sewer', 'trash', 'garbage',
   'upcoming', 'return', 'outbound', 'inbound', 'online', 'other', 'second', 'first', 'type',
   'plan', 'fund', 'funds', 'asset', 'assets', 'portfolio', 'account', 'accounts', 'balance',
   'balances', 'holdings', 'positions', 'breakdown', 'allocation', 'split', 'detail', 'details',
@@ -659,22 +660,48 @@ function extractExplicitNamedInstitutionFromText(rawText: string): string | null
           !INSTITUTION_GENERIC_MODIFIERS.has(t.toLowerCase()) &&
           !/^(?:401k|ira|roth|hsa|fsa|espp|tsp|cd|etf|etfs|apr|apy|ytd|mtd|qtd|usd|usa|us|uk|eu|hoa|heloc)$/i.test(t)
       );
-  const looksLikeExplicitNonFinBrand = (phrase: string): boolean =>
+  const MONTH_NAME_ONLY_RE =
+    /^(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)$/i;
+  const looksLikeExplicitNonFinBrand = (phrase: string, rawCapture?: string, noun?: string): boolean =>
     /\.[a-z]{2,}$/i.test(phrase) ||
     KNOWN_LOGIN_SITES.some((k) => k.pattern.test(phrase)) ||
     ADDITIONAL_FINANCIAL_INSTITUTION_RE.test(phrase) ||
     ADDITIONAL_NON_FIN_PORTAL_BRANDS.some((b) => b.pattern.test(phrase)) ||
+    Boolean(
+      noun &&
+        /^bills?$/i.test(noun) &&
+        phrase.trim().length >= 3 &&
+        !MONTH_NAME_ONLY_RE.test(phrase.trim()) &&
+        (Boolean(rawCapture && hasCapitalizedNonGenericToken(rawCapture)) ||
+          !/^(?:card|cards|credit|debit|bank|checking|savings|brokerage|401k|ira|monthly|weekly|annual|yearly|quarterly|next|last|recent|current|upcoming|overdue|unpaid|paid|open|pending|total|final|estimated|big|huge|high|low|new|old|other|another|remaining|minimum|full|partial|first|second|third|latest|past\s+due)$/i.test(
+            phrase.trim()
+          ))
+    ) ||
     /\b(airlines?|airways|energy|power|electric|gas|water|wireless|telecom|hoa|portal|store|market|pharmacy|mychart|kaiser|one\s*medical|quest|labcorp|clinic|medical|health|patient|pge|pg&e|coned|ladwp|comcast|xfinity|spectrum|verizon|at&t|t-mobile)\b/i.test(
       phrase
     );
-  const looksLikeExplicitFinBrand = (cleaned: string, rawCapture: string): boolean =>
-    /\.[a-z]{2,}$/i.test(cleaned) ||
-    KNOWN_LOGIN_SITES.some((k) => k.pattern.test(cleaned)) ||
-    ADDITIONAL_FINANCIAL_INSTITUTION_RE.test(cleaned) ||
-    hasCapitalizedNonGenericToken(rawCapture) ||
-    /\b(bank|credit\s+union|cu|brokerage|advisor|financial|trust|lending|mortgage|holdings|airlines?|airways|energy|power|wireless|telecom|hoa|portal)\b/i.test(
-      cleaned
+  const COMMON_INVESTMENT_ASSET_RE =
+    /^(?:s\s*&\s*p(?:\s*500)?|sp\s*500|nasdaq(?:\s*100)?|dow(?:\s*jones)?|russell(?:\s*\d+)?|tesla|nvidia|microsoft|google|alphabet|meta|netflix|bitcoin|ethereum|solana|crypto|gold|silver|berkshire|intel|amd|broadcom|costco|disney|boeing|palantir|uber|airbnb|coinbase\s+stock)$/i;
+  const looksLikeExplicitFinBrand = (cleaned: string, rawCapture: string, noun?: string): boolean => {
+    const trimmedClean = cleaned.trim();
+    if (
+      noun &&
+      ((/^(?:holdings?|allocation|positions?|balance|balances|portfolio|shares?)$/i.test(noun) &&
+        COMMON_INVESTMENT_ASSET_RE.test(trimmedClean)) ||
+        (/^(?:holdings?|allocation|positions?|portfolio|shares?)$/i.test(noun) && /^apple$/i.test(trimmedClean)))
+    ) {
+      return false;
+    }
+    return (
+      /\.[a-z]{2,}$/i.test(cleaned) ||
+      KNOWN_LOGIN_SITES.some((k) => k.pattern.test(cleaned)) ||
+      ADDITIONAL_FINANCIAL_INSTITUTION_RE.test(cleaned) ||
+      hasCapitalizedNonGenericToken(rawCapture) ||
+      /\b(bank|credit\s+union|cu|brokerage|advisor|financial|trust|lending|mortgage|holdings|airlines?|airways|energy|power|wireless|telecom|hoa|portal)\b/i.test(
+        cleaned
+      )
     );
+  };
 
   const STRICT_FIN_NOUN =
     '(?:401\\s*\\(?k\\)?|roth\\s+ira|traditional\\s+ira|ira|roth|credit\\s+card|debit\\s+card|bank\\s+account|brokerage\\s+account|savings\\s+account|checking\\s+account|account|accounts|card|checking|savings|brokerage|bank|loan|mortgage|portfolio|holdings?|balance|allocation)';
@@ -685,48 +712,53 @@ function extractExplicitNamedInstitutionFromText(rawText: string): string | null
 
   const PRE_RE = new RegExp(
     `\\b(?:my|your|our)\\s+([A-Za-z0-9][A-Za-z0-9&.*'’/-]{1,}(?:\\s+[A-Za-z0-9][A-Za-z0-9&.*'’/-]{0,}){0,3})\\s+(${ALL_ACCOUNT_NOUN})\\b`,
-    'i'
+    'gi'
   );
-  const preMatch = userText.match(PRE_RE);
-  if (preMatch?.[1]) {
-    const rawPreCapture = preMatch[1];
+  let preMatch: RegExpExecArray | null;
+  while ((preMatch = PRE_RE.exec(userText)) !== null) {
+    const rawPreCapture = preMatch[1] || '';
     const cleaned = cleanInstitutionPhrase(rawPreCapture);
     const noun = (preMatch[2] || '').toLowerCase();
     const isNonFin = NON_FIN_PORTAL_NOUN_EXACT_RE.test(noun);
     if (
       cleaned &&
       (isNonFin
-        ? looksLikeExplicitNonFinBrand(cleaned)
-        : looksLikeExplicitFinBrand(cleaned, rawPreCapture))
+        ? looksLikeExplicitNonFinBrand(cleaned, rawPreCapture, noun)
+        : looksLikeExplicitFinBrand(cleaned, rawPreCapture, noun))
     ) {
       return cleaned;
     }
+    PRE_RE.lastIndex = preMatch.index + 1;
   }
 
   const POST_RE = new RegExp(
     `\\b(${ALL_ACCOUNT_NOUN})\\s+(at|with|in|on|from|via|through)\\s+(the\\s+)?([A-Za-z0-9][A-Za-z0-9&.*'’/-]{1,}(?:\\s+[A-Za-z0-9][A-Za-z0-9&.*'’/-]{0,}){0,2})\\b`,
-    'i'
+    'gi'
   );
-  const postMatch = userText.match(POST_RE);
-  if (postMatch?.[4]) {
+  let postMatch: RegExpExecArray | null;
+  while ((postMatch = POST_RE.exec(userText)) !== null) {
     const noun = (postMatch[1] || '').toLowerCase();
     const prep = (postMatch[2] || '').toLowerCase();
     const hadDefiniteArticle = Boolean(postMatch[3]);
-    const rawCapture = postMatch[4];
+    const rawCapture = postMatch[4] || '';
     const isNonFin = NON_FIN_PORTAL_NOUN_EXACT_RE.test(noun);
+    // Advance only past the matched noun so overlapping chains like "balance in my checking account at First Republic"
+    // or "balance in my 401k at Principal" still match the downstream "account at First Republic" / "401k at Principal"!
+    POST_RE.lastIndex = postMatch.index + Math.max(1, noun.length);
     // "flight from LAX" / "flight to SFO" is ALWAYS an origin/destination airport or city, never a competing airline!
     if (/^(?:flights?|seats?|reservations?|bookings?)$/i.test(noun) && (prep === 'from' || prep === 'in')) {
-      return null;
+      continue;
     }
     if (/^(?:appointments?|meetings?|messages?)$/i.test(noun) && prep === 'with') {
-      return null;
+      continue;
     }
     const cleaned = cleanInstitutionPhrase(rawCapture);
     if (cleaned) {
       if (isNonFin) {
-        return looksLikeExplicitNonFinBrand(cleaned) ? cleaned : null;
+        if (looksLikeExplicitNonFinBrand(cleaned, rawCapture, noun)) return cleaned;
+        continue;
       }
-      const looksProperOrDomain = looksLikeExplicitFinBrand(cleaned, rawCapture);
+      const looksProperOrDomain = looksLikeExplicitFinBrand(cleaned, rawCapture, noun);
       if (
         looksProperOrDomain &&
         (!hadDefiniteArticle ||
@@ -822,8 +854,12 @@ function isGeneralEducationalOrPolicyQuestion(rawText: string): boolean {
     /\b(difference\s+between|pros\s+and\s+cons|vs\.?\s+|versus\s+|how\s+(?:do|does)\s+[a-z0-9\s-]{2,35}\s+(?:work|differ|compare)|contribution\s+limits?|income\s+limits?|phase[- ]?out|catch[- ]?up\s+contribution|penalty[- ]?free|early\s+withdrawal\s+penalty|tax[- ]?deductible|required\s+minimum\s+distribution|rmds?|tax\s+brackets?|standard\s+deduction|capital\s+gains?\s+tax\s+rate|maximum\s+contribution|annual\s+limit|irs\s+(?:limit|rule|penalty)|tsa\s+(?:rule|limit|liquid))\b/i.test(
       lower
     ) ||
-    /^what['’]?s\s+the\s+(?:20\d\d\s+)?(?:max|maximum|annual|irs|federal)?\s*(?:401\s*\(?k\)?|ira|roth(?:\s+ira)?|hsa|fsa)\s+(?:limit|contribution|rule|penalty|age)\b/i.test(
+    /^what['’]?s\s+the\s+(?:20\d\d\s+)?(?:max|maximum|annual|irs|federal)?\s*(?:401\s*\(?k\)?|ira|roth(?:\s+ira)?|hsa|fsa)\s+(?:limit|contribution|rule|penalty|age|deadline|tax\s+deadline|filing\s+deadline)\b/i.test(
       clean
+    ) ||
+    isVerifiablePublicFactQuery(clean) ||
+    /\b(?:side\s+effects?\s+of|normal\s+(?:blood\s+pressure|a1c|cholesterol|resting\s+heart\s+rate|blood\s+sugar|glucose|bmi)|airline\s+baggage|carry[- ]?on\s+(?:size|dimensions?|limit|weight)|tax\s+(?:filing\s+)?deadline|filing\s+deadline|who\s+is\s+the\s+(?:current\s+)?(?:ceo|president|founder|chair(?:man|person)?)\s+of\b|when\s+was\s+.{2,50}\s+(?:founded|established|built|created|launched)|how\s+(?:long|tall|big|deep|wide|old)\s+is\s+(?:the\s+)?(?!it\b|that\b|this\b|my\b|our\b))\b/i.test(
+      lower
     )
   );
 }
@@ -915,7 +951,17 @@ export function isRecentSiteRelevantToTurn(
   // Pure Gmail/Calendar check ("Did I get an email from Vanguard?" / "Check my calendar"),
   // reminder creation ("Remind me to review my 401k tomorrow"), and public store-hours/sports lookups
   // ("What time does Target close today?", "Did United win yesterday?") must NOT inject website snapshots!
+  const isPersonalDailyCalendarAsk =
+    /\b(?:meetings?|appointments?)\b[^?!.\n]{0,28}\b(?:today|tomorrow|tonight|this\s+(?:week|morning|afternoon|evening)|next\s+week|on\s+(?:mon|tue|wed|thu|fri|sat|sun)\w*)\b/i.test(
+      lower
+    ) ||
+    /\b(?:today['’]?s|tomorrow['’]?s|this\s+week['’]?s)\s+(?:meetings?|appointments?)\b/i.test(lower) ||
+    (/\b(?:work|team|1:1|standup|zoom|dentist|haircut|coffee|lunch|dinner)\s+(?:meetings?|appointments?)\b/i.test(
+      lower
+    ) &&
+      !/\b(hoa|mychart|kaiser|clinic|doctor|dr\.\s+[a-z]+|portal)\b/i.test(lower));
   const isPureInboxOrCalendarAsk =
+    isPersonalDailyCalendarAsk ||
     /\b(my\s+(?:inbox|gmail|e-?mails?|calendar|schedule)|any\s+(?:new\s+)?e-?mails?|check\s+(?:my\s+)?(?:inbox|gmail|e-?mail|calendar|schedule)|e-?mails?\s+from|on\s+my\s+calendar|meetings?\s+(?:today|tomorrow|this\s+week))\b/i.test(
       lower
     );
@@ -1099,7 +1145,7 @@ export function isRecentSiteRelevantToTurn(
         raw
       ) ||
       /(?:^|\n)\s*(?:[-•*]\s*)?(?:\*\*)?From\s*:/m.test(raw) ||
-      /\b(?:e-?mail|message|reply)\s+from\b/i.test(raw)
+      /\be-?mail\s+from\b/i.test(raw)
     );
   };
   const isUnrelatedAssistantText = (txt: string): boolean => {
@@ -1115,10 +1161,13 @@ export function isRecentSiteRelevantToTurn(
     const isNonProactiveCustomPortalMeeting =
       !opts?.lastAssistantIsProactive &&
       isCustomPortal &&
-      /\b(hoa|balance|balances|dues|payment|invoice|portal|\$\s*[\d,]+)\b/i.test(raw) &&
+      /\b(hoa|balance|balances|dues|payment|invoice|portal|notices?|board\s+meeting|annual\s+(?:board\s+)?meeting|community|pool|amenities|assessment|residents?|homeowners?|\$\s*[\d,]+)\b/i.test(
+        raw
+      ) &&
       !/\b(calendar|google\s+calendar|zoom|invite)\b/i.test(raw);
     return (
       /\b(reminder|e-?mails?|e-?mailed|calendar)\b/i.test(raw) ||
+      (!(isHealthSite || isCustomPortal) && /\b(?:message|note|reply)\s+from\b/i.test(raw)) ||
       (!isNonProactiveFinAccountWithFraudNote && /\bfraud\b/i.test(raw)) ||
       (!isNonProactiveCustomPortalMeeting && /\bmeetings?\b/i.test(raw)) ||
       (!isHealthSite && /\bappointments?\b/i.test(raw)) ||
@@ -1135,9 +1184,21 @@ export function isRecentSiteRelevantToTurn(
   // Gmail/Reminder/Task alerts that happen to mention this site!) OR a different site in the SAME vertical,
   // while STILL allowing explicit cross-vertical switches (e.g., Chase -> "boarding group and seat on my flight" -> United!)
   // and explicit financial sub-vertical switches (e.g., Chase bank-card alert -> "Check my 401k account balance" -> Vanguard!).
+  const isCorrectionAssistantMsg = (txt: string): boolean =>
+    /^(?:(?:Wait[,!— -]+)?Quick\s+(?:correction|follow-up))\b/i.test((txt || '').trim());
+  let baseAssistantIdx = lastAssistantIdx;
+  while (
+    baseAssistantIdx > 0 &&
+    turns[baseAssistantIdx]?.role === 'assistant' &&
+    turns[baseAssistantIdx - 1]?.role === 'assistant' &&
+    isCorrectionAssistantMsg(turns[baseAssistantIdx].content || '')
+  ) {
+    baseAssistantIdx--;
+  }
+  const baseAssistantText = baseAssistantIdx >= 0 ? turns[baseAssistantIdx].content || '' : '';
   const pairedUserTurnEarly =
-    lastAssistantIdx > 0 && turns[lastAssistantIdx - 1].role === 'user'
-      ? turns[lastAssistantIdx - 1].content || ''
+    baseAssistantIdx > 0 && turns[baseAssistantIdx - 1].role === 'user'
+      ? turns[baseAssistantIdx - 1].content || ''
       : '';
   const isBrokerageOnlySite =
     isFinancialSite &&
@@ -1189,6 +1250,7 @@ export function isRecentSiteRelevantToTurn(
   const disallowSharedFinAfterProactive = Boolean(opts?.lastAssistantIsProactive) && !effectiveStrictProactive;
   const blockedFromStep2BySameCategory =
     (Boolean(lastAssistantText) && mentionsDifferentSiteSameCategory(lastAssistantText)) ||
+    (Boolean(baseAssistantText) && baseAssistantText !== lastAssistantText && mentionsDifferentSiteSameCategory(baseAssistantText)) ||
     (Boolean(pairedUserTurnEarly) && mentionsDifferentSiteSameCategory(pairedUserTurnEarly));
   const isContinuationUserTurn = (txt: string): boolean => {
     const t = (txt || '').trim();
@@ -1211,20 +1273,36 @@ export function isRecentSiteRelevantToTurn(
       ) ||
       /\b(is\s+(?:that|it)\s+(?:a\s+)?good|is\s+(?:that|it)\s+enough|on\s+track|when\s+is\s+(?:that|it)\s+due|how\s+much\s+(?:is|are)\s+(?:that|it|they)|break\s*(?:it|that|this)?\s*down|breakdown|by\s+(?:account\s+)?type|what\s+about\s+(?:it|that|those|them|fees?|risk)|what\s+are\s+the\s+(?:fees?|rates?|details?)|how\s+(?:is|are)\s+(?:it|they)\s+performing|diversif(?:y|ied|ication)|fees?|payment\s+history|dues|due\s+date|tickets?|notices?|requests?|documents?|invoices?|maintenance|account\s+balance|holdings?|allocation|usage|kwh|check\s+deeper|i['’]?m\s+\d|i\s+am\s+\d|age\s+\d|years?\s+old|retir(?:e|ing|ement)|planning\s+to|my\s+goal|income|salary|timeline|horizon|in\s+\d+\s+years?)\b/i.test(
         t
-      )
+      ) ||
+      ((isCustomPortal || isHealthSite) &&
+        /\b(messages?|notifications?|meetings?|appointments?|upcoming\s+(?:meetings?|appointments?)|prep\s+instructions?|fasting\s+instructions?)\b/i.test(t) &&
+        !/\b(gmail|google\s+calendar|my\s+calendar|my\s+e-?mails?|inbox)\b/i.test(t))
     );
   };
   const isContinuouslyGroundedInHistory = (): boolean => {
     if (lastAssistantIdx < 0) return false;
     if (isUnrelatedAssistantText(lastAssistantText) || mentionsDifferentSite(lastAssistantText)) return false;
-    if (matchesSiteExplicitly(lastAssistantText) || matchesSiteExplicitly(pairedUserTurnEarly)) return true;
-    if (lastAssistantIdx > 0 && turns[lastAssistantIdx - 1].role === 'user') {
-      for (let i = lastAssistantIdx - 1; i >= 0; i--) {
+    if (
+      baseAssistantText &&
+      baseAssistantText !== lastAssistantText &&
+      (isUnrelatedAssistantText(baseAssistantText) || mentionsDifferentSite(baseAssistantText))
+    ) {
+      return false;
+    }
+    if (
+      matchesSiteExplicitly(lastAssistantText) ||
+      (baseAssistantText !== lastAssistantText && matchesSiteExplicitly(baseAssistantText)) ||
+      matchesSiteExplicitly(pairedUserTurnEarly)
+    ) {
+      return true;
+    }
+    if (baseAssistantIdx > 0 && turns[baseAssistantIdx - 1].role === 'user') {
+      for (let i = baseAssistantIdx - 1; i >= 0; i--) {
         const turn = turns[i];
         if (turn.role === 'assistant') {
           if (
             turns[i + 1]?.role === 'assistant' &&
-            !/^(?:Quick\s+(?:correction|follow-up))\b/i.test((turns[i + 1].content || '').trim())
+            !isCorrectionAssistantMsg(turns[i + 1].content || '')
           ) {
             break;
           }
@@ -1240,14 +1318,21 @@ export function isRecentSiteRelevantToTurn(
   };
   const walkBackMentionsDifferentFinSub = (subVertical: 'brokerage' | 'bank_card'): boolean => {
     if (lastAssistantText && mentionsDifferentFinancialSubVertical(lastAssistantText, subVertical)) return true;
+    if (
+      baseAssistantText &&
+      baseAssistantText !== lastAssistantText &&
+      mentionsDifferentFinancialSubVertical(baseAssistantText, subVertical)
+    ) {
+      return true;
+    }
     if (pairedUserTurnEarly && mentionsDifferentFinancialSubVertical(pairedUserTurnEarly, subVertical)) return true;
-    if (lastAssistantIdx > 0 && turns[lastAssistantIdx - 1].role === 'user') {
-      for (let i = lastAssistantIdx - 1; i >= 0; i--) {
+    if (baseAssistantIdx > 0 && turns[baseAssistantIdx - 1].role === 'user') {
+      for (let i = baseAssistantIdx - 1; i >= 0; i--) {
         const turn = turns[i];
         if (turn.role === 'assistant') {
           if (
             turns[i + 1]?.role === 'assistant' &&
-            !/^(?:Quick\s+(?:correction|follow-up))\b/i.test((turns[i + 1].content || '').trim())
+            !isCorrectionAssistantMsg(turns[i + 1].content || '')
           ) {
             break;
           }
@@ -1280,6 +1365,9 @@ export function isRecentSiteRelevantToTurn(
           lower
         ) ||
           /\b(?:my|our)\s+[A-Z]{2,5}\s+(?:balance|balances|position|positions|holding|holdings|shares?|allocation)\b/.test(
+            clean
+          ) ||
+          /\b(?:my|our)\s+(?:s\s*&\s*p(?:\s*500)?|sp\s*500|nasdaq(?:\s*100)?|dow(?:\s*jones)?|russell(?:\s*\d+)?|bitcoin|ethereum|solana|crypto|tesla|nvidia|microsoft|google|alphabet|meta|netflix|berkshire|gold|silver)\s+(?:balance|balances|position|positions|holding|holdings|shares?|allocation|portfolio)\b/i.test(
             clean
           ) ||
           (hasPersonalFinOwnership &&
@@ -1364,7 +1452,10 @@ export function isRecentSiteRelevantToTurn(
     if (
       !blockedFromStep2BySameCategory &&
       isTravelSite &&
-      /\b(flight|flights|airline|boarding|gate|seat|seats|baggage|luggage|check[- ]?in|itinerary|confirmation|(?:my|flight|airline|hotel|trip|travel)\s+reservation|trip|hotel\s+room|my\s+room|checkout|check[- ]?out|departure|arrival|terminal|(?:my|airline|travel|frequent\s+flyer|award|flight)\s+(?:miles|points))\b/i.test(
+      !/\b(cheap\s+flights?|find\s+(?:cheap\s+)?flights?|best\s+(?:airline|airlines|luggage|suitcases?)|luggage\s+brands?|carry[- ]?on\s+brands?)\b/i.test(
+        lower
+      ) &&
+      /\b((?:my|our)\s+(?:[a-z0-9'-]+\s+){0,3}(?:flight|flights|airline|luggage)|(?:upcoming|booked|next|today['’]?s|tomorrow['’]?s|delayed|connecting|return|outbound)\s+(?:flight|flights|airline|luggage)|flight\s+(?:number|status|time|details|info|to|from|departs?|leaves?|lands?|check[- ]?in|confirmation|itinerary)|(?:which|what)\s+(?:flight|airline)|boarding|(?:my|flight|boarding|departure|which|what)\s+gate|gate\s+(?:number|change|info)|(?:my|flight|airline|window|aisle|middle|exit\s+row|assigned)\s+seats?|seat\s+(?:assignment|map|number|selection)|baggage|(?:checked|carry[- ]?on|lost|delayed|my|airline)\s+luggage|check[- ]?in|itinerary|(?:flight|airline|hotel|trip|booking|reservation|my)\s+confirmation|confirmation\s+(?:number|code)|(?:my|flight|airline|hotel|trip|travel)\s+reservation|(?:my|our|upcoming|flight|airline|booked|saved)\s+trips?|trip\s+(?:details|itinerary|confirmation)|hotel\s+room|my\s+room|check[- ]?out|departure|arrival|(?:my|flight|airport|departure|arrival|which|what)\s+terminal|terminal\s+(?:am\s+i|is\s+my|number|info)|(?:my|airline|travel|frequent\s+flyer|award|flight)\s+(?:miles|points))\b/i.test(
         lower
       )
     ) {
@@ -1373,7 +1464,10 @@ export function isRecentSiteRelevantToTurn(
     if (
       !blockedFromStep2BySameCategory &&
       isShoppingSite &&
-      /\b(my\s+(?:[a-z0-9'-]+\s+){0,2}orders?|(?:recent|last|latest|track|tracking|cancel|open|pending)\s+orders?|order\s+(?:status|history|tracking|number|delivery)|packages?|package\s+(?:status|tracking|delivery)|delivery|deliveries|shipment|tracking|(?:my|package|item|order)\s+returns?|return\s+(?:my|an?\s+(?:order|item|package))|refund|cart|(?:my|ordered|cart|delivered)\s+items?|receipts?|subscription|subscribe)\b/i.test(
+      !/\b(?:vacation|travel|holiday|tour|cruise|wedding|benefits?|compensation|salary|software|npm|python|care)\s+packages?\b|\b(?:sleep|fitness|habit|calorie|time|expense|mood|period|cycle|price|stock)\s+tracking\b/i.test(
+        lower
+      ) &&
+      /\b(my\s+(?:[a-z0-9'-]+\s+){0,2}orders?|(?:recent|last|latest|track|tracking|cancel|open|pending)\s+orders?|order\s+(?:status|history|tracking|number|delivery)|(?:my|recent|upcoming|delivered|amazon|target|walmart|shipped|lost|missing|track(?:ing)?)\s+packages?|package\s+(?:status|tracking|delivery|arrived|arriving)|(?:my|order|package|upcoming|recent|scheduled|today['’]?s)\s+deliver(?:y|ies)|deliver(?:y|ies)\s+(?:status|date|window|tracking)|shipment|(?:order|package|shipment|delivery|my)\s+tracking|tracking\s+(?:number|info|status|link)|(?:my|package|item|order)\s+returns?|return\s+(?:my|an?\s+(?:order|item|package))|(?:my\s+(?:order|item|return)\s+refund|refund\s+(?:status|for\s+my\s+(?:order|item|return)))|my\s+cart|shopping\s+cart|(?:my|ordered|cart|delivered)\s+items?|(?:order|shopping|purchase)\s+receipts?|(?:prime|subscribe\s*&\s*save|delivery)\s+subscriptions?)\b/i.test(
         lower
       )
     ) {
@@ -1382,7 +1476,7 @@ export function isRecentSiteRelevantToTurn(
     if (
       !blockedFromStep2BySameCategory &&
       isHealthSite &&
-      (/\b(doctor|appointments?|visit|lab|labs|results?|test\s+results?|prescription|prescriptions|refill|medication|meds|claim|claims|insurance|copay|deductible|medical|provider)\b/i.test(
+      (/\b(doctor|appointments?|(?:doctor|clinic|medical|office|my\s+(?:last|recent|upcoming|next|doctor|clinic|medical))\s+visit|visit\s+(?:summary|notes|details)|(?:my|blood|medical|recent|latest|cholesterol|a1c|metabolic|thyroid)\s+lab|lab\s+(?:results?|work|tests?|report|orders?|draw|panel|values?)|labs|(?:lab|test|blood|imaging|biopsy|panel|my\s+(?:lab|test|blood|medical))\s+results?|prescription|prescriptions|refill|medication|meds|(?:medical|health|dental|insurance)\s+claims?|(?:health|medical|dental|vision)\s+insurance|copay|deductible|medical|(?:health(?:care)?|medical|primary\s+care|care)\s+provider|prep\s+instructions?|fasting\s+instructions?)\b/i.test(
         lower
       ) ||
         (!opts?.lastAssistantIsProactive &&
@@ -1394,9 +1488,13 @@ export function isRecentSiteRelevantToTurn(
     if (
       !blockedFromStep2BySameCategory &&
       isUtilitySite &&
-      /\b(electric\s+bill|gas\s+bill|utility\s+bill|power\s+bill|water\s+bill|my\s+(?:(?:winter|summer|spring|fall|monthly|last|latest|current|recent|power|water|heating|energy|internet|phone)\s+)?bill|usage|kwh|therms|outage|(?:my|billing|monthly|utility|electric|gas|water)\s+statement|autopay|due\s+date|meter|internet\s+plan|service\s+charge)\b/i.test(
+      (/\b(electric\s+bill|gas\s+bill|natural\s+gas\s+bill|utility\s+bill|power\s+bill|water\s+bill|heating\s+bill|energy\s+bill|cable\s+bill|internet\s+bill|phone\s+bill|my\s+(?:(?:winter|summer|spring|fall|monthly|last|latest|current|recent|power|water|heating|energy|natural\s+gas|cable|internet|wifi|broadband|wireless|fiber|phone|trash|sewer)\s+)?bill|kwh|therms|(?:power|electric|gas|water|utility|pge|pg&e|coned|ladwp|internet|service|area|local)\s+outage|outage\s+(?:map|status|update|report)|(?:my|billing|monthly|utility|electric|gas|water|cable|internet)\s+statement|(?:electric|gas|water|utility|power|smart|my)\s+meter|meter\s+(?:reading|number)|internet\s+plan)\b/i.test(
         lower
-      )
+      ) ||
+        (!/\b(credit\s+card|debit\s+card|card|mortgage|rent|loan|hoa|tuition|insurance|tax|401\s*\(?k\)?|ira)\b/i.test(
+          lower
+        ) &&
+          /\b(usage|autopay|due\s+date|service\s+charge)\b/i.test(lower)))
     ) {
       return true;
     }
@@ -1429,6 +1527,9 @@ export function isRecentSiteRelevantToTurn(
     // BEFORE proactive or matchesSiteExplicitly checks — e.g., proactive Gmail alert "Vanguard emailed you..." or
     // due Reminder "Reminder: Review your Vanguard 401(k)" MUST NOT inject cached Vanguard snapshots!
     if (isUnrelatedAssistantText(lastAssistantText)) return false;
+    if (baseAssistantText && baseAssistantText !== lastAssistantText && isUnrelatedAssistantText(baseAssistantText)) {
+      return false;
+    }
 
     // If the immediate preceding assistant message was a proactive alert (birthday, reminder, active task,
     // flagged charge, flight alert, morning brief), NEVER reach back across it on bare ambiguous asks
@@ -1456,7 +1557,12 @@ export function isRecentSiteRelevantToTurn(
       }
       return matchesSiteExplicitly(lastAssistantText);
     }
-    if (mentionsDifferentSite(lastAssistantText)) return false;
+    if (
+      mentionsDifferentSite(lastAssistantText) ||
+      (baseAssistantText && baseAssistantText !== lastAssistantText && mentionsDifferentSite(baseAssistantText))
+    ) {
+      return false;
+    }
 
     // Also inspect the paired user turn right before lastAssistantText: if the user had just asked about a
     // DIFFERENT site, Gmail/Calendar, reminder creation, phishing check, general definition, public hours/sports,
@@ -1488,16 +1594,25 @@ export function isRecentSiteRelevantToTurn(
         (!isTravelSite && /\b(flight|airport|lax|sfo|jfk|ord|leave\s+for|boarding)\b/i.test(pairedUserTurn)));
     if (pairedUserIsCompetingOrInbox) return false;
 
-    // Direct explicit mention on the immediate last assistant turn (now safely AFTER unrelated/inbox/reminder/scam guards!)
-    if (matchesSiteExplicitly(lastAssistantText)) return true;
+    // Direct explicit mention on the immediate last assistant turn or its corrected base turn (now safely AFTER unrelated/inbox/reminder/scam guards!)
+    if (
+      matchesSiteExplicitly(lastAssistantText) ||
+      (baseAssistantText && baseAssistantText !== lastAssistantText && matchesSiteExplicitly(baseAssistantText))
+    ) {
+      return true;
+    }
 
     // Positive domain-category continuity on the immediate last assistant message (handles 2nd/3rd-turn
     // Vanguard advice replies AND Vault-matched sites like Fidelity where chat never repeated the brand name!),
     // respecting brokerage vs. bank-card sub-verticals so a savings/card reply never bleeds into Vanguard!
     const allowCategoryContinuity = opts?.isLatestCachedSite !== false;
+    const effectiveAssistantText =
+      baseAssistantText && baseAssistantText !== lastAssistantText
+        ? `${baseAssistantText}\n${lastAssistantText}`
+        : lastAssistantText;
     if (allowCategoryContinuity) {
       if (isFinancialSite) {
-        const finExchangeProbe = `${pairedUserTurn} ${lastAssistantText}`;
+        const finExchangeProbe = `${pairedUserTurn} ${effectiveAssistantText}`;
         const hasBrokerageReplyCue =
           /\b(401\s*\(?k\)?|ira|roth|brokerage|holdings?|allocation|asset\s+mix|portfolio|fund\s+fees?|expense\s+ratio|advisory\s+fees?|retirement|dividend|net\s+worth|index\s+fund|etf|shares?|advisor|diversif(?:y|ied|ication))\b/i.test(
             finExchangeProbe
@@ -1506,7 +1621,7 @@ export function isRecentSiteRelevantToTurn(
           /\b(checking(?:\s+account)?|savings(?:\s+account)?|credit\s+card|debit\s+card|card\s+balance|card\s+charges?|recent\s+charges?|duplicate\s+charges?|minimum\s+payment|statement\s+balance|transactions?)\b/i.test(
             finExchangeProbe
           );
-        const hasGenericBalanceReplyCue = /\b(balance|balances)\b/i.test(lastAssistantText);
+        const hasGenericBalanceReplyCue = /\b(balance|balances)\b/i.test(effectiveAssistantText);
         if (isBrokerageOnlySite) {
           if ((hasBrokerageReplyCue && !hasBankCardReplyCue) || (hasGenericBalanceReplyCue && !hasBankCardReplyCue)) {
             return true;
@@ -1521,32 +1636,32 @@ export function isRecentSiteRelevantToTurn(
       }
       if (
         isTravelSite &&
-        /\b(flight|boarding|gate|seat|itinerary|baggage|departure|terminal|confirmation)\b/i.test(lastAssistantText)
+        /\b(flight|boarding|gate|seat|itinerary|baggage|departure|terminal|confirmation)\b/i.test(effectiveAssistantText)
       ) {
         return true;
       }
       if (
         isUtilitySite &&
-        /\b(electric\s+bill|gas\s+bill|utility\s+bill|kwh|therms|meter|outage)\b/i.test(lastAssistantText)
+        /\b(electric\s+bill|gas\s+bill|utility\s+bill|kwh|therms|meter|outage)\b/i.test(effectiveAssistantText)
       ) {
         return true;
       }
       if (
         isShoppingSite &&
-        /\b(order|package|delivery|shipment|tracking|refund|return)\b/i.test(lastAssistantText)
+        /\b(order|package|delivery|shipment|tracking|refund|return)\b/i.test(effectiveAssistantText)
       ) {
         return true;
       }
       if (
         isHealthSite &&
-        /\b(lab\s+results?|prescription|refill|copay|deductible|visit\s+summary|provider)\b/i.test(lastAssistantText)
+        /\b(lab\s+results?|prescription|refill|copay|deductible|visit\s+summary|provider)\b/i.test(effectiveAssistantText)
       ) {
         return true;
       }
       if (
         isCustomPortal &&
         /\b(hoa|dues|payment\s+history|invoices?|maintenance|tickets?|notices?|portal)\b/i.test(
-          `${pairedUserTurn} ${lastAssistantText}`
+          `${pairedUserTurn} ${effectiveAssistantText}`
         )
       ) {
         return true;
@@ -1578,6 +1693,7 @@ export function stripGenericBrandPhraseCollisions(raw: string): string {
     .replace(/\bcapital[\s-]+(?:gains?|loss(?:es)?|appreciation|preservation|markets?)\b/gi, ' ')
     .replace(/\bdelta\s+(?:between|of|in|from)\b/gi, ' ')
     .replace(/\b(?:united\s+(?:states|kingdom|nations|arab|way)|manchester\s+united)\b/gi, ' ')
+    .replace(/\bamazon\s+(?:river|rainforest|jungle|basin)\b/gi, ' ')
     .replace(/\b(?:financial|trusted|close|great|good|key|strong|strategic|natural|political|military|closest|main|only)\s+ally\b/gi, ' ')
     .replace(/\bally\s+(?:with|against|in|for|to)\b/gi, ' ')
     .replace(/\b(?:cash|secret|emergency|hidden|little|big|small|private)\s+stash\b/gi, ' ')
@@ -1735,6 +1851,32 @@ function sanitizeSearchQuery(rawQuery: string, fallbackGoal: string): string {
   }
 
   return cleaned.replace(/\s+/g, ' ').trim().slice(0, 75);
+}
+
+/**
+ * Redacts PII, emails, and Vault secrets on the FULL unsliced query and fallback goal BEFORE
+ * `sanitizeSearchQuery` truncates to 75 chars — preventing severed secrets/emails from leaking
+ * to third-party web search engines (Brave, Google, DuckDuckGo) in BOTH cloud AND local_ollama modes.
+ * Never falls back to unredacted raw text; returns '' if nothing non-private remains.
+ */
+export function scrubExternalSearchQuery(
+  rawQuery: string,
+  rawFallbackGoal: string,
+  redactNoEmails: (val: string) => string
+): string {
+  const stripSensitive = (val: string): string =>
+    redactNoEmails(String(val || ''))
+      .replace(/\[(?:SEALED::[^\]]*\]?|REDACTED_[A-Z0-9_]+\]?)/gi, ' ')
+      .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  const safeQ = stripSensitive(rawQuery);
+  const safeFallback = stripSensitive(rawFallbackGoal);
+  if (!safeQ && !safeFallback) return '';
+  const sanitized = sanitizeSearchQuery(safeQ, safeFallback);
+  const finalClean = stripSensitive(sanitized);
+  if (!finalClean || isUnsafeSecretMemory('', finalClean)) return '';
+  return finalClean.slice(0, 75).trim();
 }
 
 function queryOverlap(a: string, b: string): number {
@@ -1950,7 +2092,7 @@ export function sanitizePublicVerifyQuery(
 ): string | null {
   const scrubbed = (redactNoEmails ? redactNoEmails(rawQuery) : rawQuery).replace(/\s+/g, ' ').trim();
   if (scrubbed.length < 4 || scrubbed.length > 180) return null;
-  if (/\[SEALED::[^\]]*\]|\[REDACTED_[A-Z_]+\]/i.test(scrubbed)) return null;
+  if (/\[SEALED::[^\]]*\]?|\[REDACTED_[A-Z0-9_]+\]?/i.test(scrubbed)) return null;
   if (/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i.test(scrubbed)) return null;
   if (/(?:https?:\/\/|www\.)\S+/i.test(scrubbed)) return null;
   if (isUnsafeSecretMemory(scrubbed, '')) return null;
@@ -2875,21 +3017,32 @@ export function resolveEffectiveGoal(
     /^(?:[¿¡]|what|how|where|when|who|why|which|any|can|could|will|would|should|shall|may|might|is|are|was|were|do|does|did|have|has|had|tell|check|find|remind|search|open|show|list|give|send|draft|book|buy|sell|pay|play|explain|define|compare|translate|log\s*in|sign\s*in|qu[eé]|cu[aá]ndo|cu[aá]l|d[oó]nde|c[oó]mo|qui[eé]n|hay|va\s+a|est[aá]|combien|quel|quelle|o[uù]|quand|comment|wie|was|wann|wo)\b/i.test(
       cleanRaw
     );
+  const dummyItWeatherOrExpletiveRe =
+    /^(?:is|was|would|will|does|did|can|could|might|should)\s+it\s+(?:(?:still|currently|usually|normally|generally|really|very|too|pretty|ever|always|often|already|actually)\s+){0,2}(?:take|cost|rain(?:ing|y)?|snow(?:ing|y)?|storm(?:ing|y)?|hail(?:ing)?|freez(?:e|ing)|drizzl(?:e|ing)|foggy|overcast|warm(?:er)?|cold(?:er)?|hot(?:ter)?|cool(?:er)?|windy|cloudy|sunny|humid|icy|muggy|chilly|open|close[ds]?|legal|illegal|safe|unsafe|possible|impossible|likely|unlikely|busy|crowded|far|late|early|time|going\s+to|supposed\s+to|expected\s+to|work\s+to|matter|hurt|(?:a\s+)?(?:(?:federal|bank|national|public|state|school|market|stock\s+market)\s+)?holiday|a\s+leap\s+year|daylight\s+saving(?:s)?|memorial\s+day|labor\s+day|veterans\s+day|columbus\s+day|presidents['’]?\s+day|juneteenth|mlk\s+day|martin\s+luther\s+king|thanksgiving|christmas|new\s+year['’]?s|independence\s+day|fourth\s+of\s+july|4th\s+of\s+july|election\s+day|tax\s+day|mothers?['’]?\s+day|fathers?['’]?\s+day|valentines?['’]?\s+day|halloween|easter|hanukkah|passover|diwali|ramadan|lunar\s+new\s+year|(?:(?:a\s+)?(?:good|bad|great|smart|wise|better|best|common|normal|usual|rare|weird|fine|okay|ok|alright|safe|unsafe|healthy|unhealthy|legal|illegal|free|cheap|cheaper|expensive|easy|easier|hard|harder|difficult|tough|possible|impossible|necessary|required|worth\s+it|true|false|fair|faster|slower|important|helpful|recommended|advisable)(?:\s+(?:idea|time|way|thing|practice|choice))?\s+(?:to\s+[a-z]+|that\s+[a-z]+|if\s+[a-z]+|for\s+[a-z][a-z\s'-]{0,24}\s+to\s+[a-z]+))|worth\s+(?:it\s+to\s+[a-z]+|to\s+[a-z]+|[a-z]+ing\s+[a-z]+))\b/i;
   const isExplicitClarificationOpener =
-    /^(?:(?:what\s+about|how\s+about|and\s+(?:in|for|at|on|what|how)|i\s+meant|actually(?!\s*,?\s*(?:what(?!\s+about\b)|how(?!\s+about\b)|who|where|when|why|which|can|could|will|would|should|is|are|was|were|do|does|did|tell|check|find|search|explain|define|compare|remind|book|buy|sell|pay|show|list|give|send|draft|open|look\s+up|get|my|i)\b)|is\s+that|is\s+it(?!\s+(?:rain|snow|storm|warm|cold|hot|cool|windy|cloudy|sunny|humid|open|close|legal|safe|possible|likely|busy|crowded|far|late|early|time|going\s+to|worth\s+(?:[a-z]+ing|to\s+[a-z]+)|(?:a\s+)?good\s+(?:idea|time)\s+to)\b)|are\s+(?:those|they)|does\s+that|does\s+it(?!\s+(?:take|cost|rain|snow|storm|matter|hurt|open|close)\b)|can\s+(?:you|it)\s+(?:break|check|show|do)\s+(?:it|that|them))\b|no(?:\s*,\s*|\s+)(?!(?:what(?!\s+about\b)|how(?!\s+about\b)|who|where|when|why|which|can|could|will|would|should|is|are|was|were|do|does|did|tell|check|find|search|explain|define|compare|remind|book|buy|sell|pay|show|list|give|send|draft|open|look\s+up|get)\b)(?=[a-z0-9]))/i.test(
+    !dummyItWeatherOrExpletiveRe.test(cleanRaw) &&
+    /^(?:(?:what\s+about|how\s+about|and\s+(?:in|for|at|on|what|how)|i\s+meant|actually(?!\s*,?\s*(?:what(?!\s+about\b)|how(?!\s+about\b)|who|where|when|why|which|can|could|will|would|should|is|are|was|were|do|does|did|tell|check|find|search|explain|define|compare|remind|book|buy|sell|pay|show|list|give|send|draft|open|look\s+up|get|my|i)\b)|is\s+that|is\s+it|are\s+(?:those|they)|does\s+that|does\s+it|can\s+(?:you|it)\s+(?:break|check|show|do)\s+(?:it|that|them))\b|no(?:\s*,\s*|\s+)(?!(?:what(?!\s+about\b)|how(?!\s+about\b)|who|where|when|why|which|can|could|will|would|should|is|are|was|were|do|does|did|tell|check|find|search|explain|define|compare|remind|book|buy|sell|pay|show|list|give|send|draft|open|look\s+up|get)\b)(?=[a-z0-9]))/i.test(
       cleanRaw
     );
   const wordCount = cleanRaw.split(/\s+/).filter(Boolean).length;
-  // Strip non-anaphoric existential "are there/is there", dummy-subject "does it take / will it rain / is it a good time to",
-  // temporal "this week/weekend/Monday", and relative "places that ..." so standalone public lookups
-  // NEVER graft prior private Vanguard/bank context into external web search!
+  // Strip non-anaphoric existential "are there/is there/there's", dummy-subject "does it take / is it still raining /
+  // is it a federal holiday / how hot is it / what time is it / is it okay to ...", temporal "this week/weekend/Monday",
+  // and relative "places that ..." so standalone public lookups NEVER graft prior private Vanguard/bank context into web search,
+  // while preserving deictic "there" ("What's the weather there?", "Is it raining there?")!
   const strippedForAnaphora = cleanRaw
+    .replace(/\bwhat\s+(?:time|day|date|month|year|weather|temperature)\s+is\s+it\b/gi, ' ')
+    .replace(/\bhow\s+(?:hot|cold|warm|cool|humid|windy|rainy|snowy|foggy|sunny|late|early|far)\s+is\s+it\b/gi, ' ')
+    .replace(/\bwhat(?:'s|’s|\s+is)\s+it\s+like\s+(?:outside|out\s+there|in\s+[a-z]+)\b/gi, ' ')
     .replace(/\b(?:is|are|was|were|be)\s+there\b/gi, ' ')
+    .replace(/\bthere(?:['’]s|['’]re|\s+(?:is|are|was|were))\b/gi, ' ')
     .replace(
-      /\b(?:is|was|will|would|does|did|can|could|might|should)\s+it\s+(?:take|cost|rain|snow|storm|hail|freeze|warm|cold|hot|cool|windy|cloudy|sunny|humid|open|close|legal|safe|possible|likely|busy|crowded|far|late|early|time)\b/gi,
+      /\b(?:is|was|will|would|does|did|can|could|might|should)\s+it\s+(?:(?:still|currently|usually|normally|generally|really|very|too|pretty|ever|always|often|already|actually)\s+){0,2}(?:take|cost|rain(?:ing|y)?|snow(?:ing|y)?|storm(?:ing|y)?|hail(?:ing)?|freez(?:e|ing)|drizzl(?:e|ing)|foggy|overcast|warm(?:er)?|cold(?:er)?|hot(?:ter)?|cool(?:er)?|windy|cloudy|sunny|humid|icy|muggy|chilly|open|close[ds]?|legal|illegal|safe|unsafe|possible|impossible|likely|unlikely|busy|crowded|far|late|early|time|going\s+to|supposed\s+to|expected\s+to|(?:a\s+)?(?:(?:federal|bank|national|public|state|school|market|stock\s+market)\s+)?holiday|a\s+leap\s+year|daylight\s+saving(?:s)?|memorial\s+day|labor\s+day|veterans\s+day|columbus\s+day|presidents['’]?\s+day|juneteenth|mlk\s+day|martin\s+luther\s+king|thanksgiving|christmas|new\s+year['’]?s|independence\s+day|fourth\s+of\s+july|4th\s+of\s+july|election\s+day|tax\s+day|mothers?['’]?\s+day|fathers?['’]?\s+day|valentines?['’]?\s+day|halloween|easter|hanukkah|passover|diwali|ramadan|lunar\s+new\s+year)\b/gi,
       ' '
     )
-    .replace(/\b(?:is|was|would)\s+it\s+(?:worth\s+(?:[a-z]+ing|to\s+[a-z]+)|(?:a\s+)?good\s+(?:idea|time)\s+to)\b/gi, ' ')
+    .replace(
+      /\b(?:is|was|would)\s+it\s+(?:(?:still|currently|usually|normally|generally|really|very|too|pretty|ever|always|often|actually)\s+){0,2}(?:(?:a\s+)?(?:good|bad|great|smart|wise|better|best|common|normal|usual|rare|weird|fine|okay|ok|alright|safe|unsafe|healthy|unhealthy|legal|illegal|free|cheap|cheaper|expensive|easy|easier|hard|harder|difficult|tough|possible|impossible|necessary|required|worth\s+it|true|false|fair|faster|slower|important|helpful|recommended|advisable)(?:\s+(?:idea|time|way|thing|practice|choice))?\s+(?:to\s+[a-z]+|that\s+[a-z]+|if\s+[a-z]+|for\s+[a-z][a-z\s'-]{0,24}\s+to\s+[a-z]+)|worth\s+(?:it\s+to\s+[a-z]+|to\s+[a-z]+|[a-z]+ing\s+[a-z]+))\b/gi,
+      ' '
+    )
     .replace(/\b(?:will|would|might|could|should)\s+it\s+be\b/gi, ' ')
     .replace(
       /\bthis\s+(?:morning|afternoon|evening|tonight|week|weekend|month|year|summer|winter|spring|fall|autumn|monday|tuesday|wednesday|thursday|friday|saturday|sunday|flu\s+season|season|year['’]?s|new|upcoming|latest|movie|game|match|election|holiday|storm|heatwave|event|concert|festival|show)\b/gi,
@@ -2903,14 +3056,14 @@ export function resolveEffectiveGoal(
       /\b(?:this|that)\s+(?:store|shop|place|restaurant|cafe|hotel|airline|flight|bank|card|app|site|website|company|movie|show|book|song|game|team|car|phone|laptop|brand|product|deal|offer|rule|law|fee|policy|doctor|dentist|vet|clinic|office|street|road|city|town|state|country|area|neighborhood|park|school|class|course|job|role|guy|person|friend|woman|man)\b/gi,
       ' '
     );
-  const hasRealAnaphoricPronoun = /\b(it|that|those|them)\b/i.test(strippedForAnaphora);
+  const hasRealAnaphoricPronoun = /\b(it|that|those|them|there)\b/i.test(strippedForAnaphora);
   // Standalone public lookup topics (e.g., "What about the weather in SF?", "What about flights to Tokyo?",
   // "How about pizza near me?", "What about Warriors schedule?") are ALWAYS self-contained even with
   // conversational openers, while bare brand/place clarifications ("What about Target?", "no, in Texas")
   // keep their preceding context!
   const cleanedForTopicCheck = stripGenericBrandPhraseCollisions(cleanRaw);
   const hasSelfContainedPublicPredicate =
-    /\b(weather|forecast|rain|snow|temperature|traffic|parking|score|scores|standings|playoffs?|store\s+hours|open\s+until|open\s+now|open\s+today|closes?\s+at|what\s+time\s+does|close\s+today|closing\s+time|stock\s+price|exchange\s+rate|population|distance\s+to|tsa|security\s+wait|flights?\s+(?:to|from)|cheap\s+flights?|pizza|sushi|tacos|ramen|burgers?|coffee\s+shops?|restaurants?|near\s+me|recipes?|news|headlines|movies?|showtimes?|schedule|dodgers|lakers|yankees|warriors|niners|49ers|giants|celtics|knicks|cubs|mets|astros|braves|chiefs|eagles|cowboys|nfl|nba|mlb|nhl|mls|ufc|f1|formula\s+1)\b/i.test(
+    /\b(weather|forecast|rain(?:ing|y)?|snow(?:ing|y)?|storm(?:ing|y)?|freez(?:e|ing)|foggy|temperature|how\s+(?:hot|cold|warm|cool|humid|windy|late|early)\s+is\s+it|what\s+(?:time|day|date|month|year)\s+is\s+it|traffic|parking|score|scores|standings|playoffs?|store\s+hours|open\s+until|open\s+now|open\s+today|closes?\s+at|what\s+time\s+does|close\s+today|closing\s+time|stock\s+price|exchange\s+rate|population|distance\s+to|tsa|security\s+wait|flights?\s+(?:to|from)|cheap\s+flights?|pizza|sushi|tacos|ramen|burgers?|coffee\s+shops?|restaurants?|near\s+me|recipes?|news|headlines|movies?|showtimes?|schedule|dodgers|lakers|yankees|warriors|niners|49ers|giants|celtics|knicks|cubs|mets|astros|braves|chiefs|eagles|cowboys|nfl|nba|mlb|nhl|mls|ufc|f1|formula\s+1)\b/i.test(
       cleanedForTopicCheck
     );
   const hasRetailBrandQuery =
@@ -2920,7 +3073,8 @@ export function resolveEffectiveGoal(
   const isStandalonePublicLookupTopic =
     !hasRealAnaphoricPronoun && !isBareDefiniteChoice && (hasSelfContainedPublicPredicate || hasRetailBrandQuery);
   const isSelfContainedQuestion =
-    !isExplicitClarificationOpener && cleanRaw.endsWith('?') && wordCount >= 3;
+    !isExplicitClarificationOpener &&
+    ((cleanRaw.endsWith('?') && wordCount >= 3) || (isStandaloneQuestionOrCommand && wordCount >= 5));
   // Positive fragment / clarification markers so standalone short queries lacking "?" or wh-starters
   // ("Yosemite open?", "NVDA price today", "Best Thai spots in SF", "My dog Milo needs medicine Tuesday")
   // NEVER get prior Vanguard/bank context grafted onto them!
@@ -4205,7 +4359,8 @@ export class AgentOrchestrator {
         ? sanitizeMessageCitations(params.text, params.citations, params.citationMarks, (val) =>
             this.vault.redactSecretsForPersistence(val)
           )
-        : { text: params.text };
+        : { text: this.vault.redactSecretsForPersistence(params.text) };
+    const safeProactiveText = sanitizedCited.text;
 
     this.pushMessage({
       sender: 'haven',
@@ -4216,7 +4371,7 @@ export class AgentOrchestrator {
       proactiveActions,
       proactiveActionState: { status: 'pending' },
       proactiveMeta,
-      text: sanitizedCited.text,
+      text: safeProactiveText,
       ...(sanitizedCited.citations?.length
         ? { citations: sanitizedCited.citations, citationMarks: sanitizedCited.citationMarks }
         : {}),
@@ -4236,14 +4391,14 @@ export class AgentOrchestrator {
 
     this.broadcast('notification', {
       title: assistantName,
-      body: params.text,
+      body: safeProactiveText,
       kind: 'proactive',
       source: params.source,
     });
 
     const pushPromise = this.push.sendAll({
       title: assistantName,
-      body: params.text,
+      body: safeProactiveText,
       tag: `haven-proactive-${params.key}`,
     });
     if (params.awaitPush) {
@@ -4594,6 +4749,9 @@ export class AgentOrchestrator {
         promptLower
       ),
       rem: /\b(reminder|remind|task|todo|to-do|snooze|due)\b/i.test(promptLower),
+      personalDate: /\b(birthday|anniversary|gift|present|celebrat(?:e|ing|ion)|(?:get|buy|give)\s+(?:her|him|them)|(?:restaurants?|dinner|lunch|places?\s+to\s+eat)\s+(?:for\s+)?(?:her|him|them))\b/i.test(
+        promptLower
+      ),
     };
     const lineCatScore = (line: string): number => {
       const l = line.toLowerCase();
@@ -4616,6 +4774,9 @@ export class AgentOrchestrator {
         score += 2;
       }
       if (promptCats.rem && /\b(reminder|remind|task|due|deadline)\b/i.test(l)) score += 2;
+      if (promptCats.personalDate && /\b(birthday|anniversary|personal\s+date|celebrat(?:e|ing|ion)|gift)\b/i.test(l)) {
+        score += 2;
+      }
       return score;
     };
 
@@ -4707,7 +4868,7 @@ export class AgentOrchestrator {
       const p = this.profile.get();
       const now = new Date();
       const userTz = this.profile.getTimeZone();
-      const userLocLabel = this.profile.getLocationSummary();
+      const rawUserLocLabel = this.profile.getLocationSummary();
       const { syncedGoogle, googleAuthExpired } = await this.syncConnectorsForProactive({
         force: Boolean(opts?.forceSync || opts?.manualTrigger),
         expectedRestoreEpoch: startRestoreEpoch,
@@ -4725,6 +4886,7 @@ export class AgentOrchestrator {
       const lastUserMsg = [...this.messages].reverse().find((m) => m.sender === 'user')?.text;
       const redactSilent = (val: string) =>
         shouldRedact ? this.vault.redactTextForModel(val, { preserveEmails: true, silent: true }).redacted : val;
+      const userLocLabel = rawUserLocLabel ? redactSilent(rawUserLocLabel) : undefined;
       const safeLangSample = lastUserMsg ? redact(lastUserMsg) : undefined;
       const buildMemCtx = (hint?: string) =>
         redact(
@@ -6388,12 +6550,24 @@ export class AgentOrchestrator {
           break;
         }
       }
-      const lastAssistantBlob =
+      let baseAssistIdx = lastAssistIdx;
+      while (
+        baseAssistIdx > 0 &&
+        histArr[baseAssistIdx]?.role === 'assistant' &&
+        histArr[baseAssistIdx - 1]?.role === 'assistant' &&
+        /^(?:(?:Wait[,!— -]+)?Quick\s+(?:correction|follow-up))\b/i.test((histArr[baseAssistIdx].content || '').trim())
+      ) {
+        baseAssistIdx--;
+      }
+      const rawLastAssist =
         (options.immediateLastAssistant || '').trim() ||
         (lastAssistIdx >= 0 ? histArr[lastAssistIdx].content || '' : '');
+      const baseAssistContent =
+        baseAssistIdx >= 0 && baseAssistIdx !== lastAssistIdx ? histArr[baseAssistIdx].content || '' : '';
+      const lastAssistantBlob = baseAssistContent ? `${baseAssistContent}\n${rawLastAssist}` : rawLastAssist;
       const pairedUserBlob =
-        lastAssistIdx > 0 && histArr[lastAssistIdx - 1].role === 'user'
-          ? histArr[lastAssistIdx - 1].content || ''
+        baseAssistIdx > 0 && histArr[baseAssistIdx - 1].role === 'user'
+          ? histArr[baseAssistIdx - 1].content || ''
           : '';
       const testRelevant = (entry: RecentAuthenticatedSiteContext, isLatestFlag: boolean) =>
         isRecentSiteRelevantToTurn(options.userText || '', entry, histArr, {
@@ -6586,22 +6760,29 @@ export class AgentOrchestrator {
     if ((mentionsExplicitUrlOrDomain || mentionsKnownSite || mentionsSavedOrRecentSite) && hasPortalCue) {
       return false;
     }
-    // Also allow omitted-brand Turn-2 portal follow-ups ("Any new messages or upcoming meetings?",
-    // "Any new notifications?", "Check my upcoming appointments") when the immediate preceding non-proactive
-    // exchange explicitly grounded an active/Vault Health or Custom portal (e.g. Oakwood HOA, MyChart) —
-    // NEVER bypassing for financial/travel/shopping/utility sites or explicit reminders/agenda/schedule queries!
+    // Also allow omitted-brand Turn-2/Turn-3 portal follow-ups ("Any new messages or upcoming meetings?",
+    // "Any new notifications?", "Check my upcoming appointments") when recent continuous non-proactive
+    // turns explicitly grounded an active/Vault Health or Custom portal (e.g. Oakwood HOA, MyChart) —
+    // NEVER bypassing for personal daily-calendar asks ("What meetings do I have today?", "Do I have any
+    // meetings tomorrow?"), financial/travel/shopping/utility sites, or explicit reminders/agenda/schedule queries!
+    const isPersonalDailyCalendarAsk =
+      /\b(?:meetings?|appointments?)\b[^?!.\n]{0,28}\b(?:today|tomorrow|tonight|this\s+(?:week|morning|afternoon|evening)|next\s+week|on\s+(?:mon|tue|wed|thu|fri|sat|sun)\w*)\b/i.test(
+        userText
+      ) ||
+      /\b(?:today['’]?s|tomorrow['’]?s|this\s+week['’]?s)\s+(?:meetings?|appointments?)\b/i.test(userText) ||
+      (/\b(?:work|team|1:1|standup|zoom|dentist|haircut|coffee|lunch|dinner)\s+(?:meetings?|appointments?)\b/i.test(
+        userText
+      ) &&
+        !/\b(hoa|mychart|kaiser|clinic|doctor|dr\.\s+[a-z]+|portal)\b/i.test(userText));
     if (
       !opts?.lastAssistantIsProactive &&
+      !isPersonalDailyCalendarAsk &&
       opts?.history &&
       opts.history.length > 0 &&
       /\b(messages?|notifications?|notices?|appointments?|meetings?)\b/i.test(cleaned) &&
       !/\b(reminders?|agenda|schedule|itinerary|events?)\b/i.test(cleaned)
     ) {
-      const lastTurn = opts.history[opts.history.length - 1];
-      const prevTurn = opts.history.length >= 2 ? opts.history[opts.history.length - 2] : null;
-      const exchangeBlob = stripGenericBrandPhraseCollisions(
-        [prevTurn?.content || '', lastTurn?.content || ''].filter(Boolean).join('\n')
-      );
+      const recentHist = opts.history.slice(-6);
       const isHealthOrCustomPortal = (label: string, domain: string): { health: boolean; custom: boolean } => {
         const meta = `${label} ${domain}`.toLowerCase();
         const health =
@@ -6624,18 +6805,81 @@ export class AgentOrchestrator {
       const groundedHealthOrCustom = (label: string, domain: string): boolean => {
         const kind = isHealthOrCustomPortal(label, domain);
         if (!kind.health && !kind.custom) return false;
-        if (!matchesSiteInBlob(exchangeBlob, label, domain)) return false;
-        if (
-          lastTurn?.role === 'assistant' &&
-          this.looksLikeEmailOrCalendarSummary(lastTurn.content, {
-            matchedExplicitSite: matchesSiteInBlob(stripGenericBrandPhraseCollisions(lastTurn.content), label, domain),
-            isHealthSite: kind.health,
-            isCustomPortal: kind.custom,
-          })
-        ) {
+        const base = normalizeBaseDomain(domain).toLowerCase();
+        const normLabel = label.toLowerCase().replace(/[^a-z0-9]/g, '');
+        const baseSlug = base.split('.')[0] || '';
+        const mentionsOtherBrand = (cleanTurn: string): boolean => {
+          if (KNOWN_LOGIN_SITES.some((k) => normalizeBaseDomain(k.domain).toLowerCase() !== base && k.pattern.test(cleanTurn))) {
+            return true;
+          }
+          if (
+            ADDITIONAL_NON_FIN_PORTAL_BRANDS.some(
+              (b) =>
+                normalizeBaseDomain(b.domain).toLowerCase() !== base &&
+                !matchesSiteInBlob(b.name, label, domain) &&
+                !matchesSiteInBlob(b.domain, label, domain) &&
+                b.pattern.test(cleanTurn)
+            )
+          ) {
+            return true;
+          }
+          const extra = cleanTurn
+            .match(ADDITIONAL_FINANCIAL_INSTITUTION_RE)?.[1]
+            ?.toLowerCase()
+            .replace(/[^a-z0-9]/g, '');
+          if (extra && !normLabel.includes(extra) && !baseSlug.includes(extra)) return true;
+          const extracted = extractExplicitNamedInstitutionFromText(cleanTurn);
+          if (extracted && !matchesSiteInBlob(extracted, label, domain)) return true;
           return false;
+        };
+        for (let i = recentHist.length - 1; i >= 0; i--) {
+          const turn = recentHist[i];
+          const rawTurn = turn.content || '';
+          const cleanTurn = stripGenericBrandPhraseCollisions(rawTurn);
+          const explicitMatch = matchesSiteInBlob(cleanTurn, label, domain);
+          if (turn.role === 'assistant') {
+            if (
+              i < recentHist.length - 1 &&
+              recentHist[i + 1].role === 'assistant' &&
+              !/^(?:(?:Wait[,!— -]+)?Quick\s+(?:correction|follow-up))\b/i.test((recentHist[i + 1].content || '').trim())
+            ) {
+              return false;
+            }
+            if (
+              this.looksLikeEmailOrCalendarSummary(rawTurn, {
+                matchedExplicitSite: explicitMatch,
+                isHealthSite: kind.health,
+                isCustomPortal: kind.custom,
+              })
+            ) {
+              return false;
+            }
+            if (
+              !explicitMatch &&
+              (isUnrelatedEverydayTopic(rawTurn) ||
+                mentionsOtherBrand(cleanTurn) ||
+                /\b(flight\s+to|departs?\s+at|airport|lax|sfo|jfk|ord|reminder|birthday|anniversary|flagged\s+(?:charge|transaction)|charged\s+\$[\d,.]+\s+twice)\b/i.test(
+                  rawTurn
+                ))
+            ) {
+              return false;
+            }
+            if (explicitMatch) return true;
+          } else {
+            if (
+              /\b(inbox|gmail|e-?mails?|my\s+calendar|on\s+my\s+calendar|google\s+calendar|my\s+schedule|meetings?\b[^?!.\n]{0,24}\b(?:today|tomorrow|this\s+week))\b/i.test(
+                rawTurn
+              )
+            ) {
+              return false;
+            }
+            if (!explicitMatch && (isUnrelatedEverydayTopic(rawTurn) || mentionsOtherBrand(cleanTurn))) {
+              return false;
+            }
+            if (explicitMatch) return true;
+          }
         }
-        return true;
+        return false;
       };
       if (
         this.getActiveRecentSites().some((r) => groundedHealthOrCustom(r.site.siteName, r.site.domain)) ||
@@ -6666,7 +6910,7 @@ export class AgentOrchestrator {
         raw
       ) ||
       /(?:^|\n)\s*(?:[-•*]\s*)?(?:\*\*)?From\s*:/m.test(raw) ||
-      /\b(?:e-?mail|message|sent|note|reply)\s+from\b/i.test(raw);
+      /\be-?mail\s+from\b/i.test(raw);
     if (isHardInboxOrCal) return true;
     // When an assistant reply explicitly discusses an authenticated portal (e.g. MyChart appointment with Dr. Patel,
     // Chase email-notice mention, or Oakwood HOA annual meeting), do NOT misclassify it as a Gmail/Calendar summary!
@@ -6677,12 +6921,17 @@ export class AgentOrchestrator {
     if (
       opts?.isCustomPortal &&
       /\bmeetings?\b/i.test(raw) &&
-      /\b(hoa|balance|balances|dues|payment|invoice|portal|\$\s*[\d,]+)\b/i.test(raw) &&
+      /\b(hoa|balance|balances|dues|payment|invoice|portal|notices?|board\s+meeting|annual\s+(?:board\s+)?meeting|community|pool|amenities|assessment|residents?|homeowners?|\$\s*[\d,]+)\b/i.test(
+        raw
+      ) &&
       !/\b(calendar|events?|invites?|e-?mails?|e-?mailed|zoom)\b/i.test(raw)
     ) {
       return false;
     }
-    return /\b(e-?mails?|e-?mailed|calendar|meetings?|events?|invites?|appointments?)\b/i.test(raw);
+    return (
+      /\b(e-?mails?|e-?mailed|calendar|meetings?|events?|invites?|appointments?)\b/i.test(raw) ||
+      (!(opts?.isHealthSite || opts?.isCustomPortal) && /\b(?:message|note|reply)\s+from\b/i.test(raw))
+    );
   }
 
   private isFollowingUpOnProactiveAlert(userText: string, proactiveText: string): boolean {
@@ -6741,12 +6990,28 @@ export class AgentOrchestrator {
       return false;
     }
 
+    const proIsFlightEarly = /\b(flight|departs?|departure|airport|lax|sfo|jfk|ord)\b/i.test(cleanedPro);
+    const isAnaphoricFlightWeatherAsk =
+      proIsFlightEarly &&
+      /\b(?:weather|forecast|rain(?:ing)?|snow(?:ing)?|temperature|hot|cold|warm)\b[^?!.\n]{0,24}\b(?:there|at\s+(?:my|the)\s+destination)\b/i.test(
+        cleanUser
+      );
+    const isAnaphoricBirthdayDiningAsk =
+      /\b(birthday|anniversary|celebrat(?:e|ing|ion))\b/i.test(cleanedPro) &&
+      (/\b(?:restaurants?|dinner|lunch|brunch|sushi|pizza|tacos|ramen|places?\s+to\s+eat)\b.*\b(?:her|him|them)\b/i.test(
+        cleanUser
+      ) ||
+        /\b(?:her|him|them)\b[^?!.\n]{0,24}\b(?:restaurants?|dinner|lunch|brunch|sushi|pizza|tacos|ramen|places?\s+to\s+eat)\b/i.test(
+          cleanUser
+        ));
     // Reject clear new-topic switches: unrelated public lookups ("What time does Costco close?"),
     // general public trivia/encyclopedic questions ("Who is the mayor of San Francisco?", "What city is the Super Bowl in?"),
     // unrelated weather/dining/entertainment, unbranded brokerage/retirement asks on non-retirement alerts
     // ("Check my 401k account balance" after a Chase charge alert), future trip planning
     // ("I'm planning a flight to Tokyo next year"), or inbox/calendar queries on non-email/calendar alerts!
     if (
+      !isAnaphoricFlightWeatherAsk &&
+      !isAnaphoricBirthdayDiningAsk &&
       this.isPublicWebInfoQuery(cleanUser) &&
       !/\b(?:directions?\s+(?:there|to\s+(?:it|that|the\s+airport))|what\s+time\s+does\s+(?:it|that|(?:my|the|our)\s+(?:flight|appointment|meeting|event|trip|boarding)))\b/i.test(
         cleanUser
@@ -6755,6 +7020,8 @@ export class AgentOrchestrator {
       return false;
     }
     const isPublicTriviaOrEncyclopedic =
+      !isAnaphoricFlightWeatherAsk &&
+      !isAnaphoricBirthdayDiningAsk &&
       !/\b(my|mine|our|i\s+have)\b/i.test(cleanUser) &&
       (/\b(mayor|governor|president|prime\s+minister|senator|ceo\s+of|founder\s+of|population\s+of|capital\s+of|super\s+bowl|world\s+series|olympics|world\s+cup|invented|tallest|largest\s+city|zip\s+code\s+of|time\s+zone\s+of|who\s+won|game\s+(?:today|tonight|yesterday|last\s+night)|score\s+(?:of|for)|standings|playoffs?|championship|49ers|giants|warriors|dodgers|lakers|yankees|mets|knicks|celtics|patriots|chiefs|eagles|cowboys|nfl|nba|mlb|nhl|mls)\b/i.test(
         cleanUser
@@ -6771,6 +7038,8 @@ export class AgentOrchestrator {
       return false;
     }
     if (
+      !isAnaphoricFlightWeatherAsk &&
+      !isAnaphoricBirthdayDiningAsk &&
       /\b(weather|forecast|rain|snow|sunny|restaurant|pizza|sushi|tacos|ramen|movie|joke|dodgers|lakers|warriors)\b/i.test(
         cleanUser
       ) &&
@@ -6860,13 +7129,19 @@ export class AgentOrchestrator {
     const proHasStreetAddress =
       proHasBareAtAddress ||
       /\d{1,5}\s+[a-z0-9.'-]+\s+(?:st|street|ave|avenue|blvd|rd|road|dr|drive)\b/i.test(cleanedPro);
+    const proMentionsMeetingOrReschedule =
+      /\b(meeting|appointment|calendar|checkup|dentist|doctor|dinner|lunch|coffee|call|session|class|reservation|reschedule|invite|available\s+(?:on|at|for|to\s+meet|this|next|today|tomorrow|mon|tue|wed|thu|fri|sat|sun)|free\s+(?:on|at|this|next|today|tomorrow|mon|tue|wed|thu|fri|sat|sun))\b/i.test(
+        cleanedPro
+      );
+    const proMentionsSchedulableEvent =
+      proMentionsMeetingOrReschedule ||
+      (!proIsEmailAlert &&
+        /\b(schedule|at\s+(?:[1-9]|1[0-2])(?::[0-5]\d(?:\s*(?:am|pm))?|\s*(?:am|pm)))\b/i.test(cleanedPro));
     const proIsCalOrTravelAlert =
       proIsFlightAlert ||
       proHasStreetAddress ||
       (!proIsEmailAlert &&
-        /\b(meeting|appointment|calendar|checkup|dentist|doctor|dinner|lunch|deadline|session|class|reservation|at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?\b|in\s+\d+\s+min)\b/i.test(
-          cleanedPro
-        ));
+        (proMentionsSchedulableEvent || /\bin\s+\d+\s+min\b/i.test(cleanedPro)));
     const userIsEmailAsk =
       /\b(my\s+(?:inbox|gmail|e-?mails?)|any\s+(?:new\s+)?(?:e-?mails?|word|news|updates?|replies?|messages?)\s+from\b|any\s+(?:new\s+)?e-?mails?|e-?mails?\s+(?:from|about)|did\s+.{1,40}\s+(?:e-?mail|reply|respond|get\s+back\s+to\s+me|write\s+back|message\s+me|reach\s+out|text\s+me)|heard\s+(?:back\s+)?from\b|updates?\s+from\s+[a-z]|check\s+(?:my\s+)?(?:inbox|gmail|e-?mail))\b/i.test(
         cleanUser
@@ -6876,9 +7151,10 @@ export class AgentOrchestrator {
         cleanUser
       );
     // Keep Gmail and Calendar/Flight strictly separated so a flight alert to San Francisco never traps
-    // "Did Lauren reply to my email about San Francisco?"!
+    // "Did Lauren reply to my email about San Francisco?", while STILL allowing "Check my schedule" /
+    // "Am I free on my calendar Thursday?" on a Gmail meeting-reschedule alert!
     if (userIsEmailAsk && !proIsEmailAlert) return false;
-    if (userIsCalendarAsk && !proIsCalOrTravelAlert) return false;
+    if (userIsCalendarAsk && !proIsCalOrTravelAlert && !proMentionsSchedulableEvent) return false;
     if (this.isInboxOrCalendarQueryText(cleanUser) && !proIsEmailAlert && !proIsCalOrTravelAlert) {
       return false;
     }
@@ -6906,8 +7182,9 @@ export class AgentOrchestrator {
         return true;
       }
       if (
-        /\b(birthday|anniversary|gift|holiday|mother['’]?s\s+day|father['’]?s\s+day)\b/i.test(cleanedPro) &&
-        /\b(?:gift|present)\s+ideas?\b/i.test(cleanUser)
+        (isAnaphoricFlightWeatherAsk || isAnaphoricBirthdayDiningAsk) ||
+        (/\b(birthday|anniversary|gift|holiday|mother['’]?s\s+day|father['’]?s\s+day)\b/i.test(cleanedPro) &&
+          /\b(?:gift|present)\s+ideas?\b/i.test(cleanUser))
       ) {
         return true;
       }
@@ -6953,9 +7230,13 @@ export class AgentOrchestrator {
       const proIsEmail = /\b(e-?mail|e-?mailed|gmail|inbox|sent\s+you|replied|subject)\b/i.test(cleanedPro);
       if (
         proIsEmail &&
-        /^(?:summarize|summary|reply|draft(?:\s+(?:a\s+)?reply)?|subject)\s*\??$|\b(?:who\s+(?:sent|is\s+it|emailed)|what\s+did\s+(?:they|he|she)\s+say|what['’]?s\s+the\s+subject|summarize\s+(?:it|that|the\s+e-?mail)|summary\s+of\s+(?:it|that|the\s+e-?mail)|full\s+e-?mail|draft\s+(?:a\s+)?(?:reply|response|e-?mail)(?:\s+to\s+(?:it|that|them|him|her))?\s*\??$|reply\s+to\s+(?:it|that|them|him|her)|(?:tell|ask|let)\s+(?:her|him|them)\s+(?:i|we|that|i['’]ll|i['’]m|we['’]re|yes|no|sure|ok|okay|thanks|sounds|works|sorry|know)\b|write\s+back)\b/i.test(
+        (/^(?:summarize|summary|reply|draft(?:\s+(?:a\s+)?reply)?|subject)\s*\??$|\b(?:who\s+(?:sent|is\s+it|emailed)|what\s+did\s+(?:they|he|she)\s+say|what['’]?s\s+the\s+subject|summarize\s+(?:it|that|the\s+e-?mail)|summary\s+of\s+(?:it|that|the\s+e-?mail)|full\s+e-?mail|draft\s+(?:a\s+)?(?:reply|response|e-?mail)(?:\s+to\s+(?:it|that|them|him|her))?\s*\??$|reply\s+to\s+(?:it|that|them|him|her)|(?:tell|ask|let)\s+(?:her|him|them)\s+(?:i|we|that|i['’]ll|i['’]m|we['’]re|yes|no|sure|ok|okay|thanks|sounds|works|sorry|know)\b|write\s+back)\b/i.test(
           cleanUser
-        )
+        ) ||
+          (proMentionsSchedulableEvent &&
+            /\b(check\s+(?:my\s+)?(?:calendar|schedule)|am\s+i\s+(?:free|busy|available)|(?:free|busy|available)\s+(?:on|at|this|next|today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|on\s+my\s+calendar|my\s+schedule|reschedule|move\s+(?:it|that|(?:the\s+)?(?:meeting|lunch|dinner|call|appointment)))\b/i.test(
+              cleanUser
+            )))
       ) {
         return true;
       }
@@ -7001,6 +7282,8 @@ export class AgentOrchestrator {
       'raleigh', 'charlotte', 'detroit', 'minneapolis', 'philadelphia', 'honolulu', 'rome',
       'madrid', 'toronto', 'vancouver', 'sydney', 'dublin', 'amsterdam', 'berlin', 'zurich', 'cancun',
       'order', 'orders', 'package', 'packages', 'bill', 'bills', 'reservation', 'reservations',
+      'appointment', 'appointments', 'question', 'questions', 'alert', 'alerts', 'notice', 'notices',
+      'schedule', 'scheduled', 'upcoming', 'start', 'starts',
     ]);
     const stemProToken = (t: string): string => {
       if (t.length >= 5 && t.endsWith('ies')) return `${t.slice(0, -3)}y`;
@@ -7011,9 +7294,9 @@ export class AgentOrchestrator {
     const extractProTokens = (s: string): string[] => {
       const out: string[] = [];
       for (const raw of s.toLowerCase().split(/[^a-z0-9]+/)) {
-        if (raw.length < 3 || PRO_FOLLOWUP_STOP.has(raw)) continue;
+        if (raw.length < 3 || /^\d+$/.test(raw) || PRO_FOLLOWUP_STOP.has(raw)) continue;
         const st = stemProToken(raw);
-        if (st.length >= 3 && !PRO_FOLLOWUP_STOP.has(st)) out.push(st);
+        if (st.length >= 3 && !/^\d+$/.test(st) && !PRO_FOLLOWUP_STOP.has(st)) out.push(st);
       }
       return out;
     };
@@ -7096,7 +7379,18 @@ export class AgentOrchestrator {
     // or "Add it to my calendar" or "Draft an email reply" or "Check my 401k balance") while still excluding all other unrelated feeds!
     if (userText) {
       if (/\b(remind\s+me|reminders?|snooze)\b/i.test(userText)) feeds.add('reminders');
-      if (/\b(calendar|schedule|reschedule|flights?|airports?|lax|sfo|jfk|ord|leave\s+for|drive\s+time|traffic)\b/i.test(userText)) {
+      if (
+        /\b(calendar|schedule|reschedule|am\s+i\s+(?:free|busy|available)|(?:free|busy|available|open)\s+(?:on|at|this|next|today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|conflicts?|move\s+(?:it|that|(?:the\s+)?(?:meeting|lunch|dinner|call|appointment|event))|flights?|airports?|lax|sfo|jfk|ord|leave\s+for|when\s+(?:should|do)\s+i\s+(?:need\s+to\s+)?leave|drive\s+time|walk\s+time|travel\s+time|directions\s+to|how\s+far|commute|traffic)\b/i.test(
+          userText
+        ) ||
+        (proactiveSource === 'gmail' &&
+          /\b(meeting|appointment|reschedule|schedule|lunch|dinner|coffee|call|checkup|dentist|doctor|calendar|invite)\b/i.test(
+            focusedText || ''
+          ) &&
+          /\b(free|busy|available|open|conflict|conflicts|today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{1,2}(?::\d{2})?\s*(?:am|pm))\b/i.test(
+            userText
+          ))
+      ) {
         feeds.add('calendar');
       }
       if (/\b(e-?mails?|gmail|draft\s+(?:a\s+)?reply|reply\s+to)\b/i.test(userText)) feeds.add('gmail');
@@ -7169,6 +7463,8 @@ export class AgentOrchestrator {
         `${cleanName} ${base}`
       );
     const isFinancialTarget = this.isFinancialVaultDomainOrLabel(siteName, domain);
+    const isCustomPortalTarget =
+      !isFinancialTarget && !isTravelTarget && !isShoppingTarget && !isHealthTarget && !isUtilityTarget;
 
     const matchesTargetSite = (blob: string): boolean => {
       const sanitized = this.stripGenericBrandPhraseCollisions(blob || '');
@@ -7228,7 +7524,30 @@ export class AgentOrchestrator {
       if (!explicitlyMatches && isUnrelatedEverydayTopic(txt, { isTravel: isTravelTarget, isShopping: isShoppingTarget })) {
         return true;
       }
-      if (this.looksLikeEmailOrCalendarSummary(txt, { matchedExplicitSite: explicitlyMatches, isHealthSite: isHealthTarget })) {
+      if (
+        m.role === 'assistant' &&
+        this.looksLikeEmailOrCalendarSummary(txt, {
+          matchedExplicitSite: explicitlyMatches,
+          isHealthSite: isHealthTarget,
+          isCustomPortal: isCustomPortalTarget,
+        })
+      ) {
+        return true;
+      }
+      if (
+        m.role === 'user' &&
+        !explicitlyMatches &&
+        this.looksLikeEmailOrCalendarSummary(txt, {
+          matchedExplicitSite: false,
+          isHealthSite: isHealthTarget,
+          isCustomPortal: isCustomPortalTarget,
+        }) &&
+        !(
+          (isCustomPortalTarget || isHealthTarget) &&
+          /\b(messages?|notifications?|notices?|meetings?|appointments?)\b/i.test(txt) &&
+          !/\b(inbox|gmail|e-?mails?|calendar|google\s+calendar|my\s+schedule|zoom|invite|reminders?)\b/i.test(txt)
+        )
+      ) {
         return true;
       }
       if (
@@ -7295,7 +7614,12 @@ export class AgentOrchestrator {
       ) {
         break;
       }
-      if (turn.role === 'assistant' && kept.length > 0 && kept[kept.length - 1].role === 'assistant') {
+      if (
+        turn.role === 'assistant' &&
+        kept.length > 0 &&
+        kept[kept.length - 1].role === 'assistant' &&
+        !/^(?:(?:Wait[,!— -]+)?Quick\s+(?:correction|follow-up))\b/i.test((kept[kept.length - 1].content || '').trim())
+      ) {
         break;
       }
       kept.push(turn);
@@ -7330,6 +7654,14 @@ export class AgentOrchestrator {
         if (
           isHealthTarget &&
           /\b(lab|labs|results?|prescription|prescriptions|refill|copay|deductible|appointment|visit|doctor|provider|prep|dr\.\s+[a-z]+)\b/i.test(
+            t.content
+          )
+        ) {
+          return true;
+        }
+        if (
+          isCustomPortalTarget &&
+          /\b(hoa|dues|payment|invoices?|maintenance|tickets?|notices?|notifications?|messages?|meetings?|portal|balance|assessment)\b/i.test(
             t.content
           )
         ) {
@@ -7426,11 +7758,17 @@ export class AgentOrchestrator {
           ))
       );
     };
-    const isNonSiteUserQuery = (txt: string): boolean => {
+    const isNonSiteUserQuery = (
+      txt: string,
+      priorHist?: Array<{ role: 'user' | 'assistant'; content: string }>
+    ): boolean => {
       const u = (txt || '').trim();
       if (!u) return false;
       if (
-        this.isInboxOrCalendarQueryText(u) ||
+        this.isInboxOrCalendarQueryText(
+          u,
+          priorHist ? { history: priorHist, lastAssistantIsProactive: false } : undefined
+        ) ||
         mentionsCompetingSite(u) ||
         isPhishingOrLegitimacyQuestion(u) ||
         isUnrelatedEverydayTopic(u, { isTravel: isTravelTarget, isShopping: isShoppingTarget }) ||
@@ -7468,7 +7806,7 @@ export class AgentOrchestrator {
       return -1;
     })();
     const lastPriorUserText = lastPriorUserIdx >= 0 ? recent[lastPriorUserIdx].content : '';
-    if (lastPriorUserText && isNonSiteUserQuery(lastPriorUserText)) {
+    if (lastPriorUserText && isNonSiteUserQuery(lastPriorUserText, recent.slice(0, lastPriorUserIdx))) {
       return false;
     }
 
@@ -7543,7 +7881,7 @@ export class AgentOrchestrator {
         m.role === 'assistant' &&
         i < recent.length - 1 &&
         recent[i + 1].role === 'assistant' &&
-        !/^(?:Quick\s+(?:correction|follow-up))\b/i.test((recent[i + 1].content || '').trim())
+        !/^(?:(?:Wait[,!— -]+)?Quick\s+(?:correction|follow-up))\b/i.test((recent[i + 1].content || '').trim())
       ) {
         return false;
       }
@@ -7559,7 +7897,10 @@ export class AgentOrchestrator {
         const pairedUser = i > 0 && recent[i - 1].role === 'user' ? recent[i - 1].content : '';
         if (
           pairedUser &&
-          (this.isInboxOrCalendarQueryText(pairedUser) ||
+          (this.isInboxOrCalendarQueryText(pairedUser, {
+            history: recent.slice(0, i - 1),
+            lastAssistantIsProactive: false,
+          }) ||
             mentionsCompetingSite(pairedUser) ||
             isUnrelatedEverydayTopic(pairedUser, { isTravel: isTravelTarget, isShopping: isShoppingTarget }))
         ) {
@@ -7576,6 +7917,10 @@ export class AgentOrchestrator {
     const onTopicFollowUpRe = isTravelTarget
       ? /^(yes|yeah|yep|yup|sure|ok|okay|please|go\s+ahead|sounds\s+good|do\s+it|more|details?)[.!?]*$|\b(is\s+(?:that|it)\s+(?:a\s+)?good|flight|seat|gate|boarding|baggage|luggage|itinerary|trip|terminal|check[- ]?in)\b/i
       : /^(yes|yeah|yep|yup|sure|ok|okay|please|go\s+ahead|sounds\s+good|do\s+it|more|details?|breakdown|break\s+it\s+down|by\s+type)[.!?]*$|\b(is\s+(?:that|it)\s+(?:a\s+)?good|is\s+(?:that|it)\s+enough|on\s+track|when\s+is\s+(?:that|it)\s+due|how\s+much\s+(?:is|are)\s+(?:that|it|they)|break\s*(?:it|that|this)?\s*down|breakdown|by\s+(?:account\s+)?type|what\s+about\s+(?:it|that|those|them|fees?|risk)|how\s+(?:is|are)\s+(?:it|they)\s+performing|how\s+much\s+(?:is|are|do\s+i\s+have)\s+(?:in\s+)?(?:it|there|each)|compare|worth|age|retire|retiring|retirement|save|saving|savings|invest|investing|allocation|asset\s+mix|diversif(?:y|ied|ication)|fees?|expense\s+ratio|risk|tax|taxes|yield|return|returns|balance|account|401\s*\(?k\)?|ira|roth|brokerage|holdings?|portfolio|stocks?|etfs?|mutual\s+funds?|dividends?|bill|order|package|delivery|tracking|shipment|refund|prescription|refill|lab|labs|copay|deductible|autopay|outage|meter|kwh|therms|usage|dues|payment|payments|history|invoices?|late\s+fees?|maintenance|due\s+date|tickets?|notices?|requests?|documents?|check\s+deeper|charges?|statements?|recent\s+activity|i['’]?m\s+\d|i\s+am\s+\d|years?\s+old|planning\s+to|my\s+goal|income|salary|timeline|horizon|in\s+\d+\s+years?)\b/i;
+    const isPortalSpecificFollowUp = (u: string): boolean =>
+      (isCustomPortalTarget || isHealthTarget) &&
+      /\b(messages?|notifications?|notices?|meetings?|appointments?|prep\s+instructions?|fasting\s+instructions?)\b/i.test(u) &&
+      !/\b(gmail|google\s+calendar|my\s+calendar|my\s+e-?mails?|inbox)\b/i.test(u);
     for (let j = reportIdx + 1; j < recent.length; j++) {
       const m = recent[j];
       if (m.role === 'assistant' && (isInterveningUnrelatedAlert(m.content) || mentionsCompetingSite(m.content))) {
@@ -7583,14 +7928,17 @@ export class AgentOrchestrator {
       }
       if (m.role === 'user') {
         if (
-          this.isInboxOrCalendarQueryText(m.content) ||
+          this.isInboxOrCalendarQueryText(m.content, {
+            history: recent.slice(0, j),
+            lastAssistantIsProactive: false,
+          }) ||
           mentionsCompetingSite(m.content) ||
           isUnrelatedEverydayTopic(m.content, { isTravel: isTravelTarget, isShopping: isShoppingTarget })
         ) {
           return false;
         }
         if (!isTravelTarget && /\b(flight|airport|lax|sfo|leave\s+for|boarding)\b/i.test(m.content)) return false;
-        if (!onTopicFollowUpRe.test(m.content.trim())) return false;
+        if (!onTopicFollowUpRe.test(m.content.trim()) && !isPortalSpecificFollowUp(m.content.trim())) return false;
       }
     }
     return true;
@@ -7627,7 +7975,7 @@ export class AgentOrchestrator {
       ADDITIONAL_NON_FIN_PORTAL_BRANDS.find((b) => b.pattern.test(cleanedUserText)) || null;
     const explicitNamedInst = this.extractExplicitNamedInstitution(cleanedUserText);
     const looksLikeFollowUpOrAccountAsk =
-      /\b(break\s*(?:it|that|this)?\s*down|breakdown|by\s+(?:account\s+)?type|allocat(?:ed|ion)|asset\s+mix|holdings?|positions?|portfolio|stocks?|etfs?|mutual\s+funds?|funds?|dividends?|contributions?|401\s*\(?k\)?|ira|roth|brokerage|retirement|espp|checking|savings|credit\s+card|debit\s+card|balance|balances|transactions?|charges?|spending|activity|subscriptions?|statements?|account\s+details?|account\s+status|what'?s\s+in\s+(?:it|there|my\s+account)|how\s+(?:is|are)\s+(?:it|that|they|my\s+assets?)\s+(?:split|allocated|invested)|when\s+is\s+(?:that|it)\s+due|how\s+much\s+(?:is|are)\s+(?:that|it|they)|flights?|seat|seats|boarding\s+group|gate|terminal|baggage|luggage|check[- ]?in|itinerary|confirmation|bill\s+breakdown|(?:electric|gas|water|utility|power|internet|cable|phone)\s+bills?|kwh|therms|usage|autopay|outage|orders?|packages?|deliver(?:y|ies)|shipments?|order\s+status|tracking(?:\s+number)?|refund|lab\s+results?|test\s+results?|prescriptions?|refills?|medications?|labs?|dues|payment\s+history|late\s+fees?|fees?|expense\s+ratios?|advisory\s+fees?|invoices?|recent\s+activity|maintenance\s+requests?|messages?|notifications?|notices?|meetings?|appointments?|tell\s+me\s+more|more\s+details|full\s+details|details|show\s+me\s+(?:more|the\s+details)|check\s+(?:it|that|deeper))\b/i.test(
+      /\b(break\s*(?:it|that|this)?\s*down|breakdown|by\s+(?:account\s+)?type|allocat(?:ed|ion)|asset\s+mix|holdings?|positions?|portfolio|stocks?|etfs?|mutual\s+funds?|funds?|dividends?|contributions?|401\s*\(?k\)?|ira|roth|brokerage|retirement|espp|checking|savings|credit\s+card|debit\s+card|balance|balances|transactions?|charges?|spending|activity|subscriptions?|statements?|account\s+details?|account\s+status|what'?s\s+in\s+(?:it|there|my\s+account)|how\s+(?:is|are)\s+(?:it|that|they|my\s+assets?)\s+(?:split|allocated|invested)|when\s+is\s+(?:that|it)\s+due|how\s+much\s+(?:is|are)\s+(?:that|it|they)|flights?|seat|seats|boarding\s+group|gate|terminal|baggage|luggage|check[- ]?in|itinerary|confirmation|bill\s+breakdown|(?:electric|gas|water|utility|power|internet|cable|phone)\s+bills?|kwh|therms|usage|autopay|outage|orders?|packages?|deliver(?:y|ies)|shipments?|order\s+status|tracking(?:\s+number)?|refund|lab\s+results?|test\s+results?|prescriptions?|refills?|medications?|labs?|prep\s+instructions?|fasting\s+instructions?|dues|payment\s+history|late\s+fees?|fees?|expense\s+ratios?|advisory\s+fees?|invoices?|recent\s+activity|maintenance\s+requests?|messages?|notifications?|notices?|meetings?|appointments?|tell\s+me\s+more|more\s+details|full\s+details|details|show\s+me\s+(?:more|the\s+details)|check\s+(?:it|that|deeper))\b/i.test(
         userText
       );
     const hasPersonalCue =
@@ -7659,7 +8007,7 @@ export class AgentOrchestrator {
       !asksSpecificallyBankCard &&
       !asksSpecificallyBrokerage;
     const asksSpecificallyHealth =
-      /\b(lab\s+results?|labs|prescriptions?|refills?|medications?|copays?|deductibles?|visit\s+summar(?:y|ies)|test\s+results?)\b/i.test(
+      /\b(lab\s+results?|labs|prescriptions?|refills?|medications?|copays?|deductibles?|visit\s+summar(?:y|ies)|test\s+results?|prep\s+instructions?|fasting\s+instructions?)\b/i.test(
         userText
       );
     const asksAboutPostedPayment = /\b(post(?:ed)?|charge[ds]?|statement|transactions?|autopay)\b/i.test(userText);
@@ -7922,14 +8270,22 @@ export class AgentOrchestrator {
       if (opts?.lastAssistantIsProactive || effectiveProactiveScope) return false;
       if (!isShortYesReply || !lastHistoryTurn || lastHistoryTurn.role !== 'assistant') return false;
       const txt = lastHistoryTurn.content || '';
+      const candMeta = `${siteName} ${domain}`.toLowerCase();
       const isHealthCand =
         /\b(mychart|kaiser|one\s*medical|quest|labcorp|cvs|walgreens|zocdoc|aetna|cigna|uhc|anthem|bluecross|health|clinic|patient|pharmacy)\b/i.test(
-          `${siteName} ${domain}`
+          candMeta
+        );
+      const isCustomCand =
+        !isHealthCand &&
+        !this.isFinancialVaultDomainOrLabel(siteName, domain) &&
+        !/\b(united|delta|american|aa\.com|southwest|jetblue|alaska|airline|airways|expedia|airbnb|marriott|hilton|hyatt|booking\.com|kayak|tripit|amtrak|amazon|target|walmart|costco|bestbuy|ebay|etsy|shopify|instacart|doordash|ubereats|pge|pg&e|coned|ladwp|comcast|xfinity|att|verizon|t-mobile|spectrum|water|electric|gas|utility)\b/i.test(
+          candMeta
         );
       if (
         this.looksLikeEmailOrCalendarSummary(txt, {
           matchedExplicitSite: siteMentionedInText(txt, siteName, domain),
           isHealthSite: isHealthCand,
+          isCustomPortal: isCustomCand,
         })
       ) {
         return false;
@@ -8360,7 +8716,7 @@ export class AgentOrchestrator {
       !asksBankCardRescue &&
       !asksBrokerageRescue;
     const asksHealthRescue =
-      /\b(lab\s+results?|labs|prescriptions?|refills?|medications?|copays?|deductibles?|visit\s+summar(?:y|ies)|test\s+results?)\b/i.test(
+      /\b(lab\s+results?|labs|prescriptions?|refills?|medications?|copays?|deductibles?|visit\s+summar(?:y|ies)|test\s+results?|prep\s+instructions?|fasting\s+instructions?)\b/i.test(
         userText
       );
     const asksAboutPostedPaymentRescue = /\b(post(?:ed)?|charge[ds]?|statement|transactions?|autopay)\b/i.test(userText);
@@ -8864,6 +9220,9 @@ export class AgentOrchestrator {
 
     const wantsBrokerage =
       /\b(401\s*\(?k\)?|ira|roth|brokerage|portfolio|holdings?|allocation|asset\s+mix|etf|mutual\s+fund|index\s+fund|stocks?|shares?|dividends?|invest(?:ing|ment|ments)?|retirement|advis(?:or|ory))\b/i.test(
+        cleanedAsk
+      ) ||
+      /\b(?:my|our)\s+(?:s\s*&\s*p(?:\s*500)?|sp\s*500|nasdaq(?:\s*100)?|dow(?:\s*jones)?|russell(?:\s*\d+)?|bitcoin|ethereum|solana|crypto|tesla|nvidia|microsoft|google|alphabet|meta|netflix|berkshire|gold|silver)\s+(?:balance|balances|position|positions|holding|holdings|shares?|allocation|portfolio)\b/i.test(
         cleanedAsk
       );
     const wantsBankingCard =
@@ -9846,6 +10205,10 @@ export class AgentOrchestrator {
           text
         );
       const isGeneralEduAsk = isGeneralEducationalOrPolicyQuestion(text);
+      const isMemoryCommandAsk = isExplicitMemoryCommand(text);
+      const hasExplicitSiteLoginVerb = /\b(log\s*in(?:to)?|sign\s*in(?:to)?|login\s+to|signin\s+to|log\s*on(?:\s+to)?)\b/i.test(
+        text
+      );
       const loginSite =
         !options?.internalPrompt &&
         !options?.fromProactiveAction &&
@@ -9853,7 +10216,8 @@ export class AgentOrchestrator {
         !isInboxOrCalAsk &&
         !isSelfQuestion &&
         !isReminderCreationAsk &&
-        !isGeneralEduAsk
+        !isGeneralEduAsk &&
+        (!isMemoryCommandAsk || hasExplicitSiteLoginVerb)
           ? detectSiteLoginRequest(text)
           : null;
       if (loginSite) {
@@ -10002,6 +10366,7 @@ export class AgentOrchestrator {
         !isSelfQuestion &&
         !isReminderCreationAsk &&
         !isGeneralEduAsk &&
+        !isMemoryCommandAsk &&
         !isNonBankBillOrPortalAsk &&
         !this.isPublicWebInfoQuery(text) &&
         !(this.connectors.isConnected('plaid') || hasPlaidItems(this.dataDir)) &&
@@ -10045,7 +10410,7 @@ export class AgentOrchestrator {
             .map((m) => m.content.slice(0, 180))
             .join(' ');
       const mentionsGoogleData =
-        /\b(calendar|schedule|appointment|appointments|meeting|meetings|event|events|flight|flights|trip|weekend|cancel|reschedule|move|invite|email|emails|gmail|inbox|mail|reply|trash|sent|contact)\b/i.test(
+        /\b(calendar|schedule|appointment|appointments|meeting|meetings|event|events|flight|flights|trip|weekend|cancel|reschedule|move|invite|am\s+i\s+(?:free|busy|available)|free\s+(?:on|today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|conflicts?|email|emails|gmail|inbox|mail|reply|trash|sent|contact)\b/i.test(
           `${text} ${/\b(it|that|this|them|time|who|when|where|details?)\b/i.test(text) ? recentTurnHint : ''}`
         );
       if (
@@ -10205,6 +10570,15 @@ export class AgentOrchestrator {
       const userProfileSnap = this.profile.get();
       const userLocationLabel = this.profile.getLocationSummary();
 
+      const activeProactiveSource = isProactiveButtonTurn
+        ? options?.proactiveSource
+        : lastAssistantIsProactive
+          ? lastAssistantMsg?.proactiveSource
+          : undefined;
+      const proactiveAllowedFeeds = scopeStrictlyToProactive
+        ? this.deriveProactiveAllowedFeeds(activeProactiveSource, focusedProactiveText, text)
+        : undefined;
+
       // 1.7 If user asks a travel/leave-time/distance/nearby question (or follows up with an address right after a leave-time question),
       // compute REAL travel time from their current/home location — or offer 1-tap Share Location if none is saved yet!
       const travelSourceBlob =
@@ -10213,7 +10587,7 @@ export class AgentOrchestrator {
         ? focusedProactiveText
         : rawHistory.slice(-1).map((m) => m.content).join(' ');
       const travelKeywordsRe =
-        /\b(when should i leave|when do i (?:need to )?leave|when to leave|what time should i leave|what time do i (?:need to )?leave|leave[- ]?by\s+time|how far|how long.*(get|take|drive|walk)|drive time|walk time|travel time|directions to|make it on time|commute|eta|nearby|near me|around here|close to me|weather here|local weather|how['’]?s\s+traffic|traffic\s+to)\b/i;
+        /\b(when should i leave|when do i (?:need to )?leave|when to leave|what time should i leave|what time do i (?:need to )?leave|leave[- ]?by\s+time|how far|how\s+long\s+(?:does|will|would)\s+it\s+take\s+to\s+(?:get|drive|walk|commute|travel|reach|fly)|how\s+long\s+is\s+the\s+(?:drive|walk|commute|trip|flight)|drive time|walk time|travel time|directions to|make it on time|commute|eta|nearby|near me|around here|close to me|weather here|local weather|how['’]?s\s+traffic|traffic\s+to)\b/i;
       const isAddressProfileUpdate = /\b(billing|mailing|shipping|home|my\s+new)\s+address\b/i.test(text);
       const asksTravelOrNearby =
         travelKeywordsRe.test(text) ||
@@ -10224,12 +10598,18 @@ export class AgentOrchestrator {
           ));
       let liveTravelContext = '';
       let shouldOfferLocationPrompt = false;
+      const proactiveCalendarAllowed = !scopeStrictlyToProactive || Boolean(proactiveAllowedFeeds?.has('calendar'));
 
-      if (asksTravelOrNearby && !this.isPublicWebInfoQuery(text)) {
+      const isLocalDiscoveryOrWeatherOnly =
+        /\b(nearby|near\s+me|around\s+here|close\s+to\s+me|weather\s+here|local\s+weather)\b/i.test(text) &&
+        !/\b(when\s+(?:should|do)\s+i\s+(?:need\s+to\s+)?leave|when\s+to\s+leave|what\s+time\s+(?:should|do)\s+i\s+(?:need\s+to\s+)?leave|leave[- ]?by\s+time|how\s+far|how\s+long|drive\s+time|walk\s+time|travel\s+time|directions\s+to|make\s+it\s+on\s+time|commute|eta|traffic\s+to)\b/i.test(
+          text
+        );
+      if (asksTravelOrNearby && proactiveCalendarAllowed && !this.isPublicWebInfoQuery(text)) {
         const hasOrigin = Boolean(userProfileSnap.currentLocation || userProfileSnap.homeLocation?.trim());
         if (!hasOrigin) {
           shouldOfferLocationPrompt = true;
-        } else {
+        } else if (!isLocalDiscoveryOrWeatherOnly) {
           // 1. Cleanly extract any explicit destination from the user's message first
           //    (handles both numbered street addresses truncated before trailing clauses AND named places/landmarks!)
           const stripTrailingClause = (raw: string) =>
@@ -10283,8 +10663,9 @@ export class AgentOrchestrator {
             }
           }
 
-          // 2. Match a calendar event ONLY via specific non-stopword whole words, scoring by highest token overlap
-          //    so "Monday flight to San Francisco" picks the San Francisco flight over an earlier "Monday Standup"!
+          // 2. Match a calendar event ONLY when the user did NOT name an explicit destination address/place,
+          //    scoring via specific non-stopword whole words (excluding city names & generic dining nouns so
+          //    "100 Market Street, San Francisco" or "coffee shops nearby" NEVER hijacks an unrelated event!).
           const TRAVEL_STOPWORDS = new Set([
             'the', 'and', 'for', 'its', 'when', 'what', 'time', 'should', 'leave', 'make', 'meeting',
             'appointment', 'event', 'how', 'long', 'does', 'take', 'drive', 'driving', 'walk', 'walking',
@@ -10294,58 +10675,64 @@ export class AgentOrchestrator {
             'best', 'way', 'check', 'tell', 'please', 'could', 'would', 'can', 'where', 'with', 'this',
             'that', 'your', 'have', 'will', 'into', 'onto', 'over', 'just', 'really', 'right', 'now',
             'weather', 'local', 'around', 'close', 'open', 'live', 'call', 'sync', 'standup',
+            'good', 'nice', 'great', 'shops', 'shop', 'spots', 'spot', 'places', 'place', 'food',
+            'coffee', 'dinner', 'lunch', 'breakfast', 'brunch', 'restaurants', 'restaurant',
+            'street', 'avenue', 'boulevard', 'road', 'blvd', 'ave',
+            'san', 'francisco', 'los', 'angeles', 'new', 'york', 'chicago', 'seattle', 'boston',
+            'austin', 'denver', 'miami', 'dallas', 'houston', 'atlanta', 'phoenix', 'vegas', 'las', 'diego', 'portland',
             'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday',
             'mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun',
             'january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december',
             'jan', 'feb', 'mar', 'apr', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec',
           ]);
-          const normWords = Array.from(
-            new Set(
-              travelSourceBlob
-                .toLowerCase()
-                .split(/[^a-z0-9]+/)
-                .filter((t) => t.length >= 3 && !TRAVEL_STOPWORDS.has(t))
-            )
-          );
-
           let matchingCalEvent: (ReturnType<LocalConnectorsStore['getEvents']>)[number] | undefined;
-          let bestOverlap = 0;
-          for (const ev of this.connectors.getEvents()) {
-            const hayWords = new Set(
-              `${ev.title} ${ev.location || ''}`
-                .toLowerCase()
-                .split(/[^a-z0-9]+/)
-                .filter((w) => w.length >= 3 && !TRAVEL_STOPWORDS.has(w))
-            );
-            const overlap = normWords.reduce((sum, tok) => sum + (hayWords.has(tok) ? 1 : 0), 0);
-            if (overlap > bestOverlap) {
-              bestOverlap = overlap;
-              matchingCalEvent = ev;
-            }
-          }
-          // When the user asks generically about "my flight" / "the airport" without naming the destination city,
-          // match the next upcoming flight/airport calendar event instead of geocoding literal "my flight"!
-          if (
-            !matchingCalEvent &&
-            /\b(flight|flights|airport|boarding|departs?|departure)\b/i.test(travelSourceBlob)
-          ) {
-            matchingCalEvent = this.connectors.getEvents().find((ev) =>
-              /\b(flight|airline|airport|lax|sfo|jfk|ord|ewr|lga|dfw|den|sea|bos|atl|mia|las|phx|dca|iad|san|sjc|oak|bur)\b/i.test(
-                `${ev.title} ${ev.location || ''}`
+          if (!explicitDest) {
+            const normWords = Array.from(
+              new Set(
+                travelSourceBlob
+                  .toLowerCase()
+                  .split(/[^a-z0-9]+/)
+                  .filter((t) => t.length >= 3 && !TRAVEL_STOPWORDS.has(t))
               )
             );
+            let bestOverlap = 0;
+            for (const ev of this.connectors.getEvents()) {
+              const hayWords = new Set(
+                `${ev.title} ${ev.location || ''}`
+                  .toLowerCase()
+                  .split(/[^a-z0-9]+/)
+                  .filter((w) => w.length >= 3 && !TRAVEL_STOPWORDS.has(w))
+              );
+              const overlap = normWords.reduce((sum, tok) => sum + (hayWords.has(tok) ? 1 : 0), 0);
+              if (overlap > bestOverlap) {
+                bestOverlap = overlap;
+                matchingCalEvent = ev;
+              }
+            }
+            // When the user asks generically about "my flight" / "the airport" without naming the destination city,
+            // match the next upcoming flight/airport calendar event instead of geocoding literal "my flight"!
+            if (
+              !matchingCalEvent &&
+              /\b(flight|flights|airport|boarding|departs?|departure)\b/i.test(travelSourceBlob)
+            ) {
+              matchingCalEvent = this.connectors.getEvents().find((ev) =>
+                /\b(flight|airline|airport|lax|sfo|jfk|ord|ewr|lga|dfw|den|sea|bos|atl|mia|las|phx|dca|iad|san|sjc|oak|bur)\b/i.test(
+                  `${ev.title} ${ev.location || ''}`
+                )
+              );
+            }
           }
 
           let destinationQuery = '';
-          if (matchingCalEvent?.location?.trim()) {
+          if (explicitDest) {
+            destinationQuery = explicitDest;
+          } else if (matchingCalEvent?.location?.trim()) {
             destinationQuery = matchingCalEvent.location.trim();
           } else if (matchingCalEvent?.title) {
             const addrInTitle = matchingCalEvent.title.match(/\b\d{1,5}\s+[A-Za-z][A-Za-z0-9.'\-\s]{2,40}/);
             if (addrInTitle) destinationQuery = stripTrailingClause(addrInTitle[0]);
           }
-          if (!destinationQuery && explicitDest) {
-            destinationQuery = explicitDest;
-          } else if (
+          if (
             !destinationQuery &&
             /\b(my\s+(?:next\s+)?(?:meeting|appointment|event))\b/i.test(text)
           ) {
@@ -10399,14 +10786,6 @@ export class AgentOrchestrator {
         redactFn: shouldRedactPrompt ? redactIfExternalSilent : undefined,
       })}${liveTravelContext}`;
       const isCompactModel = config.provider === 'local_ollama';
-      const activeProactiveSource = isProactiveButtonTurn
-        ? options?.proactiveSource
-        : lastAssistantIsProactive
-          ? lastAssistantMsg?.proactiveSource
-          : undefined;
-      const proactiveAllowedFeeds = scopeStrictlyToProactive
-        ? this.deriveProactiveAllowedFeeds(activeProactiveSource, focusedProactiveText, text)
-        : undefined;
       const rawConnectorsContext = this.connectors.toPromptContext(
         this.getSavedBankNames(),
         userTimeZone,
@@ -10473,6 +10852,7 @@ export class AgentOrchestrator {
         isSelfQuestion ||
         (isShortFollowUpMessage(text) && isHavenSelfQuestion(prevUserTurnText, this.profile.get().assistantName));
 
+      const safeUserLocationLabel = userLocationLabel ? redactIfExternalSilent(userLocationLabel) : undefined;
       const decision = await routeUserTurn(config, {
         history: safeHistory,
         userMessage: safePromptUserMessage,
@@ -10485,7 +10865,7 @@ export class AgentOrchestrator {
         memoryContext,
         connectorsContext,
         userTimeZone,
-        locationLabel: userLocationLabel,
+        locationLabel: safeUserLocationLabel,
       });
 
       const safeReply = String(decision.reply || '').trim();
@@ -10556,10 +10936,28 @@ export class AgentOrchestrator {
           ? decision.suggestConnector
           : null;
 
+      const suppressConnectorPrompt =
+        this.vm.isRunning() ||
+        isLegitOrScamAsk ||
+        isSelfQuestion ||
+        Boolean(recentSiteContext) ||
+        Boolean(resolvedReminderNote) ||
+        isReminderCreationAsk ||
+        isMemoryCommandAsk ||
+        isNonBankBillOrPortalAsk;
+      const rawSuggestedId = suppressConnectorPrompt
+        ? null
+        : llmSuggestedConnector || this.detectHelpfulConnector(text);
       const suggestedId =
-        this.vm.isRunning() || isLegitOrScamAsk || isSelfQuestion
-          ? null
-          : llmSuggestedConnector || this.detectHelpfulConnector(text);
+        rawSuggestedId && scopeStrictlyToProactive && proactiveAllowedFeeds
+          ? (rawSuggestedId === 'calendar' ||
+              rawSuggestedId === 'gmail' ||
+              rawSuggestedId === 'plaid' ||
+              rawSuggestedId === 'reminders') &&
+            proactiveAllowedFeeds.has(rawSuggestedId)
+            ? rawSuggestedId
+            : null
+          : rawSuggestedId;
 
       if (suggestedId && CONNECTOR_META[suggestedId]) {
         applyReaction('👍');
@@ -10698,7 +11096,7 @@ export class AgentOrchestrator {
               memoryContext,
               connectorsContext,
               userTimeZone,
-              locationLabel: userLocationLabel,
+              locationLabel: safeUserLocationLabel,
             });
             if (!finalChatReply) synthFallbackFailed = true;
           } catch {
@@ -10761,7 +11159,7 @@ export class AgentOrchestrator {
               memoryContext,
               connectorsContext,
               userTimeZone,
-              locationLabel: userLocationLabel,
+              locationLabel: safeUserLocationLabel,
             });
             if (recovered && !looksLikeContextAmnesiaReply(recovered, text)) {
               finalChatReply = recovered;
@@ -10799,6 +11197,8 @@ export class AgentOrchestrator {
         const shouldAutoVerifyPublicFact =
           !options?.fromProactiveAction &&
           !options?.internalPrompt &&
+          !scopeStrictlyToProactive &&
+          !recentSiteContext &&
           !isScamCheck &&
           !isLegitOrScamAsk &&
           !isSelfQuestion &&
@@ -10822,7 +11222,7 @@ export class AgentOrchestrator {
               ? this.vault.redactTextForModel(val, { preserveEmails: false, silent: true }).redacted
               : this.vault.redactSecretsForPersistence(val);
           const safeFactGoal = sanitizePublicVerifyQuery(text, redactForExternalSearch);
-          if (safeFactGoal && !/\[REDACTED_[A-Z0-9_]+\]/i.test(safeFactGoal)) {
+          if (safeFactGoal && !/\[SEALED::[^\]]*\]?|\[REDACTED_[A-Z0-9_]+\]?/i.test(safeFactGoal)) {
             // Strip street numbers, multi-word street addresses, units, & ZIPs so only coarse city/state goes externally!
             const safeExternalLoc = sanitizeExternalLocationLabel(userLocationLabel, redactForExternalSearch);
             this.setActivity('🔍 Checking verified sources…');
@@ -11452,13 +11852,15 @@ export class AgentOrchestrator {
             }));
 
       const sanitizeContact = (val: string) =>
-        String(val || '')
+        redact(String(val || ''))
           .replace(/<\s*\/?\s*untrusted_external_context\b[^>]*>/gi, '')
           .replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ')
           .replace(/[<>]/g, '')
           .replace(/\s+/g, ' ')
           .trim()
-          .slice(0, 64);
+          .slice(0, 64)
+          .replace(/\[(?:SEALED::|REDACTED_)[^\]]*$/i, '')
+          .trim();
       const verifiedContactsLines = this.connectors
         .getLearnedContacts()
         .filter((c) => c.sentCount > 0 || c.calendarCount > 0 || c.source === 'chat')
@@ -14698,25 +15100,19 @@ export class AgentOrchestrator {
       ? [...params.initialPages]
       : [];
 
-    // Strictly scrub PII (including emails & user location string) before sending to external live search!
-    const externalSearchGoal =
-      config.redactPiiBeforeModel && config.provider !== 'local_ollama'
-        ? this.vault.redactTextForModel(goal, { preserveEmails: false }).redacted
-        : goal;
-    const scrubExternalQuery = (qVal: string): string => {
-      const baseRaw = sanitizeSearchQuery(qVal, externalSearchGoal);
-      if (!config.redactPiiBeforeModel || config.provider === 'local_ollama') return baseRaw;
-      const redacted = this.vault
-        .redactTextForModel(baseRaw, { preserveEmails: false })
-        .redacted.replace(/\[(?:REDACTED_[A-Z_]+|SEALED::[^\]]*)\]/gi, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-      const fallbackGoal = externalSearchGoal
-        .replace(/\[(?:REDACTED_[A-Z_]+|SEALED::[^\]]*)\]/gi, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-      return sanitizeSearchQuery(redacted, fallbackGoal || baseRaw);
-    };
+    // Strictly scrub PII, emails, and Vault secrets on FULL unsliced text BEFORE sanitizing/slicing to 75 chars —
+    // EVEN in local_ollama mode, because external Brave/Google/DDG search queries leave the user's device!
+    const redactForExternalSearch = (val: string): string =>
+      config.redactPiiBeforeModel
+        ? this.vault.redactTextForModel(val, { preserveEmails: false, silent: true }).redacted
+        : this.vault.redactSecretsForPersistence(val);
+    const externalSearchGoal = redactForExternalSearch(goal)
+      .replace(/\[(?:SEALED::[^\]]*\]?|REDACTED_[A-Z0-9_]+\]?)/gi, ' ')
+      .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const scrubExternalQuery = (qVal: string): string =>
+      scrubExternalSearchQuery(qVal, goal, redactForExternalSearch);
     const sanitizeStepUrl = (rawUrl: string): string => {
       let stripped = String(rawUrl || '').trim();
       try {
@@ -14872,7 +15268,16 @@ export class AgentOrchestrator {
       }
 
       // 4. If official Brave Search API key is configured, run instant zero-CAPTCHA Brave Search before Chromium!
-      if (!resolvedStartUrl && taskKind === 'lookup' && (process.env.BRAVE_SEARCH_API_KEY || '').trim()) {
+      if (!resolvedStartUrl && !cleanQuery) {
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: 'I skipped sending that to an external web search because it contained private details — try rephrasing without personal info.',
+        });
+        this.vm.setSilent(false);
+        return;
+      }
+      if (!resolvedStartUrl && cleanQuery && taskKind === 'lookup' && (process.env.BRAVE_SEARCH_API_KEY || '').trim()) {
         steps[0] = { id: 'boot', label: `Searching Brave for “${cleanQuery}”`, status: 'running' };
         syncCard();
         braveApiSearch = await queryBraveSearchApi(cleanQuery);
@@ -14902,7 +15307,7 @@ export class AgentOrchestrator {
         /\b(how old is|when was .* founded|who founded|who invented|capital of|population of|biography|history of)\b/i.test(
           goal
         );
-      if (isEncyclopedicRef && !braveApiSearch) {
+      if (isEncyclopedicRef && cleanQuery && !braveApiSearch) {
         const quickRef = await fetchPublicKnowledgeFallback(cleanQuery);
         if (quickRef.length > 0) {
           this.setActivity('✍️ Writing your reply…');
@@ -14952,6 +15357,12 @@ export class AgentOrchestrator {
           }
           syncCard(initialFrame);
         } catch (navErr) {
+          if (!cleanQuery) {
+            if (taskKind === 'action' && this.vm.isRunning()) {
+              await this.vm.shred('Action navigation failed — private browser closed').catch(() => {});
+            }
+            throw navErr;
+          }
           try {
             steps[0] = { id: 'boot', label: `Searching “${cleanQuery}”`, status: 'running' };
             syncCard();
@@ -15297,7 +15708,7 @@ export class AgentOrchestrator {
           }
         } else if (act?.type === 'search' && act.query) {
           const refinedQuery = scrubExternalQuery(act.query);
-          if (!pastQueries.includes(refinedQuery)) {
+          if (refinedQuery && !pastQueries.includes(refinedQuery)) {
             pastQueries.push(refinedQuery);
             const braveRefined = (process.env.BRAVE_SEARCH_API_KEY || '').trim()
               ? await queryBraveSearchApi(refinedQuery)
@@ -16042,6 +16453,11 @@ export class AgentOrchestrator {
               stepsHistory.push('Stay on the signed-in account site — click tabs/links or scroll instead of searching externally.');
             } else {
               const q = scrubExternalQuery(act.query);
+              if (!q) {
+                steps[steps.length - 1].privacyTag = 'Blocked';
+                stepsHistory.push('Skipped external search because the query only contained private details.');
+                continue;
+              }
               const isRedundant =
                 ctx.searchResults.length > 0 && pastQueries.some((prev) => queryOverlap(prev, q) >= 0.6);
               if (isRedundant) {
