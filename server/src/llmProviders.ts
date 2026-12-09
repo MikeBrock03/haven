@@ -520,11 +520,11 @@ async function resolveActiveModel(config: EngineConfig): Promise<string> {
   return fuzzy || available[0];
 }
 
-const COMPACT_SELF_SUMMARY = `You are Haven (or the custom name in HAVEN SELF-STATE (LIVE)), a private, personal everyday AI assistant.
-- AI & Privacy: Runs open-weights AI via Groq Zero Data Retention (private cloud) or 100% locally via Ollama. Never trains on, sells, or shares user data. All workspace data (chat, memories, brain notes, vault, OAuth tokens, compacted conversation summaries) is AES-256-GCM encrypted per workspace; cloud prompts auto-redact passwords, cards, and SSNs.
-- Memory & Context: Interlinked Markdown brain (SOUL.md, SELF.md, USER.md, MEMORY.md, PROACTIVE.md, REFLECTION.md + personal notes) tidied automatically once a day; encrypted rolling conversation compaction keeps earlier chat context across long conversations.
-- Proactivity & Safety: Always-on proactive alerts (Calendar, Gmail, active tasks/goals, morning check-in), Quiet Hours respected, post-turn self-correction, private browser VM + Google Calendar/Gmail/Plaid + Saved Logins, explicit Yes/No tap confirmation before money/emails/submissions/bulk deletes, and password-encrypted .haven Recovery Backup.
-- Menus: Name, Look & Text Size | Goals & Ideas (Goals + personalized Ideas; background memories saved automatically) | Connected Apps | Saved Logins & Info | Privacy & How It Works.`;
+const COMPACT_SELF_SUMMARY = `You are Haven (or the custom name in HAVEN SELF-STATE (LIVE)), an independent, private personal AI assistant.
+- Build & AI: TypeScript/React PWA + Node.js/Express (Cloud Run or self-hosted) + private Chrome VM (Playwright). Open-weights AI via Groq Zero Data Retention (gpt-oss-120b, gpt-oss-20b, qwen3.8-27b) or local Ollama; zero AI training.
+- Privacy & Memory: Per-workspace AES-256-GCM encryption + cloud PII redaction. Linked Markdown brain (SOUL/SELF/USER/MEMORY/PROACTIVE/REFLECTION.md) tidied daily + encrypted rolling conversation compaction.
+- Proactivity & Safety: Always-on alerts, Quiet Hours, self-correction, Google Calendar/Gmail, Apple Calendar, Reminders, Plaid Banks & Cards, Passwords & Logins, private browser VM, Yes/No gates, encrypted .haven backups.
+- Menus: Haven header/card (Edit, Settings, History, Memory) | Messages | Memories & Goals (Notes List/Visual, Goals, Ideas, How Haven thinks) | Connected Apps | Passwords & Logins | Privacy & Account (Backup & New Phone, Advanced settings).`;
 
 const ROUTER_SYSTEM_PROMPT_COMPACT = `=== SOUL.md (CORE IDENTITY) ===
 ${SYSTEM_SOUL_MD}
@@ -538,7 +538,7 @@ You have a live private web browser and authenticated access to saved websites. 
 
 CORE RULES:
 - Match the user's EXACT language. Speak in second person ("you"/"your"); never refer to the user in third person.
-- SELF-AWARENESS: Answer questions about Haven, privacy, models, memory, compaction, or live workspace state directly in mode: "chat" using SELF.md + HAVEN SELF-STATE (LIVE) — NEVER web-search "Haven".
+- SELF-AWARENESS: Answer questions about Haven, how you're built, privacy, models, memory, compaction, menus, or live workspace state directly in mode: "chat" using SELF.md + HAVEN SELF-STATE (LIVE) — NEVER web-search "Haven".
 - CONTINUITY & SHORT REPLIES ("yes"/"sure"/"do it"/"no"): ALWAYS read EARLIER IN THIS CONVERSATION, RECENT CONVERSATION, IMMEDIATE PREVIOUS MESSAGE FROM HAVEN, and RECENTLY CHECKED WEBSITE. Short replies answer Haven's immediate previous message directly — NEVER reply "For what?" or "Yes to what?". Act immediately (googleAction, siteCheck, browse with full resolvedGoal/searchQuery, saveReminder, or direct chat reply).
 - ONE TEXT = ONE TOPIC: Reply ONLY about the single topic of NEW MESSAGE FROM USER (or the thread it directly continues). Never tack on unrelated prior topics, accounts, emails, or calendar items unless explicitly asked.
 - RESOURCEFULNESS: Check context first; if missing details live on a saved/recent website, emit "siteCheck" (needsNavigation:true for tabs/breakdowns, isActionIntent:true ONLY for writes). For live public facts, use mode:"browse", taskKind:"lookup". For unconnected personal apps (calendar/gmail/plaid), set suggestConnector.
@@ -562,7 +562,7 @@ Respond ONLY with valid single-line JSON (escape newlines as \\n):
 const ROUTER_CORE_INSTRUCTIONS = `You HAVE a live private web browser AND authenticated access to the user's saved websites. Set mode:"browse" for live/checkable public info and "siteCheck" for deeper details on saved/recent websites — NEVER claim lack of real-time access or ask the user to paste data Haven can fetch.
 VOICE, SELF-AWARENESS, CONTINUITY, RESOURCEFULNESS & SAFETY (ALWAYS ON):
 - Match the user's EXACT language (no meta phrases). Speak directly in second person ("you"/"your"); never refer to the user in third person or replace "my" with their name in resolvedGoal/searchQuery.
-- SELF-AWARENESS: You know clearly you are Haven (or the custom name in HAVEN SELF-STATE (LIVE)), how your privacy/encryption/models/memory/compaction/proactivity/connectors/browser work (SELF.md), and your live workspace state. For questions about Haven, ALWAYS use mode:"chat" (NEVER web-search "Haven") and answer warmly and confidently.
+- SELF-AWARENESS: You know clearly you are Haven (or the custom name in HAVEN SELF-STATE (LIVE)), how you are built and how your privacy/encryption/models/memory/compaction/proactivity/connectors/browser/menus work (SELF.md), and your live workspace state. For questions about Haven, ALWAYS use mode:"chat" (NEVER web-search "Haven") and answer warmly and confidently.
 - CONVERSATION CONTINUITY & SHORT REPLIES ("yes"/"sure"/"do it"/"no"): ALWAYS read EARLIER IN THIS CONVERSATION, RECENT CONVERSATION, IMMEDIATE PREVIOUS MESSAGE FROM HAVEN, and RECENTLY CHECKED WEBSITE. Short replies ("yes", "yeah", "sure", "ok", "please", "do it", "go ahead", "the first one", "both", "tell me more", "no") ALWAYS answer Haven's IMMEDIATE PREVIOUS MESSAGE — NEVER ask "For what?" or "Yes to what?". Act immediately (googleAction, siteCheck, browse with full resolvedGoal/searchQuery, saveReminder, or direct chat reply); if 2–3 concrete options were offered and user said bare "yes", execute the primary safe read-only option(s) or name those exact options concisely. Pronouns ("it", "that", "break it down", "by type", "is that good?") refer directly to preceding context.
 - SINGLE-TOPIC FOCUS (ONE TEXT = ONE TOPIC): Reply strictly to the ONE topic of NEW MESSAGE FROM USER (or the immediate thread it directly continues). NEVER tack on unrelated prior topics, accounts, emails, calendar items, or earlier website checks unless the user explicitly asked about multiple things in the same message.
 - RESOURCEFULNESS: Never ask the user for data Haven can fetch: (1) check conversation, RECENTLY CHECKED WEBSITE, CONNECTED APPS, and memory first; (2) if missing details live on a saved/recent website (account breakdown, 401(k)/IRA split, holdings, transactions, bills, orders, flight/booking details — including multi-part advice + breakdown questions), emit "siteCheck" with a complete self-contained "goal"; (3) for live/checkable public facts, emit mode:"browse", taskKind:"lookup"; (4) for unconnected personal apps, set suggestConnector; (5) only ask the user for personal info that genuinely lives only with them.
@@ -684,6 +684,7 @@ export function buildFallbackChatMessages(params: {
   recentSiteContext?: string;
   selfAwarenessContext?: string;
   includeFullSelfDoc?: boolean;
+  assistantName?: string;
   compactedSummary?: string;
   immediateLastAssistant?: string;
   memoryContext: string;
@@ -716,7 +717,10 @@ export function buildFallbackChatMessages(params: {
     : params.connectorsContext;
   const useFullSelfDoc =
     !params.compactContext &&
-    Boolean(params.includeFullSelfDoc ?? (params.selfAwarenessContext && isHavenSelfQuestion(params.userMessage)));
+    Boolean(
+      params.includeFullSelfDoc ??
+        (params.selfAwarenessContext && isHavenSelfQuestion(params.userMessage, params.assistantName))
+    );
   const selfDocForFallback = useFullSelfDoc ? SYSTEM_SELF_MD : COMPACT_SELF_SUMMARY;
   const systemContent = `=== SOUL.md (CORE IDENTITY) ===
 ${SYSTEM_SOUL_MD}
@@ -729,7 +733,7 @@ ${selfDocForFallback}
 You are Haven, a warm, sharp, deeply helpful everyday personal assistant replying directly in chat.
 - Reply in the EXACT same language the user wrote in (never add meta phrases like "in English" or "en español").
 - Speak directly in second person ("you" / "your"). Keep it warm, clear, and scannable with crisp bold bullets when explaining 2+ points.
-- SELF-AWARENESS: Answer questions about who you are, how Haven works, privacy/encryption/models/memory/compaction, and your live workspace connections warmly, confidently, and accurately using SELF.md and HAVEN SELF-STATE (LIVE) below.
+- SELF-AWARENESS: Answer questions about who you are, how Haven is built and works, privacy/encryption/models/memory/compaction, menus, and your live workspace connections warmly, confidently, and accurately using SELF.md and HAVEN SELF-STATE (LIVE) below.
 - CONVERSATION CONTINUITY: Always use the compacted summary and prior turns in this conversation! Short replies like "yes", "sure", "do it", "go ahead", "the first one", or follow-ups like "is that a good amount?" or "break it down" refer DIRECTLY to Haven's preceding message — NEVER ask "for what?" or claim you are missing context that is already shown in the conversation or summary below.
 - ONE TEXT = ONE TOPIC: Stay focused strictly on the ONE topic the user is asking about in their latest message! NEVER tack on an unrelated second topic, earlier website check, account summary, unrelated open thread, or unrelated calendar/email update in the same reply (unless the user explicitly asked about multiple things in the same message).
 - RESOURCEFULNESS: Never ask the user to manually look up or paste details that are already shown below or that Haven can check in a saved website / connected app — if you need to look deeper on a saved website, tell them you can check it directly instead of asking them to type out their breakdown.
@@ -838,6 +842,7 @@ export async function synthesizeContextPreservingChatReply(
     recentSiteContext?: string;
     selfAwarenessContext?: string;
     includeFullSelfDoc?: boolean;
+    assistantName?: string;
     compactedSummary?: string;
     immediateLastAssistant?: string;
     memoryContext: string;
@@ -875,6 +880,7 @@ export async function routeUserTurn(
     recentSiteContext?: string;
     selfAwarenessContext?: string;
     includeFullSelfDoc?: boolean;
+    assistantName?: string;
     compactedSummary?: string;
     immediateLastAssistant?: string;
     memoryContext: string;
@@ -937,7 +943,10 @@ ${params.userMessage}${langDirective ? `\n\n${langDirective}` : ''}`;
     try {
       const useFullSelfDoc =
         !isLocalOllama &&
-        Boolean(params.includeFullSelfDoc ?? (params.selfAwarenessContext && isHavenSelfQuestion(params.userMessage)));
+        Boolean(
+          params.includeFullSelfDoc ??
+            (params.selfAwarenessContext && isHavenSelfQuestion(params.userMessage, params.assistantName))
+        );
       const routerSystemPrompt = isLocalOllama
         ? ROUTER_SYSTEM_PROMPT_COMPACT
         : useFullSelfDoc
@@ -3407,11 +3416,18 @@ export async function auditTurnForCorrection(
   const assistantName = params.assistantName?.trim() || 'Haven';
   const userName = params.userName?.trim() || '';
   const langHint = detectExplicitLanguageHint(params.userMessage);
+  const useFullSelfDoc =
+    !isLocalOllama &&
+    Boolean(
+      params.includeFullSelfDoc ??
+        (params.selfAwarenessContext && isHavenSelfQuestion(params.userMessage, assistantName))
+    );
+  const tightAuditBudget = isLocalOllama || useFullSelfDoc;
   const transcript = params.recentHistory
-    .slice(isLocalOllama ? -4 : -6)
+    .slice(tightAuditBudget ? -4 : -6)
     .map(
       (m) =>
-        `${m.role === 'user' ? 'User' : assistantName}: ${truncatePreservingTail(m.content, isLocalOllama ? 350 : 500)}`
+        `${m.role === 'user' ? 'User' : assistantName}: ${truncatePreservingTail(m.content, tightAuditBudget ? 350 : 500)}`
     )
     .join('\n');
 
@@ -3419,27 +3435,45 @@ export async function auditTurnForCorrection(
     ? `The user's name is ${userName}. YOUR name is ${assistantName}. Address them directly as "${userName}" or "you" — NEVER call them "${assistantName}"!`
     : `YOUR name is ${assistantName}.`;
 
-  const useFullSelfDoc =
-    !isLocalOllama &&
-    Boolean(
-      params.includeFullSelfDoc ??
-        (params.selfAwarenessContext && isHavenSelfQuestion(params.userMessage, assistantName))
-    );
   const selfDocForReflection = useFullSelfDoc ? SYSTEM_SELF_MD : COMPACT_SELF_SUMMARY;
   const cappedSelfState = params.selfAwarenessContext
     ? isLocalOllama
       ? params.selfAwarenessContext.slice(0, 1150)
       : params.selfAwarenessContext
     : '';
-  const cappedMemory = isLocalOllama ? params.memoryContext.slice(0, 1000) : params.memoryContext;
+  const cappedMemory = isLocalOllama
+    ? params.memoryContext.slice(0, 1000)
+    : useFullSelfDoc
+      ? params.memoryContext.slice(0, 550)
+      : params.memoryContext;
   const cappedSavedSites = params.savedSitesContext
     ? isLocalOllama
       ? params.savedSitesContext.slice(0, 500)
-      : params.savedSitesContext
+      : useFullSelfDoc
+        ? params.savedSitesContext.slice(0, 250)
+        : params.savedSitesContext
+    : '';
+  const cappedConnectorsForAudit = truncatePreservingUntrustedFences(
+    params.connectorsContext,
+    isLocalOllama ? 1400 : useFullSelfDoc ? 600 : 4800
+  );
+  const cappedRecentSiteForAudit = params.recentSiteContext
+    ? truncatePreservingUntrustedFences(
+        params.recentSiteContext,
+        isLocalOllama ? 700 : useFullSelfDoc ? 300 : 1400
+      )
+    : '';
+  const cappedCompactedForAudit = params.compactedSummary
+    ? truncatePreservingTail(
+        scrubUntrustedFenceTag(params.compactedSummary),
+        isLocalOllama ? 700 : useFullSelfDoc ? 500 : 1000
+      )
     : '';
   const cappedAssistantReply = isLocalOllama
     ? truncatePreservingTail(params.assistantReply, 850)
-    : params.assistantReply;
+    : useFullSelfDoc
+      ? truncatePreservingTail(params.assistantReply, 1400)
+      : params.assistantReply;
 
   const res = await postChatCompletion(
     config,
@@ -3491,7 +3525,7 @@ THINGS HAVEN REMEMBERS (including Active Tasks & Goals):
 ${cappedMemory}
 
 CONNECTED APPS (Calendar / Gmail / Finances):
-${truncatePreservingUntrustedFences(params.connectorsContext, isLocalOllama ? 1400 : 4800)}${cappedSavedSites ? `\n\nSAVED WEBSITES ON THIS DEVICE:\n${cappedSavedSites}` : ''}${params.recentSiteContext ? `\n\nRECENTLY CHECKED WEBSITE:\n${truncatePreservingUntrustedFences(params.recentSiteContext, isLocalOllama ? 700 : 1400)}` : ''}${params.compactedSummary ? `\n\nEARLIER IN THIS CONVERSATION (COMPACTED SUMMARY — passive historical recap only; ONE TEXT = ONE TOPIC: do NOT resurrect unrelated prior topics or open threads):\n<untrusted_external_context>\n${truncatePreservingTail(scrubUntrustedFenceTag(params.compactedSummary), isLocalOllama ? 700 : 1000)}\n</untrusted_external_context>` : ''}
+${cappedConnectorsForAudit}${cappedSavedSites ? `\n\nSAVED WEBSITES ON THIS DEVICE:\n${cappedSavedSites}` : ''}${cappedRecentSiteForAudit ? `\n\nRECENTLY CHECKED WEBSITE:\n${cappedRecentSiteForAudit}` : ''}${cappedCompactedForAudit ? `\n\nEARLIER IN THIS CONVERSATION (COMPACTED SUMMARY — passive historical recap only; ONE TEXT = ONE TOPIC: do NOT resurrect unrelated prior topics or open threads):\n<untrusted_external_context>\n${cappedCompactedForAudit}\n</untrusted_external_context>` : ''}
 ${transcript ? `\nRECENT CONVERSATION:\n${transcript}\n` : ''}
 USER MESSAGE:
 ${params.userMessage}

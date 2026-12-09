@@ -1194,13 +1194,17 @@ describe('Modern Encrypted Rolling Conversation Compaction — persistence, pre-
     assert.equal(isHavenSelfQuestion('How many memories are saved?'), true);
     assert.equal(isHavenSelfQuestion('How many notes are saved in my memory?'), true);
 
-    // 2. P2-1, P2-2, P2-5: SELF.md accurate UI menus, comma-punctuated yes/no, expanded injection parity
+    // 2. P2-1, P2-2, P2-5: SELF.md accurate UI menus (synced with Haven Hub redesign), comma-punctuated yes/no, expanded injection parity
     const selfDoc = getSystemSelfPrompt();
-    assert.match(selfDoc, /Privacy & How It Works/);
-    assert.match(selfDoc, /Name, Look & Text Size/);
-    assert.match(selfDoc, /Goals & Ideas/);
+    assert.match(selfDoc, /How Haven Is Built/);
+    assert.match(selfDoc, /Memories & Goals/);
+    assert.match(selfDoc, /Settings/);
+    assert.match(selfDoc, /History/);
     assert.match(selfDoc, /Connected Apps/);
-    assert.match(selfDoc, /Saved Logins & Info/);
+    assert.match(selfDoc, /Passwords & Logins/);
+    assert.match(selfDoc, /Privacy & Account/);
+    assert.match(selfDoc, /Backup & New Phone/);
+    assert.doesNotMatch(selfDoc, /Name, Look & Text Size|Goals & Ideas|Saved Logins & Info|Privacy & How It Works/);
 
     assert.equal(classifyShortYesNo('yes, please'), 'yes');
     assert.equal(classifyShortYesNo('ok, go ahead'), 'yes');
@@ -3360,6 +3364,327 @@ describe('Modern Encrypted Rolling Conversation Compaction — persistence, pre-
       assert.match(lastReply, /momentarily busy/i);
     } finally {
       globalThis.fetch = origFetch;
+    }
+  });
+
+  it('How Haven Is Built self-awareness, Haven Hub menu sync, and build/stack/creator trigger boundaries', async () => {
+    const origFetch = globalThis.fetch;
+
+    // 1. SELF.md includes accurate engineering build details, exact model buckets & exact Haven Hub UI labels
+    //    (and zero stale menu names, zero internal IPs, zero nonexistent "Orbit" / Notes search claims)
+    const selfDoc = getSystemSelfPrompt();
+    assert.match(selfDoc, /## How Haven Is Built/);
+    assert.match(selfDoc, /TypeScript, React, and Tailwind CSS/);
+    assert.match(selfDoc, /Node\.js \+ Express/);
+    assert.match(selfDoc, /Google Cloud Run/);
+    assert.match(selfDoc, /openai\/gpt-oss-120b.*Ideas/i);
+    assert.match(selfDoc, /openai\/gpt-oss-20b.*compaction/i);
+    assert.match(selfDoc, /qwen\/qwen3\.8-27b/);
+    assert.match(selfDoc, /Memories & Goals/);
+    assert.match(selfDoc, /\*\*List\*\*.*\*\*Visual\*\*/);
+    assert.match(selfDoc, /Banks & Cards/);
+    assert.match(selfDoc, /Apple iCloud Calendar/);
+    assert.match(selfDoc, /Reminders/);
+    assert.match(selfDoc, /Passwords & Logins/);
+    assert.match(selfDoc, /Privacy & Account/);
+    assert.match(selfDoc, /Backup & New Phone/);
+    assert.match(selfDoc, /How Haven thinks/);
+    assert.match(selfDoc, /Aa Standard/);
+    assert.match(selfDoc, /AA Large/);
+    assert.doesNotMatch(selfDoc, /Orbit/);
+    assert.doesNotMatch(selfDoc, /34\.134\.102\.125|10\.128\.0\.3|links-434007/);
+
+    // 2. Genuine build / stack / hosting / founding / CEO / age / LLM / privacy / menu questions MUST match isHavenSelfQuestion
+    const genuineBuildQuestions = [
+      'How were you made?',
+      'How are you made?',
+      'How were you built?',
+      'How are you built?',
+      'How is Haven made?',
+      'How was Haven built?',
+      'How are you designed to protect my privacy?',
+      'Who made you?',
+      'Who built Haven?',
+      'Who created you and how are you hosted?',
+      'Who is behind Haven?',
+      'Who is the CEO of Haven?',
+      'Who is the creator of Haven?',
+      'Who is the founder of Haven?',
+      'When was Haven built?',
+      'When was Haven founded?',
+      'When was Haven established?',
+      'When did Haven launch?',
+      'When did Haven start?',
+      'What year was Haven built?',
+      'What year did Haven launch?',
+      'When was Haven built by its team?',
+      'When were you created?',
+      'How old is Haven?',
+      'How old are you?',
+      'What are you made of?',
+      'What is Haven built with?',
+      'What tech stack do you use?',
+      'What programming language are you written in?',
+      'What language are you written in?',
+      "What's your tech stack?",
+      "What is Haven's architecture?",
+      'What LLM do you use?',
+      'Which AI model do you use?',
+      'What model are you using?',
+      'Are you open source?',
+      'Is Haven private?',
+      'Is Haven encrypted?',
+      'Is Haven local?',
+      'Is Haven running on Groq?',
+      'Is Haven built on ChatGPT?',
+      'Are you powered by OpenAI?',
+      'Are you owned by OpenAI?',
+      'Is Haven owned by Google?',
+      'Can I self-host Haven?',
+      'Where are you hosted?',
+      'Where is Haven hosted?',
+      'Where do you run?',
+      'Where does Haven run?',
+      'Where is my data stored?',
+      'Explain how Haven is built',
+      "Tell me how you're made",
+      'Explain how you work behind the scenes',
+      'Tell me about your architecture',
+      // Standalone Haven UI menu navigation questions
+      'Where do I connect Gmail in Haven?',
+      'Where do I find my backup in Haven?',
+      'How do I rename Haven?',
+      'How do I change your name?',
+      'Where do I change text size in Haven?',
+      'Where do I switch to Ollama in Haven?',
+      'Where is Memories & Goals?',
+      'How are my bank accounts protected in Haven?',
+    ];
+    for (const q of genuineBuildQuestions) {
+      assert.equal(isHavenSelfQuestion(q), true, `Expected build/stack/menu self-question to match: "${q}"`);
+    }
+
+    // Custom assistant name parity: normal, smart apostrophe, multi-space, punctuation, leading emoji
+    assert.equal(isHavenSelfQuestion('How was Jarvis built?', 'Jarvis'), true);
+    assert.equal(isHavenSelfQuestion('Who made Jarvis?', 'Jarvis'), true);
+    assert.equal(isHavenSelfQuestion('Where is Jarvis hosted?', 'Jarvis'), true);
+    assert.equal(isHavenSelfQuestion("Who made Sam's Bot?", 'Sam’s Bot'), true);
+    assert.equal(isHavenSelfQuestion('Who made My Bot?', 'My  Bot'), true);
+    assert.equal(isHavenSelfQuestion('Are you A.I.?', 'A.I.'), true);
+    assert.equal(isHavenSelfQuestion('How is my iCloud backup stored in A.I.?', 'A.I.'), true);
+    assert.equal(isHavenSelfQuestion('How is my iCloud backup stored in ✨ Nova?', '✨ Nova'), true);
+    // Short / generic custom names must NEVER hijack unrelated queries or break third-party security guards
+    assert.equal(isHavenSelfQuestion('What is AI?', 'AI'), false);
+    assert.equal(isHavenSelfQuestion('Who created Go?', 'Go'), false);
+    assert.equal(isHavenSelfQuestion('How is my iCloud data encrypted on Mac?', 'Mac'), false);
+    assert.equal(isHavenSelfQuestion('How are my Chrome passwords stored?', 'My'), false);
+
+    // 3. Adversarial impersonal, everyday, tax/medical, FDIC/SIPC, and external media/place queries MUST NOT false-match
+    const nonSelfQueries = [
+      'How are you?',
+      'How are you doing today?',
+      'How are you made to pay estimated taxes?',
+      'How are you coded on a W-2?',
+      'How are you coded on a 1099-R?',
+      'How are you coded in medical billing?',
+      'How are you hosted by a homestay family in Japan?',
+      'How are you built on a budget?',
+      'How do you make sourdough bread?',
+      'How do you build credit from scratch?',
+      'How do you host a dinner party?',
+      'Who made you the boss?',
+      'Who made you cry?',
+      'Who made the movie Haven?',
+      'Who created the TV show Haven?',
+      'Who made Haven, the 2020 video game?',
+      'Who created Haven, the Syfy series?',
+      'What is Haven, Maine?',
+      'Who built Haven, Maine?',
+      'When was the game Haven released?',
+      'When was New Haven built?',
+      'When was New Haven founded?',
+      'Who owns Haven Bakery?',
+      'What is a safe haven made of?',
+      'Where do you run in Austin?',
+      'Where are you running in Boston?',
+      'Where are you running on Sunday?',
+      'Where do you run on rainy days?',
+      'Where do you run from in Austin?',
+      'Where do you host on Thanksgiving?',
+      'Where are you deployed in the Army?',
+      'Where do you host a baby shower in Chicago?',
+      'Where are you running to?',
+      'What language do you use in Brazil?',
+      'What programming language do you use for machine learning?',
+      'What framework do you use to build iOS apps?',
+      'What database do you use for vector search?',
+      'What hosting do you use for WordPress?',
+      'What server do you use for Plex?',
+      'What tech stack does Netflix use?',
+      'What programming language is Python written in?',
+      'Explain how you work under pressure',
+      'Tell me how you work with difficult coworkers',
+      'How was the Golden Gate Bridge built?',
+      'Who built the Eiffel Tower?',
+      'Where is Stripe hosted?',
+      'How are my bank accounts protected?',
+      'How is my brokerage account protected?',
+      'How is my credit card protected?',
+      'Where is my iCloud data stored?',
+      'How do I rename a folder on Mac?',
+      'Connect my Gmail',
+    ];
+    for (const q of nonSelfQueries) {
+      assert.equal(isHavenSelfQuestion(q), false, `External/impersonal query MUST NOT match self-question: "${q}"`);
+    }
+
+    // 4. End-to-end routing: build/founding/CEO/age/menu questions + short follow-ups ("Tell me more")
+    //    must get full SELF.md, NEVER trigger web search / Gmail connect hijack / reflection verify_web,
+    //    and stay well below qwen3.8-27b's 7,000 ITPM budget on post-turn audit!
+    const dir = makeTmpDir();
+    const { agent } = makeOrchestrator(dir);
+    try {
+      let seenSys = '';
+      let seenBrowserSearch = false;
+      let forceBrowseMode = false;
+      let forceVerifyWebAudit = false;
+      let seenAuditTotalChars = 0;
+
+      globalThis.fetch = (async (_u: unknown, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body || '{}')) as {
+          messages?: Array<{ role: string; content: string }>;
+          tools?: unknown[];
+        };
+        if (Array.isArray(body.tools) && body.tools.length > 0) {
+          seenBrowserSearch = true;
+        }
+        const sys = body.messages?.[0]?.content || '';
+        if (sys.includes('ROUTING RULES')) {
+          seenSys = sys;
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify(
+                      forceBrowseMode
+                        ? { mode: 'browse', taskKind: 'lookup', searchQuery: 'Haven app', reply: 'Let me check...' }
+                        : {
+                            mode: 'chat',
+                            reply:
+                              'I am built with TypeScript, React, Node.js, open-weights models on Groq or Ollama, and AES-256-GCM encryption.',
+                          }
+                    ),
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (sys.includes('REFLECTION.md')) {
+          seenAuditTotalChars = (body.messages || []).reduce((acc, m) => acc + String(m.content || '').length, 0);
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify(
+                      forceVerifyWebAudit
+                        ? { action: 'verify_web', verifyQuery: 'Haven app stack', claimToCheck: 'React' }
+                        : { action: 'ok' }
+                    ),
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: 'Here is how I work under the hood: TypeScript/React + Node.js + Groq/Ollama + AES-256-GCM.',
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }) as typeof fetch;
+
+      // Standalone menu navigation ("Where do I connect Gmail in Haven?") must NOT hijack into connect_prompt!
+      await agent.handleUserMessage('Where do I connect Gmail in Haven?');
+      assert.equal(seenSys.includes('## How Haven Is Built'), true);
+      assert.equal(seenSys.includes('Memories & Goals'), true);
+      const lastMenuMsg = [...agent.getMessages()].reverse().find((m) => m.sender === 'haven');
+      assert.equal(lastMenuMsg?.kind, 'text', 'Menu how-to question must reply as chat text, not a connect_prompt hijack');
+      assert.equal(seenBrowserSearch, false);
+
+      // Founding / CEO / age questions must NEVER fire auto-verify web search or mustVerifyLiveFact browse
+      for (const selfFactQ of ['When was Haven founded?', 'Who is the CEO of Haven?', 'How old is Haven?']) {
+        seenSys = '';
+        seenBrowserSearch = false;
+        await agent.handleUserMessage(selfFactQ);
+        assert.equal(seenSys.includes('## How Haven Is Built'), true, `"${selfFactQ}" must receive full SELF.md`);
+        assert.equal(seenBrowserSearch, false, `"${selfFactQ}" must NOT trigger web search`);
+      }
+
+      // Short follow-up ("Tell me more") after a self-question must ALSO block browse + reflection verify_web!
+      seenSys = '';
+      seenBrowserSearch = false;
+      forceBrowseMode = true;
+      forceVerifyWebAudit = true;
+      await agent.handleUserMessage('Tell me more');
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(seenSys.includes('## How Haven Is Built'), true, 'Short self follow-up must receive full SELF.md');
+      assert.equal(seenBrowserSearch, false, 'Short self follow-up must NEVER browse or run reflection verify_web');
+
+      // Direct auditTurnForCorrection budget check on Groq qwen3.8-27b with full SELF.md + massive workspace context
+      forceVerifyWebAudit = false;
+      seenAuditTotalChars = 0;
+      const groqCfg = makeGroqConfig();
+      await auditTurnForCorrection(groqCfg, {
+        userMessage: 'How were you built?',
+        assistantReply: 'Detailed architecture explanation. '.repeat(200),
+        recentHistory: Array.from({ length: 8 }, (_, i) => ({
+          role: i % 2 === 0 ? ('user' as const) : ('assistant' as const),
+          content: 'Long conversation history turn '.repeat(40),
+        })),
+        selfAwarenessContext: 'AI Engine: Groq Zero Data Retention · '.repeat(20),
+        includeFullSelfDoc: true,
+        memoryContext: 'Remembered fact '.repeat(400),
+        connectorsContext: 'Email body '.repeat(600),
+        savedSitesContext: 'Saved site '.repeat(200),
+        recentSiteContext: 'Recent site '.repeat(200),
+        compactedSummary: 'Earlier chat recap '.repeat(120),
+        alreadySearchedWeb: false,
+      });
+      assert.ok(
+        seenAuditTotalChars > 0 && seenAuditTotalChars <= 20000,
+        `Full-SELF.md Groq reflection audit (${seenAuditTotalChars} chars) must stay comfortably under qwen3.8-27b 7k ITPM!`
+      );
+
+      // buildFallbackChatMessages custom assistantName parity
+      const fbCustom = buildFallbackChatMessages({
+        history: [],
+        userMessage: 'How was Jarvis built?',
+        currentBrowserUrl: null,
+        selfAwarenessContext: 'Identity: Jarvis',
+        assistantName: 'Jarvis',
+        memoryContext: '(none)',
+        connectorsContext: '(none)',
+      });
+      assert.equal(
+        fbCustom[0].content.includes('## How Haven Is Built'),
+        true,
+        'buildFallbackChatMessages must pass assistantName into isHavenSelfQuestion'
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+      agent.shutdown({ discardPendingWrites: true });
     }
   });
 });

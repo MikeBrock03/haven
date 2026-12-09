@@ -5756,7 +5756,7 @@ export class AgentOrchestrator {
     const engineLine = isLocal
       ? `AI Engine: 100% local on your computer via Ollama (model: ${config.model || 'local open-weights model'}; zero external cloud calls).`
       : isGroq
-        ? 'AI Engine: Private Cloud via Groq Zero Data Retention (Voice & Brain: open-weights openai/gpt-oss-120b; Browser Vision: qwen/qwen3.8-27b; zero AI training on your messages).'
+        ? 'AI Engine: Private Cloud via Groq Zero Data Retention (Chat, Reasoning & Ideas: open-weights openai/gpt-oss-120b; Background Memory & Compaction: openai/gpt-oss-20b; Reflection & Browser Vision: qwen/qwen3.8-27b; zero AI training on your messages).'
         : `AI Engine: Private open-weights cloud endpoint (model: ${config.model || 'open-weights'}; zero AI training).`;
 
     const privacyLine = `Privacy & Safety: Per-workspace AES-256-GCM encryption ON · Automatic PII/secret redaction before cloud AI ${config.redactPiiBeforeModel ? 'ON' : 'OFF'} · Explicit Yes/No approval cards for payments/emails/submissions ${config.requireApprovalForPayments ? 'ON' : 'Custom'}.`;
@@ -10847,10 +10847,14 @@ export class AgentOrchestrator {
         ? rawHistory.map((m) => ({ ...m, content: redactIfExternal(m.content) }))
         : rawHistory;
 
+      const assistantName = this.profile.get().assistantName;
       const prevUserTurnText = [...rawHistory].reverse().find((m) => m.role === 'user')?.content || '';
-      const includeFullSelfDoc =
-        isSelfQuestion ||
-        (isShortFollowUpMessage(text) && isHavenSelfQuestion(prevUserTurnText, this.profile.get().assistantName));
+      const isSelfFollowUp =
+        !options?.internalPrompt &&
+        !options?.fromProactiveAction &&
+        isShortFollowUpMessage(text) &&
+        isHavenSelfQuestion(prevUserTurnText, assistantName);
+      const includeFullSelfDoc = isSelfQuestion || isSelfFollowUp;
 
       const safeUserLocationLabel = userLocationLabel ? redactIfExternalSilent(userLocationLabel) : undefined;
       const decision = await routeUserTurn(config, {
@@ -10860,6 +10864,7 @@ export class AgentOrchestrator {
         recentSiteContext,
         selfAwarenessContext,
         includeFullSelfDoc,
+        assistantName,
         compactedSummary,
         immediateLastAssistant,
         memoryContext,
@@ -10871,14 +10876,14 @@ export class AgentOrchestrator {
       const safeReply = String(decision.reply || '').trim();
 
       let resolvedReminderNote: { title: string; dueLabel: string; dueAt: string } | null = null;
-      if (decision.saveReminder?.title && !decision.googleAction && !isSelfQuestion) {
+      if (decision.saveReminder?.title && !decision.googleAction && !includeFullSelfDoc) {
         const cleanTitle = cleanReminderTitle(decision.saveReminder.title);
         const resolved = resolveReminderDue(decision.saveReminder.due || '', text, new Date(), userTimeZone);
         this.connectors.addReminder(cleanTitle, resolved.dueLabel, resolved.dueAt);
         resolvedReminderNote = { title: cleanTitle, dueLabel: resolved.dueLabel, dueAt: resolved.dueAt };
       }
 
-      if (decision.googleAction && !isSelfQuestion) {
+      if (decision.googleAction && !includeFullSelfDoc) {
         skipReflection = true;
         applyReaction('👍');
         await this.handleGoogleAction(decision.googleAction, text, safeReply, {
@@ -10894,7 +10899,7 @@ export class AgentOrchestrator {
       // by 401k/IRA/brokerage, pulling holdings, checking recent charges, bills, orders, or trip details).
       // Strictly blocked on proactive action button taps to prevent indirect prompt-injection hijacks!
       let rejectedSiteCheck = false;
-      if (decision.siteCheck && !options?.fromProactiveAction && !isLegitOrScamAsk && !isSelfQuestion) {
+      if (decision.siteCheck && !options?.fromProactiveAction && !isLegitOrScamAsk && !includeFullSelfDoc) {
         const resolvedSite = this.resolveSiteCheckTarget(decision.siteCheck, text, safeHistory, {
           lastAssistantIsProactive: isProactiveButtonTurn ? true : lastAssistantIsProactive,
           scopeStrictlyToProactive,
@@ -10936,10 +10941,11 @@ export class AgentOrchestrator {
           ? decision.suggestConnector
           : null;
 
+      const suppressConnectorForSelf = isSelfQuestion || (isSelfFollowUp && classifyShortYesNo(text) !== 'yes');
       const suppressConnectorPrompt =
         this.vm.isRunning() ||
         isLegitOrScamAsk ||
-        isSelfQuestion ||
+        suppressConnectorForSelf ||
         Boolean(recentSiteContext) ||
         Boolean(resolvedReminderNote) ||
         isReminderCreationAsk ||
@@ -10947,7 +10953,7 @@ export class AgentOrchestrator {
         isNonBankBillOrPortalAsk;
       const rawSuggestedId = suppressConnectorPrompt
         ? null
-        : llmSuggestedConnector || this.detectHelpfulConnector(text);
+        : llmSuggestedConnector || (isSelfFollowUp ? null : this.detectHelpfulConnector(text));
       const suggestedId =
         rawSuggestedId && scopeStrictlyToProactive && proactiveAllowedFeeds
           ? (rawSuggestedId === 'calendar' ||
@@ -11041,7 +11047,7 @@ export class AgentOrchestrator {
       // or browse when a rejected siteCheck left reply blank on a personal inbox/calendar/account/order query!
       const shouldBrowse =
         !isScamCheck &&
-        !isSelfQuestion &&
+        !includeFullSelfDoc &&
         (decision.mode === 'browse' ||
           ignoredConnectorForPublic ||
           mustVerifyLiveFact ||
@@ -11064,17 +11070,17 @@ export class AgentOrchestrator {
       if (!shouldBrowse || askingClarifyingQuestion) {
         // Never ship a dead-end browse / connect / siteCheck / googleAction / reminder / "Let me check..." stub when self-question guard or rejected siteCheck blocked an action!
         const selfBlockedActionStub =
-          isSelfQuestion &&
+          includeFullSelfDoc &&
           (decision.mode === 'browse' ||
             Boolean(decision.searchQuery) ||
             Boolean(decision.startUrl) ||
-            Boolean(decision.suggestConnector) ||
+            (Boolean(decision.suggestConnector) && !suggestedId) ||
             Boolean(decision.siteCheck) ||
             Boolean(decision.googleAction) ||
             Boolean(decision.saveReminder));
         let finalChatReply =
           selfBlockedActionStub ||
-          ((isSelfQuestion || rejectedSiteCheck) && (looksLikeUnfinishedHeadsUp || refusedLiveData))
+          ((includeFullSelfDoc || rejectedSiteCheck) && (looksLikeUnfinishedHeadsUp || refusedLiveData))
             ? ''
             : safeReply;
 
@@ -11091,6 +11097,7 @@ export class AgentOrchestrator {
               recentSiteContext,
               selfAwarenessContext,
               includeFullSelfDoc,
+              assistantName,
               compactedSummary,
               immediateLastAssistant,
               memoryContext,
@@ -11115,7 +11122,7 @@ export class AgentOrchestrator {
           !options?.fromProactiveAction &&
           !isScamCheck &&
           !isLegitOrScamAsk &&
-          !isSelfQuestion &&
+          !includeFullSelfDoc &&
           !resolvedReminderNote &&
           isLazyAskForAvailableSiteData(text, finalChatReply)
         ) {
@@ -11201,7 +11208,7 @@ export class AgentOrchestrator {
           !recentSiteContext &&
           !isScamCheck &&
           !isLegitOrScamAsk &&
-          !isSelfQuestion &&
+          !includeFullSelfDoc &&
           !resolvedReminderNote &&
           !isPersonalAppQuery &&
           !decision.siteCheck &&
@@ -11746,7 +11753,7 @@ export class AgentOrchestrator {
         audit.action === 'verify_web' &&
         audit.verifyQuery &&
         !params.alreadySearchedWeb &&
-        !isHavenSelfQuestion(params.userMessage, p.assistantName)
+        !includeFullSelfForAudit
       ) {
         // Strictly scrub & validate verifyQuery before sending to third-party web search (zero PII/emails/URLs/tokens!)
         const safeVerifyQuery = sanitizePublicVerifyQuery(audit.verifyQuery, shouldRedact ? redactNoEmails : undefined);

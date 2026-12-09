@@ -117,10 +117,17 @@ export function isShortFollowUpMessage(text: string): boolean {
   return false;
 }
 
+const COMMON_GENERIC_ASSISTANT_NAMES = new Set([
+  'ai', 'go', 'it', 'my', 'me', 'us', 'we', 'he', 'is', 'be', 'do', 'to', 'in', 'on', 'at', 'by', 'or', 'an', 'as', 'of', 'so', 'no', 'up',
+  'mac', 'app', 'bot', 'web', 'api', 'you', 'her', 'him', 'the', 'and', 'for', 'are', 'not', 'all', 'new', 'old', 'car', 'tax', 'bank',
+  'mail', 'chat', 'home', 'work', 'life', 'help', 'data', 'code', 'user', 'name', 'text', 'note', 'goal', 'idea', 'time', 'date', 'year', 'safe',
+]);
+
 /**
- * Detects genuine questions about Haven itself (identity, architecture, privacy, encryption, AI models,
- * capabilities, settings, memory/compaction, or live connected status) while avoiding false positives on
- * external places/phrases containing the word "haven" (e.g. "New Haven", "safe haven", "tax haven").
+ * Detects genuine questions about Haven itself (identity, architecture, build/stack, privacy, encryption, AI models,
+ * capabilities, settings/menus, memory/compaction, or live connected status) while avoiding false positives on
+ * external places/media containing the word "haven" (e.g. "New Haven", "Haven, Maine", "Haven, the 2020 video game")
+ * and impersonal-"you" everyday queries.
  */
 export function isHavenSelfQuestion(text: string, assistantName = 'Haven'): boolean {
   const raw = String(text || '')
@@ -130,30 +137,41 @@ export function isHavenSelfQuestion(text: string, assistantName = 'Haven'): bool
   if (!raw || raw.length > 260) return false;
   const lower = raw.toLowerCase();
 
-  // Exclude external geographic / financial / entertainment uses of the word "haven"
+  // Exclude external geographic / financial / entertainment / appositive uses of the word "haven"
   if (
-    /\b(?:new\s+haven|safe\s+haven|tax\s+haven|winter\s+haven|grand\s+haven|south\s+haven|west\s+haven|east\s+haven|north\s+haven|fair\s+haven|haven,?\s+(?:ks|kansas|ct|connecticut|fl|florida|mi|michigan)|haven\s+(?:bakery|restaurant|cafe|coffee|hotel|bar|grill|pizza|movie|film|show|series|book|novel|song|band|realty|apartments|homes|stock|ticker))\b/i.test(
+    /\b(?:new\s+haven|safe\s+haven|tax\s+haven|winter\s+haven|grand\s+haven|south\s+haven|west\s+haven|east\s+haven|north\s+haven|fair\s+haven|haven\s+(?:bakery|restaurant|cafe|coffee|hotel|bar|grill|pizza|movie|film|show|series|book|novel|song|band|game|realty|apartments|homes|stock|ticker)|(?:tv\s+|syfy\s+|video\s+|indie\s+)?(?:movie|film|show|series|book|novel|song|album|band|game|town|city|village|port|harbor|harbour)\s+(?:called\s+)?haven)\b/i.test(
+      lower
+    ) ||
+    /\bhaven,\s+(?:(?:the|an?)\s+(?:[a-z0-9'-]+\s+){0,4}(?:movie|film|show|series|tv\s+series|book|novel|song|album|band|video\s+game|game|town|city|village|hotel|restaurant|bakery|company|startup|healthcare)|(?:al|ak|az|ar|ca|co|ct|de|fl|ga|hi|id|il|in|ia|ks|ky|la|me|md|ma|mi|mn|ms|mo|mt|ne|nv|nh|nj|nm|ny|nc|nd|oh|ok|or|pa|ri|sc|sd|tn|tx|ut|vt|va|wa|wv|wi|wy|uk|ontario|england|australia|alabama|alaska|arizona|arkansas|california|colorado|connecticut|delaware|florida|georgia|hawaii|idaho|illinois|indiana|iowa|kansas|kentucky|louisiana|maine|maryland|massachusetts|michigan|minnesota|mississippi|missouri|montana|nebraska|nevada|new\s+(?:hampshire|jersey|mexico|york)|north\s+(?:carolina|dakota)|ohio|oklahoma|oregon|pennsylvania|rhode\s+island|south\s+(?:carolina|dakota)|tennessee|texas|utah|vermont|virginia|washington|west\s+virginia|wisconsin|wyoming)\b)/i.test(
       lower
     )
   ) {
     return false;
   }
 
-  const escapedCustomName = (assistantName || 'Haven')
+  const normalizedCustomName = String(assistantName || 'Haven')
+    .replace(/[’‘]/g, "'")
+    .replace(/\s+/g, ' ')
     .trim()
-    .toLowerCase()
-    .replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const selfNamePattern =
-    escapedCustomName && escapedCustomName !== 'haven'
-      ? `(?:haven|${escapedCustomName})`
-      : 'haven';
+    .toLowerCase();
+  const customNameUsable =
+    Boolean(normalizedCustomName) &&
+    normalizedCustomName !== 'haven' &&
+    normalizedCustomName.length >= 2 &&
+    !COMMON_GENERIC_ASSISTANT_NAMES.has(normalizedCustomName);
+  const escapedCustomName = customNameUsable
+    ? normalizedCustomName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    : '';
+  const selfNamePattern = escapedCustomName ? `(?:haven|${escapedCustomName})` : 'haven';
+  // Edge-safe token boundary so custom names with trailing punctuation or leading emoji ("A.I.", "C++", "✨ Nova") match cleanly
+  const selfNameToken = `(?<![a-z0-9_])${selfNamePattern}(?![a-z0-9_])`;
 
   // Direct identity questions ("who are you", "what is Haven?", "who is Haven?", "are you haven", "are you chatgpt", "what's your name")
   // Strictly scoped so impersonal-"you" questions ("What are you allowed to bring through TSA?",
   // "What are you supposed to bring to the DMV?") NEVER false-match!
   if (
     new RegExp(
-      `^(?:hey\\s+${selfNamePattern}[,!?\\s]+)?(?:who|what)\\s+are\\s+you(?:\\s*[?!.,]|\\s*$|\\s+(?:again|exactly|really|built|made|powered|running|based|using|capable\\s+of|able\\s+to\\s+do|here\\s+for|and)\\b)|^(?:what(?:'s|\\s+is)|who(?:'s|\\s+is))\\s+${selfNamePattern}(?:\\s+(?:again|exactly|really|for|about))?(?:\\s*[?!.,]|\\s*$)|\\b(?:are\\s+you\\s+(?:${selfNamePattern}|an?\\s+ai|chatgpt|claude|gemini|siri|openai|gpt|local)\\b|what(?:'s|\\s+is)\\s+your\\s+name\\b|tell\\s+me\\s+about\\s+(?:yourself|${selfNamePattern})(?:\\s*[?!.,]|\\s*$|\\s+(?:again|and|privacy|security|memory|features|capabilities|models?)\\b)|introduce\\s+yourself\\b)`,
+      `^(?:hey\\s+${selfNameToken}[,!?\\s]+)?(?:who|what)\\s+are\\s+you(?:\\s*[?!.,]|\\s*$|\\s+(?:again|exactly|really|built|made|powered|running|based|using|capable\\s+of|able\\s+to\\s+do|here\\s+for|and)\\b)|^(?:what(?:'s|\\s+is)|who(?:'s|\\s+is))\\s+${selfNameToken}(?:\\s+(?:again|exactly|really|for|about))?(?:\\s*[?!.,]|\\s*$)|\\b(?:are\\s+you\\s+(?:${selfNameToken}|an?\\s+ai\\b|chatgpt\\b|claude\\b|gemini\\b|siri\\b|openai\\b|gpt\\b|local\\b)|what(?:'s|\\s+is)\\s+your\\s+name\\b|tell\\s+me\\s+about\\s+(?:(?:yourself\\b|${selfNameToken})(?:\\s*[?!.,]|\\s*$|\\s+(?:again|and|privacy|security|memory|features|capabilities|models?|architecture|tech\\s+stack|stack|hosting)\\b)|(?:your|${selfNameToken}(?:'s)?)\\s+(?:architecture|tech(?:nology)?\\s+stack|stack|privacy|security|memory|brain|features|capabilities|models?|hosting|design|infrastructure)\\b)|introduce\\s+yourself\\b)`,
       'i'
     ).test(lower)
   ) {
@@ -164,43 +182,96 @@ export function isHavenSelfQuestion(text: string, assistantName = 'Haven'): bool
   // Strictly scoped so impersonal-"you" everyday queries ("What can you do in Austin?", "How do you store fresh basil?",
   // "How do you connect AirPods to a Switch?", "How do you connect my Gmail to Apple Mail?",
   // "How is my iCloud data encrypted?", "How are my Chrome passwords stored?",
-  // "How do you work under pressure?", "How do you run and stay healthy?") NEVER false-match!
-  const selfTrailingBoundary = `(?:\\s*[?!.,]|\\s*$|\\s+(?:here|in\\s+${selfNamePattern}|on\\s+${selfNamePattern}|with\\s+${selfNamePattern}|to\\s+(?:${selfNamePattern}|you)|for\\s+me|privately|securely|safely|under\\s+the\\s+hood|behind\\s+the\\s+scenes|locally|in\\s+the\\s+cloud|from\\s+(?:ai\\s+training|being\\s+trained|training)|and\\s+(?:keep|store|encrypt|protect|how|do|are|what)|or\\s+(?:store|share|train|sell))\\b)`;
+  // "How are my bank accounts protected?" [FDIC], "How do you work under pressure?") NEVER false-match!
+  const selfTrailingBoundary = `(?:\\s*[?!.,]|\\s*$|\\s+(?:in|on|with|to)\\s+${selfNameToken}|\\s+(?:here|to\\s+you|for\\s+me|privately|securely|safely|under\\s+the\\s+hood|behind\\s+the\\s+scenes|locally|in\\s+the\\s+cloud|from\\s+(?:ai\\s+training|being\\s+trained|training)|and\\s+(?:keep|store|encrypt|protect|how|do|are|what)|or\\s+(?:store|share|train|sell))\\b)`;
   const thirdPartySecurityProductRe =
     /\b(?:icloud|apple\s+(?:id|pay|notes|wallet|mail|watch)|iphone|ipad|macbook|macos|ios|android|windows|chrome|safari|firefox|edge|1password|bitwarden|lastpass|dashlane|keepass|keychain|dropbox|google\s+drive|onedrive|notion|evernote|obsidian|whatsapp|signal|telegram|imessage|slack|discord|outlook|protonmail)\b/i;
-  const explicitlyNamesSelf = new RegExp(`\\b(?:${selfNamePattern}|in\\s+here)\\b`, 'i').test(lower);
+  const explicitlyNamesSelf = new RegExp(`(?:${selfNameToken}|\\bin\\s+here\\b)`, 'i').test(lower);
   const hasThirdPartySecurityTarget = thirdPartySecurityProductRe.test(lower) && !explicitlyNamesSelf;
+  const isGeneralFinancialProtectionAsk =
+    !explicitlyNamesSelf &&
+    !/\b(?:from\s+(?:ai\s+training|being\s+trained|training)|stored|encrypted|kept\s+private)\b/i.test(lower) &&
+    /\bhow\s+(?:is|are)\s+my\s+(?:bank|checking|savings|brokerage|investment|retirement|401\s*\(?k\)?|ira|credit|debit)\s+(?:accounts?|cards?)\s+protected\b/i.test(
+      lower
+    );
 
   const myDataProtectionRe = new RegExp(
     `\\b(?:` +
-      `how\\s+do\\s+you\\s+(?:protect|encrypt|store|remember|handle|compact|browse|connect)\\s+(?:(?:to\\s+)?(?:my|our|user|personal|private|the\\s+user'?s)\\s+(?:[a-z0-9'&-]+\\s+){0,2}(?:data|messages?|chats?|conversations?|memor(?:y|ies)|notes?|passwords?|logins?|credentials?|info|information|privacy|workspace|email|gmail|calendar|bank|banks|cards?|accounts?|vault|files?|history|context|apps?|websites?|sites?|sessions?|plaid|google)|(?:personal|private|user)\\s+(?:data|info|information|messages?|notes?|logins?|passwords?))${selfTrailingBoundary}` +
-      `|how\\s+(?:is|are)\\s+my\\s+(?:[a-z0-9'&-]+\\s+){0,2}(?:data|messages?|chats?|conversations?|memor(?:y|ies)|notes?|passwords?|logins?|credentials?|info|information|privacy|workspace|accounts?|cards?|vault|files?|history|context)\\s+(?:stored|encrypted|protected|kept\\s+private)${selfTrailingBoundary}` +
+      `how\\s+do\\s+you\\s+(?:protect|encrypt|store|remember|handle|compact|browse|connect)\\s+(?:(?:to\\s+)?(?:my|our|user|personal|private|the\\s+user'?s)\\s+(?:[a-z0-9'&-]+\\s+){0,2}(?:data|messages?|chats?|conversations?|memor(?:y|ies)|notes?|passwords?|logins?|credentials?|info|information|privacy|workspace|email|gmail|calendar|bank|banks|cards?|accounts?|vault|files?|backups?|history|context|apps?|websites?|sites?|sessions?|plaid|google)|(?:personal|private|user)\\s+(?:data|info|information|messages?|notes?|logins?|passwords?))${selfTrailingBoundary}` +
+      `|how\\s+(?:is|are)\\s+my\\s+(?:[a-z0-9'&-]+\\s+){0,2}(?:data|messages?|chats?|conversations?|memor(?:y|ies)|notes?|passwords?|logins?|credentials?|info|information|privacy|workspace|accounts?|cards?|vault|files?|backups?|history|context)\\s+(?:stored|encrypted|protected|kept\\s+private)${selfTrailingBoundary}` +
+      `|where\\s+(?:is|are)\\s+my\\s+(?:[a-z0-9'&-]+\\s+){0,2}(?:data|messages?|chats?|conversations?|memor(?:y|ies)|notes?|passwords?|logins?|credentials?|vault|backups?|workspace)\\s+(?:stored|hosted|kept|saved)${selfTrailingBoundary}` +
       `)`,
     'i'
   );
-  if (!hasThirdPartySecurityTarget && myDataProtectionRe.test(lower)) {
+  if (!hasThirdPartySecurityTarget && !isGeneralFinancialProtectionAsk && myDataProtectionRe.test(lower)) {
     return true;
   }
 
   const selfCapabilityAndArchRe = new RegExp(
     `\\b(?:` +
-      `how\\s+does\\s+${selfNamePattern}\\s+(?:work|protect|encrypt|store|remember|handle|compact|browse|connect|run|stay\\s+private)\\b` +
+      `how\\s+does\\s+${selfNameToken}\\s+(?:work|protect|encrypt|store|remember|handle|compact|browse|connect|run|host|stay\\s+private)\\b` +
       `|how\\s+do\\s+you\\s+(?:work|run|stay\\s+private)(?:\\s*[?!.,]|\\s*$|\\s+(?:behind\\s+the\\s+scenes|under\\s+the\\s+hood|exactly|for\\s+me|(?:and|or)\\s+(?:how|what|are|do|stay\\s+private|keep|protect|encrypt|remember|store))\\b)` +
-      `|what\\s+(?:can|does)\\s+${selfNamePattern}\\s+do\\b` +
+      `|what\\s+(?:can|does)\\s+${selfNameToken}\\s+do\\b` +
       `|what\\s+(?:can|do)\\s+you\\s+do(?:\\s+(?:for\\s+me|to\\s+help(?:\\s+me)?|here|right\\s+now|as\\s+(?:my|an?)\\s+assistant))?(?:\\s*[?!.,]|\\s*$|\\s+(?:and|or)\\s+(?:how|what|are)\\b)` +
-      `|what\\s+are\\s+(?:your|${selfNamePattern}(?:'s)?)\\s+(?:features|capabilities|settings|limits|privacy)\\b` +
-      `|what\\s+(?:ai\\s+)?models?\\s+(?:do\\s+you|does\\s+${selfNamePattern}|are\\s+you)\\s+(?:use|run|running|powered\\s+by)\\b` +
-      `|are\\s+you\\s+(?:running\\s+)?(?:local(?:ly)?|in\\s+the\\s+cloud|on\\s+groq|on\\s+ollama|private|encrypted|self[- ]?aware)\\b` +
+      `|what\\s+are\\s+(?:your|${selfNameToken}(?:'s)?)\\s+(?:features|capabilities|settings|limits|privacy|architecture|tech\\s+stack|models?)\\b` +
+      `|(?:what|which)\\s+(?:ai\\s+)?(?:models?|llms?)\\s+(?:do\\s+you|does\\s+${selfNameToken}|are\\s+you|is\\s+${selfNameToken})\\s+(?:use|using|run|running|powered\\s+by)\\b` +
+      `|(?:are\\s+you|is\\s+${selfNameToken})\\s+(?:running\\s+)?(?:local(?:ly)?|in\\s+the\\s+cloud|on\\s+groq|on\\s+ollama|private|encrypted|self[- ]?aware|self[- ]?host(?:ed|able))\\b` +
       `|do\\s+you\\s+(?:train\\s+on|sell|share|encrypt|keep|compact)\\s+(?:my|our|user)?\\s*(?:data|messages|chats?|conversations?|memories|context)\\b` +
-      `|how\\s+(?:does|do)\\s+(?:your|${selfNamePattern}(?:'s)?)\\s+(?:memory|brain|compaction|context\\s+window|proactiv(?:ity|e\\s+(?:alerts?|monitoring|check[- ]?ins?))|privacy|vault|browser)\\s+work\\b` +
-      `|which\\s+(?:apps?|accounts?|connectors?)\\s+(?:are\\s+you\\s+connected\\s+to|do\\s+you\\s+have\\s+connected|are\\s+connected(?:\\s+(?:to\\s+(?:you|${selfNamePattern})|right\\s+now|here))?(?:\\s*[?!.,]|\\s*$))` +
+      `|how\\s+(?:does|do)\\s+(?:your|${selfNameToken}(?:'s)?)\\s+(?:memory|brain|compaction|context\\s+window|proactiv(?:ity|e\\s+(?:alerts?|monitoring|check[- ]?ins?))|privacy|vault|browser|architecture|hosting|backend|stack)\\s+work\\b` +
+      `|which\\s+(?:apps?|accounts?|connectors?)\\s+(?:are\\s+you\\s+connected\\s+to|do\\s+you\\s+have\\s+connected|are\\s+connected(?:\\s+(?:to\\s+(?:you|${selfNameToken})|right\\s+now|here))?(?:\\s*[?!.,]|\\s*$))` +
       `|are\\s+you\\s+connected\\s+to\\s+my\\s+(?:gmail|email|google|calendar|bank|plaid)\\b` +
       `|what\\s+are\\s+my\\s+quiet\\s+hours\\b` +
-      `|how\\s+many\\s+(?:memories|notes|tasks|goals?|things)\\s+(?:do\\s+you\\s+remember|are\\s+(?:in\\s+(?:my|your)\\s+(?:memory|brain)|saved(?:\\s+(?:in\\s+(?:my\\s+memory|your\\s+memory|${selfNamePattern})|here|right\\s+now))?(?:\\s*[?!.,]|\\s*$)))` +
+      `|how\\s+many\\s+(?:memories|notes|tasks|goals?|things)\\s+(?:do\\s+you\\s+remember|are\\s+(?:in\\s+(?:my|your)\\s+(?:memory|brain)|saved(?:\\s+(?:in\\s+(?:my\\s+memory|your\\s+memory|${selfNameToken})|here|right\\s+now))?(?:\\s*[?!.,]|\\s*$)))` +
       `)`,
     'i'
   );
   if (selfCapabilityAndArchRe.test(lower)) {
+    return true;
+  }
+
+  // How Haven is made / built / hosted / architected / tech stack / founding / ownership / age
+  // Strictly scoped so impersonal-"you" queries ("What language do you use in Brazil?", "Where do you run on rainy days?",
+  // "How are you coded on a W-2?", "How are you built on a budget?", "Who made you the boss?") NEVER false-match!
+  const buildVerbs = `(?:made(?!\\s+to\\b)|built|created|coded|programmed|designed|engineered|architected|hosted|developed|put\\s+together)`;
+  const youBuildTrailingBoundary = `(?:\\s*[?!.,]|\\s*$|\\s+(?:with|from|using|out\\s+of|under\\s+the\\s+hood|behind\\s+the\\s+scenes|privately|securely|locally|exactly|really|to\\s+(?:work|protect|keep|encrypt|run|remember|stay\\s+private)|and|or)\\b)`;
+  const youStackTrailingBoundary = `(?:\\s*[?!.,]|\\s*$|\\s+(?:under\\s+the\\s+hood|behind\\s+the\\s+scenes|right\\s+now|internally|here|and|or)\\b)`;
+  const selfBuildAndStackRe = new RegExp(
+    `\\b(?:` +
+      `how\\s+(?:were|are)\\s+you\\s+${buildVerbs}${youBuildTrailingBoundary}` +
+      `|how\\s+(?:was|is)\\s+${selfNameToken}\\s+${buildVerbs}\\b` +
+      `|who\\s+(?:made|built|created|owns|runs|developed|develops|wrote|coded|programmed|designed|is\\s+behind)\\s+(?:you\\b|${selfNameToken})(?:\\s*[?!.,]|\\s*$|\\s+(?:and|or|originally|exactly|really|in\\s+the\\s+first\\s+place)\\b)` +
+      `|who\\s+(?:is|was)\\s+(?:the\\s+)?(?:ceo|founder|co-?founder|creator|maker|owner|developer|builder|author)\\s+of\\s+${selfNameToken}` +
+      `|when\\s+(?:were\\s+you|was\\s+${selfNameToken})\\s+(?:made|built|created|coded|developed|founded|established|started|launched|released)(?:\\s*[?!.,]|\\s*$|\\s+(?:by|and|or|originally|exactly)\\b)` +
+      `|when\\s+did\\s+${selfNameToken}\\s+(?:launch|start|begin|open|release|come\\s+out)\\b` +
+      `|what\\s+year\\s+(?:(?:were\\s+you|was\\s+${selfNameToken})\\s+(?:made|built|created|founded|established|launched|released)|did\\s+${selfNameToken}\\s+(?:launch|start|begin|release))\\b` +
+      `|how\\s+old\\s+(?:are\\s+you|is\\s+${selfNameToken})(?:\\s*[?!.,]|\\s*$|\\s+(?:now|today|exactly|really)\\b)` +
+      `|what\\s+(?:are\\s+you|is\\s+${selfNameToken}|were\\s+you|was\\s+${selfNameToken})\\s+(?:made|built|written|coded|programmed|created|powered|hosted)\\s+(?:of|with|in|on|using|by)\\b` +
+      `|what\\s+(?:tech(?:nology)?\\s+stack|stack|frameworks?|languages?|programming\\s+languages?|architecture|infrastructure|servers?|database|backend|frontend|hosting)\\s+(?:does|is)\\s+${selfNameToken}\\s+(?:use|using|run|running|built|made|written|hosted|powered)\\b` +
+      `|what\\s+(?:(?:tech(?:nology)?\\s+stack|stack|frameworks?|programming\\s+languages?|architecture|infrastructure|servers?|database|backend|frontend|hosting)\\s+(?:do\\s+you\\s+(?:use|run)|are\\s+you\\s+(?:using|running|built\\s+(?:with|on|in)|made\\s+(?:with|of|in)|written\\s+in|hosted\\s+on|powered\\s+by))|language\\s+are\\s+you\\s+written\\s+in)${youStackTrailingBoundary}` +
+      `|what(?:'s|\\s+is|\\s+are)\\s+(?:your|${selfNameToken}(?:'s)?)\\s+(?:tech(?:nology)?\\s+stack|stack|architecture|infrastructure|hosting|backend|frontend|codebase|source\\s+code|creator|maker|founder|developer|owner)\\b` +
+      `|(?<!\\b(?:how|why|when|where|what)\\s+)(?:are\\s+you|is\\s+${selfNameToken})\\s+(?:open[- ]?source|(?:owned|backed|funded|built|made|written|hosted|powered)\\s+(?:on|with|by|in)\\b)` +
+      `|can\\s+i\\s+self[- ]?host\\s+(?:you\\b|${selfNameToken})` +
+      `|where\\s+(?:are\\s+you\\s+hosted|is\\s+${selfNameToken}\\s+(?:hosted|deployed|running))(?:\\s*[?!.,]|\\s*$|\\s+(?:right\\s+now|and|or|on|in)\\b)` +
+      `|where\\s+do\\s+you\\s+run(?:\\s*[?!.,]|\\s*$|\\s+(?:right\\s+now|locally|in\\s+the\\s+cloud|and|or)\\b)` +
+      `|where\\s+does\\s+${selfNameToken}\\s+(?:host|run)\\b` +
+      `|(?:explain|describe|tell\\s+me)\\s+how\\s+(?:you(?:'re|\\s+are|\\s+were)\\s+${buildVerbs}${youBuildTrailingBoundary}|${selfNameToken}(?:'s|\\s+is|\\s+was)\\s+${buildVerbs}\\b|${selfNameToken}\\s+works\\b|you\\s+work(?:\\s*[?!.,]|\\s*$|\\s+(?:behind\\s+the\\s+scenes|under\\s+the\\s+hood|exactly|for\\s+me|and|or)\\b))` +
+      `)`,
+    'i'
+  );
+  if (selfBuildAndStackRe.test(lower)) {
+    return true;
+  }
+
+  // Haven-specific UI menu & settings navigation questions ("Where do I find my backup in Haven?",
+  // "Where do I connect Gmail in Haven?", "How do I rename Haven?", "Where is Memories & Goals?")
+  const selfMenuNavRe = new RegExp(
+    `\\b(?:` +
+      `(?:where|how)\\s+(?:do\\s+i|can\\s+i)\\s+(?:rename\\s+(?:you\\b|${selfNameToken})|change\\s+(?:your|${selfNameToken}(?:'s)?)\\s+(?:name|avatar|look|settings|text\\s+size|quiet\\s+hours)|(?:find|open|view|see|export|save|restore|change|edit|set|manage|switch|turn\\s+on|connect|disconnect)\\s+(?:[a-z0-9'&.-]+\\s+){0,4}(?:in|on|for)\\s+${selfNameToken}|(?:find|open|view|see|export|save|restore|change|edit|set|manage)\\s+(?:my\\s+)?(?:quiet\\s+hours|recovery\\s+backup|\\.haven\\s+backup|memories\\s*&\\s*goals|passwords\\s*&\\s*logins|privacy\\s*&\\s*account|backup\\s*&\\s*new\\s+phone|connected\\s+apps|how\\s+${selfNameToken}\\s+thinks)|switch\\s+to\\s+(?:local\\s+)?ollama)` +
+      `|where\\s+(?:is|are)\\s+(?:memories\\s*&\\s*goals|passwords\\s*&\\s*logins|privacy\\s*&\\s*account|connected\\s+apps|backup\\s*&\\s*new\\s+phone|quiet\\s+hours|my\\s+(?:settings|goals|ideas|backup|history|text\\s+size|passcode|quiet\\s+hours)\\s+in\\s+${selfNameToken})` +
+      `)`,
+    'i'
+  );
+  if (selfMenuNavRe.test(lower)) {
     return true;
   }
 
