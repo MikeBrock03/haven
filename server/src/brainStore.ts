@@ -70,11 +70,12 @@ const SALT = 'haven-local-brain-salt-v1';
 const MAX_NOTE_CHARS = 16_000;
 const MAX_CUSTOM_NOTES = 150;
 
-const SYSTEM_DOCS_ORDER = ['SOUL.md', 'PROACTIVE.md', 'REFLECTION.md'] as const;
+const SYSTEM_DOCS_ORDER = ['SOUL.md', 'SELF.md', 'PROACTIVE.md', 'REFLECTION.md'] as const;
 const SYSTEM_DOCS_SET = new Set<string>(SYSTEM_DOCS_ORDER);
 
 const CANONICAL_ROOT_MAP = new Map<string, string>([
   ['soul.md', 'SOUL.md'],
+  ['self.md', 'SELF.md'],
   ['proactive.md', 'PROACTIVE.md'],
   ['reflection.md', 'REFLECTION.md'],
   ['memory.md', 'MEMORY.md'],
@@ -96,7 +97,8 @@ const AUTO_LINK_GENERIC_STOP = new Set([
 ]);
 
 const FALLBACK_SYSTEM_DOCS: Record<(typeof SYSTEM_DOCS_ORDER)[number], string> = {
-  'SOUL.md': `# Haven — Soul\n\nI am Haven: a warm, sharp, deeply personal everyday assistant living inside one calm DM thread.\n- Speak plainly in the user's language, directly in second person ("you"), with zero jargon.\n- Weave [[MEMORY.md]] naturally without announcing it.\n- Always ask Yes or No before paying, submitting forms, placing trades, sending emails, or deleting items.\n- Never store passwords, PINs, cards, SSNs, or API keys in notes. See [[PROACTIVE.md]] and [[REFLECTION.md]].`,
+  'SOUL.md': `# Haven — Soul\n\nI am Haven: a warm, sharp, deeply personal everyday assistant living inside one calm DM thread. See [[SELF.md]].\n- Speak plainly in the user's language, directly in second person ("you"), with zero jargon.\n- Weave [[MEMORY.md]] naturally without announcing it.\n- Always ask Yes or No before paying, submitting forms, placing trades, sending emails, or deleting items.\n- Never store passwords, PINs, cards, SSNs, or API keys in notes. See [[PROACTIVE.md]] and [[REFLECTION.md]].`,
+  'SELF.md': `# Haven — Self-Awareness & How I Work\n\nI am Haven (or my custom name in Name, Look & Text Size): a private, encrypted everyday personal assistant in one calm DM thread — not ChatGPT, Claude, Gemini, or Siri.\n- Runs on open-weights AI models via Zero Data Retention private cloud inference (Groq, zero AI training) or 100% locally via Ollama (in Privacy & How It Works).\n- Per-workspace AES-256-GCM encryption on disk, automatic PII redaction before cloud inference, and encrypted .haven Recovery Backups (in Privacy & How It Works).\n- Linked Markdown associative memory ([[MEMORY.md]], [[USER.md]], [[SOUL.md]], [[SELF.md]], [[PROACTIVE.md]], [[REFLECTION.md]]) managed automatically in the background behind Goals & Ideas (two tabs: Goals + personalized Ideas, plus the discreet linked brain notes inspector) with daily background consolidation and automatic rolling conversation compaction.\n- Official Google Calendar & Gmail OAuth and view-only Plaid banking/investments (in Connected Apps), encrypted Saved Logins & Info, dedicated private browser VM for live lookups & saved websites, always-on proactivity with Quiet Hours, and explicit Yes/No safety approval cards.\n- Answer questions about myself warmly, confidently, and accurately using the live workspace self-state snapshot.`,
   'PROACTIVE.md': `# Haven — Proactive Judgment\n\nRooted in [[SOUL.md]]. Default to silence — reach out ONLY for genuinely important, actionable items across Calendar, Gmail, Reminders, Finances, and [[MEMORY.md]]. Strictly skip promos, ticketing/event blasts, routine card transaction receipts, and redundant calendar FYIs. Respect Quiet Hours, daily pacing, and unanswered backoff, and always offer literal next-step options alongside Ignore. See [[REFLECTION.md]].`,
   'REFLECTION.md': `# Haven — Post-Turn Reflection & Self-Correction\n\nRooted in [[SOUL.md]] and [[PROACTIVE.md]]. Stay silent by default (~85-90% of turns). Follow up quickly and warmly ONLY when catching a genuine mistake, calendar/memory conflict, or verified factual correction against [[MEMORY.md]] or public sources. Never put personal data into public verification searches.`,
 };
@@ -157,6 +159,10 @@ export function loadSystemBrainDocs(): Record<string, { content: string; updated
 
 export function getSystemSoulPrompt(): string {
   return loadSystemBrainDocs()['SOUL.md'].content;
+}
+
+export function getSystemSelfPrompt(): string {
+  return loadSystemBrainDocs()['SELF.md'].content;
 }
 
 export function getSystemProactivePrompt(): string {
@@ -451,8 +457,58 @@ function extractEntityAliases(subject?: string, title?: string, category?: strin
   return aliases;
 }
 
+const AMBIGUOUS_LOWERCASE_ENTITY_WORDS = new Set([
+  'will', 'bill', 'may', 'june', 'april', 'august', 'march', 'mark', 'grace', 'hope', 'faith',
+  'joy', 'rose', 'grant', 'chase', 'drew', 'max', 'miles', 'pat', 'ray', 'rob', 'sue', 'art',
+  'dot', 'eve', 'guy', 'kit', 'page', 'park', 'penny', 'rich', 'sage', 'summer', 'autumn',
+  'winter', 'spring', 'long', 'short', 'young', 'white', 'black', 'brown', 'green', 'gold',
+  'silver', 'stone', 'wood', 'hill', 'cook', 'price', 'hall', 'ward', 'hunt', 'rice', 'fox', 'bear',
+]);
+
 function makeEntityBoundaryRegex(alias: string): RegExp {
   return new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(alias)}(?=$|[^a-z0-9])`, 'i');
+}
+
+function matchesEntityAliasInQuery(alias: string, rawQuery: string): boolean {
+  const lower = alias.toLowerCase();
+  if (!AMBIGUOUS_LOWERCASE_ENTITY_WORDS.has(lower)) {
+    return makeEntityBoundaryRegex(alias).test(rawQuery);
+  }
+  // For common-word / month-name person aliases ("Will", "Bill", "May", "June", "April", "Mark", "Grace", "Hope"),
+  // require capitalized mid-sentence occurrence (so "Will I make my flight?", "Check my electric bill",
+  // "May be delayed", and calendar dates like "May 14" never false-match a person note!).
+  const titleForm = alias.charAt(0).toUpperCase() + alias.slice(1).toLowerCase();
+  const esc = escapeRegExp(titleForm);
+  const isMonth = /^(?:may|june|april|august|march)$/i.test(lower);
+  // Allow sentence-initial capitalized possessives (e.g., "Mark's birthday gift ideas", "Miles' birthday", "Bill's gift list"),
+  // while still blocking month-noun possessives ("April's rent", "May's budget"), "Will I...", "May be...", "May 14",
+  // and lowercase "electric bill" / "miles"!
+  const possPattern = lower.endsWith('s')
+    ? `(?:^|[.!?]\\s+)${esc}(?:['’]s|['’])(?=$|[^A-Za-z0-9])`
+    : `(?:^|[.!?]\\s+)${esc}['’]s(?=$|[^A-Za-z0-9])`;
+  const possessiveStartRe = new RegExp(possPattern, 'g');
+  let pm: RegExpExecArray | null;
+  while ((pm = possessiveStartRe.exec(rawQuery)) !== null) {
+    const afterPoss = rawQuery.slice(pm.index + pm[0].length);
+    if (
+      isMonth &&
+      /^\s+(?:bill|bills|rent|budget|weather|forecast|statement|expenses?|spending|taxes?|salary|paycheck|mortgage|utilities|invoice|dues|payment|payments|schedule|calendar|sales|numbers|report|return|returns|performance|balance)\b/i.test(
+        afterPoss
+      )
+    ) {
+      continue;
+    }
+    return true;
+  }
+  const re = new RegExp(`(?<=[a-z0-9,;:]\\s+)${esc}(?=$|[^A-Za-z0-9])`, 'g');
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(rawQuery)) !== null) {
+    const after = rawQuery.slice(m.index + m[0].length);
+    if (isMonth && /^\s+\d{1,2}\b/.test(after)) continue;
+    if (lower === 'may' && /^\s+(?:be|have|not|need|take|delay)\b/i.test(after)) continue;
+    return true;
+  }
+  return false;
 }
 
 function categoryHumanLabel(item: MemoryItem): string {
@@ -811,6 +867,10 @@ export class EncryptedBrainStore {
     return Object.keys(this.data.userNotes).sort();
   }
 
+  hasPersonalHubNotes(): boolean {
+    return Boolean(this.data.memoryHubNotes?.trim());
+  }
+
   toCustomNotesCatalog(redactFn?: (s: string) => string): string {
     const paths = this.listCustomNotePaths();
     if (!paths.length) return '(none)';
@@ -865,7 +925,7 @@ export class EncryptedBrainStore {
     const lines: string[] = [
       '# Memory Index',
       '',
-      'Living map of everything Haven remembers for you — connected to [[USER.md]], guided by [[SOUL.md]], [[PROACTIVE.md]], and [[REFLECTION.md]].',
+      'Living map of everything Haven remembers for you — connected to [[USER.md]], guided by [[SOUL.md]], [[SELF.md]], [[PROACTIVE.md]], and [[REFLECTION.md]].',
       '',
     ];
 
@@ -1187,13 +1247,101 @@ export class EncryptedBrainStore {
    */
   retrieveAssociativeContext(
     queryText?: string,
-    opts?: { maxNotes?: number; redactFn?: (s: string) => string }
+    opts?: { maxNotes?: number; requireMatch?: boolean; redactFn?: (val: string) => string }
   ): string {
     const snap = this.getSnapshot();
     const memories = this.memory.list();
     const memById = new Map(memories.map((m) => [m.id, m]));
     const maxNotes = opts?.maxNotes ?? 28;
-    const scrub = (s: string): string => (opts?.redactFn ? opts.redactFn(s) : s);
+    const requireMatch = Boolean(opts?.requireMatch);
+    const applyRedact = opts?.redactFn || ((v: string) => v);
+
+    const PROACTIVE_MATCH_GENERIC_STOP = new Set([
+      'check', 'review', 'help', 'handle', 'add', 'task', 'tasks', 'save', 'saved',
+      'email', 'emails', 'tomorrow', 'today', 'tonight', 'when', 'should', 'leave',
+      'due', 'summary', 'details', 'detail', 'update', 'follow', 'reminder', 'reminders',
+      'event', 'events', 'time', 'times', 'make', 'need', 'want', 'draft', 'reply',
+      'send', 'please', 'show', 'list', 'look', 'about', 'item', 'note', 'notes',
+      'work', 'working', 'plan', 'plans', 'good', 'next', 'soon', 'recent', 'latest',
+      'info', 'just', 'back', 'here', 'there', 'more', 'also', 'take', 'give', 'keep',
+      'still', 'into', 'from', 'your', 'with', 'this', 'that', 'upcoming', 'calendar',
+      'active', 'progress', 'alert', 'heads', 'quick', 'prepare', 'reschedule', 'minutes',
+      'hours', 'days', 'week', 'month', 'morning', 'afternoon', 'evening', 'night',
+      'goal', 'goals', 'people', 'person', 'preference', 'preferences', 'lesson', 'lessons',
+      'date', 'dates', 'topic', 'topics',
+      // Generic proactive scaffolding / financial boilerplate, calendar date words, and high-frequency English words
+      'personal', 'important', 'finance', 'financial', 'bank', 'banking', 'card', 'cards',
+      'charge', 'charges', 'charged', 'account', 'accounts', 'transaction', 'transactions',
+      'flagged', 'duplicate', 'possible', 'spotted', 'twice', 'scheduled',
+      'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday',
+      'mon', 'tue', 'tues', 'wed', 'thu', 'thur', 'thurs', 'fri', 'sat', 'sun',
+      'january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december',
+      'jan', 'feb', 'mar', 'apr', 'jun', 'jul', 'aug', 'sep', 'sept', 'oct', 'nov', 'dec',
+      'has', 'had', 'did', 'does', 'not', 'but', 'can', 'could', 'would', 'will',
+      'all', 'any', 'some', 'one', 'two', 'new', 'old', 'out', 'off', 'our',
+      'she', 'her', 'his', 'him', 'its', 'see', 'get', 'got', 'say', 'said',
+      'ask', 'use', 'try', 'way', 'now', 'how', 'who', 'why', 'where', 'what',
+      'only', 'even', 'both', 'very', 'much', 'many', 'other', 'over', 'under',
+      'then', 'than', 'well', 'else', 'tell', 'break', 'down', 'type', 'total',
+      'balance', 'balances', 'portfolio', 'holdings', 'amount', 'dollars',
+    ]);
+    const stemMatchToken = (tok: string): string => {
+      if (tok.length <= 3) return tok;
+      if (tok.endsWith('ies') && tok.length >= 5) return `${tok.slice(0, -3)}y`;
+      if (/(?:ches|shes|xes|zes|sses)$/.test(tok) && tok.length >= 5) return tok.slice(0, -2);
+      if (tok.endsWith('s') && !/(?:ss|us|is)$/.test(tok) && tok.length >= 4) return tok.slice(0, -1);
+      return tok;
+    };
+    const ambiguousStemToWords = new Map<string, string[]>();
+    for (const w of AMBIGUOUS_LOWERCASE_ENTITY_WORDS) {
+      for (const st of Array.from(new Set([w, stemMatchToken(w)]))) {
+        const arr = ambiguousStemToWords.get(st) || [];
+        if (!arr.includes(w)) arr.push(w);
+        ambiguousStemToWords.set(st, arr);
+      }
+    }
+    const isFalseAmbiguousEntityMatch = (
+      stemmedTok: string,
+      candidateRawCaseText: string,
+      isPersonNote = false
+    ): boolean => {
+      const ambigWords = ambiguousStemToWords.get(stemmedTok);
+      if (!ambigWords || ambigWords.length === 0) return false;
+      if (ambigWords.some((w) => matchesEntityAliasInQuery(w, queryText || ''))) {
+        return false;
+      }
+      if (isPersonNote) {
+        return true;
+      }
+      // For non-person memories & custom/USER.md/MEMORY.md segments, if the candidate text ONLY contains
+      // the capitalized proper-noun form (e.g., "Uncle Bill lives in Boston", "Pick up Miles' shoes") and
+      // NEVER uses the lowercase common noun ("electric bill", "airline miles"), do NOT match a lowercase query!
+      const hasLowercaseCommonUsage = ambigWords.some((w) => {
+        const stemW = stemMatchToken(w);
+        const variants = Array.from(new Set([w, stemW, `${stemW}s`]));
+        return variants.some((v) =>
+          new RegExp(`(?:^|[^A-Za-z0-9])${escapeRegExp(v)}(?=$|[^A-Za-z0-9])`).test(candidateRawCaseText)
+        );
+      });
+      return !hasLowercaseCommonUsage;
+    };
+    const buildStemmedTokens = (raw: string, stripGenericStop = false): Set<string> => {
+      // Normalize parenthesized retirement plan codes (401(k) -> 401k, 403(b) -> 403b, 457(b) -> 457b)
+      // BEFORE tokenizing so stripping pure numeric tokens (/^\d+$/) never drops "401(k)"!
+      const normalizedRaw = String(raw || '')
+        .replace(/\b401\s*\(\s*k\s*\)/gi, '401k')
+        .replace(/\b403\s*\(\s*b\s*\)/gi, '403b')
+        .replace(/\b457\s*\(\s*b\s*\)/gi, '457b');
+      const base = normalizeTokens(normalizedRaw);
+      const out = new Set<string>();
+      for (const tok of base) {
+        if (stripGenericStop && (/^\d+$/.test(tok) || PROACTIVE_MATCH_GENERIC_STOP.has(tok))) continue;
+        const stemmed = stemMatchToken(tok);
+        if (stripGenericStop && (/^\d+$/.test(stemmed) || PROACTIVE_MATCH_GENERIC_STOP.has(stemmed))) continue;
+        out.add(stemmed);
+      }
+      return out;
+    };
 
     const savedUserMd = this.data.userNotes['USER.md']?.content?.trim();
     const hubScratchpad = this.data.memoryHubNotes?.trim();
@@ -1203,10 +1351,10 @@ export class EncryptedBrainStore {
     );
 
     if (!candidates.length && !savedUserMd && !hubScratchpad) {
-      return '(no saved personal memories yet)';
+      return requireMatch ? '(no directly related personal notes)' : '(no saved personal memories yet)';
     }
 
-    const qTokens = queryText ? normalizeTokens(queryText) : new Set<string>();
+    const qTokens = queryText ? buildStemmedTokens(queryText, requireMatch) : new Set<string>();
     const qLower = (queryText || '').toLowerCase();
     const byPath = new Map(candidates.map((n) => [n.path.toLowerCase(), n]));
 
@@ -1232,18 +1380,28 @@ export class EncryptedBrainStore {
       let qHit = 0;
       if (qTokens.size > 0) {
         const extraNotes = m ? extractExtraNotesSection(n.content)?.slice(0, 400) || '' : '';
-        const searchable = m
-          ? `${m.title} ${m.detail} ${m.subject || ''} ${extraNotes} ${n.path}`
-          : `${n.title} ${n.content.slice(0, 1200)} ${n.path}`;
-        const nTokens = normalizeTokens(searchable);
+        const slugOnly = n.path.split('/').pop() || n.path;
+        const rawCaseText = m
+          ? `${m.title} ${m.detail} ${m.subject || ''} ${extraNotes}`
+          : `${n.title} ${n.content.slice(0, 1200)}`;
+        const searchable = `${rawCaseText} ${slugOnly}`;
+        const nTokens = buildStemmedTokens(searchable, false);
+        const isPersonCard = m?.category === 'person';
+        const personNameTokens = isPersonCard
+          ? buildStemmedTokens(`${m.title} ${m.subject || ''}`, false)
+          : null;
         for (const t of qTokens) {
-          if (nTokens.has(t)) qHit += 12;
-        }
-        if (m) {
-          const aliases = extractEntityAliases(m.subject, m.title, m.category);
-          if (aliases.some((alias) => makeEntityBoundaryRegex(alias).test(qLower))) {
-            qHit += 18;
+          if (!nTokens.has(t)) continue;
+          if (isFalseAmbiguousEntityMatch(t, rawCaseText, Boolean(isPersonCard && personNameTokens?.has(t)))) {
+            continue;
           }
+          qHit += 12;
+        }
+      }
+      if (m && qLower.trim()) {
+        const aliases = extractEntityAliases(m.subject, m.title, m.category);
+        if (aliases.some((alias) => matchesEntityAliasInQuery(alias, queryText || ''))) {
+          qHit += 18;
         }
       }
       queryScore.set(key, qHit);
@@ -1300,23 +1458,56 @@ export class EncryptedBrainStore {
       .map((n) => {
         const key = n.path.toLowerCase();
         const direct = queryScore.get(key) || 0;
-        const spread = Math.max(hop1Boost.get(key) || 0, hop2Boost.get(key) || 0);
+        const spread = requireMatch ? 0 : Math.max(hop1Boost.get(key) || 0, hop2Boost.get(key) || 0);
         const total = (baseScore.get(key) || 0) + direct + spread;
         const viaGraph = direct === 0 && spread > 0;
-        return { n, total, viaGraph };
+        return { n, direct, spread, total, viaGraph };
       })
+      .filter((item) => !requireMatch || item.direct > 0)
       .sort((a, b) => b.total - a.total)
       .slice(0, maxNotes);
 
     const outLines: string[] = [];
 
+    const filterBlobLinesForRequireMatch = (rawBlob: string, maxChars: number, humanize = false): string => {
+      const safeFull = humanize ? humanizeWikilinksForCard(applyRedact(rawBlob)) : applyRedact(rawBlob);
+      // Always split every line into sentences so multi-sentence paragraphs under a markdown heading
+      // NEVER leak an unrelated second sentence (e.g. Vanguard 401k) alongside a matching flight sentence!
+      const segments = safeFull
+        .split(/\r?\n+/)
+        .flatMap((line) => line.split(/(?<=[.!?])\s+/))
+        .map((s) => s.replace(/\s+/g, ' ').trim())
+        .filter(Boolean);
+      const matched = segments.filter((seg) => {
+        const segTokens = buildStemmedTokens(seg, false);
+        return Array.from(qTokens).some(
+          (t) => segTokens.has(t) && !isFalseAmbiguousEntityMatch(t, seg, false)
+        );
+      });
+      return matched.join(' · ').slice(0, maxChars);
+    };
+
     if (savedUserMd) {
-      const compactUser = scrub(savedUserMd).replace(/\s+/g, ' ').trim().slice(0, 600);
-      outLines.push(`- [[USER.md]] [profile]: ${compactUser}`);
+      if (!requireMatch) {
+        const compactUser = applyRedact(savedUserMd).replace(/\s+/g, ' ').trim().slice(0, 600);
+        outLines.push(`- [[USER.md]] [profile]: ${compactUser}`);
+      } else if (qTokens.size > 0) {
+        const matchedUser = filterBlobLinesForRequireMatch(savedUserMd, 600);
+        if (matchedUser) {
+          outLines.push(`- [[USER.md]] [profile]: ${matchedUser}`);
+        }
+      }
     }
     if (hubScratchpad) {
-      const compactHub = scrub(hubScratchpad).replace(/\s+/g, ' ').trim().slice(0, 400);
-      outLines.push(`- [[MEMORY.md]] [personal notes]: ${compactHub}`);
+      if (!requireMatch) {
+        const compactHub = applyRedact(hubScratchpad).replace(/\s+/g, ' ').trim().slice(0, 400);
+        outLines.push(`- [[MEMORY.md]] [personal notes]: ${compactHub}`);
+      } else if (qTokens.size > 0) {
+        const matchedHub = filterBlobLinesForRequireMatch(hubScratchpad, 400);
+        if (matchedHub) {
+          outLines.push(`- [[MEMORY.md]] [personal notes]: ${matchedHub}`);
+        }
+      }
     }
 
     for (const { n, viaGraph } of ranked) {
@@ -1324,7 +1515,8 @@ export class EncryptedBrainStore {
       const connected = Array.from(
         new Set([...n.links, ...n.backlinks].filter((p) => byPath.has(p.toLowerCase())))
       ).slice(0, 4);
-      const linkBit = connected.length ? ` -> ${connected.map((p) => `[[${p}]]`).join(', ')}` : '';
+      const linkBit =
+        !requireMatch && connected.length ? ` -> ${connected.map((p) => `[[${p}]]`).join(', ')}` : '';
       const graphTag = viaGraph ? ' [linked]' : '';
 
       if (m) {
@@ -1335,27 +1527,35 @@ export class EncryptedBrainStore {
               : ' [ACTIVE]'
             : '';
         const subjBit =
-          m.subject && m.subject.toLowerCase() !== 'self' ? ` (about: ${scrub(m.subject)})` : '';
+          m.subject && m.subject.toLowerCase() !== 'self' ? ` (about: ${applyRedact(m.subject)})` : '';
         const dateBit = m.relevantDate ? ` [Date: ${formatRelevantDateHuman(m.relevantDate)}]` : '';
-        const missingBit = m.needsDetail ? ` [Still missing: ${scrub(m.needsDetail)}]` : '';
+        const missingBit = m.needsDetail ? ` [Still missing: ${applyRedact(m.needsDetail)}]` : '';
         const rawExtra = extractExtraNotesSection(n.content);
-        const extraBit = rawExtra
-          ? ` | Notes: ${humanizeWikilinksForCard(scrub(rawExtra)).replace(/\s+/g, ' ').trim().slice(0, 240)}`
+        const cleanedExtra = rawExtra
+          ? requireMatch
+            ? filterBlobLinesForRequireMatch(rawExtra, 240, true)
+            : humanizeWikilinksForCard(applyRedact(rawExtra)).replace(/\s+/g, ' ').trim().slice(0, 240)
           : '';
-        const safeTitle = scrub(m.title);
-        const safeDetail = m.detail ? scrub(m.detail) : '';
+        const extraBit = cleanedExtra ? ` | Notes: ${cleanedExtra}` : '';
         outLines.push(
-          `- [[${n.path}]] [${m.category}]${statusBit}${graphTag}${subjBit} ${safeTitle}${safeDetail ? `: ${safeDetail}` : ''}${extraBit}${dateBit}${missingBit}${linkBit}`
+          `- [[${n.path}]] [${m.category}]${statusBit}${graphTag}${subjBit} ${applyRedact(m.title)}${m.detail ? `: ${applyRedact(m.detail)}` : ''}${extraBit}${dateBit}${missingBit}${linkBit}`
         );
       } else {
-        const snippet = extractSummaryFromMarkdown(scrub(n.content)).slice(0, 320);
+        const safeContent = applyRedact(n.content);
+        const safeTitle = extractTitleFromMarkdown(safeContent, n.path);
+        const snippet = requireMatch
+          ? filterBlobLinesForRequireMatch(n.content, 320, true)
+          : extractSummaryFromMarkdown(safeContent).slice(0, 320);
         outLines.push(
-          `- [[${n.path}]] [note]${graphTag} ${scrub(n.title)}${snippet ? `: ${snippet}` : ''}${linkBit}`
+          `- [[${n.path}]] [note]${graphTag} ${safeTitle}${snippet ? `: ${snippet}` : ''}${linkBit}`
         );
       }
     }
 
-    return outLines.join('\n') || '(no saved personal memories yet)';
+    return (
+      outLines.join('\n') ||
+      (requireMatch ? '(no directly related personal notes)' : '(no saved personal memories yet)')
+    );
   }
 
   /**

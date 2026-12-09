@@ -71,6 +71,7 @@ function normalizeWikilinkKey(rawTarget: string): string {
   const clean = rawTarget.trim().replace(/^\/+/, '');
   const lower = clean.toLowerCase();
   if (lower === 'soul' || lower === 'soul.md') return 'SOUL.md';
+  if (lower === 'self' || lower === 'self.md') return 'SELF.md';
   if (lower === 'proactive' || lower === 'proactive.md') return 'PROACTIVE.md';
   if (lower === 'reflection' || lower === 'reflection.md') return 'REFLECTION.md';
   if (lower === 'memory' || lower === 'memory.md') return 'MEMORY.md';
@@ -406,7 +407,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
       return;
     }
     const upper = targetPath.toUpperCase();
-    if (upper === 'SOUL.MD' || upper === 'PROACTIVE.MD' || upper === 'REFLECTION.MD') return;
+    if (upper === 'SOUL.MD' || upper === 'SELF.MD' || upper === 'PROACTIVE.MD' || upper === 'REFLECTION.MD') return;
     const niceTitle = targetPath
       .replace(/\.md$/i, '')
       .split('/')

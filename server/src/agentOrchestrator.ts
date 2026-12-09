@@ -3,6 +3,13 @@ import path from 'node:path';
 import { v4 as uuid } from 'uuid';
 import { EncryptedBrainStore } from './brainStore.js';
 import {
+  buildDirectNewsCitedMessage,
+  isVerifiablePublicFactQuery,
+  sanitizeCitationUrl,
+  sanitizeExternalLocationLabel,
+  sanitizeMessageCitations,
+} from './citations.js';
+import {
   CONNECTOR_META,
   extractProactiveMuteTarget,
   isAutomatedContactEmail,
@@ -14,21 +21,44 @@ import {
   type LearnedContact,
   type LocalConnectorsStore,
 } from './connectors.js';
+import {
+  classifyShortYesNo,
+  EncryptedConversationContextStore,
+  isHavenSelfQuestion,
+  isShortFollowUpMessage,
+  messageToCompactionTurn,
+  truncatePreservingTail,
+  type CompactedConversationState,
+} from './conversationCompactor.js';
 import { decryptAesGcmJson, encryptAesGcmJson, writeFileSafe } from './cryptoHelper.js';
+import {
+  buildBrainNotesContentSig,
+  buildHeuristicPersonalizedIdeas,
+  buildStarterIdeas,
+  computeIdeasContextFingerprint,
+  EncryptedIdeasStore,
+  stripDomainParenthetical,
+  type HavenIdea,
+  type IdeasSnapshot,
+} from './ideasEngine.js';
 import {
   assessAndSynthesizeLookup,
   assessAuthenticatedPageSufficiency,
   auditTurnForCorrection,
   buildFallbackChatMessages,
+  compactConversationSegment,
   consolidateBrainMemories,
   evaluateProactiveTaskOrGoal,
   generateMorningBriefing,
+  generatePersonalizedIdeas,
   generateProactiveMessage,
   planBrowserStep,
   routeUserTurn,
   runGroqBrowserSearch,
   sanitizeProactiveSuggestedActions,
+  sanitizeQuickReplies,
   syncMemoriesFromTurn,
+  synthesizeCitedWebAnswer,
   synthesizeContextPreservingChatReply,
   synthesizeWebAnswer,
   triageProactiveGmail,
@@ -40,7 +70,7 @@ import {
 } from './llmProviders.js';
 import { analyzeLinkSafety, probeDomainMetadataSafely } from './linkSafety.js';
 import { estimateTravelTime } from './locationService.js';
-import { isUnsafeSecretMemory, type EncryptedMemoryStore } from './memoryStore.js';
+import { inferGoalArea, isUnsafeSecretMemory, type EncryptedMemoryStore } from './memoryStore.js';
 import type { LocalProfileStore } from './profileStore.js';
 import type { PushNotificationService } from './pushService.js';
 import {
@@ -64,7 +94,15 @@ import {
   sanitizeTimeZone,
   zonedWallClockToDate,
 } from './timeUtils.js';
-import type { BrowserFrame, ChatMessage, EngineConfig, ProactiveAction, ProactiveMeta } from './types.js';
+import type {
+  BrowserFrame,
+  ChatMessage,
+  EngineConfig,
+  InlineCitationMark,
+  MessageCitation,
+  ProactiveAction,
+  ProactiveMeta,
+} from './types.js';
 import { isSharedMultiTenantDomain, normalizeBaseDomain, type EncryptedVault } from './vault.js';
 import { isAllowedAuthHost, type EphemeralVMManager } from './vmManager.js';
 
@@ -83,6 +121,8 @@ interface PendingConnectPrompt {
   originalUserMessage: string;
   originalUserMessageId?: string;
   fromProactiveAction?: boolean;
+  proactiveSourceText?: string;
+  proactiveSource?: ChatMessage['proactiveSource'];
 }
 
 interface SiteLoginTarget {
@@ -330,13 +370,45 @@ export function isLazyAskForAvailableSiteData(userText: string, assistantReply: 
   return asksHumanToProvideAccountData;
 }
 
+export {
+  classifyShortYesNo,
+  isHavenSelfQuestion,
+  isShortFollowUpMessage,
+  truncatePreservingTail,
+};
+
 /**
- * Detects an accidental context-amnesia reply when prior conversation history actually exists.
+ * Detects an accidental context-amnesia reply when prior conversation history actually exists
+ * (including classic "for what?" / "yes to what?" drops after a short affirmative reply).
  */
-export function looksLikeContextAmnesiaReply(assistantReply: string): boolean {
-  return /\b(missing\s+some\s+context|don['’]t\s+see\s+(?:a|any)\s+previous\s+message|i\s+don['’]t\s+have\s+(?:the\s+)?previous\s+(?:message|context)|could\s+you\s+share\s*:?\s*(?:\n|\s)*(?:the\s+)?total\s+amount)\b/i.test(
-    assistantReply || ''
-  );
+export function looksLikeContextAmnesiaReply(assistantReply: string, userMessage?: string): boolean {
+  const reply = (assistantReply || '').trim();
+  if (!reply) return false;
+  if (
+    /\b(?:missing\s+some\s+context|don['’]t\s+see\s+(?:a|any)\s+previous\s+message|i\s+don['’]t\s+have\s+(?:the\s+)?previous\s+(?:message|context)|could\s+you\s+share\s*:?\s*(?:\n|\s)*(?:the\s+)?total\s+amount|(?:yes|sure|okay|ok)\s+(?:for|to)\s+what(?:\b|\?)|what\s+are\s+you\s+(?:saying\s+yes\s+to|referring\s+to)(?:\b|\?)|not\s+sure\s+what\s+you(?:['’]re|\s+are)\s+(?:saying\s+yes\s+to|referring\s+to)|not\s+sure\s+what\s+you\s+mean\s+by\s+['"“]?(?:yes|yeah|sure|ok)['"”]?)/i.test(
+      reply
+    )
+  ) {
+    return true;
+  }
+  if (/^\s*(?:for\s+what|to\s+what|about\s+what)\s*\?\s*$/i.test(reply)) {
+    return true;
+  }
+  if (
+    userMessage &&
+    isShortFollowUpMessage(userMessage) &&
+    classifyShortYesNo(userMessage) !== 'no' &&
+    reply.length <= 220
+  ) {
+    if (
+      /\bfor\s+what\?|\b(?:what\s+would\s+you\s+like\s+me\s+to\s+(?:do|help\s+with|check)|what\s+did\s+you\s+(?:want\s+me\s+to|have\s+in\s+mind)|how\s+can\s+i\s+help\s+(?:you\s+)?(?:today|right\s+now)|could\s+you\s+(?:clarify|remind\s+me)\s+what\s+you['’]?(?:d|re|\s+would|\s+are)\s+(?:like|saying\s+yes\s+to|referring\s+to))(?:\b|\?)/i.test(
+        reply
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -363,6 +435,11 @@ export function extractSubstantiveHistory(
     .filter(
       (m) =>
         (!excludeSet || !excludeSet.has(m.id)) &&
+        !(
+          m.isProactive &&
+          m.proactiveSource !== 'correction' &&
+          (m.proactiveSuperseded || m.proactiveActionState?.status === 'ignored')
+        ) &&
         (m.sender === 'user' || m.sender === 'haven') &&
         m.kind === 'text' &&
         !m.id.startsWith('welcome-') &&
@@ -374,18 +451,1144 @@ export function extractSubstantiveHistory(
     }));
 }
 
+const GENERIC_SITE_LABEL_WORDS = new Set([
+  'checking', 'savings', 'credit', 'debit', 'account', 'accounts', 'work', 'personal',
+  'retirement', 'bank', 'banking', 'card', 'cards', 'portal', 'login', 'signin', 'finance',
+  'money', 'budget', 'home', 'office', 'email', 'mail', 'travel', 'flight', 'flights',
+  'health', 'medical', 'utility', 'bill', 'bills', 'order', 'orders', 'shop', 'shopping',
+  'investment', 'investments', 'brokerage', 'advisor', 'portfolio', 'primary', 'secondary',
+  'main', 'default', 'other', 'custom', 'saved', 'online', 'web', 'site', 'app', '401k', 'ira',
+  'first',
+]);
+
+const ADDITIONAL_FINANCIAL_INSTITUTION_RE =
+  /\b(sofi|ally|betterment|wealthfront|usaa|marcus|empower|tiaa|pnc|us\s*bank|usbank|td\s*bank|citizens\s*bank|huntington|regions\s*bank|truist|navy\s*federal|penfed|becu|e\*?trade|etrade|merrill(?:\s+edge|\s+lynch)?|morgan\s+stanley|interactive\s+brokers|ibkr|webull|acorns|stash|chime|varo|mercury|brex|ramp|bilt|paypal|venmo|cash\s*app|credit\s*karma|monarch)\b/i;
+
+// Shared financial sub-vertical institution matchers (cover both spaced and stripped-space forms of every brand in ADDITIONAL_FINANCIAL_INSTITUTION_RE)
+const BROKERAGE_SUBVERTICAL_RE =
+  /\b(vanguard|fidelity|schwab|robinhood|etrade|e\*?trade|wealthfront|betterment|coinbase|empower|tiaa|merrill(?:\s*(?:edge|lynch))?|morgan\s*stanley|td\s*ameritrade|interactive\s*brokers|ibkr|edward\s*jones|webull|acorns|stash|brokerage|401k|ira|retirement|advisor)\b/i;
+
+const BANK_CARD_SUBVERTICAL_RE =
+  /\b(chase|capital\s*one|bank\s*of\s*america|wells\s*fargo|citi|amex|american\s*express|discover|ally|sofi|us\s*bank|pnc|marcus|chime|usaa|td\s*bank|citizens\s*bank|huntington|regions\s*bank|truist|navy\s*federal|penfed|becu|varo|mercury|brex|ramp|bilt|paypal|venmo|cash\s*app|bank|credit\s*union|checking|card)\b/i;
+
+const ADDITIONAL_NON_FIN_PORTAL_BRANDS: Array<{
+  pattern: RegExp;
+  name: string;
+  domain: string;
+  category: 'travel' | 'shopping' | 'health' | 'utility';
+}> = [
+  {
+    pattern: /(?:\bSouthwest(?:\s+Airlines?)?\b|\bsouthwest\s+(?:airlines?|flights?|boarding|check[- ]?in|seats?|points|miles|trip|reservations?|bookings?|account)\b)/,
+    name: 'Southwest',
+    domain: 'southwest.com',
+    category: 'travel',
+  },
+  { pattern: /\bamerican\s+airlines?\b/i, name: 'American Airlines', domain: 'aa.com', category: 'travel' },
+  { pattern: /\bjetblue\b/i, name: 'JetBlue', domain: 'jetblue.com', category: 'travel' },
+  { pattern: /\balaska\s+airlines?\b/i, name: 'Alaska Airlines', domain: 'alaskaair.com', category: 'travel' },
+  { pattern: /\bmarriott\b/i, name: 'Marriott', domain: 'marriott.com', category: 'travel' },
+  { pattern: /\bhilton\b/i, name: 'Hilton', domain: 'hilton.com', category: 'travel' },
+  { pattern: /\bhyatt\b/i, name: 'Hyatt', domain: 'hyatt.com', category: 'travel' },
+  { pattern: /\bairbnb\b/i, name: 'Airbnb', domain: 'airbnb.com', category: 'travel' },
+  { pattern: /\bexpedia\b/i, name: 'Expedia', domain: 'expedia.com', category: 'travel' },
+  { pattern: /\bamtrak\b/i, name: 'Amtrak', domain: 'amtrak.com', category: 'travel' },
+  {
+    pattern: /(?:\bTarget\b|\btarget\s+(?:orders?|packages?|deliver(?:y|ies)|receipts?|card|redcard|circle|account|store|pharmacy|website|app|returns?|refunds?)\b|\b(?:on|from|at)\s+target\b)/,
+    name: 'Target',
+    domain: 'target.com',
+    category: 'shopping',
+  },
+  { pattern: /\bwalmart\b/i, name: 'Walmart', domain: 'walmart.com', category: 'shopping' },
+  { pattern: /\bcostco\b/i, name: 'Costco', domain: 'costco.com', category: 'shopping' },
+  { pattern: /\bbest\s*buy\b/i, name: 'Best Buy', domain: 'bestbuy.com', category: 'shopping' },
+  { pattern: /\bebay\b/i, name: 'eBay', domain: 'ebay.com', category: 'shopping' },
+  { pattern: /\binstacart\b/i, name: 'Instacart', domain: 'instacart.com', category: 'shopping' },
+  { pattern: /\bmychart\b/i, name: 'MyChart', domain: 'mychart.org', category: 'health' },
+  { pattern: /\bkaiser(\s+permanente)?\b/i, name: 'Kaiser Permanente', domain: 'kp.org', category: 'health' },
+  { pattern: /\bone\s*medical\b/i, name: 'One Medical', domain: 'onemedical.com', category: 'health' },
+  { pattern: /\bquest\s+diagnostics?\b/i, name: 'Quest Diagnostics', domain: 'questdiagnostics.com', category: 'health' },
+  { pattern: /\blabcorp\b/i, name: 'Labcorp', domain: 'labcorp.com', category: 'health' },
+  { pattern: /\bcvs\b/i, name: 'CVS', domain: 'cvs.com', category: 'health' },
+  { pattern: /\bwalgreens\b/i, name: 'Walgreens', domain: 'walgreens.com', category: 'health' },
+  { pattern: /\bcon\s*ed(?:ison)?\b/i, name: 'ConEd', domain: 'coned.com', category: 'utility' },
+  { pattern: /\bladwp\b/i, name: 'LADWP', domain: 'ladwp.com', category: 'utility' },
+  { pattern: /\bcomcast\b|\bxfinity\b/i, name: 'Xfinity', domain: 'xfinity.com', category: 'utility' },
+  { pattern: /\bverizon\b/i, name: 'Verizon', domain: 'verizon.com', category: 'utility' },
+  { pattern: /\bt-?mobile\b/i, name: 'T-Mobile', domain: 't-mobile.com', category: 'utility' },
+  {
+    pattern: /(?:\bSpectrum\b|\bspectrum\s+(?:bill|bills|internet|cable|mobile|outage|account|statement)\b)/,
+    name: 'Spectrum',
+    domain: 'spectrum.net',
+    category: 'utility',
+  },
+];
+
+const INSTITUTION_GENERIC_MODIFIERS = new Set([
+  'a', 'an', 'the', 'my', 'your', 'our', 'this', 'that', 'these', 'those', 'any', 'all', 'some',
+  'total', 'overall', 'whole', 'entire', 'full', 'current', 'recent', 'latest', 'last', 'next',
+  'old', 'new', 'main', 'primary', 'personal', 'individual', 'joint', 'shared', 'business',
+  'work', 'employer', 'employee', 'company', 'retirement', 'investment', 'investing', 'managed', 'advised',
+  'advisor', 'taxable', 'traditional', 'roth', 'rollover', 'checking', 'savings', 'credit',
+  'debit', 'bank', 'brokerage', 'monthly', 'annual', 'yearly', 'quarterly', 'weekly', 'daily',
+  'electric', 'gas', 'water', 'internet', 'phone', 'cell', 'mobile', 'utility', 'power',
+  'upcoming', 'return', 'outbound', 'inbound', 'online', 'other', 'second', 'first', 'type',
+  'plan', 'fund', 'funds', 'asset', 'assets', 'portfolio', 'account', 'accounts', 'balance',
+  'balances', 'holdings', 'positions', 'breakdown', 'allocation', 'split', 'detail', 'details',
+  '401k', '401(k)', 'ira', 'dollars', 'usd', 'cash', 'stocks', 'bonds', 'etfs', 'etf', 'crypto',
+  'general', 'here', 'there', 'today', 'tomorrow', 'yesterday', 'now', 'right', 'it', 'them',
+  'file', 'and', 'or', 'for', 'to', 'by', 'of', 'in', 'on', 'at', 'from', 'with', 'across',
+  'under', 'into', 'about', 'between', 'within', 'through', 'via', 'per', 'as', 'please', 'etc', 'is', 'are', 'was', 'were',
+  'has', 'have', 'look', 'good',
+  // Common descriptive adjectives, seat types, dates, and generic UI/portal nouns (NEVER competing institutions!)
+  'available', 'remaining', 'exact', 'actual', 'minimum', 'maximum', 'closing', 'opening',
+  'pending', 'cleared', 'estimated', 'projected', 'average', 'missing', 'unpaid', 'overdue',
+  'past', 'due', 'previous', 'prior', 'original', 'updated', 'saved', 'linked', 'connected',
+  'active', 'open', 'closed', 'combined', 'net', 'gross', 'margin', 'external', 'internal',
+  'direct', 'auto', 'automatic', 'autopay', 'auto-pay', 'recurring', 'scheduled', 'standard', 'basic', 'premium',
+  'regular', 'special', 'extra', 'window', 'aisle', 'middle', 'economy', 'coach', 'exit',
+  'front', 'back', 'assigned', 'preferred',
+  'day', 'days', 'week', 'weeks', 'month', 'months', 'year', 'years', 'quarter', 'time',
+  'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday',
+  'january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september',
+  'october', 'november', 'december', 'jan', 'feb', 'mar', 'apr', 'jun', 'jul', 'aug', 'sep', 'sept', 'oct', 'nov', 'dec',
+  'website', 'websites', 'site', 'sites', 'portal', 'portals', 'app', 'apps', 'page', 'pages',
+  'screen', 'dashboard', 'browser', 'summary', 'statement', 'statements', 'transaction',
+  'transactions', 'activity', 'history', 'report', 'overview', 'tab', 'section', 'list',
+  'table', 'chart', 'category', 'categories', 'amount', 'number', 'value', 'values', 'cost',
+  'fee', 'fees', 'rate', 'limit', 'limits', 'bill', 'bills', 'order', 'orders', 'flight',
+  'flights', 'trip', 'seat', 'seats', 'card', 'cards', 'loan', 'mortgage', 'budget', 'spending',
+  'income', 'deposit', 'deposits', 'withdrawal', 'withdrawals', 'transfer', 'transfers',
+  'payment', 'payments', 'charge', 'charges', 'subscription', 'subscriptions', 'reward',
+  'rewards', 'points', 'miles', 'member', 'membership', 'family', 'spouse', 'wife', 'husband',
+  'partner', 'kids', 'child', 'children', 'parent', 'parents',
+  'high', 'yield', 'high-yield', 'hsa', 'fsa', '529', 'sep', 'simple', 'solo', 'custodial',
+  'emergency', 'target-date', 'money', 'market', 'cd', 'certificate', 'pension', 'annuity',
+  'trust', 'estate', 'college', 'education', 'health',
+  'each', 'every', 'top', 'largest', 'biggest', 'smallest', 'best', 'worst', 'mutual',
+  'index', 'stock', 'bond', 'share', 'shares', 'dividend', 'dividends', 'vs', 'versus',
+  'percent', 'percentage', 'percentages', 'tracking', 'cycle', 'status', 'both', 'either',
+  'neither', 'separate', 'different', 'various', 'several', 'multiple', 'specific',
+  'particular', 'certain', 'approximate', 'annualized', 'ytd', 'mtd', 'qtd',
+  // Tax treatments, retirement plan codes, and asset-class / style / fund modifiers (NEVER competing institutions!)
+  'pre-tax', 'pretax', 'after-tax', 'post-tax', 'tax-deferred', 'tax-free', 'non-retirement',
+  'non-qualified', 'qualified', 'beneficiary', 'inherited', 'spousal', '403b', '403(b)',
+  '457b', '457(b)', 'tsp', 'espp', 'international', 'domestic', 'short-term', 'long-term',
+  'fixed-income', 'large-cap', 'mid-cap', 'small-cap', 'emerging', 'core', 'growth', 'value',
+  'balanced', 'aggressive', 'conservative', 'moderate', 'equity', 'equities', 'fixed',
+  'money-market', 'rollover-ira',
+  'us', 'u.s', 'u.s.', 'settlement', 'federal', 'treasury', 'reserves', 'purchase',
+  'municipal', 'muni', 'government', 'govt', 'extended', 'institutional', 'admiral',
+  'investor', 'select', 'prime', 'blend', 'sweep', 'sector', 'reit', 'reits', 'tips',
+  // Singular family, seasons, everyday items, and common airport/trip modifiers (NEVER competing institutions!)
+  'kid', 'son', 'daughter', 'mom', 'dad', 'mother', 'father', 'brother', 'sister',
+  'winter', 'summer', 'spring', 'fall', 'autumn', 'coffee', 'food', 'lunch', 'dinner',
+  'grocery', 'groceries', 'package', 'shoe', 'shoes', 'book', 'books', 'gift', 'clothes',
+  'clothing', 'shirt', 'laptop', 'headphones', 'furniture', 'home', 'house', 'apartment',
+  'car', 'auto', 'student', 'medical', 'dental', 'return', 'nonstop', 'morning', 'evening',
+  'afternoon', 'tonight', 'overnight', 'redeye', 'red-eye', 'early', 'late',
+  'own', 'vested', 'unvested', 'self-directed', 'newest', 'oldest', 'matching', 'match',
+  'age', 'year-end', 'yearend', 'paper', 'inception', 'low-cost', 'passive', 'zero',
+  'employer-matched', 'target', 'contribution', 'contributions',
+  'long', 'short', 'term', 'pre', 'after', 'post', 'tax', 'free', 'deferred', 'cap',
+  'small', 'mid', 'large', 'management', 'payroll', 'conversion', 'vesting',
+  'q1', 'q2', 'q3', 'q4', 'loss', 'losses', 'gain', 'gains',
+  'hoa', 'reserve', 'reserves', 'escrow', 'heloc', 'workplace', 'employer-sponsored',
+  'company-sponsored', 'self-employed', 'backdoor', 'mega', 'unsettled', 'settled',
+  'foreign', 'global', 'world', 'existing', 'household', 'travel', 'cashback', 'cash-back',
+  'secondary', 'backup', 'liquid', 'idle', 'tax-advantaged', 'untaxed', 'uninvested',
+  'everyday', 'business-class', 'economy-class', 'first-class',
+]);
+
+const INSTITUTION_TRAILING_CLAUSE_WORDS = new Set([
+  'today', 'tomorrow', 'yesterday', 'now', 'right', 'please', 'etc', 'and', 'or', 'for', 'to',
+  'by', 'is', 'are', 'was', 'were', 'has', 'have', 'look', 'good', 'yet', 'too', 'as', 'well',
+]);
+
+const KNOWN_SHORT_BANK_ACRONYMS_RE = /^(?:TD|PNC|USAA|HSBC|UBS|BMO|RBC|CIBC|ING|BOFA|AMEX|CITI|ALLY|SOFI)$/i;
+
+function extractExplicitNamedInstitutionFromText(rawText: string): string | null {
+  const userText = stripGenericBrandPhraseCollisions(rawText || '');
+  if (!userText.trim()) return null;
+
+  const cleanInstitutionPhrase = (raw: string): string | null => {
+    const tokens = raw
+      .trim()
+      .split(/\s+/)
+      .map((t) => t.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, '').replace(/['’]s$/i, ''))
+      .filter(Boolean);
+    while (tokens.length > 0 && INSTITUTION_TRAILING_CLAUSE_WORDS.has(tokens[tokens.length - 1].toLowerCase())) {
+      tokens.pop();
+    }
+    if (!tokens.length) return null;
+    const joined = tokens.join(' ');
+    const isKnownInst =
+      KNOWN_LOGIN_SITES.some((k) => k.pattern.test(joined)) || ADDITIONAL_FINANCIAL_INSTITUTION_RE.test(joined);
+    // Ignore fund/asset-class phrases ("Settlement Fund", "Federal Money Market", "US Stocks") unless explicitly branded!
+    if (
+      !isKnownInst &&
+      /\b(?:fund|funds|money\s+market|stocks?|bonds?|equities|etfs?|shares?|index)\s*$/i.test(joined)
+    ) {
+      return null;
+    }
+    // Ignore standalone all-caps ETF/mutual-fund tickers (e.g., "VTSAX", "VTI", "VOO", "FXAIX") unless a known bank/CU acronym!
+    if (
+      !isKnownInst &&
+      tokens.length === 1 &&
+      /^[A-Z]{2,5}$/.test(tokens[0]) &&
+      !KNOWN_SHORT_BANK_ACRONYMS_RE.test(tokens[0]) &&
+      !/CU$/i.test(tokens[0])
+    ) {
+      return null;
+    }
+    const nonGeneric = tokens.filter((t) => {
+      const lower = t.toLowerCase();
+      return !INSTITUTION_GENERIC_MODIFIERS.has(lower) && !/^\d+(?:st|nd|rd|th)?$/i.test(lower);
+    });
+    if (!nonGeneric.length) return null;
+    // Preserve full multi-word brand like "First Republic", "Golden 1", or "TD Ameritrade" once a non-generic token exists
+    return joined;
+  };
+  const hasCapitalizedNonGenericToken = (rawCapture: string): boolean =>
+    rawCapture
+      .trim()
+      .split(/\s+/)
+      .map((t) => t.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, '').replace(/['’]s$/i, ''))
+      .some(
+        (t) =>
+          /^[A-Z][A-Za-z0-9&.-]+$/.test(t) &&
+          !INSTITUTION_GENERIC_MODIFIERS.has(t.toLowerCase()) &&
+          !/^(?:401k|ira|roth|hsa|fsa|espp|tsp|cd|etf|etfs|apr|apy|ytd|mtd|qtd|usd|usa|us|uk|eu|hoa|heloc)$/i.test(t)
+      );
+  const looksLikeExplicitNonFinBrand = (phrase: string): boolean =>
+    /\.[a-z]{2,}$/i.test(phrase) ||
+    KNOWN_LOGIN_SITES.some((k) => k.pattern.test(phrase)) ||
+    ADDITIONAL_FINANCIAL_INSTITUTION_RE.test(phrase) ||
+    ADDITIONAL_NON_FIN_PORTAL_BRANDS.some((b) => b.pattern.test(phrase)) ||
+    /\b(airlines?|airways|energy|power|electric|gas|water|wireless|telecom|hoa|portal|store|market|pharmacy|mychart|kaiser|one\s*medical|quest|labcorp|clinic|medical|health|patient|pge|pg&e|coned|ladwp|comcast|xfinity|spectrum|verizon|at&t|t-mobile)\b/i.test(
+      phrase
+    );
+  const looksLikeExplicitFinBrand = (cleaned: string, rawCapture: string): boolean =>
+    /\.[a-z]{2,}$/i.test(cleaned) ||
+    KNOWN_LOGIN_SITES.some((k) => k.pattern.test(cleaned)) ||
+    ADDITIONAL_FINANCIAL_INSTITUTION_RE.test(cleaned) ||
+    hasCapitalizedNonGenericToken(rawCapture) ||
+    /\b(bank|credit\s+union|cu|brokerage|advisor|financial|trust|lending|mortgage|holdings|airlines?|airways|energy|power|wireless|telecom|hoa|portal)\b/i.test(
+      cleaned
+    );
+
+  const STRICT_FIN_NOUN =
+    '(?:401\\s*\\(?k\\)?|roth\\s+ira|traditional\\s+ira|ira|roth|credit\\s+card|debit\\s+card|bank\\s+account|brokerage\\s+account|savings\\s+account|checking\\s+account|account|accounts|card|checking|savings|brokerage|bank|loan|mortgage|portfolio|holdings?|balance|allocation)';
+  const NON_FIN_PORTAL_NOUN =
+    '(?:bills?|flights?|seats?|orders?|reservations?|bookings?|itinerar(?:y|ies)|dues|labs?|prescriptions?|notices?|notifications?|messages?|appointments?|meetings?|portals?)';
+  const NON_FIN_PORTAL_NOUN_EXACT_RE = new RegExp(`^${NON_FIN_PORTAL_NOUN}$`, 'i');
+  const ALL_ACCOUNT_NOUN = `(?:${STRICT_FIN_NOUN}|${NON_FIN_PORTAL_NOUN})`;
+
+  const PRE_RE = new RegExp(
+    `\\b(?:my|your|our)\\s+([A-Za-z0-9][A-Za-z0-9&.*'’/-]{1,}(?:\\s+[A-Za-z0-9][A-Za-z0-9&.*'’/-]{0,}){0,3})\\s+(${ALL_ACCOUNT_NOUN})\\b`,
+    'i'
+  );
+  const preMatch = userText.match(PRE_RE);
+  if (preMatch?.[1]) {
+    const rawPreCapture = preMatch[1];
+    const cleaned = cleanInstitutionPhrase(rawPreCapture);
+    const noun = (preMatch[2] || '').toLowerCase();
+    const isNonFin = NON_FIN_PORTAL_NOUN_EXACT_RE.test(noun);
+    if (
+      cleaned &&
+      (isNonFin
+        ? looksLikeExplicitNonFinBrand(cleaned)
+        : looksLikeExplicitFinBrand(cleaned, rawPreCapture))
+    ) {
+      return cleaned;
+    }
+  }
+
+  const POST_RE = new RegExp(
+    `\\b(${ALL_ACCOUNT_NOUN})\\s+(at|with|in|on|from|via|through)\\s+(the\\s+)?([A-Za-z0-9][A-Za-z0-9&.*'’/-]{1,}(?:\\s+[A-Za-z0-9][A-Za-z0-9&.*'’/-]{0,}){0,2})\\b`,
+    'i'
+  );
+  const postMatch = userText.match(POST_RE);
+  if (postMatch?.[4]) {
+    const noun = (postMatch[1] || '').toLowerCase();
+    const prep = (postMatch[2] || '').toLowerCase();
+    const hadDefiniteArticle = Boolean(postMatch[3]);
+    const rawCapture = postMatch[4];
+    const isNonFin = NON_FIN_PORTAL_NOUN_EXACT_RE.test(noun);
+    // "flight from LAX" / "flight to SFO" is ALWAYS an origin/destination airport or city, never a competing airline!
+    if (/^(?:flights?|seats?|reservations?|bookings?)$/i.test(noun) && (prep === 'from' || prep === 'in')) {
+      return null;
+    }
+    if (/^(?:appointments?|meetings?|messages?)$/i.test(noun) && prep === 'with') {
+      return null;
+    }
+    const cleaned = cleanInstitutionPhrase(rawCapture);
+    if (cleaned) {
+      if (isNonFin) {
+        return looksLikeExplicitNonFinBrand(cleaned) ? cleaned : null;
+      }
+      const looksProperOrDomain = looksLikeExplicitFinBrand(cleaned, rawCapture);
+      if (
+        looksProperOrDomain &&
+        (!hadDefiniteArticle ||
+          /\b(bank|credit\s+union|brokerage|financial|trust)\b/i.test(cleaned) ||
+          KNOWN_LOGIN_SITES.some((k) => k.pattern.test(cleaned)) ||
+          ADDITIONAL_FINANCIAL_INSTITUTION_RE.test(cleaned) ||
+          /\.[a-z]{2,}$/i.test(cleaned) ||
+          hasCapitalizedNonGenericToken(rawCapture))
+      ) {
+        return cleaned;
+      }
+    }
+  }
+
+  // Catch explicit proper-noun card/institution names in "Did I get charged twice on Bilt?"
+  // (where "charged twice on" has no preceding "card/account" noun before "on")!
+  const chargedOnMatch = userText.match(
+    /\b(?:charged\s+(?:twice\s+)?(?:on|via|to)|double[- ]?charged\s+(?:on|via|to))\s+(?:my\s+|the\s+)?([A-Z][A-Za-z0-9&.'-]*(?:\s+[A-Z][A-Za-z0-9&.'-]*){0,2})\b/
+  );
+  if (chargedOnMatch?.[1]) {
+    const cleaned = cleanInstitutionPhrase(chargedOnMatch[1]);
+    if (cleaned) return cleaned;
+  }
+
+  return null;
+}
+
+/**
+ * Detects everyday non-site topics (weather, restaurants/food/recipes, movies/sports/jokes,
+ * traffic/TSA/parking) so multi-turn walk-back in `isRecentSiteRelevantToTurn` and
+ * `isSiteGroundedInRecentHistory` NEVER bridges a cached bank/portal across an unrelated topic!
+ */
+function isUnrelatedEverydayTopic(
+  txt: string,
+  opts?: { isTravel?: boolean; isShopping?: boolean }
+): boolean {
+  const raw = txt || '';
+  if (
+    /\b(weather|forecast|chance\s+of\s+(?:rain|snow)|light\s+rain|heavy\s+rain|rain\s+(?:tonight|today|tomorrow|in\b)|snow(?:ing|fall)?|sunny|cloudy|humid|degrees|°[fc]|temperature)\b/i.test(
+      raw
+    )
+  ) {
+    return true;
+  }
+  if (
+    !opts?.isShopping &&
+    /\b(restaurant|restaurants|pasta|pizza|sushi|tacos|ramen|cafe|bistro|menu|recipe|recipes|cook(?:ing)?|farmer['’]?s\s+market|dinner\s+spot|lunch\s+spot|brunch)\b/i.test(
+      raw
+    )
+  ) {
+    return true;
+  }
+  if (
+    /\b(movie|movies|netflix|showtimes?|concert|lyrics|podcast|joke|riddle|dodgers|lakers|yankees|nfl|nba|mlb|won\s+\d|lost\s+\d|next\s+schedule|playoffs?|score\s+(?:was|tonight))\b/i.test(
+      raw
+    )
+  ) {
+    return true;
+  }
+  if (
+    !opts?.isTravel &&
+    /\b(traffic\s+(?:to|on|is)|parking\s+rates?|security\s+wait|tsa\s+wait)\b/i.test(raw)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Detects general educational, definitional, IRS/tax-rule, or public policy questions without personal
+ * account ownership cues (e.g., "How do ETFs work?", "What's the 401(k) contribution limit for 2026?",
+ * "When can you withdraw from a Roth IRA penalty-free?") so cached private site snapshots NEVER bleed in!
+ */
+function isGeneralEducationalOrPolicyQuestion(rawText: string): boolean {
+  const clean = (rawText || '').trim();
+  if (!clean) return false;
+  const lower = clean.toLowerCase();
+  if (
+    /\b(my|mine|our|i\s+have|in\s+my|on\s+my|for\s+my|i['’]?m\s+paying|i\s+own|do\s+i|should\s+i|can\s+i|am\s+i|how\s+much\s+do\s+i|is\s+that\s+(?:a\s+)?good|is\s+it\s+good|break\s+(?:it|that|them)\s+down|breakdown|by\s+(?:account\s+)?type)\b/i.test(
+      lower
+    )
+  ) {
+    return false;
+  }
+  return (
+    /^(?:what\s+(?:is|are)\s+(?:a|an)\b|explain\s+(?:what\s+|how\s+)?|define\b|how\s+(?:do|does)\b|compare\b|when\s+can\s+you\b|how\s+much\s+can\s+you\b|can\s+you\s+(?:contribute|convert|roll\s*over|withdraw|open|deduct|claim|have)\b|what\s+happens\s+(?:to|when|if)\b|at\s+what\s+age\s+can\s+you\b)/i.test(
+      clean
+    ) ||
+    (/^(?:are|is|do|does)\s+(?:airlines?|banks?|brokerages?|credit\s+cards?|401\s*\(?k\)?s?|iras?|roth\s+iras?|traditional\s+iras?|hsas?|etfs?|mutual\s+funds?|index\s+funds?|stocks?|bonds?|contributions?|withdrawals?|rollovers?|dividends?|capital\s+gains?|most\s+(?:airlines?|banks?|brokerages?))\b/i.test(
+      clean
+    ) &&
+      !/\b(?:it|that|this|those|them|there)\b/i.test(lower)) ||
+    /\b(difference\s+between|pros\s+and\s+cons|vs\.?\s+|versus\s+|how\s+(?:do|does)\s+[a-z0-9\s-]{2,35}\s+(?:work|differ|compare)|contribution\s+limits?|income\s+limits?|phase[- ]?out|catch[- ]?up\s+contribution|penalty[- ]?free|early\s+withdrawal\s+penalty|tax[- ]?deductible|required\s+minimum\s+distribution|rmds?|tax\s+brackets?|standard\s+deduction|capital\s+gains?\s+tax\s+rate|maximum\s+contribution|annual\s+limit|irs\s+(?:limit|rule|penalty)|tsa\s+(?:rule|limit|liquid))\b/i.test(
+      lower
+    ) ||
+    /^what['’]?s\s+the\s+(?:20\d\d\s+)?(?:max|maximum|annual|irs|federal)?\s*(?:401\s*\(?k\)?|ira|roth(?:\s+ira)?|hsa|fsa)\s+(?:limit|contribution|rule|penalty|age)\b/i.test(
+      clean
+    )
+  );
+}
+
+/**
+ * Determines whether a recently authenticated website snapshot (30m RAM cache) is genuinely relevant
+ * to the user's CURRENT message — preventing unrelated recent website context (e.g. a Vanguard account
+ * summary) from bleeding into a completely separate topic (e.g. an LAX flight question or proactive alert).
+ */
+export function isRecentSiteRelevantToTurn(
+  userText: string,
+  recentSite: Pick<RecentAuthenticatedSiteContext, 'site'>,
+  history: Array<{ role: 'user' | 'assistant'; content: string }>,
+  opts?: {
+    fromProactiveAction?: boolean;
+    immediateLastAssistant?: string;
+    lastAssistantIsProactive?: boolean;
+    scopeStrictlyToProactive?: boolean;
+    competingInstitution?: string | null;
+    isLatestCachedSite?: boolean;
+    assistantName?: string;
+  }
+): boolean {
+  const clean = (userText || '').trim();
+  if (!clean) return false;
+
+  // 0. Proactive action button taps, phishing/scam checks, and pure inbox/calendar queries NEVER inject
+  //    a cached authenticated website snapshot!
+  if (opts?.fromProactiveAction) return false;
+  if (isPhishingOrLegitimacyQuestion(clean)) return false;
+  if (isHavenSelfQuestion(clean, opts?.assistantName)) return false;
+
+  const siteName = (recentSite.site.siteName || '').trim().toLowerCase();
+  const siteDomain = normalizeBaseDomain(recentSite.site.domain || '').toLowerCase();
+  const brandSlug = siteDomain.split('.')[0] || '';
+  const coreBrand = siteName
+    .replace(/\s+(?:360|personal\s+advisor|online|login|portal|bank|account|credit\s+union|investments?)$/i, '')
+    .trim();
+  const lower = clean.toLowerCase();
+
+  const matchesSiteExplicitly = (blob: string): boolean => {
+    const cleanedBlob = stripGenericBrandPhraseCollisions(blob || '').toLowerCase();
+    if (!cleanedBlob) return false;
+    if (siteDomain && cleanedBlob.includes(siteDomain)) return true;
+    const names = Array.from(
+      new Set([siteName, coreBrand].filter((n) => n && n.length >= 3 && !GENERIC_SITE_LABEL_WORDS.has(n)))
+    );
+    for (const n of names) {
+      const escaped = n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (new RegExp(`\\b${escaped}\\b`, 'i').test(cleanedBlob)) return true;
+    }
+    if (brandSlug && brandSlug.length >= 4 && !GENERIC_SITE_LABEL_WORDS.has(brandSlug)) {
+      const escapedSlug = brandSlug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (new RegExp(`\\b${escapedSlug}\\b`, 'i').test(cleanedBlob)) return true;
+    }
+    return false;
+  };
+
+  const mentionsDifferentSite = (blob: string): boolean => {
+    const cleanedBlob = stripGenericBrandPhraseCollisions(blob || '');
+    if (
+      KNOWN_LOGIN_SITES.some(
+        (k) => normalizeBaseDomain(k.domain) !== siteDomain && k.pattern.test(cleanedBlob)
+      )
+    ) {
+      return true;
+    }
+    if (
+      ADDITIONAL_NON_FIN_PORTAL_BRANDS.some(
+        (b) =>
+          normalizeBaseDomain(b.domain) !== siteDomain &&
+          !matchesSiteExplicitly(b.name) &&
+          b.pattern.test(cleanedBlob)
+      )
+    ) {
+      return true;
+    }
+    const extraMatch = cleanedBlob.match(ADDITIONAL_FINANCIAL_INSTITUTION_RE)?.[1]?.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (extraMatch && !siteName.replace(/[^a-z0-9]/g, '').includes(extraMatch) && !brandSlug.includes(extraMatch)) {
+      return true;
+    }
+    const extracted = extractExplicitNamedInstitutionFromText(cleanedBlob);
+    if (extracted && !matchesSiteExplicitly(extracted)) {
+      return true;
+    }
+    return false;
+  };
+
+  // Pure Gmail/Calendar check ("Did I get an email from Vanguard?" / "Check my calendar"),
+  // reminder creation ("Remind me to review my 401k tomorrow"), and public store-hours/sports lookups
+  // ("What time does Target close today?", "Did United win yesterday?") must NOT inject website snapshots!
+  const isPureInboxOrCalendarAsk =
+    /\b(my\s+(?:inbox|gmail|e-?mails?|calendar|schedule)|any\s+(?:new\s+)?e-?mails?|check\s+(?:my\s+)?(?:inbox|gmail|e-?mail|calendar|schedule)|e-?mails?\s+from|on\s+my\s+calendar|meetings?\s+(?:today|tomorrow|this\s+week))\b/i.test(
+      lower
+    );
+  if (isPureInboxOrCalendarAsk) return false;
+
+  const isReminderCreationAsk =
+    /\b(remind\s+me\s+to\b|remind\s+me\s+(?:at|on|in|tomorrow|tonight|next|later|this\s+(?:afternoon|evening|morning))\b|set\s+(?:a\s+)?reminder\b|add\s+(?:a\s+)?reminder\b|create\s+(?:a\s+)?reminder\b)/i.test(
+      lower
+    );
+  if (isReminderCreationAsk) return false;
+
+  const hasPersonalPortalCue =
+    /\b(my|mine|our|i\s+have|i\s+ordered|i\s+booked|account|login|portal|order|flight|booking|reservation|balance|card|bill|401\s*\(?k\)?|ira|brokerage|holdings?)\b/i.test(
+      lower
+    );
+  const isPublicSportsOrHoursAsk =
+    !hasPersonalPortalCue &&
+    (/\b(store\s+hours|pharmacy\s+hours|branch\s+hours|hours\s+for|hours\s+today|open\s+until|close\s+today|closes\s+at|closing\s+time|what\s+time\s+does|directions\s+to|near\s+me|address\s+of|phone\s+number\s+for|stock\s+price|share\s+price|membership\s+cost)\b/i.test(
+      lower
+    ) ||
+      /\b(did\s+[a-z0-9\s]{2,25}\s+(?:win|lose|play|beat|score)|score\s+(?:of|for)|who\s+won|game\s+(?:today|tonight|yesterday)|standings|playoffs?|championship|weather\s+in|news\s+about)\b/i.test(
+        lower
+      ));
+  if (isPublicSportsOrHoursAsk) return false;
+
+  const isGeneralDefinitionAsk = isGeneralEducationalOrPolicyQuestion(clean);
+  if (isGeneralDefinitionAsk) return false;
+
+  // 1. Explicit mention of the site name or domain ALWAYS matches (after stripping generic phrase collisions like "target date" / "on target" / "United States").
+  if (matchesSiteExplicitly(clean)) return true;
+
+  // 1b. If the user explicitly named a DIFFERENT known or unlisted institution (e.g., "What's my Chase/SoFi/Ally/Oakwood CU balance?"),
+  //     NEVER inject this site's cached snapshot!
+  if (mentionsDifferentSite(clean)) return false;
+  if (opts?.competingInstitution) {
+    const comp = opts.competingInstitution.trim().toLowerCase();
+    if (comp && !matchesSiteExplicitly(comp)) return false;
+  }
+
+  // Resolve the immediate preceding assistant turn ONCE so BOTH Step 2 (category keywords)
+  // and Step 3 (anaphoric / custom-portal follow-ups) respect proactive alerts and multi-site switches!
+  const turns = [...history.slice(-6)];
+  const imm = (opts?.immediateLastAssistant || '').trim();
+  if (
+    imm &&
+    (!turns.length || turns[turns.length - 1].role !== 'assistant' || turns[turns.length - 1].content.trim() !== imm)
+  ) {
+    turns.push({ role: 'assistant', content: imm });
+  }
+  let lastAssistantIdx = -1;
+  for (let i = turns.length - 1; i >= 0; i--) {
+    if (turns[i].role === 'assistant') {
+      lastAssistantIdx = i;
+      break;
+    }
+  }
+  const lastAssistantText = lastAssistantIdx >= 0 ? turns[lastAssistantIdx].content || '' : '';
+
+  // 2. Domain-category keyword match (strictly scoped to unambiguous phrases so words like
+  //    "airport transfer", "checking a bag", "break it down", "farmer's market cash", or general
+  //    educational/comparison definitions like "How do ETFs and mutual funds differ?" never false-match a bank!).
+  const siteMeta = `${siteName} ${siteDomain}`;
+  const isFinancialSite =
+    /\b(vanguard|fidelity|schwab|chase|capitalone|capital one|bankofamerica|bank of america|wellsfargo|wells fargo|citi|amex|americanexpress|robinhood|etrade|wealthfront|betterment|coinbase|discover|ally|sofi|usbank|pnc|marcus|empower|tiaa|bank|credit|brokerage|invest|advisor|401k|ira|retirement|finance)\b/i.test(
+      siteMeta
+    );
+  const isTravelSite =
+    /\b(united|delta|american|aa\.com|southwest|jetblue|alaska|airline|airways|expedia|airbnb|marriott|hilton|hyatt|booking\.com|kayak|tripit|amtrak)\b/i.test(
+      siteMeta
+    );
+  const isShoppingSite =
+    /\b(amazon|target|walmart|costco|bestbuy|ebay|etsy|shopify|instacart|doordash|ubereats)\b/i.test(siteMeta);
+  const isHealthSite =
+    /\b(mychart|kaiser|one\s*medical|quest|labcorp|cvs|walgreens|zocdoc|aetna|cigna|uhc|anthem|bluecross|health|clinic|patient|pharmacy)\b/i.test(
+      siteMeta
+    );
+  const isUtilitySite =
+    /\b(pge|pg&e|coned|ladwp|comcast|xfinity|att|verizon|t-mobile|spectrum|water|electric|gas|utility)\b/i.test(
+      siteMeta
+    );
+  const isCustomPortal =
+    !isFinancialSite && !isTravelSite && !isShoppingSite && !isHealthSite && !isUtilitySite;
+  const thisSiteCategory = isFinancialSite
+    ? 'financial'
+    : isTravelSite
+      ? 'travel'
+      : isShoppingSite
+        ? 'shopping'
+        : isHealthSite
+          ? 'health'
+          : isUtilitySite
+            ? 'utility'
+            : 'custom';
+  const classifyBlobSiteCategory = (name: string, dom: string): string => {
+    const meta = `${name} ${dom}`.toLowerCase();
+    if (
+      /\b(vanguard|fidelity|schwab|chase|capitalone|capital one|bankofamerica|bank of america|wellsfargo|wells fargo|citi|amex|americanexpress|robinhood|etrade|wealthfront|betterment|coinbase|discover|ally|sofi|usbank|pnc|marcus|empower|tiaa|bank|credit|brokerage|invest|advisor|401k|ira|retirement|finance)\b/i.test(
+        meta
+      )
+    ) {
+      return 'financial';
+    }
+    if (
+      /\b(united|delta|american|aa\.com|southwest|jetblue|alaska|airline|airways|expedia|airbnb|marriott|hilton|hyatt|booking\.com|kayak|tripit|amtrak)\b/i.test(
+        meta
+      )
+    ) {
+      return 'travel';
+    }
+    if (/\b(amazon|target|walmart|costco|bestbuy|ebay|etsy|shopify|instacart|doordash|ubereats)\b/i.test(meta)) {
+      return 'shopping';
+    }
+    if (
+      /\b(mychart|kaiser|one\s*medical|quest|labcorp|cvs|walgreens|zocdoc|aetna|cigna|uhc|anthem|bluecross|health|clinic|patient|pharmacy)\b/i.test(
+        meta
+      )
+    ) {
+      return 'health';
+    }
+    if (
+      /\b(pge|pg&e|coned|ladwp|comcast|xfinity|att|verizon|t-mobile|spectrum|water|electric|gas|utility)\b/i.test(meta)
+    ) {
+      return 'utility';
+    }
+    return 'custom';
+  };
+  const mentionsDifferentSiteSameCategory = (blob: string): boolean => {
+    const cleanedBlob = stripGenericBrandPhraseCollisions(blob || '');
+    for (const k of KNOWN_LOGIN_SITES) {
+      if (normalizeBaseDomain(k.domain) !== siteDomain && k.pattern.test(cleanedBlob)) {
+        if (classifyBlobSiteCategory(k.siteName, k.domain) === thisSiteCategory) return true;
+      }
+    }
+    for (const b of ADDITIONAL_NON_FIN_PORTAL_BRANDS) {
+      if (
+        b.category === thisSiteCategory &&
+        normalizeBaseDomain(b.domain) !== siteDomain &&
+        !matchesSiteExplicitly(b.name) &&
+        b.pattern.test(cleanedBlob)
+      ) {
+        return true;
+      }
+    }
+    if (thisSiteCategory === 'financial') {
+      const extraMatch = cleanedBlob
+        .match(ADDITIONAL_FINANCIAL_INSTITUTION_RE)?.[1]
+        ?.toLowerCase()
+        .replace(/[^a-z0-9]/g, '');
+      if (
+        extraMatch &&
+        !siteName.replace(/[^a-z0-9]/g, '').includes(extraMatch) &&
+        !brandSlug.includes(extraMatch)
+      ) {
+        return true;
+      }
+      const extracted = extractExplicitNamedInstitutionFromText(cleanedBlob);
+      if (
+        extracted &&
+        !matchesSiteExplicitly(extracted) &&
+        !/\b(hoa|portal|energy|power|electric|gas|water|wireless|telecom|clinic|medical|health|airlines?|airways)\b/i.test(
+          extracted
+        )
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Two-tier unrelated-assistant check:
+  // 1) `isHardNonSiteAlert` ALWAYS rejects unambiguous Gmail/inbox/Google Calendar/Reminder/Scam-phishing/Store-hours/
+  //    Morning-brief/Flagged-duplicate-charge alerts even when they happen to name the cached site.
+  // 2) Soft terms (`appointments?`, `meetings?`, `fraud`, `e-?mails?`, `cafe`/`restaurant`) only reject when
+  //    the turn is proactive OR does NOT explicitly ground this site — so authentic non-proactive portal replies
+  //    like MyChart ("upcoming appointment with Dr. Patel"), Chase ("$45 at Blue Bottle Cafe", "fraud alert"),
+  //    or Oakwood HOA ("HOA annual meeting") keep Turn-2/3 continuity!
+  const isHardNonSiteAlert = (txt: string): boolean => {
+    const raw = txt || '';
+    return (
+      /\b(inbox|gmail|e-?mailed\s+you|sent\s+you\s+an?\s+e-?mail|subject\s*:|reminder\s*:|i['’]?ll\s+remind\s+you|added\s+.{1,80}\s+to\s+your\s+(?:google\s+)?calendar|on\s+your\s+(?:google\s+)?calendar|birthday|anniversary|active\s+task|flagged\s+(?:transaction|charge|bank|card)|charged\s+\$[\d,.]+\s+twice|good\s+morning|here'?s\s+your\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|gift\s+ideas?|scam|phishing|smishing|fraudulent|do\s+not\s+(?:click|tap)|don['’]t\s+(?:click|tap)|won['’]?t\s+text\s+you|closes?\s+at\s+\d|open\s+until\s+\d|store\s+hours)\b/i.test(
+        raw
+      ) ||
+      /(?:^|\n)\s*(?:[-•*]\s*)?(?:\*\*)?From\s*:/m.test(raw) ||
+      /\b(?:e-?mail|message|reply)\s+from\b/i.test(raw)
+    );
+  };
+  const isUnrelatedAssistantText = (txt: string): boolean => {
+    const raw = txt || '';
+    if (isHardNonSiteAlert(raw)) return true;
+    const groundedNonProactiveSite = !opts?.lastAssistantIsProactive && matchesSiteExplicitly(raw);
+    if (groundedNonProactiveSite) return false;
+    const isNonProactiveFinAccountWithFraudNote =
+      !opts?.lastAssistantIsProactive &&
+      isFinancialSite &&
+      /\b(balance|balances|checking|savings|card|account|accounts|\$\s*[\d,]+)\b/i.test(raw) &&
+      !/\b(scam|phishing|smishing|fraudulent\s+text|do\s+not\s+(?:click|tap))\b/i.test(raw);
+    const isNonProactiveCustomPortalMeeting =
+      !opts?.lastAssistantIsProactive &&
+      isCustomPortal &&
+      /\b(hoa|balance|balances|dues|payment|invoice|portal|\$\s*[\d,]+)\b/i.test(raw) &&
+      !/\b(calendar|google\s+calendar|zoom|invite)\b/i.test(raw);
+    return (
+      /\b(reminder|e-?mails?|e-?mailed|calendar)\b/i.test(raw) ||
+      (!isNonProactiveFinAccountWithFraudNote && /\bfraud\b/i.test(raw)) ||
+      (!isNonProactiveCustomPortalMeeting && /\bmeetings?\b/i.test(raw)) ||
+      (!isHealthSite && /\bappointments?\b/i.test(raw)) ||
+      isUnrelatedEverydayTopic(raw, { isTravel: isTravelSite, isShopping: isShoppingSite }) ||
+      (!isTravelSite &&
+        /\b(flight\s+to|departs?\s+at|leave\s+for\s+[a-z]{3}\b|boarding\s+pass|airport|lax|sfo|jfk|ord)\b/i.test(
+          raw
+        )) ||
+      (!isUtilitySite && /\b(electric\s+bill|gas\s+bill|utility\s+bill)\b/i.test(raw))
+    );
+  };
+
+  // Never let Step 2 category keywords hijack a chat reply to an unrelated proactive alert (including proactive
+  // Gmail/Reminder/Task alerts that happen to mention this site!) OR a different site in the SAME vertical,
+  // while STILL allowing explicit cross-vertical switches (e.g., Chase -> "boarding group and seat on my flight" -> United!)
+  // and explicit financial sub-vertical switches (e.g., Chase bank-card alert -> "Check my 401k account balance" -> Vanguard!).
+  const pairedUserTurnEarly =
+    lastAssistantIdx > 0 && turns[lastAssistantIdx - 1].role === 'user'
+      ? turns[lastAssistantIdx - 1].content || ''
+      : '';
+  const isBrokerageOnlySite =
+    isFinancialSite &&
+    /\b(vanguard|fidelity|robinhood|etrade|e\*?trade|wealthfront|betterment|coinbase|empower|tiaa|401k|ira|retirement|advisor|brokerage)\b/i.test(
+      siteMeta
+    ) &&
+    !/\b(bank|credit\s*union|checking|card|chase|amex|citi|discover|capital\s*one)\b/i.test(siteMeta);
+  const isBankCardOnlySite =
+    isFinancialSite &&
+    /\b(chase|capitalone|capital\s+one|bankofamerica|bank\s+of\s+america|wellsfargo|wells\s+fargo|citi|amex|americanexpress|discover|ally|usbank|pnc|marcus|chime|credit\s*union)\b/i.test(
+      siteMeta
+    ) &&
+    !/\b(401k|ira|retirement|brokerage|advisor|vanguard|fidelity|schwab)\b/i.test(siteMeta);
+  const mentionsDifferentFinancialSubVertical = (blob: string, subVertical: 'brokerage' | 'bank_card'): boolean => {
+    const cleanedBlob = stripGenericBrandPhraseCollisions(blob || '');
+    const isSubMatch = (name: string, dom: string): boolean => {
+      const m = `${name} ${dom}`.toLowerCase();
+      return subVertical === 'brokerage' ? BROKERAGE_SUBVERTICAL_RE.test(m) : BANK_CARD_SUBVERTICAL_RE.test(m);
+    };
+    for (const k of KNOWN_LOGIN_SITES) {
+      if (normalizeBaseDomain(k.domain) !== siteDomain && k.pattern.test(cleanedBlob)) {
+        if (classifyBlobSiteCategory(k.siteName, k.domain) === 'financial' && isSubMatch(k.siteName, k.domain)) {
+          return true;
+        }
+      }
+    }
+    const extraMatch = cleanedBlob
+      .match(ADDITIONAL_FINANCIAL_INSTITUTION_RE)?.[1]
+      ?.toLowerCase()
+      .replace(/[^a-z0-9]/g, '');
+    if (
+      extraMatch &&
+      !siteName.replace(/[^a-z0-9]/g, '').includes(extraMatch) &&
+      !brandSlug.includes(extraMatch) &&
+      isSubMatch(extraMatch, '')
+    ) {
+      return true;
+    }
+    const extracted = extractExplicitNamedInstitutionFromText(cleanedBlob);
+    if (extracted && !matchesSiteExplicitly(extracted) && isSubMatch(extracted, '')) {
+      return true;
+    }
+    return false;
+  };
+  const effectiveStrictProactive = opts?.scopeStrictlyToProactive ?? Boolean(opts?.lastAssistantIsProactive);
+  const blockedFromStep2ByProactive =
+    effectiveStrictProactive &&
+    (!matchesSiteExplicitly(lastAssistantText) || isUnrelatedAssistantText(lastAssistantText));
+  const disallowSharedFinAfterProactive = Boolean(opts?.lastAssistantIsProactive) && !effectiveStrictProactive;
+  const blockedFromStep2BySameCategory =
+    (Boolean(lastAssistantText) && mentionsDifferentSiteSameCategory(lastAssistantText)) ||
+    (Boolean(pairedUserTurnEarly) && mentionsDifferentSiteSameCategory(pairedUserTurnEarly));
+  const isContinuationUserTurn = (txt: string): boolean => {
+    const t = (txt || '').trim();
+    if (!t) return false;
+    if (mentionsDifferentSite(t)) return false;
+    if (isUnrelatedEverydayTopic(t, { isTravel: isTravelSite, isShopping: isShoppingSite })) return false;
+    if (
+      /\b(my\s+(?:inbox|gmail|e-?mails?|calendar|schedule)|e-?mails?\s+(?:from|about)|on\s+my\s+calendar|meetings?\s+(?:today|tomorrow))\b/i.test(
+        t
+      )
+    ) {
+      return false;
+    }
+    if (!isTravelSite && /\b(flight|airport|lax|sfo|jfk|ord|leave\s+for|boarding)\b/i.test(t)) {
+      return false;
+    }
+    return (
+      /^(yes|yeah|yep|yup|sure|ok|okay|please|do it|go ahead|sounds good|tell me more|more details|details|what else|break it down|breakdown|by type|and\??|why\??|how\??)[.!?]*$/i.test(
+        t
+      ) ||
+      /\b(is\s+(?:that|it)\s+(?:a\s+)?good|is\s+(?:that|it)\s+enough|on\s+track|when\s+is\s+(?:that|it)\s+due|how\s+much\s+(?:is|are)\s+(?:that|it|they)|break\s*(?:it|that|this)?\s*down|breakdown|by\s+(?:account\s+)?type|what\s+about\s+(?:it|that|those|them|fees?|risk)|what\s+are\s+the\s+(?:fees?|rates?|details?)|how\s+(?:is|are)\s+(?:it|they)\s+performing|diversif(?:y|ied|ication)|fees?|payment\s+history|dues|due\s+date|tickets?|notices?|requests?|documents?|invoices?|maintenance|account\s+balance|holdings?|allocation|usage|kwh|check\s+deeper|i['’]?m\s+\d|i\s+am\s+\d|age\s+\d|years?\s+old|retir(?:e|ing|ement)|planning\s+to|my\s+goal|income|salary|timeline|horizon|in\s+\d+\s+years?)\b/i.test(
+        t
+      )
+    );
+  };
+  const isContinuouslyGroundedInHistory = (): boolean => {
+    if (lastAssistantIdx < 0) return false;
+    if (isUnrelatedAssistantText(lastAssistantText) || mentionsDifferentSite(lastAssistantText)) return false;
+    if (matchesSiteExplicitly(lastAssistantText) || matchesSiteExplicitly(pairedUserTurnEarly)) return true;
+    if (lastAssistantIdx > 0 && turns[lastAssistantIdx - 1].role === 'user') {
+      for (let i = lastAssistantIdx - 1; i >= 0; i--) {
+        const turn = turns[i];
+        if (turn.role === 'assistant') {
+          if (
+            turns[i + 1]?.role === 'assistant' &&
+            !/^(?:Quick\s+(?:correction|follow-up))\b/i.test((turns[i + 1].content || '').trim())
+          ) {
+            break;
+          }
+          if (mentionsDifferentSite(turn.content) || isUnrelatedAssistantText(turn.content)) break;
+          if (matchesSiteExplicitly(turn.content)) return true;
+        } else {
+          if (matchesSiteExplicitly(turn.content)) return true;
+          if (!isContinuationUserTurn(turn.content)) break;
+        }
+      }
+    }
+    return false;
+  };
+  const walkBackMentionsDifferentFinSub = (subVertical: 'brokerage' | 'bank_card'): boolean => {
+    if (lastAssistantText && mentionsDifferentFinancialSubVertical(lastAssistantText, subVertical)) return true;
+    if (pairedUserTurnEarly && mentionsDifferentFinancialSubVertical(pairedUserTurnEarly, subVertical)) return true;
+    if (lastAssistantIdx > 0 && turns[lastAssistantIdx - 1].role === 'user') {
+      for (let i = lastAssistantIdx - 1; i >= 0; i--) {
+        const turn = turns[i];
+        if (turn.role === 'assistant') {
+          if (
+            turns[i + 1]?.role === 'assistant' &&
+            !/^(?:Quick\s+(?:correction|follow-up))\b/i.test((turns[i + 1].content || '').trim())
+          ) {
+            break;
+          }
+          if (isUnrelatedAssistantText(turn.content)) break;
+          if (matchesSiteExplicitly(turn.content)) return false;
+          if (mentionsDifferentFinancialSubVertical(turn.content, subVertical)) return true;
+        } else {
+          if (matchesSiteExplicitly(turn.content)) return false;
+          if (mentionsDifferentFinancialSubVertical(turn.content, subVertical)) return true;
+          if (!isContinuationUserTurn(turn.content)) break;
+        }
+      }
+    }
+    return false;
+  };
+
+  if (!isGeneralDefinitionAsk && !blockedFromStep2ByProactive) {
+    if (isFinancialSite) {
+      const isNonBankBillOrLoanAsk =
+        /\b(?:electric|gas|water|utility|power|internet|phone|cable|hoa|tuition|rent|medical|dental|winter|summer|daycare|childcare|vet|veterinary|hospital|clinic|insurance|pto|vacation|sick\s+leave|trash|sewer|toll|gym|membership|parking|cell|mobile|solar|pest|lawn|pool|storage)\s+(?:bill|bills|balance|balances)\b|\b(?:car\s+loan|auto\s+loan|mortgage\s+rates?|student\s+loan\s+rates?|personal\s+loan\s+rates?|good\s+(?:car\s+loan|auto\s+loan|mortgage|credit\s+card)\s+(?:apr|rate))\b/i.test(
+          lower
+        );
+      const hasPersonalFinOwnership =
+        /\b(my|mine|our|i\s+have|in\s+my|on\s+my|i['’]?m\s+paying|i\s+own|account|accounts|portfolio|brokerage|401\s*\(?k\)?|ira|roth)\b/i.test(
+          lower
+        );
+      const hasBrokerageCue =
+        !isNonBankBillOrLoanAsk &&
+        (/\b(401\s*\(?k\)?|ira|roth|brokerage|holdings?|allocation|portfolio|espp|employee\s+stock\s+purchase|(?:my|individual|own(?:ed)?)\s+(?:stocks?|shares?)|stock\s+(?:holdings?|portfolio|split|allocation|positions?)|shares?\s+of\b|cash\s+sweep|stock\s+trade|place\s+a\s+trade|(?:my|our)\s+retirement|retirement\s+(?:account|savings|balance|portfolio|plan|fund|holdings?)|asset\s+(?:allocation|mix|split)|expense\s+ratio|fund\s+fees?|advisory\s+fees?)\b/i.test(
+          lower
+        ) ||
+          /\b(?:my|our)\s+[A-Z]{2,5}\s+(?:balance|balances|position|positions|holding|holdings|shares?|allocation)\b/.test(
+            clean
+          ) ||
+          (hasPersonalFinOwnership &&
+            /\b(invest(?:ing|ment|ments)?|mutual\s+funds?|index\s+funds?|etf|etfs|dividends?)\b/i.test(lower)));
+      const hasBankCardCue =
+        !isNonBankBillOrLoanAsk &&
+        /\b(checking\s+account|savings\s+account|credit\s+card|debit\s+card|card\s+charges?|recent\s+charges?|duplicate\s+charges?|credit\s+card\s+bill|pay\s+(?:my\s+)?card|wire\s+transfer|bank\s+transfer|money\s+transfer)\b/i.test(
+          lower
+        );
+      const hasBankTransactionsCue =
+        !isNonBankBillOrLoanAsk &&
+        hasPersonalFinOwnership &&
+        /\b(transactions?|spending|subscriptions?)\b/i.test(lower);
+      const hasBrokerageBreakdownCue =
+        !isNonBankBillOrLoanAsk &&
+        /\b(by\s+(?:account\s+)?type|fund\s+fees?|expense\s+ratios?|advisory\s+fees?)\b/i.test(lower);
+      const hasSharedFinCue =
+        !isNonBankBillOrLoanAsk &&
+        !disallowSharedFinAfterProactive &&
+        (/\b((?:my|account|bank|card|checking|savings|401\s*\(?k\)?|ira|roth|brokerage|cash|total|current|available|remaining)\s+balances?|balances?\s+(?:of|in|on|at)\b|what['’]?s\s+the\s+balance|my\s+accounts?|account\s+(?:balance|summary|breakdown|type|types|holdings?|value)|cash\s+balance|my\s+cash|how\s+much\s+cash\s+(?:is\s+in\s+my|do\s+i\s+have\s+in\s+my)|(?:my|bank|card|account|billing|monthly|tax|quarterly|annual)\s+statements?|(?:my|direct|bank|check|recent|pending)\s+deposits?|net\s+worth|(?:my|our)\s+assets?|tax\s+(?:form|document|lot|loss|gain|statement)|pay\s+(?:my\s+)?(?:balance|statement))\b/i.test(
+          lower
+        ) ||
+          (hasPersonalFinOwnership && /\b(transactions?|withdrawals?|yield|apy|apr)\b/i.test(lower)));
+      const recentExchangeFinBlob = [pairedUserTurnEarly, lastAssistantText].filter(Boolean).join('\n');
+      const siteExplicitlyInRecentExchange =
+        Boolean(recentExchangeFinBlob) &&
+        matchesSiteExplicitly(recentExchangeFinBlob) &&
+        (!lastAssistantText || !isUnrelatedAssistantText(lastAssistantText));
+      const recentDiscussedBankCard =
+        Boolean(recentExchangeFinBlob) &&
+        /\b(checking(?:\s+account)?|savings(?:\s+account)?|credit\s+card|debit\s+card|card\s+balance|card\s+charges?|recent\s+charges?|duplicate\s+charges?|minimum\s+payment|statement\s+balance)\b/i.test(
+          recentExchangeFinBlob
+        );
+      const recentDiscussedBrokerage =
+        Boolean(recentExchangeFinBlob) &&
+        /\b(401\s*\(?k\)?|ira|roth|brokerage|holdings?|allocation|asset\s+mix|portfolio|fund\s+fees?|expense\s+ratio|advisory\s+fees?|retirement|index\s+fund|etf|advisor)\b/i.test(
+          recentExchangeFinBlob
+        );
+      if (isBrokerageOnlySite) {
+        const blockedByCompetingBrokerage = walkBackMentionsDifferentFinSub('brokerage');
+        const blockedByUnbrandedBankContext =
+          recentDiscussedBankCard && !recentDiscussedBrokerage && !matchesSiteExplicitly(recentExchangeFinBlob);
+        if (hasBrokerageCue && !hasBankCardCue && !blockedByCompetingBrokerage) return true;
+        if (
+          hasBrokerageBreakdownCue &&
+          !hasBankCardCue &&
+          !blockedByCompetingBrokerage &&
+          !blockedByUnbrandedBankContext &&
+          (hasPersonalFinOwnership || siteExplicitlyInRecentExchange || isContinuouslyGroundedInHistory())
+        ) {
+          return true;
+        }
+        if (hasSharedFinCue && !hasBankCardCue && !blockedFromStep2BySameCategory && !blockedByUnbrandedBankContext) {
+          return true;
+        }
+      } else if (isBankCardOnlySite) {
+        const blockedByCompetingBankCard = walkBackMentionsDifferentFinSub('bank_card');
+        const blockedByUnbrandedBrokerageContext =
+          recentDiscussedBrokerage && !recentDiscussedBankCard && !matchesSiteExplicitly(recentExchangeFinBlob);
+        if (hasBankCardCue && !hasBrokerageCue && !blockedByCompetingBankCard) return true;
+        if (
+          hasBankTransactionsCue &&
+          !hasBrokerageCue &&
+          !blockedByCompetingBankCard &&
+          !blockedFromStep2BySameCategory &&
+          !blockedByUnbrandedBrokerageContext
+        ) {
+          return true;
+        }
+        if (
+          hasSharedFinCue &&
+          !hasBrokerageCue &&
+          !blockedFromStep2BySameCategory &&
+          !blockedByUnbrandedBrokerageContext
+        ) {
+          return true;
+        }
+      } else if (!blockedFromStep2BySameCategory && (hasBrokerageCue || hasBankCardCue || hasSharedFinCue)) {
+        return true;
+      }
+    }
+    if (
+      !blockedFromStep2BySameCategory &&
+      isTravelSite &&
+      /\b(flight|flights|airline|boarding|gate|seat|seats|baggage|luggage|check[- ]?in|itinerary|confirmation|(?:my|flight|airline|hotel|trip|travel)\s+reservation|trip|hotel\s+room|my\s+room|checkout|check[- ]?out|departure|arrival|terminal|(?:my|airline|travel|frequent\s+flyer|award|flight)\s+(?:miles|points))\b/i.test(
+        lower
+      )
+    ) {
+      return true;
+    }
+    if (
+      !blockedFromStep2BySameCategory &&
+      isShoppingSite &&
+      /\b(my\s+(?:[a-z0-9'-]+\s+){0,2}orders?|(?:recent|last|latest|track|tracking|cancel|open|pending)\s+orders?|order\s+(?:status|history|tracking|number|delivery)|packages?|package\s+(?:status|tracking|delivery)|delivery|deliveries|shipment|tracking|(?:my|package|item|order)\s+returns?|return\s+(?:my|an?\s+(?:order|item|package))|refund|cart|(?:my|ordered|cart|delivered)\s+items?|receipts?|subscription|subscribe)\b/i.test(
+        lower
+      )
+    ) {
+      return true;
+    }
+    if (
+      !blockedFromStep2BySameCategory &&
+      isHealthSite &&
+      (/\b(doctor|appointments?|visit|lab|labs|results?|test\s+results?|prescription|prescriptions|refill|medication|meds|claim|claims|insurance|copay|deductible|medical|provider)\b/i.test(
+        lower
+      ) ||
+        (!opts?.lastAssistantIsProactive &&
+          /\b(messages?|notifications?|notices?)\b/i.test(lower) &&
+          isContinuouslyGroundedInHistory()))
+    ) {
+      return true;
+    }
+    if (
+      !blockedFromStep2BySameCategory &&
+      isUtilitySite &&
+      /\b(electric\s+bill|gas\s+bill|utility\s+bill|power\s+bill|water\s+bill|my\s+(?:(?:winter|summer|spring|fall|monthly|last|latest|current|recent|power|water|heating|energy|internet|phone)\s+)?bill|usage|kwh|therms|outage|(?:my|billing|monthly|utility|electric|gas|water)\s+statement|autopay|due\s+date|meter|internet\s+plan|service\s+charge)\b/i.test(
+        lower
+      )
+    ) {
+      return true;
+    }
+  }
+
+  // 3. Short / anaphoric & custom-portal follow-ups use POSITIVE continuity against the immediate preceding exchange:
+  //    never walk blindly past intervening reminders, birthdays, active tasks, sports scores, flagged charges, weather, dining, or flights!
+  const looksAnaphoric =
+    /^(yes|yeah|yep|yup|sure|ok|okay|please|do it|go ahead|sounds good|tell me more|more details|details|what else|break it down|breakdown|by type|and\??|why\??|how\??|really\??|nice|cool|thanks)[.!?]*$/i.test(
+      clean
+    ) ||
+    /\b(is that (?:a )?good|is it good|is that enough|on track|when\s+is\s+(?:that|it)\s+due|how\s+much\s+(?:is|are)\s+(?:that|it|they)|break\s+(?:it|that|them)\s+down|breakdown|by\s+(?:account\s+)?type|what about (?:the rest|my other|those|that|fees?|risk)|what are the (?:fees?|rates?|details?)|how (?:is|are) (?:it|they) performing|is it diversified|when do i board|what'?s my (?:seat|gate)|how much (?:is|are|do i have|kwh) (?:in )?(?:it|there|each|usage)?|can you check (?:it|that|deeper|more)|show me (?:more|the rest|the details)|dig deeper|pull (?:it|that|the details)|payment\s+history|late\s+fees?|dues|invoices?|recent\s+activity|due\s+date)\b/i.test(
+      lower
+    );
+  const isCustomPortalFollowUp =
+    isCustomPortal &&
+    !isGeneralDefinitionAsk &&
+    /\b(dues|payment\s+history|late\s+fees?|invoices?|maintenance|requests?|tickets?|notices?|notifications?|messages?|meetings?|documents?|statements?|due\s+date|when\s+is\s+(?:that|it)\s+due|how\s+much\s+(?:is|are)\s+(?:that|it|they)|balance|status|recent\s+activity|fees?|details?|history)\b/i.test(
+      lower
+    ) &&
+    !/\b(flight|airport|lax|sfo|jfk|ord|weather|score|dodgers|lakers|game)\b/i.test(lower);
+
+  if (looksAnaphoric || isCustomPortalFollowUp) {
+    if (lastAssistantIdx < 0) {
+      const lastTurn = turns[turns.length - 1];
+      return Boolean(lastTurn && matchesSiteExplicitly(lastTurn.content));
+    }
+
+    // Reject obvious standalone non-site alert / email / reminder / scam / store-hours / unrelated assistant messages
+    // BEFORE proactive or matchesSiteExplicitly checks — e.g., proactive Gmail alert "Vanguard emailed you..." or
+    // due Reminder "Reminder: Review your Vanguard 401(k)" MUST NOT inject cached Vanguard snapshots!
+    if (isUnrelatedAssistantText(lastAssistantText)) return false;
+
+    // If the immediate preceding assistant message was a proactive alert (birthday, reminder, active task,
+    // flagged charge, flight alert, morning brief), NEVER reach back across it on bare ambiguous asks
+    // ("yes", "Break it down", "What's my balance?"); allow ONLY (a) strict continuations where the alert itself
+    // names this site, OR (b) after an ignored alert (`!effectiveStrictProactive`) when a custom portal has a
+    // domain-specific follow-up ("Check payment history", "What about late fees?", "Check my dues") explicitly
+    // grounded in the pre-alert exchange that already stripped the ignored alert!
+    const hasSpecificCustomPortalPostIgnoredCue =
+      isCustomPortal &&
+      !isGeneralDefinitionAsk &&
+      /\b(dues|payment\s+history|late\s+fees?|invoices?|maintenance(?:\s+requests?)?|tickets?|notices?|documents?|hoa)\b/i.test(
+        lower
+      );
+    if (opts?.lastAssistantIsProactive) {
+      if (!effectiveStrictProactive) {
+        if (
+          hasSpecificCustomPortalPostIgnoredCue &&
+          !mentionsDifferentSite(lastAssistantText) &&
+          (!pairedUserTurnEarly || !mentionsDifferentSite(pairedUserTurnEarly)) &&
+          isContinuouslyGroundedInHistory()
+        ) {
+          return true;
+        }
+        return false;
+      }
+      return matchesSiteExplicitly(lastAssistantText);
+    }
+    if (mentionsDifferentSite(lastAssistantText)) return false;
+
+    // Also inspect the paired user turn right before lastAssistantText: if the user had just asked about a
+    // DIFFERENT site, Gmail/Calendar, reminder creation, phishing check, general definition, public hours/sports,
+    // or an unrelated everyday topic, NEVER let matchesSiteExplicitly / allowCategoryContinuity / walk-back bleed THIS site!
+    const pairedUserTurn = pairedUserTurnEarly;
+    const pairedLower = pairedUserTurn.toLowerCase();
+    const pairedHasPersonalCue =
+      /\b(my|mine|our|i\s+have|i\s+ordered|i\s+booked|account|login|portal|order|flight|booking|reservation|balance|card|bill|401\s*\(?k\)?|ira|brokerage|holdings?)\b/i.test(
+        pairedLower
+      );
+    const pairedIsNonSiteAsk =
+      Boolean(pairedUserTurn) &&
+      (isPhishingOrLegitimacyQuestion(pairedUserTurn) ||
+        /\b(remind\s+me\s+to\b|remind\s+me\s+(?:at|on|in|tomorrow|tonight|next|later)|set\s+(?:a\s+)?reminder|add\s+(?:a\s+)?reminder|create\s+(?:a\s+)?reminder)\b/i.test(
+          pairedLower
+        ) ||
+        (!pairedHasPersonalCue &&
+          /\b(store\s+hours|close\s+today|closes\s+at|what\s+time\s+does|did\s+[a-z0-9\s]{2,25}\s+(?:win|lose|play)|who\s+won|compare\b|explain\b|define\b|difference\s+between|pros\s+and\s+cons|vs\.?|versus|how\s+(?:do|does)\b|what\s+(?:is|are)\s+(?:a|an)\b)\b/i.test(
+            pairedLower
+          )));
+    const pairedUserIsCompetingOrInbox =
+      Boolean(pairedUserTurn) &&
+      (mentionsDifferentSite(pairedUserTurn) ||
+        pairedIsNonSiteAsk ||
+        isUnrelatedEverydayTopic(pairedUserTurn, { isTravel: isTravelSite, isShopping: isShoppingSite }) ||
+        /\b(my\s+(?:inbox|gmail|e-?mails?|calendar|schedule)|any\s+(?:new\s+)?e-?mails?|e-?mails?\s+(?:from|about)|on\s+my\s+calendar|meetings?\s+(?:today|tomorrow))\b/i.test(
+          pairedUserTurn
+        ) ||
+        (!isTravelSite && /\b(flight|airport|lax|sfo|jfk|ord|leave\s+for|boarding)\b/i.test(pairedUserTurn)));
+    if (pairedUserIsCompetingOrInbox) return false;
+
+    // Direct explicit mention on the immediate last assistant turn (now safely AFTER unrelated/inbox/reminder/scam guards!)
+    if (matchesSiteExplicitly(lastAssistantText)) return true;
+
+    // Positive domain-category continuity on the immediate last assistant message (handles 2nd/3rd-turn
+    // Vanguard advice replies AND Vault-matched sites like Fidelity where chat never repeated the brand name!),
+    // respecting brokerage vs. bank-card sub-verticals so a savings/card reply never bleeds into Vanguard!
+    const allowCategoryContinuity = opts?.isLatestCachedSite !== false;
+    if (allowCategoryContinuity) {
+      if (isFinancialSite) {
+        const finExchangeProbe = `${pairedUserTurn} ${lastAssistantText}`;
+        const hasBrokerageReplyCue =
+          /\b(401\s*\(?k\)?|ira|roth|brokerage|holdings?|allocation|asset\s+mix|portfolio|fund\s+fees?|expense\s+ratio|advisory\s+fees?|retirement|dividend|net\s+worth|index\s+fund|etf|shares?|advisor|diversif(?:y|ied|ication))\b/i.test(
+            finExchangeProbe
+          );
+        const hasBankCardReplyCue =
+          /\b(checking(?:\s+account)?|savings(?:\s+account)?|credit\s+card|debit\s+card|card\s+balance|card\s+charges?|recent\s+charges?|duplicate\s+charges?|minimum\s+payment|statement\s+balance|transactions?)\b/i.test(
+            finExchangeProbe
+          );
+        const hasGenericBalanceReplyCue = /\b(balance|balances)\b/i.test(lastAssistantText);
+        if (isBrokerageOnlySite) {
+          if ((hasBrokerageReplyCue && !hasBankCardReplyCue) || (hasGenericBalanceReplyCue && !hasBankCardReplyCue)) {
+            return true;
+          }
+        } else if (isBankCardOnlySite) {
+          if ((hasBankCardReplyCue && !hasBrokerageReplyCue) || (hasGenericBalanceReplyCue && !hasBrokerageReplyCue)) {
+            return true;
+          }
+        } else if (hasBrokerageReplyCue || hasBankCardReplyCue || hasGenericBalanceReplyCue) {
+          return true;
+        }
+      }
+      if (
+        isTravelSite &&
+        /\b(flight|boarding|gate|seat|itinerary|baggage|departure|terminal|confirmation)\b/i.test(lastAssistantText)
+      ) {
+        return true;
+      }
+      if (
+        isUtilitySite &&
+        /\b(electric\s+bill|gas\s+bill|utility\s+bill|kwh|therms|meter|outage)\b/i.test(lastAssistantText)
+      ) {
+        return true;
+      }
+      if (
+        isShoppingSite &&
+        /\b(order|package|delivery|shipment|tracking|refund|return)\b/i.test(lastAssistantText)
+      ) {
+        return true;
+      }
+      if (
+        isHealthSite &&
+        /\b(lab\s+results?|prescription|refill|copay|deductible|visit\s+summary|provider)\b/i.test(lastAssistantText)
+      ) {
+        return true;
+      }
+      if (
+        isCustomPortal &&
+        /\b(hoa|dues|payment\s+history|invoices?|maintenance|tickets?|notices?|portal)\b/i.test(
+          `${pairedUserTurn} ${lastAssistantText}`
+        )
+      ) {
+        return true;
+      }
+    }
+
+    // Positive multi-turn walk-back continuity for custom portals & multi-turn advice (e.g., Oakwood HOA Turn 1 -> Turn 2 "When is that due?" -> Turn 3 "Check payment history").
+    // Never cross two consecutive assistant turns (which signals an intervening unsolicited/proactive alert!) or any unrelated topic switch!
+    if (isContinuouslyGroundedInHistory()) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 export function stripGenericBrandPhraseCollisions(raw: string): string {
   return (raw || '')
     .replace(
       /\btarget[\s-]+(?:date|retirement|fund|funds|allocation|asset|mix|balance|amount|savings|goal|price|return|weight)\b/gi,
       ' '
     )
+    .replace(
+      /\b(?:on|off|hit|hitting|miss|missing|reach|reaching|set|setting|meet|meeting|savings?|retirement|price|budget|allocation|inflation|earnings|revenue|growth|weight|fitness|calorie)\s+targets?\b/gi,
+      ' '
+    )
     .replace(/\bchase[\s-]+(?:down|after|up|away|out)\b/gi, ' ')
-    .replace(/\bdiscover\s+(?:how|what|why|when|where|if|whether|that|the|more|new|my)\b/gi, ' ')
+    .replace(/\bdiscover\s+(?:how|what|why|when|where|if|whether|that|the|a|an|more|new|my)\b/gi, ' ')
     .replace(/\bcapital[\s-]+(?:gains?|loss(?:es)?|appreciation|preservation|markets?)\b/gi, ' ')
     .replace(/\bdelta\s+(?:between|of|in|from)\b/gi, ' ')
-    .replace(/\bunited\s+states\b/gi, ' ')
-    .replace(/\bally\s+(?:with|against)\b/gi, ' ')
+    .replace(/\b(?:united\s+(?:states|kingdom|nations|arab|way)|manchester\s+united)\b/gi, ' ')
+    .replace(/\b(?:financial|trusted|close|great|good|key|strong|strategic|natural|political|military|closest|main|only)\s+ally\b/gi, ' ')
+    .replace(/\bally\s+(?:with|against|in|for|to)\b/gi, ' ')
+    .replace(/\b(?:cash|secret|emergency|hidden|little|big|small|private)\s+stash\b/gi, ' ')
+    .replace(/\bstash\s+(?:away|of|it|them|some|money|cash)\b/gi, ' ')
+    .replace(/\bramp\s+(?:up|down|into|onto)\b/gi, ' ')
+    .replace(/\b(?:on|off|exit|entry|wheelchair|loading|launch)\s+ramp\b/gi, ' ')
+    .replace(/\bempower\s+(?:you|me|us|them|people|users|teams?|employees?|yourself|myself)\b/gi, ' ')
+    .replace(/\bto\s+empower\b/gi, ' ')
+    .replace(/\bchime\s+in\b|\b(?:door|wind)\s*chimes?\b/gi, ' ')
+    .replace(/\bmonarch\s+(?:butterfly|butterflies|reign|rule)\b/gi, ' ')
+    .replace(/\b(?:planet|retrograde|thermometer|liquid)\s+mercury\b|\bmercury\s+(?:in\s+retrograde|levels?|poisoning)\b/gi, ' ')
     .replace(/\bfirst[\s-]+(?:time|step|thing|month|year|quarter|half|page|account|deposit|payment)\b/gi, ' ');
 }
 
@@ -399,7 +1602,7 @@ export function detectSiteLoginRequest(text: string): SiteLoginTarget | null {
   const hasExplicitLogin = /\b(log\s*in(to)?|sign\s*in(to)?|login\s+to|signin\s+to|log\s*on(\s+to)?)\b/i.test(text);
   const isActionIntent = hasExplicitSiteActionIntent(text);
   const hasPersonalAccountWord =
-    /\b(account|accounts|balance|balances|portfolio|roth|ira|401k|401\(k\)|statement|statements|holdings|card|cards|positions|bill|bills|checking|savings|brokerage|investments?|transactions?|charges?|credit limit|due date|summary)\b/i.test(
+    /\b(account|accounts|balance|balances|portfolio|roth|ira|401\s*\(?k\)?|statement|statements|holdings|card|cards|positions|bill|bills|checking|savings|brokerage|investments?|transactions?|charges?|credit limit|due date|summary)\b/i.test(
       text
     );
   const hasPersonalOwnership =
@@ -1610,7 +2813,8 @@ export function resolveEffectiveGoal(
   rawText: string,
   routerResolvedGoal: string,
   history: Array<{ role: 'user' | 'assistant'; content: string }>,
-  userName?: string
+  userName?: string,
+  opts?: { lastAssistantIsProactive?: boolean; hasInterveningCardAfterLastUser?: boolean }
 ): string {
   const cleanRaw = rawText.trim();
   let cleanResolved = (routerResolvedGoal || '').trim();
@@ -1625,29 +2829,147 @@ export function resolveEffectiveGoal(
   }
   if (cleanResolved.length >= 12) return cleanResolved;
 
-  // Preserve recent user + assistant context on short clarifications AND anaphoric follow-ups
-  // (e.g., "the restaurant", "what about in Texas?", "is that a good amount? can you break it down by type?")
-  const prevUser = [...history].reverse().find((m) => m.role === 'user')?.content?.trim() || '';
-  const prevAssistant = [...history].reverse().find((m) => m.role === 'assistant')?.content?.trim() || '';
+  // Preserve recent user + assistant context on short affirmatives ("yes", "sure", "do it"),
+  // short clarifications ("the restaurant", "what about in Texas?"), AND anaphoric follow-ups!
+  // NEVER expand standalone/polite rejections ("no", "no thanks", "skip", "cancel", "not now") onto Haven's rejected offer —
+  // while still allowing corrective clarifications like "no, in Texas" or "no, I meant Austin" to expand below!
+  const isExplicitRejection =
+    classifyShortYesNo(cleanRaw) === 'no' ||
+    /^(?:no|nope|nah|cancel|skip|never\s*mind|not\s+(?:right\s+)?now|don['’]?t|do\s+not)(?:(?:,\s*|\s+)(?:thanks|thank\s+you|please|mind|it|that|for\s+now|right\s+now|not\s+(?:right\s+)?now|worr(?:y|ies)|(?:i\s+)?(?:don['’]?t|do\s+not)\s+(?:worry(?:\s+about\s+(?:it|that))?|need\s+(?:it|that|to)|bother|mind)|need\s+(?:it|that|to)|(?:i['’]?ll\s+)?pass|forget\s+(?:it|that)|never\s*mind|skip\s+(?:it|that)|cancel\s+(?:it|that)|i['’]?m\s+(?:good|fine|ok|okay|all\s+set)|all\s+(?:good|set)|that['’]?s\s+(?:ok|okay|fine))){0,3}[!., ]*$/i.test(
+      cleanRaw
+    );
+  let lastUserIdx = -1;
+  let lastAssistantIdx = -1;
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (lastUserIdx < 0 && history[i].role === 'user') lastUserIdx = i;
+    if (lastAssistantIdx < 0 && history[i].role === 'assistant') lastAssistantIdx = i;
+    if (lastUserIdx >= 0 && lastAssistantIdx >= 0) break;
+  }
+  const trailingAssistantsAfterLastUser =
+    lastAssistantIdx > lastUserIdx
+      ? history.slice(lastUserIdx + 1).filter((m) => m.role === 'assistant').length
+      : 0;
+  // If 2+ assistant turns arrived after the last user message, OR a non-text card intervened before a proactive alert,
+  // OR the immediate trailing assistant message is a standalone proactive alert, prevUser belongs to a superseded topic
+  // and MUST NOT be grafted onto the new reply!
+  const prevUserIsStale =
+    lastUserIdx < 0 ||
+    trailingAssistantsAfterLastUser >= 2 ||
+    Boolean(opts?.lastAssistantIsProactive) ||
+    Boolean(opts?.hasInterveningCardAfterLastUser);
+  const prevUser = !prevUserIsStale && lastUserIdx >= 0 ? (history[lastUserIdx].content || '').trim() : '';
+  const prevAssistant = lastAssistantIdx >= 0 ? (history[lastAssistantIdx].content || '').trim() : '';
+  if (
+    !isExplicitRejection &&
+    prevAssistant &&
+    (classifyShortYesNo(cleanRaw) === 'yes' || isShortFollowUpMessage(cleanRaw))
+  ) {
+    const tailOffer = truncatePreservingTail(prevAssistant, 320);
+    const prevUserBit = prevUser ? ` (earlier user request: ${prevUser.slice(0, 110)})` : '';
+    return `User replied "${cleanRaw}" to Haven's previous message: ${tailOffer}${prevUserBit}`;
+  }
+  if (isExplicitRejection) {
+    return cleanRaw;
+  }
+  const isStandaloneQuestionOrCommand =
+    /^(?:[¿¡]|what|how|where|when|who|why|which|any|can|could|will|would|should|shall|may|might|is|are|was|were|do|does|did|have|has|had|tell|check|find|remind|search|open|show|list|give|send|draft|book|buy|sell|pay|play|explain|define|compare|translate|log\s*in|sign\s*in|qu[eé]|cu[aá]ndo|cu[aá]l|d[oó]nde|c[oó]mo|qui[eé]n|hay|va\s+a|est[aá]|combien|quel|quelle|o[uù]|quand|comment|wie|was|wann|wo)\b/i.test(
+      cleanRaw
+    );
+  const isExplicitClarificationOpener =
+    /^(?:(?:what\s+about|how\s+about|and\s+(?:in|for|at|on|what|how)|i\s+meant|actually(?!\s*,?\s*(?:what(?!\s+about\b)|how(?!\s+about\b)|who|where|when|why|which|can|could|will|would|should|is|are|was|were|do|does|did|tell|check|find|search|explain|define|compare|remind|book|buy|sell|pay|show|list|give|send|draft|open|look\s+up|get|my|i)\b)|is\s+that|is\s+it(?!\s+(?:rain|snow|storm|warm|cold|hot|cool|windy|cloudy|sunny|humid|open|close|legal|safe|possible|likely|busy|crowded|far|late|early|time|going\s+to|worth\s+(?:[a-z]+ing|to\s+[a-z]+)|(?:a\s+)?good\s+(?:idea|time)\s+to)\b)|are\s+(?:those|they)|does\s+that|does\s+it(?!\s+(?:take|cost|rain|snow|storm|matter|hurt|open|close)\b)|can\s+(?:you|it)\s+(?:break|check|show|do)\s+(?:it|that|them))\b|no(?:\s*,\s*|\s+)(?!(?:what(?!\s+about\b)|how(?!\s+about\b)|who|where|when|why|which|can|could|will|would|should|is|are|was|were|do|does|did|tell|check|find|search|explain|define|compare|remind|book|buy|sell|pay|show|list|give|send|draft|open|look\s+up|get)\b)(?=[a-z0-9]))/i.test(
+      cleanRaw
+    );
+  const wordCount = cleanRaw.split(/\s+/).filter(Boolean).length;
+  // Strip non-anaphoric existential "are there/is there", dummy-subject "does it take / will it rain / is it a good time to",
+  // temporal "this week/weekend/Monday", and relative "places that ..." so standalone public lookups
+  // NEVER graft prior private Vanguard/bank context into external web search!
+  const strippedForAnaphora = cleanRaw
+    .replace(/\b(?:is|are|was|were|be)\s+there\b/gi, ' ')
+    .replace(
+      /\b(?:is|was|will|would|does|did|can|could|might|should)\s+it\s+(?:take|cost|rain|snow|storm|hail|freeze|warm|cold|hot|cool|windy|cloudy|sunny|humid|open|close|legal|safe|possible|likely|busy|crowded|far|late|early|time)\b/gi,
+      ' '
+    )
+    .replace(/\b(?:is|was|would)\s+it\s+(?:worth\s+(?:[a-z]+ing|to\s+[a-z]+)|(?:a\s+)?good\s+(?:idea|time)\s+to)\b/gi, ' ')
+    .replace(/\b(?:will|would|might|could|should)\s+it\s+be\b/gi, ' ')
+    .replace(
+      /\bthis\s+(?:morning|afternoon|evening|tonight|week|weekend|month|year|summer|winter|spring|fall|autumn|monday|tuesday|wednesday|thursday|friday|saturday|sunday|flu\s+season|season|year['’]?s|new|upcoming|latest|movie|game|match|election|holiday|storm|heatwave|event|concert|festival|show)\b/gi,
+      ' '
+    )
+    .replace(
+      /\b(?:know|think|believe|hear|heard|say|said|read|see|check|find|show|places?|restaurants?|flights?|stores?|hotels?|movies?|shows?|apps?|sites?|people|things?|ones?|rule|rules|law|laws|policy|policies|fee|fees|limit|limits|tax|taxes|company|airline|card|service|tool|vaccine|season|team|game|book|song|recipe|method|process|system|plan|program|option|feature|device|phone|car|model)\s+that\b/gi,
+      ' '
+    )
+    .replace(
+      /\b(?:this|that)\s+(?:store|shop|place|restaurant|cafe|hotel|airline|flight|bank|card|app|site|website|company|movie|show|book|song|game|team|car|phone|laptop|brand|product|deal|offer|rule|law|fee|policy|doctor|dentist|vet|clinic|office|street|road|city|town|state|country|area|neighborhood|park|school|class|course|job|role|guy|person|friend|woman|man)\b/gi,
+      ' '
+    );
+  const hasRealAnaphoricPronoun = /\b(it|that|those|them)\b/i.test(strippedForAnaphora);
+  // Standalone public lookup topics (e.g., "What about the weather in SF?", "What about flights to Tokyo?",
+  // "How about pizza near me?", "What about Warriors schedule?") are ALWAYS self-contained even with
+  // conversational openers, while bare brand/place clarifications ("What about Target?", "no, in Texas")
+  // keep their preceding context!
+  const cleanedForTopicCheck = stripGenericBrandPhraseCollisions(cleanRaw);
+  const hasSelfContainedPublicPredicate =
+    /\b(weather|forecast|rain|snow|temperature|traffic|parking|score|scores|standings|playoffs?|store\s+hours|open\s+until|open\s+now|open\s+today|closes?\s+at|what\s+time\s+does|close\s+today|closing\s+time|stock\s+price|exchange\s+rate|population|distance\s+to|tsa|security\s+wait|flights?\s+(?:to|from)|cheap\s+flights?|pizza|sushi|tacos|ramen|burgers?|coffee\s+shops?|restaurants?|near\s+me|recipes?|news|headlines|movies?|showtimes?|schedule|dodgers|lakers|yankees|warriors|niners|49ers|giants|celtics|knicks|cubs|mets|astros|braves|chiefs|eagles|cowboys|nfl|nba|mlb|nhl|mls|ufc|f1|formula\s+1)\b/i.test(
+      cleanedForTopicCheck
+    );
+  const hasRetailBrandQuery =
+    !isExplicitClarificationOpener &&
+    /\b(starbucks|costco|walmart|target)\b/i.test(cleanedForTopicCheck);
+  const isBareDefiniteChoice = /^(?:the|that|this)\s+[a-z0-9'-]+(?:\s+one)?$/i.test(cleanRaw);
+  const isStandalonePublicLookupTopic =
+    !hasRealAnaphoricPronoun && !isBareDefiniteChoice && (hasSelfContainedPublicPredicate || hasRetailBrandQuery);
+  const isSelfContainedQuestion =
+    !isExplicitClarificationOpener && cleanRaw.endsWith('?') && wordCount >= 3;
+  // Positive fragment / clarification markers so standalone short queries lacking "?" or wh-starters
+  // ("Yosemite open?", "NVDA price today", "Best Thai spots in SF", "My dog Milo needs medicine Tuesday")
+  // NEVER get prior Vanguard/bank context grafted onto them!
+  const isPrepositionalOrEllipticalFragment =
+    /^(?:in|at|for|on|near|by|from|around|to|after|before|until|under|over|between|with|without|just|maybe|only|also|plus|or)\b/i.test(
+      cleanRaw
+    );
+  const isShortBareClarificationNounPhrase =
+    !cleanRaw.endsWith('?') &&
+    (isBareDefiniteChoice ||
+      (Boolean(prevAssistant && prevAssistant.includes('?')) &&
+        wordCount <= 2 &&
+        !/\bat\s+\d/i.test(cleanRaw) &&
+        !/\b(price|prices|open|closed|hours|weather|rain|snow|traffic|score|scores|schedule|rates?|news|stock|stocks|ticker|capital|best|dentist|doctor|meeting|flight)\b/i.test(
+          cleanRaw
+        )));
   const looksLikeShortFollowUp =
-    Boolean(prevUser) &&
+    Boolean(prevUser || prevAssistant) &&
     cleanRaw.length <= 65 &&
-    (!/^(what|how|where|when|who|why|can you|could you|tell me|check|find|remind|log\s*in|sign\s*in)\b/i.test(cleanRaw) ||
-      /^(what about|how about|and in|no[ ,]|i meant|actually)\b/i.test(cleanRaw));
+    !isStandalonePublicLookupTopic &&
+    !isSelfContainedQuestion &&
+    (isExplicitClarificationOpener ||
+      (!isStandaloneQuestionOrCommand &&
+        (isPrepositionalOrEllipticalFragment || isShortBareClarificationNounPhrase)));
+
+  const hasExplicitAnaphoricFollowUpPhrase =
+    /\b(the\s+same|break\s*(?:it|that|this)\s*down|breakdown|by\s+(?:account\s+)?type|more\s+details?|what\s+about\s+(?:it|that|those|them|fees?|risk)|how\s+about\s+(?:it|that|those|them)|is\s+(?:that|it)\s+(?:a\s+)?good|is\s+(?:that|it)\s+enough|how\s+much\s+(?:is|was)\s+(?:that|it)|compare\s+(?:it|that|them))\b/i.test(
+      strippedForAnaphora
+    );
   const looksLikeAnaphoricFollowUp =
     Boolean(prevAssistant || prevUser) &&
     cleanRaw.length <= 220 &&
-    /\b(it|that|this|those|them|there|the\s+same|break\s*(?:it|that|this)\s*down|breakdown|by\s+(?:account\s+)?type|more\s+details?|what\s+about|how\s+about|is\s+that|how\s+much\s+(?:is|was)\s+that)\b/i.test(
-      cleanRaw
-    );
+    !isStandalonePublicLookupTopic &&
+    (hasExplicitAnaphoricFollowUpPhrase ||
+      (!(isSelfContainedQuestion && wordCount >= 5) &&
+        /\b(it|that|this|those|them|there)\b/i.test(strippedForAnaphora)));
 
   if (looksLikeShortFollowUp) {
-    return `${prevUser} (clarification: ${cleanRaw})`;
+    if (prevUser) {
+      return `${prevUser} (clarification: ${cleanRaw})`;
+    }
+    if (prevAssistant) {
+      return `${cleanRaw} (in reply to Haven's message: ${truncatePreservingTail(prevAssistant, 220)})`;
+    }
   }
   if (looksLikeAnaphoricFollowUp) {
     const ctxBits = [
       prevUser ? `prior question: ${prevUser.slice(0, 120)}` : '',
-      prevAssistant ? `prior answer: ${prevAssistant.slice(0, 180)}` : '',
+      prevAssistant ? `prior answer: ${truncatePreservingTail(prevAssistant, 220)}` : '',
     ].filter(Boolean);
     return ctxBits.length ? `${cleanRaw} (context — ${ctxBits.join(' | ')})` : cleanRaw;
   }
@@ -1788,9 +3110,28 @@ function decodeXmlEntities(s: string): string {
  */
 export async function fetchCleanNewsFeedFastPath(
   goal: string
-): Promise<Array<{ url: string; title: string; text: string }> | null> {
+): Promise<
+  Array<{
+    url: string;
+    title: string;
+    text: string;
+    items?: Array<{ title: string; description?: string; link?: string }>;
+  }> | null
+> {
   if (!/\b(news|headlines|top stories|latest stories|breaking news)\b/i.test(goal)) return null;
   const g = goal.toLowerCase();
+  // Strictly scope to general top-headline requests — NEVER hijack reminders, explicit memory notes,
+  // Gmail/Calendar queries, scam checks, or specific-topic reporting questions!
+  if (
+    /\b(remind\s+me|set\s+(?:a\s+)?reminder|add\s+(?:a\s+)?reminder|remember(?:\s+that)?|don'?t\s+forget|save\s+(?:a\s+)?(?:note|memory)|calendar|email|emails|gmail|inbox|newsletter|digest|unsubscribe|scam|phishing|legit|legitimate|safe\s+to\s+click)\b/i.test(
+      g
+    ) ||
+    /\b(?:about|regarding|concerning|report(?:ed|ing)?\s+on|article\s+(?:about|on)|story\s+(?:about|on)|coverage\s+of)\s+[a-z0-9]/i.test(
+      g
+    )
+  ) {
+    return null;
+  }
   const feedCandidates: Array<{ match: RegExp; name: string; feedUrl: string; siteUrl: string }> = [
     { match: /\bnpr\b/i, name: 'NPR News', feedUrl: 'https://feeds.npr.org/1001/rss.xml', siteUrl: 'https://www.npr.org' },
     { match: /\bbbc\b/i, name: 'BBC News', feedUrl: 'https://feeds.bbci.co.uk/news/rss.xml', siteUrl: 'https://www.bbc.com/news' },
@@ -1811,14 +3152,25 @@ export async function fetchCleanNewsFeedFastPath(
     if (!res.ok) return null;
     const xml = await res.text();
     const items: string[] = [];
+    const structuredItems: Array<{ title: string; description?: string; link?: string }> = [];
     const itemRe = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
     let m: RegExpExecArray | null;
     while ((m = itemRe.exec(xml)) !== null && items.length < 7) {
       const block = m[1];
       const title = decodeXmlEntities(block.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i)?.[1] || '');
       const desc = decodeXmlEntities(block.match(/<description\b[^>]*>([\s\S]*?)<\/description>/i)?.[1] || '');
+      const rawLink = decodeXmlEntities(
+        block.match(/<link\b[^>]*>([\s\S]*?)<\/link>/i)?.[1] ||
+          block.match(/<link\b[^>]*href=["']([^"']+)["'][^>]*\/?>/i)?.[1] ||
+          block.match(/<guid\b[^>]*isPermaLink=["']true["'][^>]*>([\s\S]*?)<\/guid>/i)?.[1] ||
+          ''
+      );
+      const safeLink = sanitizeCitationUrl(rawLink) || undefined;
       if (!title || title.length < 10) continue;
-      items.push(desc && desc !== title ? `${title} — ${desc.slice(0, 220)}` : title);
+      // Preserve full un-sliced description so callers ALWAYS redact PII/secrets BEFORE slicing!
+      const fullDesc = desc && desc !== title ? desc : undefined;
+      items.push(fullDesc ? `${title} — ${fullDesc}` : title);
+      structuredItems.push({ title, ...(fullDesc ? { description: fullDesc } : {}), ...(safeLink ? { link: safeLink } : {}) });
     }
     if (items.length < 3) return null;
     return [
@@ -1826,6 +3178,7 @@ export async function fetchCleanNewsFeedFastPath(
         url: matched.siteUrl,
         title: `${matched.name} Top Headlines`,
         text: items.map((line, i) => `${i + 1}. ${line}`).join('\n'),
+        items: structuredItems,
       },
     ];
   } catch {
@@ -1841,7 +3194,7 @@ function isTimeSensitiveLiveQuery(goal: string): boolean {
 
 function friendlyErrorText(err: unknown, fallback = 'Something went wrong — please try again in a moment.'): string {
   const msg = err instanceof Error ? err.message : String(err || '');
-  if (/ECONNREFUSED|fetch failed|Couldn’t reach|timeout|aborted/i.test(msg)) {
+  if (/ECONNREFUSED|fetch failed|Couldn’t reach|timed?\s*out|aborted|\(429\)|rate limit|tokens per minute|\(502\)|\(503\)|\(504\)/i.test(msg)) {
     return 'Haven’s assistant is momentarily busy — give it a second and try again.';
   }
   if (
@@ -1871,6 +3224,7 @@ interface EspnScoreboardGame {
   statusDetail: string;
   summaryLine: string;
   searchBlob: string;
+  gameUrl?: string;
 }
 
 /**
@@ -1883,7 +3237,14 @@ interface EspnScoreboardGame {
 export async function fetchEspnSportsFastPath(
   goal: string,
   userTimeZone?: string
-): Promise<Array<{ url: string; title: string; text: string }> | null> {
+): Promise<
+  Array<{
+    url: string;
+    title: string;
+    text: string;
+    extraSources?: Array<{ url: string; title: string; snippet?: string }>;
+  }> | null
+> {
   const g = goal.toLowerCase();
   if (
     /\b(video game|board game|steam|playstation|xbox|nintendo|switch|chess|poker|wordle|credit score|sat score|act score|test score|exam score|imdb|rotten tomatoes|metacritic|movie score|music score|film score|heat index|heat wave|magic kingdom|king'?s road|lightning storm|wild berries|shooting stars)\b/i.test(
@@ -2035,7 +3396,12 @@ export async function fetchEspnSportsFastPath(
     .split(/\s+/)
     .filter((t) => t.length >= 3 && !NON_TEAM_TOKENS.has(t));
 
-  const pages: Array<{ url: string; title: string; text: string }> = [];
+  const pages: Array<{
+    url: string;
+    title: string;
+    text: string;
+    extraSources?: Array<{ url: string; title: string; snippet?: string }>;
+  }> = [];
 
   await Promise.all(
     matchedLeagues.slice(0, 2).map(async (league) => {
@@ -2049,6 +3415,7 @@ export async function fetchEspnSportsFastPath(
           events?: Array<{
             name?: string;
             date?: string;
+            links?: Array<{ href?: string; text?: string; rel?: string[] }>;
             status?: { type?: { shortDetail?: string; completed?: boolean; state?: string } };
             competitions?: Array<{
               competitors?: Array<{
@@ -2105,12 +3472,18 @@ export async function fetchEspnSportsFastPath(
           const headline = comp?.headlines?.[0]?.shortLinkText || comp?.headlines?.[0]?.description || '';
           const summaryLine = headline ? `${scoreLine} | Note: ${headline.slice(0, 160)}` : scoreLine;
           const searchBlob = `${ev.name || ''} ${awayName} ${away.team?.abbreviation || ''} ${homeName} ${home.team?.abbreviation || ''} ${awayName.includes('49ers') || homeName.includes('49ers') ? 'niners' : ''}`.toLowerCase();
+          const preferredLink =
+            ev.links?.find((l) => /summary|boxscore|gamecast/i.test(`${l.text || ''} ${(l.rel || []).join(' ')}`))?.href ||
+            ev.links?.[0]?.href ||
+            '';
+          const gameUrl = sanitizeCitationUrl(preferredLink) || undefined;
           games.push({
             name: ev.name || `${awayName} vs ${homeName}`,
             date: localDate,
             statusDetail: rawStatus,
             summaryLine,
             searchBlob,
+            ...(gameUrl ? { gameUrl } : {}),
           });
         }
 
@@ -2161,10 +3534,19 @@ export async function fetchEspnSportsFastPath(
           uniqueRequestedTeams.length > 0 || queryTeamTokens.length > 0
             ? matchedGames.slice(0, 8)
             : games.slice(0, 16);
+        const gameSources = selected
+          .filter((gm) => Boolean(gm.gameUrl))
+          .slice(0, 6)
+          .map((gm) => ({
+            url: gm.gameUrl!,
+            title: `ESPN: ${gm.name}`,
+            snippet: gm.summaryLine,
+          }));
         pages.push({
           url: league.siteUrl,
           title: `ESPN ${league.label} Live Scoreboard`,
           text: selected.map((gm) => `- ${gm.summaryLine}`).join('\n'),
+          ...(gameSources.length ? { extraSources: gameSources } : {}),
         });
       } catch {
         // non-fatal — fall through cleanly to Groq browser_search
@@ -2183,11 +3565,23 @@ export async function fetchPublicKnowledgeFallback(
 
   const brave = await queryBraveSearchApi(query);
   if (brave && brave.summaryText.length >= 60) {
-    results.push({
-      url: brave.results[0]?.url || 'https://search.brave.com',
-      title: `Brave Search: ${query}`,
-      text: brave.summaryText,
-    });
+    if (brave.results.length > 0) {
+      for (const r of brave.results.slice(0, 3)) {
+        if (!r.url) continue;
+        results.push({
+          url: r.url,
+          title: r.title || query,
+          text: r.snippet || brave.summaryText,
+        });
+      }
+    }
+    if (results.length === 0) {
+      results.push({
+        url: 'https://search.brave.com',
+        title: `Brave Search: ${query}`,
+        text: brave.summaryText,
+      });
+    }
     return results;
   }
 
@@ -2338,6 +3732,9 @@ export class AgentOrchestrator {
       queuedUserMsgId?: string;
       dedupUserMsgId?: string;
       fromProactiveAction?: boolean;
+      proactiveMessageId?: string;
+      proactiveSourceText?: string;
+      proactiveSource?: ChatMessage['proactiveSource'];
     };
   }> = [];
   private lastActivityAt = Date.now();
@@ -2354,6 +3751,7 @@ export class AgentOrchestrator {
   private turnSeq = 0;
   private isShutDown = false;
   private reflectedMsgIds = new Set<string>();
+  private supersededProactiveIds = new Set<string>();
   private pendingReflection: Promise<void> | null = null;
   private lastGentleBootstrapCheckAt = 0;
   private memoryMutationSeq = 0;
@@ -2371,6 +3769,13 @@ export class AgentOrchestrator {
   }> | null = null;
   private readonly dataDir: string;
   private readonly messagesFile: string;
+  private conversationContext: EncryptedConversationContextStore;
+  private compactionInFlight: Promise<boolean> | null = null;
+  private lastCompactionFailureAt = 0;
+  private ideas: EncryptedIdeasStore;
+  private ideasInFlight: Promise<IdeasSnapshot> | null = null;
+  private lastIdeasFailureAt = 0;
+  private ideasEpoch = 0;
   private vault: EncryptedVault;
   private vm: EphemeralVMManager;
   private memory: EncryptedMemoryStore;
@@ -2401,6 +3806,8 @@ export class AgentOrchestrator {
     fs.mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
     this.brain = params.brain || new EncryptedBrainStore(this.dataDir, this.memory);
     this.messagesFile = path.join(this.dataDir, '.haven-messages.enc');
+    this.conversationContext = new EncryptedConversationContextStore(this.dataDir);
+    this.ideas = new EncryptedIdeasStore(this.dataDir);
     this.getConfig = params.getConfig;
 
     // Automatically cancel any pending VM-backed prompts (2FA, manual sign-in, live-VM approvals, login_error credentials),
@@ -2491,6 +3898,7 @@ export class AgentOrchestrator {
     try {
       if (!fs.existsSync(this.messagesFile)) {
         this.messages = [];
+        this.supersededProactiveIds.clear();
         return;
       }
       const parsed = decryptAesGcmJson<ChatMessage[]>(
@@ -2499,7 +3907,9 @@ export class AgentOrchestrator {
       );
       if (Array.isArray(parsed) && parsed.length > 0) {
         // Resolve any in-flight pending cards from before restart so stale buttons never dead-end
-        this.messages = parsed.slice(-120).map((m) => {
+        // Keep up to 140 messages aligned with pushMessage's `> 140` pre-trim eviction threshold so zero
+        // uncompacted turns are ever lost across Cloud Run restarts or Recovery Backup export/restore!
+        this.messages = parsed.slice(-140).map((m) => {
           const copy = { ...m };
           if (copy.approval?.status === 'pending') {
             copy.approval = { ...copy.approval, status: 'rejected' };
@@ -2526,8 +3936,35 @@ export class AgentOrchestrator {
               );
             }
           }
+          if (copy.citations || copy.citationMarks) {
+            const allowsCitations =
+              copy.sender === 'haven' &&
+              (!copy.kind || copy.kind === 'text') &&
+              (!copy.isProactive || copy.proactiveSource === 'correction');
+            const sanitized = allowsCitations
+              ? sanitizeMessageCitations(
+                  copy.text || '',
+                  copy.citations,
+                  copy.citationMarks,
+                  (val) => this.vault.redactSecretsForPersistence(val)
+                )
+              : { text: copy.text || '' };
+            if (sanitized.citations?.length && sanitized.citationMarks?.length) {
+              copy.citations = sanitized.citations;
+              copy.citationMarks = sanitized.citationMarks;
+            } else {
+              delete copy.citations;
+              delete copy.citationMarks;
+            }
+          }
           return copy;
         });
+        this.supersededProactiveIds.clear();
+        for (const m of this.messages) {
+          if (m.isProactive && m.proactiveSource !== 'correction' && m.proactiveSuperseded) {
+            this.supersededProactiveIds.add(m.id);
+          }
+        }
       }
     } catch {
       // ignore corrupted/missing history
@@ -2536,7 +3973,7 @@ export class AgentOrchestrator {
 
   private writeMessagesNow() {
     try {
-      const slice = this.messages.slice(-120);
+      const slice = this.messages.slice(-140);
       writeFileSafe(this.messagesFile, encryptAesGcmJson(slice, 'haven-chat-history-salt-v1'));
     } catch {
       // non-fatal
@@ -2719,6 +4156,8 @@ export class AgentOrchestrator {
     key: string;
     source: NonNullable<ChatMessage['proactiveSource']>;
     text: string;
+    citations?: MessageCitation[];
+    citationMarks?: InlineCitationMark[];
     quickReplies?: string[];
     suggestedActions?: ProactiveSuggestedAction[];
     meta?: ProactiveMeta;
@@ -2758,8 +4197,15 @@ export class AgentOrchestrator {
       .filter((a) => a.kind !== 'ignore')
       .map((a) => a.label);
     const effectiveQuickReplies = params.quickReplies?.length
-      ? params.quickReplies
+      ? sanitizeQuickReplies(params.quickReplies, nonIgnoreLabels)
       : nonIgnoreLabels;
+
+    const sanitizedCited =
+      params.citations?.length && params.citationMarks?.length
+        ? sanitizeMessageCitations(params.text, params.citations, params.citationMarks, (val) =>
+            this.vault.redactSecretsForPersistence(val)
+          )
+        : { text: params.text };
 
     this.pushMessage({
       sender: 'haven',
@@ -2770,7 +4216,10 @@ export class AgentOrchestrator {
       proactiveActions,
       proactiveActionState: { status: 'pending' },
       proactiveMeta,
-      text: params.text,
+      text: sanitizedCited.text,
+      ...(sanitizedCited.citations?.length
+        ? { citations: sanitizedCited.citations, citationMarks: sanitizedCited.citationMarks }
+        : {}),
     });
     // Transactional single-write commit: ONLY mark nudged AFTER the message is generated and saved!
     if (params.skipCooldown) {
@@ -2833,6 +4282,8 @@ export class AgentOrchestrator {
     message?: ChatMessage;
     startedTurn?: boolean;
     promptToRun?: string;
+    proactiveSourceText?: string;
+    proactiveSource?: ChatMessage['proactiveSource'];
     mutedSender?: string | null;
     error?: string;
   }> {
@@ -2951,6 +4402,9 @@ export class AgentOrchestrator {
 
     if (action.kind === 'complete_task') {
       const doneItem = meta.taskId ? this.memory.update(meta.taskId, { status: 'done', followUpAt: null }) : null;
+      if (doneItem) {
+        this.clearCachedIdeas();
+      }
       this.updateMessage(msg.id, {
         proactiveActionState: {
           status: 'acted',
@@ -2997,8 +4451,16 @@ export class AgentOrchestrator {
       };
     }
 
-    // kind === 'prompt': mark card acted and execute the concrete self-contained prompt!
+    // kind === 'prompt': mark card acted, supersede any unengaged trailing sibling proactive alerts (and a narrowed
+    // multi-bullet morning_brief so Turn 2+ stays focused on this single bullet), and execute the concrete prompt!
     const promptToRun = (action.prompt || action.label).trim();
+    const proactiveSourceText = this.extractFocusedProactiveSourceText(msg, promptToRun);
+    const proactiveSource = msg.proactiveSource;
+    const rawMsgText = (msg.text || '').replace(/\s*\[Offered options:[^\]]*\]\s*$/i, '').trim();
+    const narrowedMultiBulletBrief =
+      msg.proactiveSource === 'morning_brief' &&
+      Boolean(proactiveSourceText) &&
+      proactiveSourceText!.trim() !== rawMsgText;
     this.updateMessage(msg.id, {
       proactiveActionState: {
         status: 'acted',
@@ -3006,18 +4468,188 @@ export class AgentOrchestrator {
         chosenLabel: action.label,
         resolvedAt: nowIso,
       },
+      ...(narrowedMultiBulletBrief ? { proactiveSuperseded: true } : {}),
     });
+    const toSupersedeIds = new Set<string>();
+    if (narrowedMultiBulletBrief) {
+      toSupersedeIds.add(msg.id);
+    }
+    for (let i = this.messages.length - 1; i >= 0; i--) {
+      const m = this.messages[i];
+      if (m.id.startsWith('welcome-')) continue;
+      if (m.sender === 'user' && m.kind === 'text' && Boolean((m.text || '').trim())) break;
+      if (m.sender === 'haven' && !m.isProactive && m.kind === 'text' && Boolean((m.text || '').trim())) break;
+      if (
+        m.sender === 'haven' &&
+        m.isProactive &&
+        m.proactiveSource !== 'correction' &&
+        m.id !== msg.id &&
+        !m.proactiveSuperseded
+      ) {
+        toSupersedeIds.add(m.id);
+      }
+    }
+    if (toSupersedeIds.size > 0) {
+      this.markProactiveMessagesSuperseded(toSupersedeIds);
+    }
     this.flushPendingWrites();
     const updatedMsg = this.messages.find((m) => m.id === msg.id);
     if (opts?.executePrompt !== false && promptToRun) {
-      await this.handleUserMessage(promptToRun, { fromProactiveAction: true });
+      await this.handleUserMessage(promptToRun, {
+        fromProactiveAction: true,
+        proactiveMessageId: msg.id,
+        ...(proactiveSourceText ? { proactiveSourceText } : {}),
+        ...(proactiveSource ? { proactiveSource } : {}),
+      });
     }
     return {
       ok: true,
       message: updatedMsg,
       startedTurn: Boolean(promptToRun),
       promptToRun,
+      proactiveSourceText,
+      proactiveSource,
     };
+  }
+
+  /**
+   * Persists `proactiveSuperseded = true` on unengaged/narrowed proactive alerts (while keeping their UI cards
+   * clickable) so they never leak back into Turn 2+ history, rolling compaction, memory sync, or reflection
+   * — even across Cloud Run restarts or Recovery Backup restores!
+   */
+  private markProactiveMessagesSuperseded(ids: Iterable<string>): void {
+    let markedAnyOnDisk = false;
+    for (const id of ids) {
+      if (!id) continue;
+      this.supersededProactiveIds.add(id);
+      const idx = this.messages.findIndex((m) => m.id === id);
+      if (idx >= 0 && !this.messages[idx].proactiveSuperseded) {
+        this.messages[idx] = { ...this.messages[idx], proactiveSuperseded: true };
+        markedAnyOnDisk = true;
+      }
+    }
+    if (markedAnyOnDisk) {
+      this.persistMessages();
+    }
+    while (this.supersededProactiveIds.size > 120) {
+      const oldest = this.supersededProactiveIds.values().next().value;
+      if (!oldest) break;
+      this.supersededProactiveIds.delete(oldest);
+    }
+  }
+
+  /**
+   * When a user taps an action button on a multi-bullet `morning_brief` message (e.g., containing a flight,
+   * an email, and a balance), isolate ONLY the bullet(s) matching the button's prompt so unrelated morning-brief
+   * items NEVER leak into memory queries, travel estimates, history, or connector feed selection!
+   */
+  private extractFocusedProactiveSourceText(msg: ChatMessage, promptToRun: string): string | undefined {
+    const rawText = (msg.text || '').replace(/\s*\[Offered options:[^\]]*\]\s*$/i, '').trim();
+    if (!rawText) return undefined;
+    if (msg.proactiveSource !== 'morning_brief') return rawText;
+
+    const lines = rawText
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const bulletLines = lines.filter((l) => /^(?:[-•*]|\d+[.)])\s+/.test(l));
+    const candidateLines =
+      bulletLines.length >= 2
+        ? bulletLines
+        : lines.filter((l) => !/^(?:good\s+(?:morning|afternoon|evening)|here['’]?s\s+your)\b/i.test(l));
+    if (candidateLines.length < 2) return rawText;
+
+    const BRIEF_STOP = new Set([
+      'the', 'and', 'for', 'you', 'your', 'our', 'this', 'that', 'with', 'from', 'into', 'about',
+      'what', 'when', 'where', 'which', 'how', 'who', 'why', 'should', 'could', 'would', 'can',
+      'will', 'did', 'does', 'not', 'but', 'just', 'want', 'need', 'check', 'show', 'tell', 'give',
+      'more', 'please', 'help', 'today', 'tomorrow', 'tonight', 'now', 'morning', 'brief', 'briefing',
+      'summary', 'details', 'detail', 'update', 'look', 'see', 'get', 'make', 'take', 'review',
+      'draft', 'reply', 'send', 'open', 'pull', 'handle',
+    ]);
+    const stemTok = (t: string): string => {
+      if (t.length >= 5 && t.endsWith('ies')) return `${t.slice(0, -3)}y`;
+      if (t.length >= 5 && /(?:ches|shes|xes|zes|sses)$/.test(t)) return t.slice(0, -2);
+      if (t.length >= 4 && t.endsWith('s') && !/(?:ss|us|is)$/.test(t)) return t.slice(0, -1);
+      return t;
+    };
+    const tokenize = (s: string): Set<string> => {
+      const out = new Set<string>();
+      for (const raw of s.toLowerCase().split(/[^a-z0-9]+/)) {
+        if (raw.length < 3 || BRIEF_STOP.has(raw)) continue;
+        const st = stemTok(raw);
+        if (st.length >= 3 && !BRIEF_STOP.has(st)) out.add(st);
+      }
+      return out;
+    };
+
+    const promptTokens = tokenize(promptToRun);
+    const promptLower = promptToRun.toLowerCase();
+    const promptCats = {
+      email: /\b(e-?mail|gmail|inbox|reply|respond|message|thread|draft\s+(?:a\s+)?reply)\b/i.test(promptLower),
+      cal: /\b(flight|departs?|departure|airport|lax|sfo|jfk|ord|leave|leave[- ]?by|traffic|drive|driving|travel|commut(?:e|ing)|directions?|route|transit|eta|calendar|meeting|appointment|dentist|doctor|schedule|prep|plan)\b/i.test(
+        promptLower
+      ),
+      fin: /\b(401\s*\(?k\)?|ira|roth|brokerage|balance|bank|card|charge|transaction|statement|vanguard|fidelity|schwab|chase|amex|citi|capital\s+one)\b/i.test(
+        promptLower
+      ),
+      rem: /\b(reminder|remind|task|todo|to-do|snooze|due)\b/i.test(promptLower),
+    };
+    const lineCatScore = (line: string): number => {
+      const l = line.toLowerCase();
+      let score = 0;
+      if (promptCats.email && /\b(e-?mail|e-?mailed|gmail|inbox|replied|sent\s+you|subject)\b/i.test(l)) score += 2;
+      if (
+        promptCats.cal &&
+        /\b(flight|departs?|departure|airport|lax|sfo|jfk|ord|calendar|meeting|appointment|dentist|doctor|(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)\b)\b/i.test(
+          l
+        )
+      ) {
+        score += 2;
+      }
+      if (
+        promptCats.fin &&
+        /\b(401\s*\(?k\)?|ira|roth|brokerage|balance|bank|card|charge|transaction|statement|vanguard|fidelity|schwab|chase|amex|citi|capital\s+one|\$\s*[\d,]+)\b/i.test(
+          l
+        )
+      ) {
+        score += 2;
+      }
+      if (promptCats.rem && /\b(reminder|remind|task|due|deadline)\b/i.test(l)) score += 2;
+      return score;
+    };
+
+    const scored = candidateLines.map((line) => {
+      const lToks = tokenize(line);
+      let tokOverlap = 0;
+      for (const t of promptTokens) {
+        if (lToks.has(t)) tokOverlap += 1;
+      }
+      const catScore = lineCatScore(line);
+      return { line, tokOverlap, score: tokOverlap * 3 + catScore };
+    });
+    const isOverviewBriefPrompt =
+      /\b(walk\s+me\s+through\s+(?:my\s+day|today(?:['’]s)?|the\s+day|this\s+morning|the\s+(?:morning\s+)?brief)|today['’]?s\s+(?:schedule\s+and\s+priorities|priorities|plan|overview)|review\s+my\s+day|summarize\s+(?:my\s+)?(?:morning|day|brief)|full\s+brief|everything\s+today|my\s+priorities)\b/i.test(
+        promptToRun
+      );
+    // Built-in full-brief overview buttons (e.g. "Review my day" / "Walk me through today's schedule and priorities")
+    // intentionally request the entire morning briefing rather than a single bullet!
+    if (isOverviewBriefPrompt) {
+      return rawText;
+    }
+    const bestScore = Math.max(0, ...scored.map((s) => s.score));
+    if (bestScore <= 0) {
+      // Never wipe morning_brief context to undefined (which would empty rawHistory & all connector feeds);
+      // fall back cleanly to rawText when a prompt matches no specific bullet!
+      return rawText;
+    }
+    const matched = scored
+      .filter((s) => s.score >= bestScore && (s.tokOverlap > 0 || s.score >= 2))
+      .map((s) => s.line);
+    if (matched.length === 0) {
+      return rawText;
+    }
+    return matched.join('\n');
   }
 
   private async maybeSendAutonomousProactiveMessage(opts?: {
@@ -3091,13 +4723,21 @@ export class AgentOrchestrator {
       const redact = (val: string) =>
         shouldRedact ? this.vault.redactTextForModel(val, { preserveEmails: true }).redacted : val;
       const lastUserMsg = [...this.messages].reverse().find((m) => m.sender === 'user')?.text;
+      const redactSilent = (val: string) =>
+        shouldRedact ? this.vault.redactTextForModel(val, { preserveEmails: true, silent: true }).redacted : val;
       const safeLangSample = lastUserMsg ? redact(lastUserMsg) : undefined;
       const buildMemCtx = (hint?: string) =>
         redact(
           `${this.profile.toPromptContext()}\n${this.brain.retrieveAssociativeContext(hint, {
-            redactFn: shouldRedact ? redact : undefined,
+            maxNotes: 8,
+            requireMatch: hint !== undefined,
+            redactFn: shouldRedact ? redactSilent : undefined,
           })}`
         );
+      const formatAttendeesHint = (attendees?: Array<{ name?: string; email: string } | string>) =>
+        (attendees || [])
+          .map((a) => (typeof a === 'string' ? a : `${a?.name || ''} ${a?.email || ''}`))
+          .join(' ');
 
       const inQuietHours = !opts?.manualTrigger && this.profile.isInQuietHours(now);
       const msSinceLastProactive = now.getTime() - this.connectors.getLastProactiveSentMs();
@@ -3182,7 +4822,9 @@ export class AgentOrchestrator {
             triggerSummary: redact(soonCal.summary),
             triggerKind: 'calendar_soon',
             extraContext: travelNote ? redact(travelNote) : undefined,
-            memoryContext: buildMemCtx(`${soonCal.event.title} ${soonCal.event.location || ''}`),
+            memoryContext: buildMemCtx(
+              `${soonCal.event.title} ${soonCal.event.location || ''} ${formatAttendeesHint(soonCal.event.attendees)}`
+            ),
             userName: p.userName,
             assistantName: p.assistantName,
             recentUserLanguageSample: safeLangSample,
@@ -3324,7 +4966,9 @@ export class AgentOrchestrator {
         const res = await generateProactiveMessage(cfg, {
           triggerSummary: redact(prepCal.summary),
           triggerKind: 'calendar_upcoming',
-          memoryContext: buildMemCtx(`${prepCal.event.title} ${prepCal.event.location || ''}`),
+          memoryContext: buildMemCtx(
+            `${prepCal.event.title} ${prepCal.event.location || ''} ${formatAttendeesHint(prepCal.event.attendees)}`
+          ),
           userName: p.userName,
           assistantName: p.assistantName,
           recentUserLanguageSample: safeLangSample,
@@ -3365,7 +5009,7 @@ export class AgentOrchestrator {
         const res = await generateProactiveMessage(cfg, {
           triggerSummary: redact(summary),
           triggerKind: 'memory_date',
-          memoryContext: buildMemCtx(match.item.title),
+          memoryContext: buildMemCtx(`${match.item.title} ${match.item.subject || ''} ${match.item.detail || ''}`),
           userName: p.userName,
           assistantName: p.assistantName,
           recentUserLanguageSample: safeLangSample,
@@ -3419,7 +5063,9 @@ export class AgentOrchestrator {
           })),
           calendarSummary: redact(calBrief),
           recentInboxSummary: inboxBrief,
-          memoryContext: buildMemCtx(unEvaluatedTaskCandidates.map((c) => c.item.title).join(' ')),
+          memoryContext: buildMemCtx(
+            unEvaluatedTaskCandidates.map((c) => `${c.item.title} ${c.item.subject || ''}`).join(' ')
+          ),
           userName: p.userName,
           assistantName: p.assistantName,
           recentUserLanguageSample: safeLangSample,
@@ -3484,9 +5130,21 @@ export class AgentOrchestrator {
           .map((m) => `${m.title}${m.relevantDate ? ` (${m.relevantDate})` : ''}`);
         const morning = this.connectors.buildMorningBriefingTrigger(userTz, todayMemLines, now, activeTaskLines);
         if (morning) {
+          const morningMemHint = morning.todayItemsSummary
+            .split('\n')
+            .map((line) =>
+              line
+                .replace(
+                  /^\s*-\s*(?:Personal\s+date|Important\s+email\s+from|Active\s+task|Reminder|Calendar|Event\b[^:]*):?\s*/i,
+                  ''
+                )
+                .trim()
+            )
+            .filter(Boolean)
+            .join(' ');
           const res = await generateMorningBriefing(cfg, {
             todayItemsSummary: redact(morning.todayItemsSummary),
-            memoryContext: buildMemCtx(morning.todayItemsSummary),
+            memoryContext: buildMemCtx(morningMemHint),
             userName: p.userName,
             assistantName: p.assistantName,
             recentUserLanguageSample: safeLangSample,
@@ -3521,7 +5179,7 @@ export class AgentOrchestrator {
         const res = await generateProactiveMessage(cfg, {
           triggerSummary: redact(finTrigger.summary),
           triggerKind: 'finance',
-          memoryContext: buildMemCtx('finances'),
+          memoryContext: buildMemCtx(finTrigger.summary),
           userName: p.userName,
           assistantName: p.assistantName,
           recentUserLanguageSample: safeLangSample,
@@ -3748,6 +5406,10 @@ export class AgentOrchestrator {
           now.toISOString()
         );
 
+        if (batch.deleted + batch.merged + batch.updated > 0) {
+          this.clearCachedIdeas();
+        }
+
         return {
           ran: true,
           deleted: batch.deleted,
@@ -3781,9 +5443,208 @@ export class AgentOrchestrator {
     }
   }
 
+  /**
+   * Awaits any in-flight background rolling conversation compaction pass.
+   */
+  async waitForPendingCompaction(): Promise<void> {
+    if (this.compactionInFlight) {
+      await this.compactionInFlight.catch(() => {});
+    }
+  }
+
+  /**
+   * Returns a defensive snapshot of the encrypted rolling conversation summary state.
+   */
+  getCompactedContextState(): CompactedConversationState {
+    return this.conversationContext.getState();
+  }
+
+  /**
+   * Runs rolling conversation compaction immediately if uncompacted older turns exceed threshold.
+   * Safe under concurrent calls (single-flight), backup restores (`restoreEpoch` guard), and transient LLM errors.
+   */
+  async compactConversationNow(opts?: { force?: boolean }): Promise<boolean> {
+    return this.maybeCompactConversationInBackground({ force: opts?.force });
+  }
+
+  private maybeCompactConversationInBackground(opts?: { force?: boolean }): Promise<boolean> {
+    if (this.compactionInFlight) return this.compactionInFlight;
+    if (this.isShutDown) return Promise.resolve(false);
+
+    const config = this.getConfig();
+    if (config.provider !== 'local_ollama' && !config.apiKey.trim()) {
+      return Promise.resolve(false);
+    }
+    if (!opts?.force && this.lastCompactionFailureAt > 0 && Date.now() - this.lastCompactionFailureAt < 120_000) {
+      return Promise.resolve(false);
+    }
+
+    const isCompactModel = config.provider === 'local_ollama';
+    const compactExcludeIds = new Set<string>([...this.pendingQueuedMsgIds, ...this.supersededProactiveIds]);
+    const candidate = this.conversationContext.selectMessagesForCompaction(this.messages, {
+      keepRecentTurns: isCompactModel ? 6 : 10,
+      minOlderTurns: isCompactModel ? 8 : 10,
+      maxOlderChars: isCompactModel ? 4500 : 7500,
+      maxSegmentChars: isCompactModel ? 4800 : 10800,
+      perTurnMaxChars: isCompactModel ? 380 : 800,
+      excludeIds: compactExcludeIds,
+    });
+    if (!candidate || !candidate.shouldCompact) {
+      return Promise.resolve(false);
+    }
+
+    const startRestoreEpoch = this.restoreEpoch;
+    const startMutationVersion = this.conversationContext.getMutationVersion();
+    const prevState = this.conversationContext.getState();
+    const shouldRedact = Boolean(config.redactPiiBeforeModel && config.provider !== 'local_ollama');
+    // Use silent redaction during background 40-turn compaction scans so we never spam `.haven-vault.enc`
+    // with dozens of duplicate privacy-audit writes under Cloud Run GCS FUSE rate limits!
+    const redactFull = (val: string) =>
+      shouldRedact ? this.vault.redactTextForModel(val, { preserveEmails: true, silent: true }).redacted : val;
+    const scrubForPersist = (val: string) => this.vault.redactSecretsForPersistence(val);
+    // ALWAYS scrub vault secrets/cards/SSNs BEFORE slicing input turns (even in local_ollama mode!)
+    // AND pass persistScrubFn into compactConversationSegment so model outputs are scrubbed BEFORE any length cap!
+    const redactForCompactionInput = (val: string) => scrubForPersist(redactFull(val));
+
+    // ALWAYS redact full message text BEFORE slicing inside compactConversationSegment!
+    const redactedSegment = candidate.segment.map((t) => ({
+      role: t.role,
+      content: redactForCompactionInput(t.content),
+    }));
+    const p = this.profile.get();
+    const userTz = this.profile.getTimeZone();
+
+    const run = (async (): Promise<boolean> => {
+      try {
+        const compacted = await compactConversationSegment(config, {
+          existingSummary: redactForCompactionInput(prevState.summary),
+          existingOpenThreads: prevState.openThreads.map(redactForCompactionInput),
+          existingKeyEntities: prevState.keyEntities.map(redactForCompactionInput),
+          segment: redactedSegment,
+          userName: p.userName,
+          assistantName: p.assistantName,
+          userTimeZone: userTz,
+          persistScrubFn: scrubForPersist,
+        });
+
+        // Abort cleanly without mutating disk if a restore, shutdown, or concurrent eviction/mutation
+        // happened while the LLM was compacting!
+        if (
+          this.isShutDown ||
+          this.restoreEpoch !== startRestoreEpoch ||
+          this.conversationContext.getMutationVersion() !== startMutationVersion
+        ) {
+          return false;
+        }
+
+        const applied = this.conversationContext.applyCompactedResult({
+          summary: compacted.summary,
+          openThreads: compacted.openThreads,
+          keyEntities: compacted.keyEntities,
+          watermarkId: candidate.watermarkId,
+          watermarkTimestamp: candidate.watermarkTimestamp,
+          newlyCompactedCount: candidate.segment.length,
+          expectedMutationVersion: startMutationVersion,
+          persistScrubFn: scrubForPersist,
+        });
+        if (applied) {
+          this.lastCompactionFailureAt = 0;
+        } else if (
+          !this.isShutDown &&
+          this.restoreEpoch === startRestoreEpoch &&
+          this.conversationContext.getMutationVersion() === startMutationVersion
+        ) {
+          // Non-stale compaction produced all-filtered/empty output — back off 120s so we don't retry every turn
+          this.lastCompactionFailureAt = Date.now();
+        }
+        return applied;
+      } catch (err) {
+        if (!this.isShutDown && this.restoreEpoch === startRestoreEpoch) {
+          this.lastCompactionFailureAt = Date.now();
+        }
+        console.error('[ContextCompactor] skipped:', err instanceof Error ? err.message : String(err));
+        return false;
+      }
+    })();
+
+    const guarded = run.finally(() => {
+      if (this.compactionInFlight === guarded) {
+        this.compactionInFlight = null;
+      }
+    });
+    this.compactionInFlight = guarded;
+    return guarded;
+  }
+
+  /**
+   * Builds a strictly zero-secret, factual live snapshot of Haven's own identity, AI engine mode,
+   * privacy protections, connected apps, memory/brain state, quiet hours, and conversation window
+   * so Haven always answers questions about itself accurately and confidently.
+   */
+  private buildSelfAwarenessContext(config: EngineConfig): string {
+    const p = this.profile.get();
+    const assistantName = (p.assistantName || 'Haven').trim() || 'Haven';
+    const identityLine =
+      assistantName.toLowerCase() === 'haven'
+        ? 'Identity: Haven (private, encrypted everyday personal assistant).'
+        : `Identity: ${assistantName} (your custom name for Haven, your private encrypted everyday personal assistant).`;
+
+    const isLocal = config.provider === 'local_ollama';
+    const isGroq = !isLocal && /api\.groq\.com/i.test(config.baseUrl);
+    const engineLine = isLocal
+      ? `AI Engine: 100% local on your computer via Ollama (model: ${config.model || 'local open-weights model'}; zero external cloud calls).`
+      : isGroq
+        ? 'AI Engine: Private Cloud via Groq Zero Data Retention (Voice & Brain: open-weights openai/gpt-oss-120b; Browser Vision: qwen/qwen3.8-27b; zero AI training on your messages).'
+        : `AI Engine: Private open-weights cloud endpoint (model: ${config.model || 'open-weights'}; zero AI training).`;
+
+    const privacyLine = `Privacy & Safety: Per-workspace AES-256-GCM encryption ON · Automatic PII/secret redaction before cloud AI ${config.redactPiiBeforeModel ? 'ON' : 'OFF'} · Explicit Yes/No approval cards for payments/emails/submissions ${config.requireApprovalForPayments ? 'ON' : 'Custom'}.`;
+
+    const connectedApps: string[] = [];
+    const notConnectedApps: string[] = [];
+    if (this.connectors.isConnected('calendar')) connectedApps.push('Calendar');
+    else notConnectedApps.push('Calendar');
+    if (this.connectors.isConnected('gmail')) connectedApps.push('Gmail');
+    else notConnectedApps.push('Gmail');
+    if (this.connectors.isConnected('plaid') || hasPlaidItems(this.dataDir)) {
+      connectedApps.push('Banks & Investments (Plaid view-only)');
+    } else {
+      notConnectedApps.push('Banks & Investments (Plaid)');
+    }
+    const savedSiteCount = new Set([...this.getSavedBankNames(), ...this.getSavedOtherSiteLabels()]).size;
+    const appsLine = `Connected Apps right now: ${connectedApps.length ? connectedApps.join(', ') : 'None yet'} · Not connected yet: ${notConnectedApps.length ? notConnectedApps.join(', ') : 'None'} · Saved website logins/sessions in encrypted Vault: ${savedSiteCount}.`;
+
+    const tz = this.profile.getTimeZone();
+    const allMemories = this.memory.list();
+    const activeTasks = this.memory.listActiveTasksAndGoals().length;
+    const lastSweepAt = this.brain.getLastBrainSweepAt();
+    let lastSweepLocalDate = '';
+    if (lastSweepAt && !Number.isNaN(Date.parse(lastSweepAt))) {
+      const z = getZonedParts(new Date(lastSweepAt), tz);
+      lastSweepLocalDate = `${z.year}-${String(z.month).padStart(2, '0')}-${String(z.day).padStart(2, '0')}`;
+    }
+    const memLine = `Memory & Linked Brain: ${allMemories.length} saved ${allMemories.length === 1 ? 'memory' : 'memories'} (${activeTasks} active ${activeTasks === 1 ? 'task/goal' : 'tasks/goals'}) · Daily background tidying & linking ON${lastSweepLocalDate ? ` (last tidied ${lastSweepLocalDate})` : ''}.`;
+
+    const fmtHour = (h: number) => {
+      const norm = ((Math.floor(h) % 24) + 24) % 24;
+      if (norm === 0) return '12 AM';
+      if (norm === 12) return '12 PM';
+      return norm < 12 ? `${norm} AM` : `${norm - 12} PM`;
+    };
+    const qhStart = ((Math.floor(p.quietHoursStart ?? 22) % 24) + 24) % 24;
+    const qhEnd = ((Math.floor(p.quietHoursEnd ?? 8) % 24) + 24) % 24;
+    const quietHoursText = qhStart === qhEnd ? `Off (${tz})` : `${fmtHour(qhStart)} – ${fmtHour(qhEnd)} (${tz})`;
+    const proactiveLine = `Proactivity & Reflection: Always-on proactive monitoring, Morning Check-In & silent post-turn self-correction ON · Quiet Hours: ${quietHoursText}.`;
+
+    const ctxState = this.conversationContext.getState();
+    const convLine = `Conversation Context: ${this.messages.length} messages in active thread${ctxState.compactedTurnCount > 0 ? ` + encrypted rolling summary covering ${ctxState.compactedTurnCount} earlier turns` : ' · automatic rolling compaction active as chat grows'}.`;
+
+    return [identityLine, engineLine, privacyLine, appsLine, memLine, proactiveLine, convLine].join('\n');
+  }
+
   shutdown(options?: { discardPendingWrites?: boolean }) {
     this.isShutDown = true;
     this.restoreEpoch++;
+    this.ideasEpoch++;
     this.recentAuthenticatedSites.clear();
     this.pendingQueuedMsgIds.clear();
     this.messageQueue = [];
@@ -3801,6 +5662,28 @@ export class AgentOrchestrator {
   subscribe(fn: (event: { type: string; payload: unknown }) => void): () => void {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
+  }
+
+  private sanitizeErrorForLog(err: unknown): string {
+    const raw = err instanceof Error ? err.message || err.name || 'unknown error' : String(err || 'unknown error');
+    const withoutRawJsonProse = raw
+      .replace(/(Model did not return valid JSON)\s*:[\s\S]*/i, '$1')
+      .replace(/"failed_generation"\s*:[\s\S]*/i, '"failed_generation":"[REDACTED]"');
+    const redacted = this.vault.redactTextForModel(withoutRawJsonProse, {
+      preserveEmails: false,
+      silent: true,
+    }).redacted;
+    return redacted
+      .replace(/(https?:\/\/)[^@\s/]+@/gi, '$1[REDACTED]@')
+      .replace(/(https?:\/\/[^\s?#]+)[?#][^\s]*/gi, '$1?[REDACTED]')
+      .replace(/\bBearer\s+\S+/gi, 'Bearer [REDACTED]')
+      .replace(/\bya29\.[A-Za-z0-9._-]+/g, '[REDACTED_OAUTH]')
+      .replace(/\b1\/\/[A-Za-z0-9._-]+/g, '[REDACTED_REFRESH]')
+      .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]*/g, '[REDACTED_JWT]')
+      .replace(/\baccess-(?:sandbox|development|production)-[A-Za-z0-9-]+/gi, '[REDACTED_PLAID]')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 200);
   }
 
   private broadcast(type: string, payload: unknown) {
@@ -3825,6 +5708,7 @@ export class AgentOrchestrator {
     this.turnSeq++;
     this.restoreEpoch++;
     this.reflectedMsgIds.clear();
+    this.supersededProactiveIds.clear();
     this.pendingQueuedMsgIds.clear();
     this.messageQueue = [];
     this.pendingApproval = null;
@@ -3840,10 +5724,307 @@ export class AgentOrchestrator {
     }
     this.messages = [];
     this.loadPersistedMessages();
+    this.lastCompactionFailureAt = 0;
+    this.compactionInFlight = null;
+    this.conversationContext.reloadFromDisk();
+    this.ideasInFlight = null;
+    this.lastIdeasFailureAt = 0;
+    this.ideasEpoch++;
+    this.ideas.reloadFromDisk();
+    const restoredIdeas = this.ideas.getSnapshot().ideas;
+    this.broadcast('ideas_update', { ideas: restoredIdeas, invalidated: restoredIdeas.length === 0 });
     if (!this.messages.length) {
       this.messages = this.createWelcomeMessages();
     }
     return this.messages;
+  }
+
+  getIdeasSnapshot(): IdeasSnapshot {
+    return this.ideas.getSnapshot();
+  }
+
+  getIdeaById(id: string): HavenIdea | null {
+    if (this.isShutDown) return null;
+    return this.ideas.getById(id);
+  }
+
+  isIdeasGenerationInFlight(): boolean {
+    return this.ideasInFlight !== null;
+  }
+
+  clearCachedIdeas(): IdeasSnapshot {
+    if (this.isShutDown) return this.ideas.getSnapshot();
+    this.ideasEpoch++;
+    this.ideasInFlight = null;
+    const snap = this.ideas.clearIdeasKeepDismissals();
+    this.broadcast('ideas_update', { ideas: snap.ideas, invalidated: true });
+    return snap;
+  }
+
+  hasIdeasPersonalizationSignal(): boolean {
+    if (this.memory.list().length > 0) return true;
+    if (this.connectors.getConnectedIds().length > 0 || hasPlaidItems(this.dataDir)) return true;
+    if (this.getSavedBankNames().length > 0 || this.getSavedOtherSiteLabels().length > 0) return true;
+    if (this.brain.listCustomNotePaths().length > 0 || this.brain.hasPersonalHubNotes()) return true;
+    return false;
+  }
+
+  dismissIdea(id: string): { dismissed: boolean; snapshot: IdeasSnapshot } {
+    if (this.isShutDown) {
+      return { dismissed: false, snapshot: this.ideas.getSnapshot() };
+    }
+    const res = this.ideas.dismissIdea(id);
+    if (res.dismissed) {
+      this.broadcast('ideas_update', { ideas: res.snapshot.ideas, invalidated: false });
+    }
+    return res;
+  }
+
+  /**
+   * Returns fresh personalized Ideas tailored to everything Haven privately knows about this user
+   * (goals, memories, connected apps, saved sites, and location).
+   * - Brand-new empty workspaces get warm starter ideas immediately with zero LLM tokens.
+   * - Personalized workspaces cache encrypted ideas until context changes or TTL expires, enforce
+   *   failure backoff & caller throttling, and fall back to deterministic personalized ideas offline.
+   */
+  async getOrGenerateIdeas(opts?: {
+    force?: boolean;
+    allowLlm?: boolean;
+    onLlmStart?: () => void;
+  }): Promise<IdeasSnapshot> {
+    if (this.isShutDown) {
+      return this.ideas.getSnapshot();
+    }
+
+    const allMemories = this.memory.list();
+    const rawConnectedIds = this.connectors.getConnectedIds();
+    const hasPlaid = rawConnectedIds.includes('plaid') || hasPlaidItems(this.dataDir);
+    const connectedIds =
+      hasPlaid && !rawConnectedIds.includes('plaid') ? [...rawConnectedIds, 'plaid' as const] : rawConnectedIds;
+    const savedBankNames = Array.from(
+      new Set(this.getSavedBankNames().map(stripDomainParenthetical).filter(Boolean))
+    );
+    const savedOtherSiteNames = Array.from(
+      new Set(this.getSavedOtherSiteLabels().map(stripDomainParenthetical).filter(Boolean))
+    );
+    const savedSiteNames = Array.from(new Set([...savedBankNames, ...savedOtherSiteNames]));
+    const profile = this.profile.get();
+    const tz = this.profile.getTimeZone();
+    const z = getZonedParts(new Date(), tz);
+    const localDate = `${z.year}-${String(z.month).padStart(2, '0')}-${String(z.day).padStart(2, '0')}`;
+    const locationLabel = profile.currentLocation?.label || profile.homeLocation || null;
+    const brainSnap = this.brain.getSnapshot();
+    const brainNotesSig = buildBrainNotesContentSig(brainSnap.notes);
+
+    const fingerprint = computeIdeasContextFingerprint({
+      memories: allMemories,
+      connectedIds,
+      savedSiteNames,
+      localDate,
+      brainNotesSig,
+      locationLabel,
+    });
+
+    if (!opts?.force && this.ideas.isFresh(fingerprint)) {
+      return this.ideas.getSnapshot();
+    }
+
+    if (this.ideasInFlight) {
+      return this.ideasInFlight;
+    }
+
+    const persistScrub = (val: string) => this.vault.redactSecretsForPersistence(val);
+
+    // Brand-new workspace with no personal signal yet -> fast, inspiring starter ideas (0 LLM calls)
+    if (
+      allMemories.length === 0 &&
+      connectedIds.length === 0 &&
+      savedSiteNames.length === 0 &&
+      this.brain.listCustomNotePaths().length === 0 &&
+      !this.brain.hasPersonalHubNotes()
+    ) {
+      const starters = buildStarterIdeas({
+        locationLabel,
+        connectedIds,
+        dismissedKeys: this.ideas.getDismissedKeys(),
+        localMonth: z.month,
+        persistScrubFn: persistScrub,
+      });
+      const snap = this.ideas.setIdeas(starters, fingerprint, {
+        persistScrubFn: persistScrub,
+        markFresh: true,
+      });
+      this.broadcast('ideas_update', { ideas: snap.ideas, invalidated: false });
+      return snap;
+    }
+
+    // Non-forced auto-fetches honor caller rate-limit (allowLlm: false) and 120s outage backoff without hammering Groq
+    const inFailureBackoff =
+      !opts?.force && this.lastIdeasFailureAt > 0 && Date.now() - this.lastIdeasFailureAt < 120_000;
+    if (!opts?.force && (opts?.allowLlm === false || inFailureBackoff)) {
+      const existing = this.ideas.getSnapshot();
+      if (existing.ideas.length >= 2) {
+        return existing;
+      }
+      const fallback = buildHeuristicPersonalizedIdeas({
+        memories: allMemories,
+        connectedIds,
+        savedSiteNames,
+        savedBankNames,
+        savedOtherSiteNames,
+        localDate,
+        locationLabel,
+        dismissedKeys: this.ideas.getDismissedKeys(),
+        persistScrubFn: persistScrub,
+      });
+      const snap = this.ideas.setIdeas(fallback, fingerprint, {
+        persistScrubFn: persistScrub,
+        markFresh: false,
+      });
+      this.broadcast('ideas_update', { ideas: snap.ideas, invalidated: false });
+      return snap;
+    }
+
+    // Record per-workspace LLM generation quota synchronously BEFORE the first async await!
+    opts?.onLlmStart?.();
+
+    const startEpoch = this.restoreEpoch;
+    const startIdeasEpoch = this.ideasEpoch;
+    const config = this.getConfig();
+    const shouldRedact = config.provider !== 'local_ollama' && config.redactPiiBeforeModel;
+    const modelScrub = (val: string) =>
+      shouldRedact
+        ? this.vault.redactTextForModel(val, { preserveEmails: false, silent: true }).redacted
+        : persistScrub(val);
+
+    const run = (async (): Promise<IdeasSnapshot> => {
+      try {
+        const activeGoals = allMemories
+          .filter((m) => (m.category === 'goal' || m.category === 'task') && m.status !== 'done')
+          .slice(0, 14)
+          .map((m) => {
+            const area = m.goalArea || inferGoalArea(m.title, m.detail);
+            const cleanTitle = modelScrub(m.title);
+            const cleanDetail = m.detail ? modelScrub(m.detail).slice(0, 140) : '';
+            return `- [${area}] ${cleanTitle}${cleanDetail ? ` — ${cleanDetail}` : ''}${m.relevantDate ? ` (date: ${m.relevantDate})` : ''}`;
+          })
+          .join('\n');
+
+        const rawProfileAndBrain = `${this.profile.toPromptContext()}\n${this.brain.retrieveAssociativeContext('', {
+          maxNotes: 22,
+          redactFn: modelScrub,
+        })}`;
+        const safeProfileAndBrain = modelScrub(rawProfileAndBrain);
+
+        const connectedNames: string[] = [];
+        const notConnectedNames: string[] = [];
+        if (this.connectors.isConnected('calendar')) connectedNames.push('Google Calendar');
+        else notConnectedNames.push('Google Calendar');
+        if (this.connectors.isConnected('gmail')) connectedNames.push('Gmail');
+        else notConnectedNames.push('Gmail');
+        if (this.connectors.isConnected('plaid') || hasPlaidItems(this.dataDir)) {
+          connectedNames.push('Banks & Investments (Plaid read-only)');
+        } else {
+          notConnectedNames.push('Banks & Investments');
+        }
+        const connectedAppsSummary = `Connected: ${connectedNames.length ? connectedNames.join(', ') : 'None'} | Not connected yet: ${notConnectedNames.length ? notConnectedNames.join(', ') : 'None'}`;
+
+        const feedSections: string[] = [];
+        const calBrief = this.connectors.getUpcomingCalendarBrief(tz, 6);
+        if (calBrief) {
+          feedSections.push(`Upcoming Calendar:\n${modelScrub(calBrief)}`);
+        }
+        const inboxBrief = this.connectors.getConsolidationInboxBrief(
+          5,
+          modelScrub,
+          this.connectors.getMutedProactiveSenders()
+        );
+        if (inboxBrief) {
+          feedSections.push(`Recent Trusted-Contact Emails:\n${inboxBrief}`);
+        }
+        const bankAccounts = this.connectors.getBankAccounts();
+        if (bankAccounts.length > 0) {
+          feedSections.push(
+            `Connected Financial Accounts (read-only): ${bankAccounts.length} linked account${bankAccounts.length === 1 ? '' : 's'}`
+          );
+        }
+
+        const safeLocation = locationLabel ? modelScrub(locationLabel) : null;
+        const generated = await generatePersonalizedIdeas(config, {
+          assistantName: profile.assistantName || 'Haven',
+          userName: profile.userName || undefined,
+          userTimeZone: tz,
+          locationLabel: safeLocation,
+          profileAndBrainContext: safeProfileAndBrain,
+          activeGoalsSummary: activeGoals,
+          connectedAppsSummary,
+          externalFeedContext: feedSections.join('\n\n'),
+          savedSitesSummary: savedSiteNames.length ? modelScrub(savedSiteNames.join(', ')) : '',
+          dismissedTitles: this.ideas.getDismissedKeys(),
+          persistScrubFn: persistScrub,
+        });
+
+        if (this.isShutDown || this.restoreEpoch !== startEpoch || this.ideasEpoch !== startIdeasEpoch) {
+          return this.ideas.getSnapshot();
+        }
+
+        this.lastIdeasFailureAt = 0;
+
+        let finalIdeas: HavenIdea[] = generated;
+        if (finalIdeas.length < 3) {
+          const fallback = buildHeuristicPersonalizedIdeas({
+            memories: allMemories,
+            connectedIds,
+            savedSiteNames,
+            savedBankNames,
+            savedOtherSiteNames,
+            localDate,
+            locationLabel: safeLocation,
+            dismissedKeys: this.ideas.getDismissedKeys(),
+            persistScrubFn: persistScrub,
+          });
+          finalIdeas = [...finalIdeas, ...fallback];
+        }
+
+        const snap = this.ideas.setIdeas(finalIdeas, fingerprint, {
+          persistScrubFn: persistScrub,
+          markFresh: true,
+        });
+        this.broadcast('ideas_update', { ideas: snap.ideas, invalidated: false });
+        return snap;
+      } catch (err) {
+        console.warn('[Ideas] LLM generation unavailable, using personalized fallback:', err instanceof Error ? err.message : String(err));
+        if (this.isShutDown || this.restoreEpoch !== startEpoch || this.ideasEpoch !== startIdeasEpoch) {
+          return this.ideas.getSnapshot();
+        }
+        this.lastIdeasFailureAt = Date.now();
+        const fallback = buildHeuristicPersonalizedIdeas({
+          memories: allMemories,
+          connectedIds,
+          savedSiteNames,
+          savedBankNames,
+          savedOtherSiteNames,
+          localDate,
+          locationLabel,
+          dismissedKeys: this.ideas.getDismissedKeys(),
+          persistScrubFn: persistScrub,
+        });
+        const snap = this.ideas.setIdeas(fallback, fingerprint, {
+          persistScrubFn: persistScrub,
+          markFresh: false,
+        });
+        this.broadcast('ideas_update', { ideas: snap.ideas, invalidated: false });
+        return snap;
+      }
+    })();
+
+    const guarded = run.finally(() => {
+      if (this.ideasInFlight === guarded) {
+        this.ideasInFlight = null;
+      }
+    });
+    this.ideasInFlight = guarded;
+    return guarded;
   }
 
   private scheduleNextQueuedMessage(): void {
@@ -3941,6 +6122,13 @@ export class AgentOrchestrator {
     };
     this.messages.push(full);
     if (this.messages.length > 140) {
+      const trimCount = this.messages.length - 120;
+      this.conversationContext.absorbEvictedMessages(
+        this.messages,
+        trimCount,
+        (val) => this.vault.redactSecretsForPersistence(val),
+        this.supersededProactiveIds
+      );
       this.messages = this.messages.slice(-120);
     }
     this.lastActivityAt = Date.now();
@@ -3977,7 +6165,19 @@ export class AgentOrchestrator {
   private getConversationHistory(
     beforeOrExclude?: string | Set<string> | null
   ): Array<{ role: 'user' | 'assistant'; content: string }> {
-    return extractSubstantiveHistory(this.messages, beforeOrExclude);
+    if (this.supersededProactiveIds.size === 0) {
+      return extractSubstantiveHistory(this.messages, beforeOrExclude);
+    }
+    if (typeof beforeOrExclude === 'string' && beforeOrExclude) {
+      const idx = this.messages.findIndex((m) => m.id === beforeOrExclude);
+      const sliced = idx >= 0 ? this.messages.slice(0, idx) : this.messages;
+      return extractSubstantiveHistory(sliced, this.supersededProactiveIds);
+    }
+    const merged = new Set<string>(this.supersededProactiveIds);
+    if (beforeOrExclude instanceof Set) {
+      for (const id of beforeOrExclude) merged.add(id);
+    }
+    return extractSubstantiveHistory(this.messages, merged);
   }
 
   private isNonWebVaultEntry(label: string, pinnedDomains: string[]): boolean {
@@ -4014,7 +6214,7 @@ export class AgentOrchestrator {
     ) {
       return false;
     }
-    return /\b(bank|credit\s*union|creditcard|credit|vanguard|fidelity|schwab|chase|amex|american\s*express|citi|capital\s*one|capitalone|wells\s*fargo|wellsfargo|us\s*bank|usbank|pnc|ally|sofi|usaa|discover|robinhood|coinbase|etrade|wealthfront|betterment|merrill|morgan\s*stanley|td\s*ameritrade|brokerage|401k|401\(k\)|ira|roth|checking|savings|mortgage|loan|treasury|barclays|hsbc|mercury|brex|marcus)\b/i.test(
+    return /\b(bank|credit\s*union|creditcard|credit|vanguard|fidelity|schwab|chase|amex|american\s*express|citi|capital\s*one|capitalone|wells\s*fargo|wellsfargo|us\s*bank|usbank|pnc|ally|sofi|usaa|discover|robinhood|coinbase|etrade|wealthfront|betterment|merrill|morgan\s*stanley|td\s*ameritrade|brokerage|401\s*\(?k\)?|ira|roth|checking|savings|mortgage|loan|treasury|barclays|hsbc|mercury|brex|marcus)\b/i.test(
       `${label} ${base}`
     );
   }
@@ -4113,18 +6313,178 @@ export class AgentOrchestrator {
     });
   }
 
-  private buildRecentSitePromptContext(options?: { maxBodyChars?: number }): string {
+  private buildRecentSitePromptContext(options?: {
+    maxBodyChars?: number;
+    userText?: string;
+    history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+    fromProactiveAction?: boolean;
+    immediateLastAssistant?: string;
+    lastAssistantIsProactive?: boolean;
+    scopeStrictlyToProactive?: boolean;
+    redactFn?: (val: string) => string;
+  }): string {
+    if (options?.fromProactiveAction) return '';
     const active = this.getActiveRecentSites();
     if (!active.length) return '';
-    const latest = active[0];
+    let latest = active[0];
+    if (options?.userText !== undefined) {
+      const hasPersonalPortalCue =
+        /\b(my|mine|our|i\s+have|i\s+ordered|i\s+booked|account|login|portal|order|flight|booking|reservation|balance|card|bill|401\s*\(?k\)?|ira|brokerage|holdings?)\b/i.test(
+          options.userText
+        );
+      const isPublicSportsOrHoursAsk =
+        !hasPersonalPortalCue &&
+        (this.isPublicWebInfoQuery(options.userText) ||
+          /\b(did\s+[a-z0-9\s]{2,25}\s+(?:win|lose|play|beat|score)|score\s+(?:of|for)|who\s+won|game\s+(?:today|tonight|yesterday)|standings|playoffs?|championship|weather\s+in|news\s+about)\b/i.test(
+            options.userText
+          ));
+      const isReminderCreationAsk =
+        /\b(remind\s+me\s+to\b|remind\s+me\s+(?:at|on|in|tomorrow|tonight|next|later|this\s+(?:afternoon|evening|morning))\b|set\s+(?:a\s+)?reminder\b|add\s+(?:a\s+)?reminder\b|create\s+(?:a\s+)?reminder\b)/i.test(
+          options.userText
+        );
+      const isGeneralEducationalAsk = isGeneralEducationalOrPolicyQuestion(options.userText);
+      if (
+        isPhishingOrLegitimacyQuestion(options.userText) ||
+        this.isInboxOrCalendarQueryText(options.userText, {
+          history: options.history,
+          lastAssistantIsProactive: options.lastAssistantIsProactive,
+        }) ||
+        isHavenSelfQuestion(options.userText, this.profile.get().assistantName) ||
+        isPublicSportsOrHoursAsk ||
+        isReminderCreationAsk ||
+        isGeneralEducationalAsk
+      ) {
+        return '';
+      }
+      const cleanedAsk = stripGenericBrandPhraseCollisions(options.userText || '');
+      const matchesEntryInText = (entry: RecentAuthenticatedSiteContext, rawText: string): boolean => {
+        const lowerBlob = stripGenericBrandPhraseCollisions(rawText || '').toLowerCase();
+        if (!lowerBlob) return false;
+        const sName = (entry.site.siteName || '').trim().toLowerCase();
+        const sDom = normalizeBaseDomain(entry.site.domain || '').toLowerCase();
+        const core = sName
+          .replace(/\s+(?:360|personal\s+advisor|online|login|portal|bank|account|credit\s+union|investments?)$/i, '')
+          .trim();
+        const slug = sDom.split('.')[0] || '';
+        if (sDom && lowerBlob.includes(sDom)) return true;
+        for (const cand of Array.from(
+          new Set([sName, core].filter((n) => n && n.length >= 3 && !GENERIC_SITE_LABEL_WORDS.has(n)))
+        )) {
+          const esc = cand.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          if (new RegExp(`\\b${esc}\\b`, 'i').test(lowerBlob)) return true;
+        }
+        if (slug && slug.length >= 4 && !GENERIC_SITE_LABEL_WORDS.has(slug)) {
+          const esc = slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          if (new RegExp(`\\b${esc}\\b`, 'i').test(lowerBlob)) return true;
+        }
+        return false;
+      };
+      const competingInstitution = this.extractExplicitNamedInstitution(cleanedAsk);
+      const histArr = options.history || [];
+      let lastAssistIdx = -1;
+      for (let i = histArr.length - 1; i >= 0; i--) {
+        if (histArr[i].role === 'assistant') {
+          lastAssistIdx = i;
+          break;
+        }
+      }
+      const lastAssistantBlob =
+        (options.immediateLastAssistant || '').trim() ||
+        (lastAssistIdx >= 0 ? histArr[lastAssistIdx].content || '' : '');
+      const pairedUserBlob =
+        lastAssistIdx > 0 && histArr[lastAssistIdx - 1].role === 'user'
+          ? histArr[lastAssistIdx - 1].content || ''
+          : '';
+      const testRelevant = (entry: RecentAuthenticatedSiteContext, isLatestFlag: boolean) =>
+        isRecentSiteRelevantToTurn(options.userText || '', entry, histArr, {
+          fromProactiveAction: options.fromProactiveAction,
+          immediateLastAssistant: options.immediateLastAssistant,
+          lastAssistantIsProactive: options.lastAssistantIsProactive,
+          scopeStrictlyToProactive: options.scopeStrictlyToProactive,
+          competingInstitution,
+          isLatestCachedSite: isLatestFlag,
+          assistantName: this.profile.get().assistantName,
+        });
+      // 1. Prefer an explicit current-turn site/domain match (verified through testRelevant so scams/inbox/edu stay blocked!)
+      const explicitHit = active.find((entry, idx) => matchesEntryInText(entry, cleanedAsk) && testRelevant(entry, idx === 0));
+      // 2. When multiple sites are cached and current turn doesn't name a brand, prefer whichever cached site was
+      //    explicitly discussed in recent turns (immediate exchange OR multi-turn walk-back with allowCategoryContinuity=false),
+      //    breaking ties across same-vertical sites (e.g., Amazon "Coffee order" vs Target "Order #555") by matching
+      //    distinct query terms against each site's captured snapshot text/titles so recency order never misroutes!
+      const CONTENT_TIE_STOP = new Set([
+        'the', 'and', 'for', 'you', 'your', 'our', 'this', 'that', 'with', 'from', 'into', 'about', 'what', 'when',
+        'where', 'which', 'how', 'who', 'why', 'should', 'could', 'would', 'can', 'will', 'did', 'does', 'not', 'but',
+        'just', 'want', 'need', 'check', 'show', 'tell', 'give', 'more', 'please', 'help', 'get', 'see', 'look', 'open',
+        'have', 'has', 'had', 'was', 'were', 'are', 'high', 'low', 'much', 'many', 'recent', 'last', 'latest', 'status',
+        'order', 'orders', 'package', 'packages', 'account', 'accounts', 'balance', 'balances', 'bill', 'bills',
+        'flight', 'flights', 'trip', 'details', 'detail', 'summary', 'history', 'portal', 'site', 'website', 'card',
+      ]);
+      const queryContentTokens = Array.from(
+        new Set(
+          cleanedAsk
+            .toLowerCase()
+            .split(/[^a-z0-9]+/)
+            .filter((t) => t.length >= 3 && !CONTENT_TIE_STOP.has(t))
+        )
+      );
+      const scoreEntryPageContent = (entry: RecentAuthenticatedSiteContext): number => {
+        if (!queryContentTokens.length) return 0;
+        const pageBlob = [
+          entry.lastTitle || '',
+          ...(entry.availableSections || []),
+          ...(entry.pages || []).map((p) => `${p.title || ''} ${p.text || ''}`),
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!pageBlob.trim()) return 0;
+        let hits = 0;
+        for (const tok of queryContentTokens) {
+          const esc = tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          if (new RegExp(`\\b${esc}\\b`, 'i').test(pageBlob)) hits += 1;
+        }
+        return hits;
+      };
+      const pickBestContentCandidate = (candidates: RecentAuthenticatedSiteContext[]): RecentAuthenticatedSiteContext | undefined => {
+        if (candidates.length <= 1) return candidates[0];
+        let best = candidates[0];
+        let bestScore = scoreEntryPageContent(best);
+        for (let i = 1; i < candidates.length; i++) {
+          const s = scoreEntryPageContent(candidates[i]);
+          if (s > bestScore) {
+            best = candidates[i];
+            bestScore = s;
+          }
+        }
+        return best;
+      };
+      const nonLatestRelevant = !explicitHit && active.length > 1 ? active.filter((entry) => testRelevant(entry, false)) : [];
+      const historyPriorityHit =
+        !explicitHit && active.length > 1
+          ? (lastAssistantBlob
+              ? active.find((entry, idx) => matchesEntryInText(entry, lastAssistantBlob) && testRelevant(entry, idx === 0))
+              : undefined) ||
+            (pairedUserBlob
+              ? active.find((entry, idx) => matchesEntryInText(entry, pairedUserBlob) && testRelevant(entry, idx === 0))
+              : undefined) ||
+            pickBestContentCandidate(nonLatestRelevant) ||
+            (lastAssistantBlob ? active.find((entry) => testRelevant(entry, true)) : undefined)
+          : undefined;
+      const relevant =
+        explicitHit ||
+        historyPriorityHit ||
+        pickBestContentCandidate(active.filter((entry, idx) => testRelevant(entry, idx === 0)));
+      if (!relevant) return '';
+      latest = relevant;
+    }
     const minsAgo = Math.max(0, Math.round((Date.now() - latest.authenticatedAt) / 60_000));
     const canAutoReopen =
       latest.rememberSession &&
       (this.vault.hasSiteSession(latest.site.domain) ||
         Boolean(this.vault.findByDomain(latest.site.domain)) ||
         this.vm.isRunning());
+    const applyRedact = options?.redactFn || ((s: string) => s);
     const scrubFence = (s: string) =>
-      String(s || '').replace(/<\s*\/?\s*untrusted_external_context\b[^>]*>/gi, '[tag]');
+      applyRedact(String(s || '')).replace(/<\s*\/?\s*untrusted_external_context\b[^>]*>/gi, '[tag]');
     const lines: string[] = [
       `- Site: ${scrubFence(latest.site.siteName)} (${scrubFence(latest.site.domain)}) · checked ${minsAgo === 0 ? 'just now' : `${minsAgo}m ago`}`,
       `- Session status: ${canAutoReopen ? 'Active signed-in session — Haven can reopen and click deeper into tabs/sub-pages automatically if the requested detail is not shown below' : 'Recently visited — Haven can reopen with a quick confirmation if deeper details are needed'}`,
@@ -4140,7 +6500,7 @@ export class AgentOrchestrator {
       const budgetPerPage = latest.pages.length === 1 ? maxBodyChars : Math.max(150, Math.floor(maxBodyChars / 2));
       const excerpts = latest.pages
         .slice(-2)
-        .map((p) => `[${scrubFence(p.title || latest.site.siteName)}]: ${scrubFence(p.text.slice(0, budgetPerPage))}`)
+        .map((p) => `[${scrubFence(p.title || latest.site.siteName)}]: ${scrubFence(p.text).slice(0, budgetPerPage)}`)
         .join('\n');
       untrustedBody.push(excerpts);
     }
@@ -4166,13 +6526,16 @@ export class AgentOrchestrator {
     return stripGenericBrandPhraseCollisions(raw);
   }
 
-  private isInboxOrCalendarQueryText(userText: string): boolean {
+  private isInboxOrCalendarQueryText(
+    userText: string,
+    opts?: { history?: Array<{ role: 'user' | 'assistant'; content: string }>; lastAssistantIsProactive?: boolean }
+  ): boolean {
     const hasExplicitSiteLogin = /\b(log\s*in(to)?|sign\s*in(to)?|login\s+to|signin\s+to|log\s*on(\s+to)?)\b/i.test(
       userText
     );
-    // Always treat explicit Gmail/inbox/email-from/my-calendar queries as Google queries EVEN if a bank is mentioned!
+    // Always treat explicit Gmail/inbox/email-from/my-calendar queries as Google queries EVEN if a bank or portal is mentioned!
     if (
-      /\b(inbox|gmail|e-?mails?\s+from\b|(?:get|got|receive|received|have)\s+(?:an?\s+|any\s+)?e-?mails?\b|check\s+(?:my\s+)?(?:e-?mail|mail)|on\s+my\s+calendar|my\s+calendar)\b/i.test(
+      /\b(inbox|gmail|e-?mails?\s+from\b|(?:get|got|receive|received|have)\s+(?:an?\s+|any\s+)?(?:e-?mails?|messages?\s+from)\b|check\s+(?:my\s+)?(?:e-?mail|mail)|on\s+my\s+calendar|my\s+calendar)\b/i.test(
         userText
       )
     ) {
@@ -4186,51 +6549,103 @@ export class AgentOrchestrator {
     }
     // Without an explicit website login verb, unambiguous email/reply/calendar queries always route to Google/router!
     if (
-      /\b(e-?mails?|mail|replied|reply|calendar|get\s+back\s+to\s+me|got\s+back\s+to\s+me|heard\s+from|(?:sent|send)\s+me|updates?\s+from|my\s+schedule|my\s+meetings?|my\s+appointments?)\b/i.test(
+      /\b(e-?mails?|mail|replied|reply|calendar|get\s+back\s+to\s+me|got\s+back\s+to\s+me|heard\s+from|(?:sent|send)\s+me|updates?\s+from|my\s+schedule)\b/i.test(
         userText
       )
     ) {
       return true;
     }
-    // For genuinely ambiguous portal nouns ("messages", "itinerary", "schedule", "reminders", "notifications"),
-    // allow bypassing when the user explicitly names a known site, explicit URL/domain, saved Vault site, or active recent site
-    // alongside a portal/account/card/payment/booking cue!
+    // For genuinely ambiguous portal nouns ("messages", "appointments", "meetings", "itinerary", "schedule", "reminders",
+    // "notifications"), allow bypassing when the user explicitly names a known site, explicit URL/domain, saved Vault site,
+    // or active recent site (e.g., "Check my MyChart messages", "Check my MyChart appointments", "Check my Oakwood HOA meetings",
+    // "Any Oakwood HOA notifications?") alongside a portal/account/health/HOA/card/payment/booking cue!
     const cleaned = stripGenericBrandPhraseCollisions(userText);
     const mentionsExplicitUrlOrDomain =
       /https?:\/\/[^\s,]+|\b[a-z0-9-]+\.(?:com|org|net|gov|edu|io|co|ai|bank)\b/i.test(cleaned);
     const mentionsKnownSite = KNOWN_LOGIN_SITES.some((k) => k.pattern.test(cleaned));
+    const matchesSiteInBlob = (blob: string, label: string, domain: string): boolean => {
+      const base = normalizeBaseDomain(domain);
+      const name = label.replace(/\s+Login$/i, '').trim().toLowerCase();
+      const brand = base.split('.')[0] || '';
+      return (
+        (Boolean(base) && blob.toLowerCase().includes(base)) ||
+        (name.length >= 3 && !AgentOrchestrator.GENERIC_VAULT_LABEL_WORDS.has(name) && hasWordBoundaryMatch(blob, name)) ||
+        (brand.length >= 3 && !AgentOrchestrator.GENERIC_VAULT_LABEL_WORDS.has(brand) && hasWordBoundaryMatch(blob, brand))
+      );
+    };
     const mentionsSavedOrRecentSite =
-      this.getActiveRecentSites().some((r) => {
-        const base = normalizeBaseDomain(r.site.domain);
-        const name = r.site.siteName.toLowerCase().trim();
-        const brand = base.split('.')[0] || '';
-        return (
-          (base && cleaned.toLowerCase().includes(base)) ||
-          (name.length >= 3 && !AgentOrchestrator.GENERIC_VAULT_LABEL_WORDS.has(name) && hasWordBoundaryMatch(cleaned, name)) ||
-          (brand.length >= 3 && !AgentOrchestrator.GENERIC_VAULT_LABEL_WORDS.has(brand) && hasWordBoundaryMatch(cleaned, brand))
-        );
-      }) ||
+      this.getActiveRecentSites().some((r) => matchesSiteInBlob(cleaned, r.site.siteName, r.site.domain)) ||
       this.vault.listMasked().some((entry) => {
         if (this.isNonWebVaultEntry(entry.label, entry.pinnedDomains) || !this.hasVaultLoginOrSession(entry)) return false;
-        const label = entry.label.replace(/\s+Login$/i, '').trim().toLowerCase();
-        const validDomains = this.getValidPinnedDomains(entry);
-        return (
-          (label.length >= 3 && !AgentOrchestrator.GENERIC_VAULT_LABEL_WORDS.has(label) && hasWordBoundaryMatch(cleaned, label)) ||
-          validDomains.some((base) => {
-            const brand = base.split('.')[0] || '';
-            return (
-              cleaned.toLowerCase().includes(base) ||
-              (brand.length >= 3 && !AgentOrchestrator.GENERIC_VAULT_LABEL_WORDS.has(brand) && hasWordBoundaryMatch(cleaned, brand))
-            );
-          })
-        );
+        return this.getValidPinnedDomains(entry).some((base) => matchesSiteInBlob(cleaned, entry.label, base));
       });
     const hasPortalCue =
-      /\b(account|portal|site|website|log\s*in|sign\s*in|dashboard|flight|booking|itinerary|order|bill|balance|401\s*\(?k\)?|ira|holdings?|card|cards|payment|payments|transactions?|charges?|statements?)\b/i.test(
+      /\b(account|portal|site|website|log\s*in|sign\s*in|dashboard|flight|booking|itinerary|order|bill|balance|401\s*\(?k\)?|ira|holdings?|card|cards|payment|payments|transactions?|charges?|statements?|messages?|appointments?|visits?|labs?|prescriptions?|refills?|notices?|notifications?|meetings?|dues|invoices?|tickets?|requests?|documents?|maintenance|usage|kwh|therms|outage)\b/i.test(
         cleaned
       );
     if ((mentionsExplicitUrlOrDomain || mentionsKnownSite || mentionsSavedOrRecentSite) && hasPortalCue) {
       return false;
+    }
+    // Also allow omitted-brand Turn-2 portal follow-ups ("Any new messages or upcoming meetings?",
+    // "Any new notifications?", "Check my upcoming appointments") when the immediate preceding non-proactive
+    // exchange explicitly grounded an active/Vault Health or Custom portal (e.g. Oakwood HOA, MyChart) —
+    // NEVER bypassing for financial/travel/shopping/utility sites or explicit reminders/agenda/schedule queries!
+    if (
+      !opts?.lastAssistantIsProactive &&
+      opts?.history &&
+      opts.history.length > 0 &&
+      /\b(messages?|notifications?|notices?|appointments?|meetings?)\b/i.test(cleaned) &&
+      !/\b(reminders?|agenda|schedule|itinerary|events?)\b/i.test(cleaned)
+    ) {
+      const lastTurn = opts.history[opts.history.length - 1];
+      const prevTurn = opts.history.length >= 2 ? opts.history[opts.history.length - 2] : null;
+      const exchangeBlob = stripGenericBrandPhraseCollisions(
+        [prevTurn?.content || '', lastTurn?.content || ''].filter(Boolean).join('\n')
+      );
+      const isHealthOrCustomPortal = (label: string, domain: string): { health: boolean; custom: boolean } => {
+        const meta = `${label} ${domain}`.toLowerCase();
+        const health =
+          /\b(mychart|kaiser|kp\.org|one\s*medical|quest|labcorp|cvs|walgreens|zocdoc|aetna|cigna|uhc|anthem|bluecross|health|clinic|patient|pharmacy)\b/i.test(
+            meta
+          );
+        if (health) return { health: true, custom: false };
+        const isFin = this.isFinancialVaultDomainOrLabel(label, domain);
+        const isTravel =
+          /\b(united|delta|american|aa\.com|southwest|jetblue|alaska|airline|airways|expedia|airbnb|marriott|hilton|hyatt|booking\.com|kayak|tripit|amtrak)\b/i.test(
+            meta
+          );
+        const isShop = /\b(amazon|target|walmart|costco|bestbuy|ebay|etsy|shopify|instacart|doordash|ubereats)\b/i.test(meta);
+        const isUtil =
+          /\b(pge|pg&e|coned|ladwp|comcast|xfinity|att|verizon|t-mobile|spectrum|water|electric|gas|utility|power)\b/i.test(
+            meta
+          );
+        return { health: false, custom: !isFin && !isTravel && !isShop && !isUtil };
+      };
+      const groundedHealthOrCustom = (label: string, domain: string): boolean => {
+        const kind = isHealthOrCustomPortal(label, domain);
+        if (!kind.health && !kind.custom) return false;
+        if (!matchesSiteInBlob(exchangeBlob, label, domain)) return false;
+        if (
+          lastTurn?.role === 'assistant' &&
+          this.looksLikeEmailOrCalendarSummary(lastTurn.content, {
+            matchedExplicitSite: matchesSiteInBlob(stripGenericBrandPhraseCollisions(lastTurn.content), label, domain),
+            isHealthSite: kind.health,
+            isCustomPortal: kind.custom,
+          })
+        ) {
+          return false;
+        }
+        return true;
+      };
+      if (
+        this.getActiveRecentSites().some((r) => groundedHealthOrCustom(r.site.siteName, r.site.domain)) ||
+        this.vault.listMasked().some((entry) => {
+          if (this.isNonWebVaultEntry(entry.label, entry.pinnedDomains) || !this.hasVaultLoginOrSession(entry)) return false;
+          return this.getValidPinnedDomains(entry).some((base) => groundedHealthOrCustom(entry.label, base));
+        })
+      ) {
+        return false;
+      }
     }
     return /\b(messages?|schedule|agenda|itinerary|meetings?|appointments?|events?|reminders?|notifications?)\b/i.test(
       userText
@@ -4238,131 +6653,696 @@ export class AgentOrchestrator {
   }
 
   private extractExplicitNamedInstitution(userText: string): string | null {
-    const GENERIC_MODIFIERS = new Set([
-      'a', 'an', 'the', 'my', 'our', 'this', 'that', 'these', 'those', 'any', 'all', 'some',
-      'total', 'overall', 'whole', 'entire', 'full', 'current', 'recent', 'latest', 'last', 'next',
-      'old', 'new', 'main', 'primary', 'personal', 'individual', 'joint', 'shared', 'business',
-      'work', 'employer', 'company', 'retirement', 'investment', 'investing', 'managed', 'advised',
-      'advisor', 'taxable', 'traditional', 'roth', 'rollover', 'checking', 'savings', 'credit',
-      'debit', 'bank', 'brokerage', 'monthly', 'annual', 'yearly', 'quarterly', 'weekly', 'daily',
-      'electric', 'gas', 'water', 'internet', 'phone', 'cell', 'mobile', 'utility', 'power',
-      'upcoming', 'return', 'outbound', 'inbound', 'online', 'other', 'second', 'first', 'type',
-      'plan', 'fund', 'funds', 'asset', 'assets', 'portfolio', 'account', 'accounts', 'balance',
-      'balances', 'holdings', 'positions', 'breakdown', 'allocation', 'split', 'detail', 'details',
-      '401k', '401(k)', 'ira', 'dollars', 'usd', 'cash', 'stocks', 'bonds', 'etfs', 'etf', 'crypto',
-      'general', 'here', 'there', 'today', 'tomorrow', 'yesterday', 'now', 'right', 'it', 'them',
-      'file', 'and', 'or', 'for', 'to', 'by', 'of', 'in', 'on', 'at', 'from', 'with', 'across',
-      'under', 'into', 'about', 'between', 'within', 'through', 'via', 'per', 'as', 'please', 'etc', 'is', 'are', 'was', 'were',
-      'has', 'have', 'look', 'good',
-      // Common descriptive adjectives, seat types, dates, and generic UI/portal nouns (NEVER competing institutions!)
-      'available', 'remaining', 'exact', 'actual', 'minimum', 'maximum', 'closing', 'opening',
-      'pending', 'cleared', 'estimated', 'projected', 'average', 'missing', 'unpaid', 'overdue',
-      'past', 'due', 'previous', 'prior', 'original', 'updated', 'saved', 'linked', 'connected',
-      'active', 'open', 'closed', 'combined', 'net', 'gross', 'margin', 'external', 'internal',
-      'direct', 'auto', 'automatic', 'recurring', 'scheduled', 'standard', 'basic', 'premium',
-      'regular', 'special', 'extra', 'window', 'aisle', 'middle', 'economy', 'coach', 'exit',
-      'front', 'back', 'assigned', 'preferred',
-      'day', 'days', 'week', 'weeks', 'month', 'months', 'year', 'years', 'quarter', 'time',
-      'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday',
-      'january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september',
-      'october', 'november', 'december', 'jan', 'feb', 'mar', 'apr', 'jun', 'jul', 'aug', 'sep', 'sept', 'oct', 'nov', 'dec',
-      'website', 'websites', 'site', 'sites', 'portal', 'portals', 'app', 'apps', 'page', 'pages',
-      'screen', 'dashboard', 'browser', 'summary', 'statement', 'statements', 'transaction',
-      'transactions', 'activity', 'history', 'report', 'overview', 'tab', 'section', 'list',
-      'table', 'chart', 'category', 'categories', 'amount', 'number', 'value', 'values', 'cost',
-      'fee', 'fees', 'rate', 'limit', 'limits', 'bill', 'bills', 'order', 'orders', 'flight',
-      'flights', 'trip', 'seat', 'seats', 'card', 'cards', 'loan', 'mortgage', 'budget', 'spending',
-      'income', 'deposit', 'deposits', 'withdrawal', 'withdrawals', 'transfer', 'transfers',
-      'payment', 'payments', 'charge', 'charges', 'subscription', 'subscriptions', 'reward',
-      'rewards', 'points', 'miles', 'member', 'membership', 'family', 'spouse', 'wife', 'husband',
-      'partner', 'kids', 'child', 'parent', 'parents',
-      'high', 'yield', 'high-yield', 'hsa', 'fsa', '529', 'sep', 'simple', 'solo', 'custodial',
-      'emergency', 'target-date', 'money', 'market', 'cd', 'certificate', 'pension', 'annuity',
-      'trust', 'estate', 'college', 'education', 'health',
-      'each', 'every', 'top', 'largest', 'biggest', 'smallest', 'best', 'worst', 'mutual',
-      'index', 'stock', 'bond', 'share', 'shares', 'dividend', 'dividends', 'vs', 'versus',
-      'percent', 'percentage', 'percentages', 'tracking', 'cycle', 'status', 'both', 'either',
-      'neither', 'separate', 'different', 'various', 'several', 'multiple', 'specific',
-      'particular', 'certain', 'approximate', 'annualized', 'ytd', 'mtd', 'qtd',
-      // Tax treatments, retirement plan codes, and asset-class / style modifiers (NEVER competing institutions!)
-      'pre-tax', 'pretax', 'after-tax', 'post-tax', 'tax-deferred', 'tax-free', 'non-retirement',
-      'non-qualified', 'qualified', 'beneficiary', 'inherited', 'spousal', '403b', '403(b)',
-      '457b', '457(b)', 'tsp', 'espp', 'international', 'domestic', 'short-term', 'long-term',
-      'fixed-income', 'large-cap', 'mid-cap', 'small-cap', 'emerging', 'core', 'growth', 'value',
-      'balanced', 'aggressive', 'conservative', 'moderate', 'equity', 'equities', 'fixed',
-      'money-market', 'rollover-ira',
-    ]);
-    const TRAILING_CLAUSE_WORDS = new Set([
-      'today', 'tomorrow', 'yesterday', 'now', 'right', 'please', 'etc', 'and', 'or', 'for', 'to',
-      'by', 'is', 'are', 'was', 'were', 'has', 'have', 'look', 'good', 'yet', 'too', 'as', 'well',
-    ]);
-    const cleanInstitutionPhrase = (raw: string): string | null => {
-      const tokens = raw
-        .trim()
-        .split(/\s+/)
-        .map((t) => t.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, '').replace(/['’]s$/i, ''))
-        .filter(Boolean);
-      while (tokens.length > 0 && TRAILING_CLAUSE_WORDS.has(tokens[tokens.length - 1].toLowerCase())) {
-        tokens.pop();
+    return extractExplicitNamedInstitutionFromText(userText);
+  }
+
+  private looksLikeEmailOrCalendarSummary(
+    txt: string,
+    opts?: { matchedExplicitSite?: boolean; isHealthSite?: boolean; isCustomPortal?: boolean }
+  ): boolean {
+    const raw = txt || '';
+    const isHardInboxOrCal =
+      /\b(inbox|gmail|e-?mailed\s+you|sent\s+you\s+an?\s+e-?mail|subject\s*:|on\s+your\s+(?:google\s+)?calendar|added\s+.{1,80}\s+to\s+your\s+(?:google\s+)?calendar)\b/i.test(
+        raw
+      ) ||
+      /(?:^|\n)\s*(?:[-•*]\s*)?(?:\*\*)?From\s*:/m.test(raw) ||
+      /\b(?:e-?mail|message|sent|note|reply)\s+from\b/i.test(raw);
+    if (isHardInboxOrCal) return true;
+    // When an assistant reply explicitly discusses an authenticated portal (e.g. MyChart appointment with Dr. Patel,
+    // Chase email-notice mention, or Oakwood HOA annual meeting), do NOT misclassify it as a Gmail/Calendar summary!
+    if (opts?.matchedExplicitSite) return false;
+    if (opts?.isHealthSite && /\bappointments?\b/i.test(raw) && !/\b(calendar|meetings?|events?|invites?|e-?mails?|e-?mailed)\b/i.test(raw)) {
+      return false;
+    }
+    if (
+      opts?.isCustomPortal &&
+      /\bmeetings?\b/i.test(raw) &&
+      /\b(hoa|balance|balances|dues|payment|invoice|portal|\$\s*[\d,]+)\b/i.test(raw) &&
+      !/\b(calendar|events?|invites?|e-?mails?|e-?mailed|zoom)\b/i.test(raw)
+    ) {
+      return false;
+    }
+    return /\b(e-?mails?|e-?mailed|calendar|meetings?|events?|invites?|appointments?)\b/i.test(raw);
+  }
+
+  private isFollowingUpOnProactiveAlert(userText: string, proactiveText: string): boolean {
+    const cleanUser = (userText || '').trim();
+    const cleanPro = (proactiveText || '').trim();
+    if (!cleanUser || !cleanPro) return false;
+    // Self-awareness questions, general educational/policy questions, explicit memory-save/forget commands,
+    // and memory/history-recall requests MUST NEVER be trapped on an old proactive alert!
+    if (isHavenSelfQuestion(cleanUser, this.profile.get().assistantName)) return false;
+    if (isGeneralEducationalOrPolicyQuestion(cleanUser)) return false;
+    if (
+      !/^(?:remember|forget)\s+(?:that|this|it)[.!?]*$/i.test(cleanUser) &&
+      (/\b(remember\s+(?:that|my|i['’]?m|i\s+|we\s+)|don['’]?t\s+forget\s+(?:that|my)|keep\s+in\s+mind\s+(?:that|my)|forget\s+(?:that|about|my)|stop\s+remembering|delete\s+.*\bmemory|remove\s+.*\bmemory|call\s+me\b|my\s+name\s+is\b)\b/i.test(
+        cleanUser
+      ) ||
+        /(recuerda|no olvides|olvida|mi nombre es|llámame|记住|别忘了|忘了)/i.test(cleanUser))
+    ) {
+      return false;
+    }
+    if (
+      /\b(what\s+do\s+you\s+remember|do\s+you\s+remember|what\s+did\s+i\s+tell\s+you|what'?s\s+my\s+name|what\s+did\s+we\s+(?:decide|pick|discuss|talk\s+about)|remind\s+me\s+what\s+we)\b/i.test(
+        cleanUser
+      )
+    ) {
+      return false;
+    }
+    if (isShortFollowUpMessage(cleanUser)) return true;
+    const cleanedUser = stripGenericBrandPhraseCollisions(cleanUser);
+    // Strip appended "[Offered options: ...]" scaffolding before tokenizing so generic button labels ("time", "help", "save") never false-overlap!
+    const strippedPro = cleanPro.replace(/\s*\[Offered options:[^\]]*\]\s*$/i, '').trim();
+    const cleanedPro = stripGenericBrandPhraseCollisions(strippedPro || cleanPro);
+
+    // Hard topic pivots ("by the way", "unrelated", "switching topics") ALWAYS leave the alert;
+    // soft "actually" is evaluated after downstream guards so "Actually, reschedule it to Thursday at 4pm"
+    // or "Actually, what's the drive time?" stays bound while "Actually, how tall is Mount Everest?" pivots cleanly!
+    const isHardPivot =
+      /\b(?:by\s+the\s+way|btw|unrelated|on\s+another\s+note|different\s+question|switching\s+topics?|instead\s+of\s+that)\b/i.test(
+        cleanUser
+      );
+    if (isHardPivot) return false;
+    const hasActuallyCue = /\bactually\b/i.test(cleanUser);
+
+    // If the user explicitly names a site/institution NOT mentioned in the proactive alert (e.g., "Check Vanguard"
+    // after a flight alert, "Are my Southwest flights on time?" after a United alert, or "Check my Oakwood HOA dues"
+    // after an electric bill alert), they are intentionally starting a different topic — do NOT trap them on the alert!
+    const userNamedOtherKnown = KNOWN_LOGIN_SITES.some(
+      (k) => k.pattern.test(cleanedUser) && !k.pattern.test(cleanedPro)
+    );
+    if (userNamedOtherKnown) return false;
+    const userNamedOtherNonFinBrand = ADDITIONAL_NON_FIN_PORTAL_BRANDS.some(
+      (b) => b.pattern.test(cleanedUser) && !b.pattern.test(cleanedPro)
+    );
+    if (userNamedOtherNonFinBrand) return false;
+    const userNamedInst = this.extractExplicitNamedInstitution(cleanedUser);
+    if (userNamedInst && !cleanedPro.toLowerCase().includes(userNamedInst.toLowerCase())) {
+      return false;
+    }
+
+    // Reject clear new-topic switches: unrelated public lookups ("What time does Costco close?"),
+    // general public trivia/encyclopedic questions ("Who is the mayor of San Francisco?", "What city is the Super Bowl in?"),
+    // unrelated weather/dining/entertainment, unbranded brokerage/retirement asks on non-retirement alerts
+    // ("Check my 401k account balance" after a Chase charge alert), future trip planning
+    // ("I'm planning a flight to Tokyo next year"), or inbox/calendar queries on non-email/calendar alerts!
+    if (
+      this.isPublicWebInfoQuery(cleanUser) &&
+      !/\b(?:directions?\s+(?:there|to\s+(?:it|that|the\s+airport))|what\s+time\s+does\s+(?:it|that|(?:my|the|our)\s+(?:flight|appointment|meeting|event|trip|boarding)))\b/i.test(
+        cleanUser
+      )
+    ) {
+      return false;
+    }
+    const isPublicTriviaOrEncyclopedic =
+      !/\b(my|mine|our|i\s+have)\b/i.test(cleanUser) &&
+      (/\b(mayor|governor|president|prime\s+minister|senator|ceo\s+of|founder\s+of|population\s+of|capital\s+of|super\s+bowl|world\s+series|olympics|world\s+cup|invented|tallest|largest\s+city|zip\s+code\s+of|time\s+zone\s+of|who\s+won|game\s+(?:today|tonight|yesterday|last\s+night)|score\s+(?:of|for)|standings|playoffs?|championship|49ers|giants|warriors|dodgers|lakers|yankees|mets|knicks|celtics|patriots|chiefs|eagles|cowboys|nfl|nba|mlb|nhl|mls)\b/i.test(
+        cleanUser
+      ) ||
+        /\bdid\s+[a-z0-9\s]{2,35}\s+(?:win|lose|play|beat|score)\b/i.test(cleanUser) ||
+        /^(?:how\s+(?:tall|old|big|deep|wide)\s+is\s+(?!it\b|that\b|my\b)|when\s+was\s+.+\s+(?:founded|built|born|opened|established|created|invented)|who\s+(?:founded|invented|wrote|directed|built|discovered|won)\b|what\s+year\s+(?:was|did)\b)/i.test(
+          cleanUser
+        ) ||
+        (!/\b(coffee|cafe|restaurant|dinner|lunch|hotel|museum|park|beach|hike)\b/i.test(cleanedPro) &&
+          /\b(best\s+(?:coffee(?:\s+shops?)?|cafes?|restaurants?|bars?|hotels?|parks?|museums?|beaches?|hikes?|shops?|places?\s+to\s+(?:eat|visit|stay))|top\s+\d+\s+|things?\s+to\s+do\s+in\b|coffee\s+shops?\s+in\b|places?\s+to\s+eat\s+in\b)\b/i.test(
+            cleanUser
+          )));
+    if (isPublicTriviaOrEncyclopedic) {
+      return false;
+    }
+    if (
+      /\b(weather|forecast|rain|snow|sunny|restaurant|pizza|sushi|tacos|ramen|movie|joke|dodgers|lakers|warriors)\b/i.test(
+        cleanUser
+      ) &&
+      !/\b(weather|forecast|rain|snow|restaurant|dinner|lunch|movie|game)\b/i.test(cleanedPro)
+    ) {
+      return false;
+    }
+    if (
+      /\b(401\s*\(?k\)?|ira|roth|brokerage|holdings?|portfolio|allocation|mutual\s+fund|index\s+fund|etf|retirement)\b/i.test(
+        cleanUser
+      ) &&
+      !/\b(401\s*\(?k\)?|ira|roth|brokerage|holdings?|portfolio|retirement|vanguard|fidelity|schwab)\b/i.test(
+        cleanedPro
+      )
+    ) {
+      return false;
+    }
+    // Cross-vertical isolation: spending/banking, shopping/order, health-portal, and utility-bill asks must NEVER be
+    // trapped by an unrelated proactive alert even when they share a generic noun or merchant (e.g., a Gmail "dinner"
+    // alert must NOT trap "How much did I spend on dinner this month?", and a Chase duplicate-charge alert mentioning
+    // "Target $45.00" or "Amazon $45.00" must NOT trap "Where are my Target orders?" or "Check my Amazon order"!).
+    const userIsSpendingOrBankAsk =
+      /\b(how\s+much\s+(?:did|have)\s+i\s+spen[dt]|(?:my|total)\s+(?:spending|budget|expenses?|bank\s+account|checking(?:\s+account)?|savings(?:\s+account)?|credit\s+card|debit\s+card|transactions?)|spen[dt]\s+on\b|check\s+my\s+(?:bank|checking|savings|credit\s+card|spending|budget|transactions?))\b/i.test(
+        cleanUser
+      );
+    const proIsFinanceOrSpendAlert =
+      /\b(charge|charged|duplicate|flagged|transactions?|spending|spent|budget|statement|balances?|bank|card|credit|debit|checking|savings|plaid|\$\s*[\d,]+)\b/i.test(
+        cleanedPro
+      );
+    if (userIsSpendingOrBankAsk && !proIsFinanceOrSpendAlert) {
+      return false;
+    }
+    const userIsShoppingOrderAsk =
+      /\b(?:(?:where\s+(?:is|are)\s+my|check\s+my|track(?:ing)?\s+my|(?:what['’]?s\s+the\s+)?status\s+of\s+my)\s+(?:[\w'&.-]+\s+){0,2}(?:orders?|packages?|deliver(?:y|ies)|shipments?)|my\s+(?:recent\s+)?(?:[\w'&.-]+\s+){0,2}(?:orders?|packages?|deliver(?:y|ies)|shipments?)|(?:order|package|delivery|shipment)\s+(?:status|tracking))\b/i.test(
+        cleanUser
+      );
+    const proIsShoppingOrderAlert =
+      /\b(orders?|packages?|deliver(?:y|ies)|shipments?|tracking|shipped|arriving|out\s+for\s+delivery|fedex|ups|usps)\b/i.test(
+        cleanedPro
+      );
+    if (userIsShoppingOrderAsk && !proIsShoppingOrderAlert) {
+      return false;
+    }
+    const proIsCardChargeAlert =
+      /\b(duplicate\s+charge|charged\s+\$[\d,.]+\s+twice|flagged\s+(?:charge|transaction)|card\s+(?:charge|alert|activity)|chase\s+sapphire|credit\s+card\s+charge)\b/i.test(
+        cleanedPro
+      );
+    const userIsHealthPortalAsk =
+      /\b(?:(?:check\s+)?my\s+(?:[\w'&.-]+\s+){0,2}(?:lab\s+results?|labs|prescriptions?|refills?|medications?|test\s+results?|visit\s+summar(?:y|ies)|copays?|deductibles?)|check\s+(?:my\s+)?(?:mychart|kaiser|one\s*medical|quest|labcorp|cvs|walgreens))\b/i.test(
+        cleanUser
+      );
+    const proIsHealthAlert =
+      !proIsCardChargeAlert &&
+      /\b(lab\s+results?|labs|prescriptions?|refills?|medications?|test\s+results?|doctor|dentist|checkup|appointment|visit\s+summar(?:y|ies)|copays?|deductibles?)\b/i.test(
+        cleanedPro
+      );
+    if (userIsHealthPortalAsk && !proIsHealthAlert) {
+      return false;
+    }
+    const userIsUtilityBillAsk =
+      /\b(?:(?:check\s+)?my\s+(?:[\w'&.-]+\s+){0,2}(?:electric|gas|water|utility|power|internet|cable|phone|pge|pg&e|coned|ladwp|xfinity|comcast|verizon|t-?mobile|spectrum)\s+bills?|kwh|therms)\b/i.test(
+        cleanUser
+      );
+    const proIsUtilityAlert =
+      !proIsCardChargeAlert &&
+      /\b((?:electric|gas|water|utility|power|internet|cable|phone)\s+(?:bills?|due|payment|statement)|kwh|therms|outage|meter\s+reading|service\s+interruption)\b/i.test(
+        cleanedPro
+      );
+    if (userIsUtilityBillAsk && !proIsUtilityAlert) {
+      return false;
+    }
+    if (/\b(planning\s+a\s+flight|book\s+a\s+flight|next\s+year)\b/i.test(cleanUser)) {
+      return false;
+    }
+    const proIsEmailAlert = /\b(e-?mail|e-?mailed|gmail|inbox|sent\s+you|replied|subject\s*:)\b/i.test(cleanedPro);
+    const proIsFlightAlert = /\b(flight|departs?|departure|airport|lax|sfo|jfk|ord)\b/i.test(cleanedPro);
+    const userIsAirportOrFlightAsk =
+      /\b(airport|lax|sfo|jfk|ord|flight|flights|boarding|terminal|gate|tsa|security\s+wait|baggage|luggage|carry[- ]?on|checked\s+bag|check[- ]?in|nonstop|non-stop|layover|airline)\b/i.test(
+        cleanUser
+      );
+    // Airport/flight travel questions ("When should I leave for the airport?", "How's traffic to SFO?") MUST NEVER
+    // be trapped onto a non-flight alert (e.g., a Gmail email mentioning "meeting tomorrow at 3 PM")!
+    if (userIsAirportOrFlightAsk && !proIsFlightAlert) {
+      return false;
+    }
+    const proHasBareAtAddress = /\bat\s+\d{1,5}\s+[A-Z][A-Za-z.'-]+\b/.test(strippedPro || cleanPro);
+    const proHasStreetAddress =
+      proHasBareAtAddress ||
+      /\d{1,5}\s+[a-z0-9.'-]+\s+(?:st|street|ave|avenue|blvd|rd|road|dr|drive)\b/i.test(cleanedPro);
+    const proIsCalOrTravelAlert =
+      proIsFlightAlert ||
+      proHasStreetAddress ||
+      (!proIsEmailAlert &&
+        /\b(meeting|appointment|calendar|checkup|dentist|doctor|dinner|lunch|deadline|session|class|reservation|at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?\b|in\s+\d+\s+min)\b/i.test(
+          cleanedPro
+        ));
+    const userIsEmailAsk =
+      /\b(my\s+(?:inbox|gmail|e-?mails?)|any\s+(?:new\s+)?(?:e-?mails?|word|news|updates?|replies?|messages?)\s+from\b|any\s+(?:new\s+)?e-?mails?|e-?mails?\s+(?:from|about)|did\s+.{1,40}\s+(?:e-?mail|reply|respond|get\s+back\s+to\s+me|write\s+back|message\s+me|reach\s+out|text\s+me)|heard\s+(?:back\s+)?from\b|updates?\s+from\s+[a-z]|check\s+(?:my\s+)?(?:inbox|gmail|e-?mail))\b/i.test(
+        cleanUser
+      );
+    const userIsCalendarAsk =
+      /\b(my\s+(?:calendar|schedule)|on\s+my\s+calendar|meetings?\s+(?:today|tomorrow|this\s+week)|check\s+(?:my\s+)?(?:calendar|schedule))\b/i.test(
+        cleanUser
+      );
+    // Keep Gmail and Calendar/Flight strictly separated so a flight alert to San Francisco never traps
+    // "Did Lauren reply to my email about San Francisco?"!
+    if (userIsEmailAsk && !proIsEmailAlert) return false;
+    if (userIsCalendarAsk && !proIsCalOrTravelAlert) return false;
+    if (this.isInboxOrCalendarQueryText(cleanUser) && !proIsEmailAlert && !proIsCalOrTravelAlert) {
+      return false;
+    }
+
+    // Category-aware & anaphoric proactive follow-ups (e.g., "done", "Remind me tomorrow", "What terminal?",
+    // "Should I check a bag or carry on?", "Break it down", "Show me the details", "What should I do?",
+    // "What does she like?", "What should I get her?", "Actually, reschedule it to Thursday at 4pm",
+    // "Tell her I'll send it tomorrow", "I authorized it", "What's the balance?" on financial/HOA/goal alerts!)
+    if (cleanUser.length <= 140) {
+      // Bare task-completion / reminder-snooze / direct alert meta-reference / anaphoric detail responses
+      if (
+        /^(?:(?:actually[,]?\s+)?(?:done|all\s+done|finished(?:\s+(?:it|that))?|i\s+did(?:\s+(?:it|that))?|did\s+it|already\s+did(?:\s+(?:it|that))?|handled(?:\s+(?:it|that))?|took\s+care\s+of\s+(?:it|that)|not\s+yet|still\s+need\s+to|remind\s+me\s+(?:tomorrow|later|tonight|next\s+week|in\s+\d+\s*(?:min|mins|minutes|hr|hrs|hours|days?))|check\s+back\s+(?:tomorrow|later|next\s+week)|snooze(?:\s+(?:it|that))?))[.!?]*$/i.test(
+          cleanUser
+        ) ||
+        /^(?:(?:actually[,]?\s+)?(?:break\s+(?:it|that|this|them)\s+down|show\s+(?:me\s+)?(?:the\s+)?details?|give\s+(?:me\s+)?(?:the\s+)?details?|more\s+details?|tell\s+me\s+more|what\s+should\s+i\s+do|what\s+do\s+i\s+do|what\s+are\s+(?:my|the)\s+(?:options?|next\s+steps?|details?|fees?)|how\s+do\s+i\s+(?:handle|fix|pay|do|dispute|cancel|reschedule)\s+(?:it|that|this)|can\s+you\s+(?:handle|fix|explain|check|break\s+down|look\s+into)\s+(?:it|that|this)))[.!?]*$/i.test(
+          cleanUser
+        ) ||
+        /\b(?:what\s+did\s+you\s+just\s+(?:say|send|text|mention)|that\s+(?:alert|notification|heads[- ]?up|reminder|check[- ]?in)|why\s+did\s+you\s+(?:send|text|alert)\s+(?:me\s+)?(?:that|this))\b/i.test(
+          cleanUser
+        ) ||
+        /\bwhat\s+(?:does|did|do)\s+(?:she|he|they)\s+(?:like|want|say|need|prefer|think|ask)\b/i.test(cleanUser) ||
+        /\bwhat\s+(?:should|can|could)\s+i\s+(?:get|buy|give)\s+(?:her|him|them)\b/i.test(cleanUser) ||
+        /\b(?:gift|present)?\s*ideas?\s+for\s+(?:her|him|them)\b/i.test(cleanUser)
+      ) {
+        return true;
       }
-      if (!tokens.length) return null;
-      const nonGeneric = tokens.filter((t) => {
-        const lower = t.toLowerCase();
-        return !GENERIC_MODIFIERS.has(lower) && !/^\d+(?:st|nd|rd|th)?$/i.test(lower);
-      });
-      if (!nonGeneric.length) return null;
-      // Preserve full multi-word brand like "First Republic" or "TD Ameritrade" once a non-generic token exists
-      return tokens.join(' ');
+      if (
+        /\b(birthday|anniversary|gift|holiday|mother['’]?s\s+day|father['’]?s\s+day)\b/i.test(cleanedPro) &&
+        /\b(?:gift|present)\s+ideas?\b/i.test(cleanUser)
+      ) {
+        return true;
+      }
+      if (
+        /\b(balance|bill|bills|owe|due|dues|payment|pay|tax|taxes|hoa|loan|mortgage|fee|fees|goal|savings|budget|charge|charges|statement|\$\s*[\d,]+)\b/i.test(
+          cleanedPro
+        ) &&
+        /^(?:what['’]?s\s+(?:the|my)\s+balance|how\s+much\s+(?:is\s+(?:it|that)|do\s+i\s+owe)|when\s+is\s+(?:it|that)\s+due)[.!?]*$/i.test(
+          cleanUser
+        )
+      ) {
+        return true;
+      }
+      const proIsFlight = proIsFlightAlert;
+      const proIsTravelOrLoc = proIsCalOrTravelAlert;
+      if (
+        proIsFlight &&
+        /\b(terminal|gate|boarding|baggage|luggage|bag|bags|checked\s+bag|carry[- ]?on|tsa|security\s+wait|(?:when|what\s+time)\s+do\s+i\s+board|(?:my|which)\s+seat|(?:which|what)\s+(?:airline|airport)|nonstop|non-stop|direct\s+flight|layover|check[- ]?in|landing|lands?|arrival|flight\s+number|confirmation\s+(?:number|code)|on\s+time|delayed)\b/i.test(
+          cleanUser
+        )
+      ) {
+        return true;
+      }
+      if (
+        proIsTravelOrLoc &&
+        (/\b(parking|how['’]?s\s+traffic|how\s+bad\s+is\s+traffic|is\s+traffic\s+bad|will\s+i\s+make\s+it|if\s+i\s+leave\s+at|when\s+(?:should|do)\s+i\s+(?:need\s+to\s+)?leave|when\s+to\s+leave|leave[- ]?by|what['’]?s\s+(?:my|the)\s+(?:eta|drive\s+time|driving\s+time|travel\s+time|walk\s+time)|drive\s+time|driving\s+time|travel\s+time|walk\s+time|(?:reschedule|move|cancel|push|change)\s+(?:it|that|(?:the\s+)?(?:appointment|meeting|checkup|dentist|doctor|dinner|lunch|breakfast|coffee|event|session)))\b/i.test(
+          cleanUser
+        ) ||
+          /^(?:(?:actually[,]?\s+)?(?:what['’]?s\s+the\s+|the\s+)?(?:eta|address|directions?|drive\s+time)(?:\s+(?:there|again|for\s+(?:it|that)))?)\s*\??$|\b(?:traffic\s+(?:there|to\s+(?:it|that|the\s+airport|lax|sfo|jfk|ord))|how\s+far(?:\s+is\s+(?:it|that|the\s+airport))?|how\s+long(?:\s+(?:is\s+the\s+drive|does\s+it\s+take|to\s+(?:get|drive|walk)\s+there))?|where\s+is\s+(?:it|that|(?:the\s+)?(?:appointment|meeting|dinner|lunch|coffee|event))|what\s+time(?:\s+(?:is\s+(?:it|that|my\s+(?:flight|appointment|meeting|checkup|dentist|dinner|lunch))|does\s+(?:it|my\s+flight)\s+(?:leave|depart|start|board)|do\s+i\s+(?:leave|board|need\s+to\s+leave)))?)\s*\??$/i.test(
+            cleanUser
+          ))
+      ) {
+        return true;
+      }
+      if (
+        proIsShoppingOrderAlert &&
+        /\b(?:what['’]?s\s+in\s+(?:it|that|the\s+(?:order|package|delivery))|tracking\s+(?:number|link|info)|when\s+(?:does|will)\s+(?:it|that|the\s+(?:order|package))\s+(?:arrive|get\s+here|deliver)|track\s+(?:it|that)|cancel\s+(?:it|that|the\s+order))\b/i.test(
+          cleanUser
+        )
+      ) {
+        return true;
+      }
+      const proIsEmail = /\b(e-?mail|e-?mailed|gmail|inbox|sent\s+you|replied|subject)\b/i.test(cleanedPro);
+      if (
+        proIsEmail &&
+        /^(?:summarize|summary|reply|draft(?:\s+(?:a\s+)?reply)?|subject)\s*\??$|\b(?:who\s+(?:sent|is\s+it|emailed)|what\s+did\s+(?:they|he|she)\s+say|what['’]?s\s+the\s+subject|summarize\s+(?:it|that|the\s+e-?mail)|summary\s+of\s+(?:it|that|the\s+e-?mail)|full\s+e-?mail|draft\s+(?:a\s+)?(?:reply|response|e-?mail)(?:\s+to\s+(?:it|that|them|him|her))?\s*\??$|reply\s+to\s+(?:it|that|them|him|her)|(?:tell|ask|let)\s+(?:her|him|them)\s+(?:i|we|that|i['’]ll|i['’]m|we['’]re|yes|no|sure|ok|okay|thanks|sounds|works|sorry|know)\b|write\s+back)\b/i.test(
+          cleanUser
+        )
+      ) {
+        return true;
+      }
+      const proIsFinanceCharge = /\b(charge|charged|duplicate|flagged|transaction|statement\s+(?:ready|due)|card\s+(?:charge|alert|activity))\b/i.test(
+        cleanedPro
+      );
+      if (
+        proIsFinanceCharge &&
+        /\b(dispute|which\s+card|when\s+was\s+(?:it|that)|merchant|did\s+i\s+authorize|didn['’]?t\s+authorize|did\s+not\s+authorize|i\s+authorized\s+(?:it|that)|(?:it|that)\s+was\s+me|i\s+made\s+(?:it|that|the\s+charge)|looks\s+(?:fine|legit|normal)|unauthorized|not\s+me|wasn['’]?t\s+me|pending|posted|what\s+do\s+i\s+do|fraud|cancel\s+(?:the\s+|my\s+)?card|flag\s+it|save\s+(?:a\s+)?task\s+(?:for\s+(?:it|that)|to\s+(?:dispute|review|check))|recent\s+charges?|card\s+balance|transactions?|(?:my|bank|card|billing|monthly)\s+statement)\b/i.test(
+          cleanUser
+        )
+      ) {
+        return true;
+      }
+    }
+
+    // If user wrote "Actually, ..." and it didn't match any explicit alert action/category above, treat as a topic pivot!
+    if (hasActuallyCue) return false;
+
+    const PRO_FOLLOWUP_STOP = new Set([
+      'the', 'and', 'for', 'you', 'your', 'are', 'was', 'were', 'have', 'has', 'had', 'this', 'that',
+      'with', 'from', 'into', 'onto', 'about', 'what', 'when', 'where', 'which', 'how', 'who', 'why',
+      'should', 'could', 'would', 'can', 'will', 'did', 'does', 'not', 'but', 'just', 'want', 'need',
+      'needs', 'check', 'show', 'tell', 'give', 'more', 'please', 'ask',
+      'she', 'her', 'his', 'him', 'its', 'our', 'out', 'off', 'all', 'any', 'some', 'one', 'two', 'three',
+      'new', 'old', 'way', 'day', 'may', 'use', 'try', 'too', 'see', 'get', 'got', 'say', 'said', 'buy', 'pay', 'own',
+      'only', 'even', 'both', 'very', 'much', 'many', 'other', 'over', 'under', 'then', 'than', 'well', 'else',
+      'ready', 'going', 'around', 'weekend', 'best', 'san', 'los', 'las', 'santa', 'saint', 'fort',
+      'today', 'tomorrow', 'tonight', 'now', 'here', 'there', 'heads', 'quick', 'also',
+      'time', 'help', 'good', 'morning', 'afternoon', 'evening', 'night', 'week', 'month', 'year',
+      'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday',
+      'minutes', 'hours', 'days', 'still', 'before', 'after', 'make', 'take', 'keep',
+      'next', 'soon', 'back', 'done', 'later', 'review', 'save', 'remember', 'remind',
+      'reminder', 'work', 'plan', 'planning', 'item', 'note', 'info', 'event', 'email', 'message',
+      'text', 'draft', 'reply', 'send', 'due', 'dues',
+      'account', 'accounts', 'balance', 'balances', 'card', 'cards', 'charge', 'charges', 'charged',
+      'credit', 'debit', 'bank', 'summary', 'recent', 'flight', 'flights', 'meeting', 'calendar',
+      'status', 'details', 'detail', 'update',
+      'dinner', 'lunch', 'breakfast', 'coffee', 'hotel', 'groceries', 'grocery',
+      'chicago', 'york', 'boston', 'seattle', 'austin', 'miami', 'dallas', 'denver',
+      'atlanta', 'phoenix', 'houston', 'francisco', 'angeles', 'vegas', 'orlando',
+      'diego', 'london', 'paris', 'tokyo', 'portland', 'nashville', 'sacramento', 'tampa',
+      'raleigh', 'charlotte', 'detroit', 'minneapolis', 'philadelphia', 'honolulu', 'rome',
+      'madrid', 'toronto', 'vancouver', 'sydney', 'dublin', 'amsterdam', 'berlin', 'zurich', 'cancun',
+      'order', 'orders', 'package', 'packages', 'bill', 'bills', 'reservation', 'reservations',
+    ]);
+    const stemProToken = (t: string): string => {
+      if (t.length >= 5 && t.endsWith('ies')) return `${t.slice(0, -3)}y`;
+      if (t.length >= 5 && /(?:ches|shes|xes|zes|sses)$/.test(t)) return t.slice(0, -2);
+      if (t.length >= 4 && t.endsWith('s') && !/(?:ss|us|is)$/.test(t)) return t.slice(0, -1);
+      return t;
+    };
+    const extractProTokens = (s: string): string[] => {
+      const out: string[] = [];
+      for (const raw of s.toLowerCase().split(/[^a-z0-9]+/)) {
+        if (raw.length < 3 || PRO_FOLLOWUP_STOP.has(raw)) continue;
+        const st = stemProToken(raw);
+        if (st.length >= 3 && !PRO_FOLLOWUP_STOP.has(st)) out.push(st);
+      }
+      return out;
+    };
+    const proTokens = new Set(extractProTokens(cleanedPro));
+    const userTokens = extractProTokens(cleanedUser);
+    const hasTopicOverlap = userTokens.some((t) => proTokens.has(t));
+
+    // Multi-word affirmative replies ("yes, check drive time", "ok, mark that done") continue the alert
+    // ONLY when they contain real anaphora/alert-action terms (excluding dummy-subject "is it going to rain")
+    // or overlap the alert's topic tokens.
+    if (/^(?:yes|yeah|yep|yup|sure|ok|okay)\b/i.test(cleanUser)) {
+      const strippedDummyIt = cleanUser.replace(
+        /\b(?:is|was|will|would|does|did|can|could|might|should)\s+it\s+(?:going\s+to|take|cost|rain|snow|warm|cold|hot|open|close|legal|safe|possible|likely|worth)\b/gi,
+        ' '
+      );
+      const hasAlertAnaphoraOrAction =
+        /\b(?:it|that|them|those|both|first|second|drive|leave|traffic|reply|draft|reschedule|cancel|mark)\b/i.test(
+          strippedDummyIt
+        );
+      return hasAlertAnaphoraOrAction || hasTopicOverlap;
+    }
+    return hasTopicOverlap;
+  }
+
+  /**
+   * Derives the minimal connector feed set relevant to a single proactive alert/button turn so
+   * unrelated Plaid holdings/accounts, Gmail inbox/sent, Calendar events, or Reminders NEVER bleed
+   * into a single-topic proactive reply or post-turn reflection!
+   */
+  private deriveProactiveAllowedFeeds(
+    proactiveSource: ChatMessage['proactiveSource'] | undefined,
+    focusedText: string,
+    userText: string
+  ): Set<'calendar' | 'gmail' | 'plaid' | 'reminders'> {
+    const feeds = new Set<'calendar' | 'gmail' | 'plaid' | 'reminders'>();
+    if (proactiveSource === 'calendar') feeds.add('calendar');
+    else if (proactiveSource === 'gmail') feeds.add('gmail');
+    else if (proactiveSource === 'finance') feeds.add('plaid');
+    else if (proactiveSource === 'reminder') feeds.add('reminders');
+
+    const probe = `${focusedText || ''} ${userText || ''}`.trim();
+    const inferFromText =
+      !proactiveSource ||
+      proactiveSource === 'morning_brief' ||
+      proactiveSource === 'memory' ||
+      proactiveSource === 'task' ||
+      proactiveSource === 'correction';
+    if (inferFromText && probe) {
+      if (
+        /\b(flights?|departs?|departure|airports?|lax|sfo|jfk|ord|calendar|meetings?|appointments?|schedules?|events?|checkup|dentist|doctor|dinner|lunch|leave\s+for|when\s+(?:should|do)\s+i\s+leave|traffic|eta|commute|parking|conflict)\b/i.test(
+          probe
+        )
+      ) {
+        feeds.add('calendar');
+      }
+      if (
+        /\b(e-?mails?|e-?mailed|gmail|inbox|sent\s+you|replied|reply\s+to|draft\s+(?:a\s+)?reply|subject\s*:|threads?|messages?\s+from)\b/i.test(
+          probe
+        )
+      ) {
+        feeds.add('gmail');
+      }
+      if (
+        /\b(banks?|plaid|balances?|charges?|charged|duplicate|flagged|transactions?|cards?|401\s*\(?k\)?|ira|roth|brokerage|holdings?|portfolio|statements?|spending|subscriptions?|bills?|expenses?|investments?|dividends?|vanguard|fidelity|schwab|chase|amex|citi|capital\s+one)\b|\$\s*[\d,]+/i.test(
+          probe
+        )
+      ) {
+        feeds.add('plaid');
+      }
+      if (
+        /\b(reminders?|remind\s+me|tasks?|to-?dos?|deadlines?|due\s+today|due\s+tomorrow|snooze|mark\s+(?:it\s+|that\s+)?done|check\s+off)\b/i.test(
+          probe
+        )
+      ) {
+        feeds.add('reminders');
+      }
+    }
+
+    // Even on a typed proactive source, honor explicit user cross-feed action requests (e.g., "Remind me tomorrow"
+    // or "Add it to my calendar" or "Draft an email reply" or "Check my 401k balance") while still excluding all other unrelated feeds!
+    if (userText) {
+      if (/\b(remind\s+me|reminders?|snooze)\b/i.test(userText)) feeds.add('reminders');
+      if (/\b(calendar|schedule|reschedule|flights?|airports?|lax|sfo|jfk|ord|leave\s+for|drive\s+time|traffic)\b/i.test(userText)) {
+        feeds.add('calendar');
+      }
+      if (/\b(e-?mails?|gmail|draft\s+(?:a\s+)?reply|reply\s+to)\b/i.test(userText)) feeds.add('gmail');
+      if (
+        /\b(banks?|plaid|balances?|charges?|transactions?|credit\s+card|debit\s+card|checking|savings|401\s*\(?k\)?|ira|roth|brokerage|holdings?|portfolio|spending|subscriptions?)\b/i.test(
+          userText
+        )
+      ) {
+        feeds.add('plaid');
+      }
+    }
+    return feeds;
+  }
+
+  private looksLikeAccountDataReport(txt: string, opts?: { matchedExplicitSite?: boolean }): boolean {
+    const raw = txt || '';
+    if (!opts?.matchedExplicitSite && isUnrelatedEverydayTopic(raw)) return false;
+    if (
+      /\b(i['’]?ll\s+remind\s+you|added\s+.{1,80}\s+to\s+your\s+(?:google\s+)?calendar|scam|phishing|smishing|fraudulent|do\s+not\s+(?:click|tap)|don['’]t\s+(?:click|tap)|closes?\s+at\s+\d|open\s+until\s+\d|store\s+hours)\b/i.test(
+        raw
+      )
+    ) {
+      return false;
+    }
+    return /(?:\$|£|€|¥)\s*[\d,]+|\b(balance|balances|account|accounts|holdings?|portfolio|401\s*\(?k\)?|ira|roth|brokerage|flights?|boarding|bill|order|orders|package|packages|delivery|shipment|tracking|dues|kwh|therms|usage|statement|invoice|payment|history|lab\s+results?|prescriptions?|refill|copay|deductible|prep\s+instructions?|dr\.\s+[a-z]+|portal|assessment|notices?|maintenance|tickets?)\b/i.test(
+      raw
+    ) || Boolean(opts?.matchedExplicitSite && /\b(messages?|notifications?|meetings?|appointments?)\b/i.test(raw));
+  }
+
+  /**
+   * Builds a strictly single-topic conversation snippet for browser sufficiency/planning/synthesis,
+   * redacting vault PII BEFORE slicing to 220 chars and dropping unrelated earlier turns (e.g., an LAX
+   * flight alert or a different bank) when the user switches to a different site!
+   */
+  private buildFocusedConversationSnippet(
+    history: Array<{ role: 'user' | 'assistant'; content: string }>,
+    siteName: string,
+    domain: string,
+    userText: string,
+    redactBeforeSlice?: (val: string) => string
+  ): string {
+    if (!history.length) return '';
+    const cfg = this.getConfig();
+    const shouldRedact = Boolean(cfg.redactPiiBeforeModel && cfg.provider !== 'local_ollama');
+    const safeRedact =
+      redactBeforeSlice ||
+      ((val: string) =>
+        shouldRedact ? this.vault.redactTextForModel(val, { preserveEmails: true, silent: true }).redacted : val);
+
+    const base = normalizeBaseDomain(domain || '').toLowerCase();
+    const cleanName = (siteName || '').trim().toLowerCase();
+    const coreBrand = cleanName
+      .replace(/\s+(?:360|personal\s+advisor|online|login|portal|bank|account|credit\s+union|investments?)$/i, '')
+      .trim();
+    const brandSlug = base.split('.')[0] || '';
+    const isTravelTarget =
+      /\b(united|delta|american|aa\.com|southwest|jetblue|alaska|airline|airways|expedia|airbnb|marriott|hilton|hyatt|booking\.com|kayak|tripit|amtrak)\b/i.test(
+        `${cleanName} ${base}`
+      );
+    const isUtilityTarget =
+      /\b(pge|pg&e|coned|ladwp|comcast|xfinity|att|verizon|t-mobile|spectrum|water|electric|gas|utility)\b/i.test(
+        `${cleanName} ${base}`
+      );
+    const isShoppingTarget =
+      /\b(amazon|target|walmart|costco|bestbuy|ebay|etsy|shopify|instacart|doordash|ubereats)\b/i.test(
+        `${cleanName} ${base}`
+      );
+    const isHealthTarget =
+      /\b(mychart|kaiser|one\s*medical|quest|labcorp|cvs|walgreens|zocdoc|aetna|cigna|uhc|anthem|bluecross|health|clinic|patient|pharmacy)\b/i.test(
+        `${cleanName} ${base}`
+      );
+    const isFinancialTarget = this.isFinancialVaultDomainOrLabel(siteName, domain);
+
+    const matchesTargetSite = (blob: string): boolean => {
+      const sanitized = this.stripGenericBrandPhraseCollisions(blob || '');
+      if (!sanitized) return false;
+      const known = KNOWN_LOGIN_SITES.find((k) => normalizeBaseDomain(k.domain) === base);
+      if (known && known.pattern.test(sanitized)) return true;
+      if (base && sanitized.toLowerCase().includes(base)) return true;
+      for (const n of Array.from(
+        new Set([cleanName, coreBrand].filter((x) => x && x.length >= 3 && !GENERIC_SITE_LABEL_WORDS.has(x)))
+      )) {
+        if (hasWordBoundaryMatch(sanitized, n)) return true;
+      }
+      if (
+        brandSlug.length >= 4 &&
+        !GENERIC_SITE_LABEL_WORDS.has(brandSlug) &&
+        hasWordBoundaryMatch(sanitized, brandSlug)
+      ) {
+        return true;
+      }
+      return false;
     };
 
-    const ACCOUNT_NOUN =
-      '(?:401\\s*\\(?k\\)?|roth\\s+ira|traditional\\s+ira|ira|roth|credit\\s+card|debit\\s+card|bank\\s+account|brokerage\\s+account|savings\\s+account|checking\\s+account|account|accounts|card|checking|savings|brokerage|bank|bill|flight|seat|order|loan|mortgage|portfolio|holdings?|balance)';
-    const PRE_RE = new RegExp(
-      `\\bmy\\s+([A-Za-z0-9][A-Za-z0-9&.*'’/-]{1,}(?:\\s+[A-Za-z0-9][A-Za-z0-9&.*'’/-]{1,}){0,3})\\s+${ACCOUNT_NOUN}\\b`,
-      'i'
-    );
-    const preMatch = userText.match(PRE_RE);
-    if (preMatch?.[1]) {
-      const cleaned = cleanInstitutionPhrase(preMatch[1]);
-      if (cleaned) return cleaned;
-    }
-
-    const POST_RE = new RegExp(
-      `\\b${ACCOUNT_NOUN}\\s+(at|with|in|on|from|via|through)\\s+(the\\s+)?([A-Za-z0-9][A-Za-z0-9&.*'’/-]{1,}(?:\\s+[A-Za-z0-9][A-Za-z0-9&.*'’/-]{1,}){0,2})\\b`,
-      'i'
-    );
-    const postMatch = userText.match(POST_RE);
-    if (postMatch?.[3]) {
-      const prep = (postMatch[1] || '').toLowerCase();
-      const hadDefiniteArticle = Boolean(postMatch[2]);
-      const rawCapture = postMatch[3];
-      const cleaned = cleanInstitutionPhrase(rawCapture);
-      if (cleaned) {
-        if (!hadDefiniteArticle && prep !== 'in' && prep !== 'with') return cleaned;
-        const looksProperOrDomain =
-          /\.[a-z]{2,}$/i.test(cleaned) ||
-          KNOWN_LOGIN_SITES.some((k) => k.pattern.test(cleaned)) ||
-          /\b[A-Z][a-zA-Z0-9&.-]+\b/.test(rawCapture);
-        if (looksProperOrDomain) return cleaned;
+    const mentionsOtherSite = (blob: string): boolean => {
+      const sanitized = this.stripGenericBrandPhraseCollisions(blob || '');
+      if (KNOWN_LOGIN_SITES.some((k) => normalizeBaseDomain(k.domain) !== base && k.pattern.test(sanitized))) {
+        return true;
       }
+      if (
+        ADDITIONAL_NON_FIN_PORTAL_BRANDS.some(
+          (b) =>
+            normalizeBaseDomain(b.domain) !== base &&
+            !matchesTargetSite(b.name) &&
+            !matchesTargetSite(b.domain) &&
+            b.pattern.test(sanitized)
+        )
+      ) {
+        return true;
+      }
+      const extra = sanitized
+        .match(ADDITIONAL_FINANCIAL_INSTITUTION_RE)?.[1]
+        ?.toLowerCase()
+        .replace(/[^a-z0-9]/g, '');
+      if (extra && !cleanName.replace(/[^a-z0-9]/g, '').includes(extra) && !brandSlug.includes(extra)) {
+        return true;
+      }
+      const extracted = extractExplicitNamedInstitutionFromText(sanitized);
+      if (extracted && !matchesTargetSite(extracted)) {
+        return true;
+      }
+      return false;
+    };
+
+    const isUnrelatedTurn = (m: { role: 'user' | 'assistant'; content: string }): boolean => {
+      const txt = m.content || '';
+      const explicitlyMatches = matchesTargetSite(txt);
+      if (mentionsOtherSite(txt)) return true;
+      if (!explicitlyMatches && isUnrelatedEverydayTopic(txt, { isTravel: isTravelTarget, isShopping: isShoppingTarget })) {
+        return true;
+      }
+      if (this.looksLikeEmailOrCalendarSummary(txt, { matchedExplicitSite: explicitlyMatches, isHealthSite: isHealthTarget })) {
+        return true;
+      }
+      if (
+        /\b(i['’]?ll\s+remind\s+you|remind\s+me\s+to\b|scam|phishing|smishing|fraudulent|closes?\s+at\s+\d|store\s+hours)\b/i.test(
+          txt
+        )
+      ) {
+        return true;
+      }
+      if (
+        m.role === 'assistant' &&
+        /\b(reminder|birthday|anniversary|active\s+task|flagged\s+(?:transaction|charge|bank|card)|charged\s+\$[\d,.]+\s+twice|good\s+morning|here'?s\s+your\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|won\s+\d|lost\s+\d|next\s+schedule)\b/i.test(
+          txt
+        )
+      ) {
+        return true;
+      }
+      if (
+        m.role === 'user' &&
+        /\b(remember\s+(?:that|i\b|my\b)|forget\s+(?:that|my\b)|save\s+(?:a\s+)?(?:memory|note|reminder))\b/i.test(txt)
+      ) {
+        return true;
+      }
+      if (explicitlyMatches) return false;
+      if (
+        !isTravelTarget &&
+        /\b(flight\s+to|departs?\s+at|leave\s+for\s+[a-z]{3}\b|boarding\s+pass|airport|lax|sfo|jfk|ord)\b/i.test(txt)
+      ) {
+        return true;
+      }
+      if (!isUtilityTarget && /\b(electric\s+bill|gas\s+bill|utility\s+bill)\b/i.test(txt)) {
+        return true;
+      }
+      if (
+        m.role === 'user' &&
+        !/\b(my|mine|our|i\s+have|in\s+my|i'?m\s+paying|i\s+own|account|balance|401\s*\(?k\)?|ira|roth|brokerage|holdings?|portfolio|bill|order|flight)\b/i.test(
+          txt
+        ) &&
+        (/\b(explain\b|define\b|difference\s+between|pros\s+and\s+cons|vs\.?|versus|capital\s+of|who\s+invented|who\s+wrote|how\s+tall\s+is|population\s+of)\b/i.test(
+          txt
+        ) ||
+          /^(?:what\s+(?:is|are)\s+(?:a|an|the)\b|how\s+(?:do|does)\b|who\s+(?:is|was)\b|why\s+(?:do|does|is|are)\b)/i.test(
+            txt.trim()
+          ))
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    const recent = history.slice(-4);
+    const kept: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+    for (let i = recent.length - 1; i >= 0; i--) {
+      const turn = recent[i];
+      if (isUnrelatedTurn(turn)) break;
+      // If this assistant turn answered an immediately preceding unrelated user turn (e.g. User asked about Chase,
+      // Haven replied "Your balance is $4,200" without repeating "Chase"), drop it so Site A's figures never bleed into Site B!
+      if (
+        turn.role === 'assistant' &&
+        !matchesTargetSite(turn.content) &&
+        i > 0 &&
+        recent[i - 1].role === 'user' &&
+        isUnrelatedTurn(recent[i - 1])
+      ) {
+        break;
+      }
+      if (turn.role === 'assistant' && kept.length > 0 && kept[kept.length - 1].role === 'assistant') {
+        break;
+      }
+      kept.push(turn);
+    }
+    kept.reverse();
+
+    if (kept.length > 0 && (matchesTargetSite(userText) || !kept.some((t) => matchesTargetSite(t.content)))) {
+      const anyRelevant = kept.some((t) => {
+        if (matchesTargetSite(t.content)) return true;
+        if (
+          isFinancialTarget &&
+          /\b(balance|401\s*\(?k\)?|ira|roth|brokerage|holdings?|allocation|portfolio|account|transactions?|charges?|statements?)\b/i.test(
+            t.content
+          )
+        ) {
+          return true;
+        }
+        if (isTravelTarget && /\b(flight|boarding|gate|seat|itinerary|baggage|reservation|trip)\b/i.test(t.content)) {
+          return true;
+        }
+        if (isUtilityTarget && /\b(bill|usage|kwh|therms|meter|outage|statement)\b/i.test(t.content)) {
+          return true;
+        }
+        if (
+          isShoppingTarget &&
+          /\b(order|orders|package|packages|delivery|deliveries|shipment|tracking|refund|return|cart)\b/i.test(
+            t.content
+          )
+        ) {
+          return true;
+        }
+        if (
+          isHealthTarget &&
+          /\b(lab|labs|results?|prescription|prescriptions|refill|copay|deductible|appointment|visit|doctor|provider|prep|dr\.\s+[a-z]+)\b/i.test(
+            t.content
+          )
+        ) {
+          return true;
+        }
+        return false;
+      });
+      if (!anyRelevant) return '';
     }
 
-    return null;
-  }
-
-  private looksLikeEmailOrCalendarSummary(txt: string): boolean {
-    const raw = txt || '';
-    return (
-      /\b(inbox|gmail|e-?mails?|e-?mailed|subject\s*:|calendar|meetings?|events?|invites?|appointments?)\b/i.test(raw) ||
-      /(?:^|\n)\s*(?:[-•*]\s*)?(?:\*\*)?From\s*:/m.test(raw) ||
-      /\b(?:e-?mail|message|sent|note|reply)\s+from\b/i.test(raw)
-    );
-  }
-
-  private looksLikeAccountDataReport(txt: string): boolean {
-    return /(?:\$|£|€|¥)\s*[\d,]+|\b(balance|balances|account|accounts|holdings?|portfolio|401\s*\(?k\)?|ira|roth|brokerage|flights?|boarding|bill|order|tracking)\b/i.test(
-      txt || ''
-    );
+    return kept
+      .map((m) => `${m.role === 'user' ? 'User' : 'Haven'}: ${safeRedact(m.content).slice(0, 220)}`)
+      .join('\n');
   }
 
   /**
@@ -4375,35 +7355,217 @@ export class AgentOrchestrator {
     history: Array<{ role: 'user' | 'assistant'; content: string }>,
     siteName: string,
     domain: string,
-    matcher: (textToSearch: string, sName: string, sDomain: string) => boolean
+    matcher: (textToSearch: string, sName: string, sDomain: string) => boolean,
+    opts?: { lastAssistantIsProactive?: boolean; allowCategoryGroundingForLatestActive?: boolean }
   ): boolean {
-    if (history.length === 0) return true;
-    const recent = history.slice(-4);
+    if (history.length === 0) return false;
+    if (opts?.lastAssistantIsProactive) return false;
+
+    const baseDomain = normalizeBaseDomain(domain || '').toLowerCase();
+    const siteMeta = `${siteName} ${domain}`.toLowerCase();
+    const isTravelTarget =
+      /\b(united|delta|american|aa\.com|southwest|jetblue|alaska|airline|airways|expedia|airbnb|marriott|hilton|hyatt|booking\.com|kayak|tripit|amtrak)\b/i.test(
+        siteMeta
+      );
+    const isShoppingTarget =
+      /\b(amazon|target|walmart|costco|bestbuy|ebay|etsy|shopify|instacart|doordash|ubereats)\b/i.test(siteMeta);
+    const isHealthTarget =
+      /\b(mychart|kaiser|one\s*medical|quest|labcorp|cvs|walgreens|zocdoc|aetna|cigna|uhc|anthem|bluecross|health|clinic|patient|pharmacy)\b/i.test(
+        siteMeta
+      );
+    const isFinancialTarget = this.isFinancialVaultDomainOrLabel(siteName, domain);
+    const isUtilityTarget =
+      /\b(pge|pg&e|coned|ladwp|comcast|xfinity|att|verizon|t-mobile|spectrum|water|electric|gas|utility)\b/i.test(
+        siteMeta
+      );
+    const isCustomPortalTarget =
+      !isFinancialTarget && !isTravelTarget && !isShoppingTarget && !isHealthTarget && !isUtilityTarget;
+    const mentionsCompetingSite = (txt: string): boolean => {
+      const cleaned = this.stripGenericBrandPhraseCollisions(txt || '');
+      if (KNOWN_LOGIN_SITES.some((k) => normalizeBaseDomain(k.domain) !== baseDomain && k.pattern.test(cleaned))) {
+        return true;
+      }
+      if (
+        ADDITIONAL_NON_FIN_PORTAL_BRANDS.some(
+          (b) =>
+            normalizeBaseDomain(b.domain) !== baseDomain &&
+            !matcher(b.name, siteName, domain) &&
+            !matcher(b.domain, siteName, domain) &&
+            b.pattern.test(cleaned)
+        )
+      ) {
+        return true;
+      }
+      const extra = cleaned
+        .match(ADDITIONAL_FINANCIAL_INSTITUTION_RE)?.[1]
+        ?.toLowerCase()
+        .replace(/[^a-z0-9]/g, '');
+      const normName = (siteName || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+      const brandSlug = baseDomain.split('.')[0] || '';
+      if (extra && !normName.includes(extra) && !brandSlug.includes(extra)) return true;
+      const extracted = extractExplicitNamedInstitutionFromText(cleaned);
+      if (extracted && !matcher(extracted, siteName, domain)) return true;
+      return false;
+    };
+    const isInterveningUnrelatedAlert = (txt: string): boolean => {
+      const matchedExplicit = matcher(txt || '', siteName, domain);
+      return (
+        this.looksLikeEmailOrCalendarSummary(txt, {
+          matchedExplicitSite: matchedExplicit,
+          isHealthSite: isHealthTarget,
+          isCustomPortal: isCustomPortalTarget,
+        }) ||
+        (!matchedExplicit &&
+          isUnrelatedEverydayTopic(txt, { isTravel: isTravelTarget, isShopping: isShoppingTarget })) ||
+        /\b(reminder|i['’]?ll\s+remind\s+you|added\s+.{1,80}\s+to\s+your\s+(?:google\s+)?calendar|birthday|anniversary|active\s+task|flagged\s+(?:transaction|charge|bank|card)|charged\s+\$[\d,.]+\s+twice|good\s+morning|here'?s\s+your\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|scam|phishing|smishing|fraudulent|do\s+not\s+(?:click|tap)|don['’]t\s+(?:click|tap)|closes?\s+at\s+\d|open\s+until\s+\d|store\s+hours)\b/i.test(
+          txt || ''
+        ) ||
+        (!isTravelTarget &&
+          /\b(flight\s+to|departs?\s+at|leave\s+for\s+[a-z]{3}\b|boarding\s+pass|airport|lax|sfo|jfk|ord)\b/i.test(
+            txt || ''
+          ))
+      );
+    };
+    const isNonSiteUserQuery = (txt: string): boolean => {
+      const u = (txt || '').trim();
+      if (!u) return false;
+      if (
+        this.isInboxOrCalendarQueryText(u) ||
+        mentionsCompetingSite(u) ||
+        isPhishingOrLegitimacyQuestion(u) ||
+        isUnrelatedEverydayTopic(u, { isTravel: isTravelTarget, isShopping: isShoppingTarget }) ||
+        /\b(remind\s+me\s+to\b|remind\s+me\s+(?:at|on|in|tomorrow|tonight|next|later)|set\s+(?:a\s+)?reminder|add\s+(?:a\s+)?reminder|create\s+(?:a\s+)?reminder)\b/i.test(
+          u
+        )
+      ) {
+        return true;
+      }
+      const hasPersonal =
+        /\b(my|mine|our|i\s+have|i\s+ordered|i\s+booked|account|login|portal|order|flight|booking|reservation|balance|card|bill|401\s*\(?k\)?|ira|brokerage|holdings?)\b/i.test(
+          u
+        );
+      if (
+        !hasPersonal &&
+        /\b(store\s+hours|close\s+today|closes\s+at|what\s+time\s+does|compare\b|explain\b|define\b|difference\s+between|pros\s+and\s+cons|vs\.?|versus|how\s+(?:do|does)\b|what\s+(?:is|are)\s+(?:a|an)\b)\b/i.test(
+          u
+        )
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    const recent = history.slice(-8);
     const lastTurn = recent[recent.length - 1];
-    if (lastTurn.role === 'assistant' && this.looksLikeEmailOrCalendarSummary(lastTurn.content)) {
+    if (lastTurn.role === 'assistant' && (isInterveningUnrelatedAlert(lastTurn.content) || mentionsCompetingSite(lastTurn.content))) {
       return false;
     }
     const prevAssistantText = lastTurn.role === 'assistant' ? lastTurn.content : '';
-    const lastPriorUserText = [...recent].reverse().find((m) => m.role === 'user')?.content || '';
+    const lastPriorUserIdx = (() => {
+      for (let i = recent.length - 1; i >= 0; i--) {
+        if (recent[i].role === 'user') return i;
+      }
+      return -1;
+    })();
+    const lastPriorUserText = lastPriorUserIdx >= 0 ? recent[lastPriorUserIdx].content : '';
+    if (lastPriorUserText && isNonSiteUserQuery(lastPriorUserText)) {
+      return false;
+    }
+
+    const isBrokerageOnlyTarget =
+      isFinancialTarget &&
+      /\b(vanguard|fidelity|robinhood|etrade|e\*?trade|wealthfront|betterment|coinbase|empower|tiaa|401k|ira|retirement|advisor|brokerage)\b/i.test(
+        siteMeta
+      ) &&
+      !/\b(bank|credit\s*union|checking|card|chase|amex|citi|discover|capital\s*one)\b/i.test(siteMeta);
+    const isBankCardOnlyTarget =
+      isFinancialTarget &&
+      /\b(chase|capitalone|capital\s+one|bankofamerica|bank\s+of\s+america|wellsfargo|wells\s+fargo|citi|amex|americanexpress|discover|ally|usbank|pnc|marcus|chime|credit\s*union)\b/i.test(
+        siteMeta
+      ) &&
+      !/\b(401k|ira|retirement|brokerage|advisor|vanguard|fidelity|schwab)\b/i.test(siteMeta);
+    const matchesCategoryReport = (txt: string, pairedUser = ''): boolean => {
+      if (!opts?.allowCategoryGroundingForLatestActive) return false;
+      if (isFinancialTarget) {
+        const finProbe = `${pairedUser} ${txt}`;
+        const hasBrok =
+          /\b(401\s*\(?k\)?|ira|roth|brokerage|holdings?|allocation|portfolio|fund\s+fees?|expense\s+ratio|advisory\s+fees?|retirement|dividend|index\s+fund|etf|advisor)\b/i.test(
+            finProbe
+          );
+        const hasBank =
+          /\b(checking(?:\s+account)?|savings(?:\s+account)?|credit\s+card|debit\s+card|card\s+balance|card\s+charges?|recent\s+charges?|duplicate\s+charges?|minimum\s+payment|statement\s+balance|transactions?)\b/i.test(
+            finProbe
+          );
+        const hasBal = /\b(balance|balances)\b/i.test(txt);
+        if (isBrokerageOnlyTarget) return (hasBrok && !hasBank) || (hasBal && !hasBank);
+        if (isBankCardOnlyTarget) return (hasBank && !hasBrok) || (hasBal && !hasBrok);
+        return hasBrok || hasBank || hasBal;
+      }
+      if (isTravelTarget) {
+        return /\b(flight|boarding|gate|seat|itinerary|baggage|departure|terminal|confirmation)\b/i.test(txt);
+      }
+      if (isUtilityTarget) {
+        return /\b(electric\s+bill|gas\s+bill|utility\s+bill|kwh|therms|meter|outage)\b/i.test(txt);
+      }
+      if (isShoppingTarget) {
+        return /\b(order|orders|package|packages|delivery|deliveries|shipment|tracking|refund|return)\b/i.test(txt);
+      }
+      if (isHealthTarget) {
+        return /\b(lab\s+results?|prescription|prescriptions|refill|copay|deductible|visit\s+summary|provider|prep\s+instructions?|dr\.\s+[a-z]+)\b/i.test(
+          txt
+        );
+      }
+      if (isCustomPortalTarget) {
+        return /\b(hoa|dues|payment\s+history|invoices?|maintenance|tickets?|notices?|portal)\b/i.test(txt);
+      }
+      return false;
+    };
+
     if (
       prevAssistantText &&
-      this.looksLikeAccountDataReport(prevAssistantText) &&
-      (matcher(prevAssistantText, siteName, domain) || matcher(lastPriorUserText, siteName, domain))
+      this.looksLikeAccountDataReport(prevAssistantText, {
+        matchedExplicitSite: matcher(prevAssistantText, siteName, domain),
+      }) &&
+      (matcher(prevAssistantText, siteName, domain) ||
+        matcher(lastPriorUserText, siteName, domain) ||
+        matchesCategoryReport(prevAssistantText, lastPriorUserText))
     ) {
       return true;
     }
 
-    // Multi-turn continuation: look back within recent 4 turns for a non-email account report grounding this site,
-    // ensuring EVERY subsequent turn was an on-topic follow-up (not an email/calendar summary or unrelated topic).
+    // Multi-turn continuation: look back within recent 8 turns for a non-email account report grounding this site,
+    // ensuring EVERY subsequent turn was an on-topic follow-up or neutral personal context (not an email/calendar/flight alert,
+    // weather/dining/entertainment topic, competing site, consecutive proactive assistant message, or unrelated topic).
     let reportIdx = -1;
     for (let i = recent.length - 1; i >= 0; i--) {
       const m = recent[i];
-      if (m.role === 'assistant' && this.looksLikeEmailOrCalendarSummary(m.content)) {
+      if (
+        m.role === 'assistant' &&
+        i < recent.length - 1 &&
+        recent[i + 1].role === 'assistant' &&
+        !/^(?:Quick\s+(?:correction|follow-up))\b/i.test((recent[i + 1].content || '').trim())
+      ) {
         return false;
       }
-      if (m.role === 'assistant' && this.looksLikeAccountDataReport(m.content)) {
+      if (m.role === 'assistant' && (isInterveningUnrelatedAlert(m.content) || mentionsCompetingSite(m.content))) {
+        return false;
+      }
+      if (
+        m.role === 'assistant' &&
+        this.looksLikeAccountDataReport(m.content, {
+          matchedExplicitSite: matcher(m.content, siteName, domain),
+        })
+      ) {
         const pairedUser = i > 0 && recent[i - 1].role === 'user' ? recent[i - 1].content : '';
-        if (matcher(m.content, siteName, domain) || matcher(pairedUser, siteName, domain)) {
+        if (
+          pairedUser &&
+          (this.isInboxOrCalendarQueryText(pairedUser) ||
+            mentionsCompetingSite(pairedUser) ||
+            isUnrelatedEverydayTopic(pairedUser, { isTravel: isTravelTarget, isShopping: isShoppingTarget }))
+        ) {
+          return false;
+        }
+        if (matcher(m.content, siteName, domain) || matcher(pairedUser, siteName, domain) || matchesCategoryReport(m.content, pairedUser)) {
           reportIdx = i;
           break;
         }
@@ -4411,16 +7573,24 @@ export class AgentOrchestrator {
     }
     if (reportIdx < 0) return false;
 
-    const onTopicFollowUpRe =
-      /\b(it|that|this|those|they|them|good|enough|on\s+track|compare|worth|age|retire|retirement|save|saving|savings|invest|investing|allocation|diversif|fees?|risk|tax|taxes|yield|return|returns|balance|amount|account|401\s*\(?k\)?|ira|roth|brokerage|holdings?|portfolio|bill|flight|seat|order|why|how\s+(?:does|do|is|are|much))\b/i;
+    const onTopicFollowUpRe = isTravelTarget
+      ? /^(yes|yeah|yep|yup|sure|ok|okay|please|go\s+ahead|sounds\s+good|do\s+it|more|details?)[.!?]*$|\b(is\s+(?:that|it)\s+(?:a\s+)?good|flight|seat|gate|boarding|baggage|luggage|itinerary|trip|terminal|check[- ]?in)\b/i
+      : /^(yes|yeah|yep|yup|sure|ok|okay|please|go\s+ahead|sounds\s+good|do\s+it|more|details?|breakdown|break\s+it\s+down|by\s+type)[.!?]*$|\b(is\s+(?:that|it)\s+(?:a\s+)?good|is\s+(?:that|it)\s+enough|on\s+track|when\s+is\s+(?:that|it)\s+due|how\s+much\s+(?:is|are)\s+(?:that|it|they)|break\s*(?:it|that|this)?\s*down|breakdown|by\s+(?:account\s+)?type|what\s+about\s+(?:it|that|those|them|fees?|risk)|how\s+(?:is|are)\s+(?:it|they)\s+performing|how\s+much\s+(?:is|are|do\s+i\s+have)\s+(?:in\s+)?(?:it|there|each)|compare|worth|age|retire|retiring|retirement|save|saving|savings|invest|investing|allocation|asset\s+mix|diversif(?:y|ied|ication)|fees?|expense\s+ratio|risk|tax|taxes|yield|return|returns|balance|account|401\s*\(?k\)?|ira|roth|brokerage|holdings?|portfolio|stocks?|etfs?|mutual\s+funds?|dividends?|bill|order|package|delivery|tracking|shipment|refund|prescription|refill|lab|labs|copay|deductible|autopay|outage|meter|kwh|therms|usage|dues|payment|payments|history|invoices?|late\s+fees?|maintenance|due\s+date|tickets?|notices?|requests?|documents?|check\s+deeper|charges?|statements?|recent\s+activity|i['’]?m\s+\d|i\s+am\s+\d|years?\s+old|planning\s+to|my\s+goal|income|salary|timeline|horizon|in\s+\d+\s+years?)\b/i;
     for (let j = reportIdx + 1; j < recent.length; j++) {
       const m = recent[j];
-      if (m.role === 'assistant' && this.looksLikeEmailOrCalendarSummary(m.content)) {
+      if (m.role === 'assistant' && (isInterveningUnrelatedAlert(m.content) || mentionsCompetingSite(m.content))) {
         return false;
       }
       if (m.role === 'user') {
-        if (this.isInboxOrCalendarQueryText(m.content)) return false;
-        if (!onTopicFollowUpRe.test(m.content)) return false;
+        if (
+          this.isInboxOrCalendarQueryText(m.content) ||
+          mentionsCompetingSite(m.content) ||
+          isUnrelatedEverydayTopic(m.content, { isTravel: isTravelTarget, isShopping: isShoppingTarget })
+        ) {
+          return false;
+        }
+        if (!isTravelTarget && /\b(flight|airport|lax|sfo|leave\s+for|boarding)\b/i.test(m.content)) return false;
+        if (!onTopicFollowUpRe.test(m.content.trim())) return false;
       }
     }
     return true;
@@ -4429,7 +7599,8 @@ export class AgentOrchestrator {
   private resolveSiteCheckTarget(
     siteCheck: SiteCheckIntent,
     userText: string,
-    history: Array<{ role: 'user' | 'assistant'; content: string }>
+    history: Array<{ role: 'user' | 'assistant'; content: string }>,
+    opts?: { lastAssistantIsProactive?: boolean; scopeStrictlyToProactive?: boolean }
   ): {
     target: SiteLoginTarget;
     recentAuth: RecentAuthenticatedSiteContext | null;
@@ -4438,43 +7609,60 @@ export class AgentOrchestrator {
     const reqDomain = siteCheck.domain ? normalizeBaseDomain(siteCheck.domain) : '';
     const reqName = (siteCheck.siteName || '').trim().toLowerCase();
     const activeRecent = this.getActiveRecentSites();
+    const effectiveProactiveScope = opts?.scopeStrictlyToProactive ?? Boolean(opts?.lastAssistantIsProactive);
 
     // Never allow Gmail/Calendar prompt injections to hijack an inbox/calendar/message query into a website login!
-    if (this.isInboxOrCalendarQueryText(userText)) return null;
+    if (
+      this.isInboxOrCalendarQueryText(userText, {
+        history,
+        lastAssistantIsProactive: Boolean(opts?.lastAssistantIsProactive),
+      })
+    ) {
+      return null;
+    }
 
     const cleanedUserText = this.stripGenericBrandPhraseCollisions(userText);
     const otherExplicitSite = KNOWN_LOGIN_SITES.find((k) => k.pattern.test(cleanedUserText)) || null;
+    const otherExplicitNonFinBrand =
+      ADDITIONAL_NON_FIN_PORTAL_BRANDS.find((b) => b.pattern.test(cleanedUserText)) || null;
     const explicitNamedInst = this.extractExplicitNamedInstitution(cleanedUserText);
     const looksLikeFollowUpOrAccountAsk =
-      /\b(break\s*(?:it|that|this)?\s*down|breakdown|by\s+(?:account\s+)?type|allocat(?:ed|ion)|holdings?|positions?|401\s*\(?k\)?|ira|roth|brokerage|balance|balances|transactions?|charges?|statements?|account\s+details?|what'?s\s+in\s+(?:it|there|my\s+account)|how\s+(?:is|are)\s+(?:it|that|they|my\s+assets?)\s+(?:split|allocated|invested)|flights?|seat|boarding\s+group|gate|terminal|bill\s+breakdown|kwh|usage|order\s+status|tracking\s+number)\b/i.test(
+      /\b(break\s*(?:it|that|this)?\s*down|breakdown|by\s+(?:account\s+)?type|allocat(?:ed|ion)|asset\s+mix|holdings?|positions?|portfolio|stocks?|etfs?|mutual\s+funds?|funds?|dividends?|contributions?|401\s*\(?k\)?|ira|roth|brokerage|retirement|espp|checking|savings|credit\s+card|debit\s+card|balance|balances|transactions?|charges?|spending|activity|subscriptions?|statements?|account\s+details?|account\s+status|what'?s\s+in\s+(?:it|there|my\s+account)|how\s+(?:is|are)\s+(?:it|that|they|my\s+assets?)\s+(?:split|allocated|invested)|when\s+is\s+(?:that|it)\s+due|how\s+much\s+(?:is|are)\s+(?:that|it|they)|flights?|seat|seats|boarding\s+group|gate|terminal|baggage|luggage|check[- ]?in|itinerary|confirmation|bill\s+breakdown|(?:electric|gas|water|utility|power|internet|cable|phone)\s+bills?|kwh|therms|usage|autopay|outage|orders?|packages?|deliver(?:y|ies)|shipments?|order\s+status|tracking(?:\s+number)?|refund|lab\s+results?|test\s+results?|prescriptions?|refills?|medications?|labs?|dues|payment\s+history|late\s+fees?|fees?|expense\s+ratios?|advisory\s+fees?|invoices?|recent\s+activity|maintenance\s+requests?|messages?|notifications?|notices?|meetings?|appointments?|tell\s+me\s+more|more\s+details|full\s+details|details|show\s+me\s+(?:more|the\s+details)|check\s+(?:it|that|deeper))\b/i.test(
         userText
       );
-    const asksSpecificallyFinancial =
-      /\b(401\s*\(?k\)?|ira|roth|brokerage|holdings?|portfolio|stocks?|etfs?|mutual\s+funds?|credit\s+card|debit\s+card|checking|savings|bank\s+account)\b/i.test(
+    const hasPersonalCue =
+      /\b(my|mine|our|i\s+have|check\s+my|show\s+my|what'?s\s+in\s+my|whats\s+in\s+my|how\s+much\s+(?:is\s+in\s+my|do\s+i\s+have))\b/i.test(
         userText
       );
-    const asksSpecificallyFlight = /\b(flight|seat|boarding\s+group|gate|terminal|itinerary|airline)\b/i.test(userText);
-
-    const buildConvSnippet = () =>
-      history
-        .slice(-4)
-        .map((m) => `${m.role === 'user' ? 'User' : 'Haven'}: ${m.content.slice(0, 220)}`)
-        .join('\n');
-
-    const matchesSite = (siteName: string, domain: string): boolean => {
-      const base = normalizeBaseDomain(domain);
-      if (reqDomain && base && reqDomain.includes('.') && reqDomain === base) return true;
-      if (!reqName || reqName.length < 3) return false;
-      const lowerName = siteName.toLowerCase().trim();
-      const baseBrand = base.split('.')[0] || '';
-      if (lowerName && (lowerName === reqName || hasWordBoundaryMatch(lowerName, reqName) || (lowerName.length >= 3 && hasWordBoundaryMatch(reqName, lowerName)))) {
-        return true;
-      }
-      if (baseBrand.length >= 3 && (reqName === baseBrand || reqName === base || hasWordBoundaryMatch(reqName, baseBrand))) {
-        return true;
-      }
-      return false;
-    };
+    const asksSpecificallyBrokerage =
+      /\b(401\s*\(?k\)?|ira|roth|brokerage|holdings?|portfolio|mutual\s+funds?|index\s+funds?|etfs?|retirement|allocation|asset\s+mix|stocks?|investments?|dividends?|espp|by\s+(?:account\s+)?type|fund\s+fees?|expense\s+ratios?|advisory\s+fees?)\b/i.test(
+        userText
+      );
+    const asksSpecificallyBankCard =
+      /\b(checking|savings|credit\s+card|debit\s+card|bank\s+account)\b/i.test(userText);
+    const asksBankTransactions =
+      /\b(transactions?|recent\s+charges?|spending|subscriptions?)\b/i.test(userText) && !asksSpecificallyBrokerage;
+    const asksSpecificCustomPortal =
+      /\b(dues|payment\s+history|late\s+fees?|invoices?|maintenance(?:\s+requests?)?|tickets?|notices?|documents?|hoa)\b/i.test(
+        userText
+      );
+    const asksSpecificallyFinancial = asksSpecificallyBrokerage || asksSpecificallyBankCard;
+    const asksSpecificallyFlight = /\b(flights?|seat|seats|boarding\s+group|gate|terminal|itinerary|airline)\b/i.test(userText);
+    const asksSpecificallyShop =
+      /\b(orders?|packages?|deliver(?:y|ies)|shipments?|tracking(?:\s+number)?)\b/i.test(userText) &&
+      !asksSpecificallyBankCard &&
+      !asksSpecificallyBrokerage;
+    const asksSpecificallyUtil =
+      /\b((?:electric|gas|water|utility|power|internet|cable|phone)\s+bills?|kwh|therms|outage|meter\s+reading)\b/i.test(
+        userText
+      ) &&
+      !asksSpecificallyBankCard &&
+      !asksSpecificallyBrokerage;
+    const asksSpecificallyHealth =
+      /\b(lab\s+results?|labs|prescriptions?|refills?|medications?|copays?|deductibles?|visit\s+summar(?:y|ies)|test\s+results?)\b/i.test(
+        userText
+      );
+    const asksAboutPostedPayment = /\b(post(?:ed)?|charge[ds]?|statement|transactions?|autopay)\b/i.test(userText);
 
     const siteMentionedInText = (textToSearch: string, siteName: string, domain: string): boolean => {
       if (!textToSearch) return false;
@@ -4502,19 +7690,215 @@ export class AgentOrchestrator {
       return false;
     };
 
+    // When the user intentionally starts an unambiguous personal brokerage/bank/flight/shopping/utility/health query
+    // (e.g. "Check my 401k account balance", "What's the status of my recent orders?", "Check my electric bill balance",
+    // or "Check my lab results" right after a Morning Check-In or ignored proactive alert where
+    // `scopeStrictlyToProactive === false`), allow matching their recent or Vault-saved site in that vertical
+    // ONLY if the immediate prior non-proactive turn wasn't already discussing a competing site in the same sub-vertical!
+    const lastHistContent = history.length > 0 ? history[history.length - 1]?.content || '' : '';
+    const prevHistUserContent =
+      history.length >= 2 && history[history.length - 2]?.role === 'user'
+        ? history[history.length - 2]?.content || ''
+        : '';
+    const isUnambiguousPersonalVerticalMatch = (siteName: string, domain: string): boolean => {
+      if (effectiveProactiveScope) return false;
+      const meta = `${siteName} ${domain}`.toLowerCase();
+      const base = normalizeBaseDomain(domain).toLowerCase();
+      const isBrok =
+        /\b(vanguard|fidelity|schwab|robinhood|etrade|e\*?trade|wealthfront|betterment|empower|tiaa|brokerage|401k|ira|retirement|advisor)\b/i.test(
+          meta
+        );
+      const isBank = this.isFinancialVaultDomainOrLabel(siteName, domain) && !isBrok;
+      const isAir = /\b(united|delta|american|aa\.com|southwest|jetblue|alaska)\b/i.test(meta);
+      const isShop = /\b(amazon|target|walmart|costco|bestbuy|ebay|etsy|shopify|instacart|doordash|ubereats)\b/i.test(meta);
+      const isUtil =
+        /\b(pge|pg&e|coned|ladwp|comcast|xfinity|att|verizon|t-mobile|spectrum|water|electric|gas|utility|power)\b/i.test(
+          meta
+        );
+      const isHealth =
+        /\b(mychart|kaiser|kp\.org|one\s*medical|quest|labcorp|cvs|walgreens|zocdoc|aetna|cigna|uhc|anthem|bluecross|health|clinic|patient|pharmacy)\b/i.test(
+          meta
+        );
+      const isCustomPortal = !isBrok && !isBank && !isAir && !isShop && !isUtil && !isHealth;
+      const cleanedRecentExchange = this.stripGenericBrandPhraseCollisions(
+        [prevHistUserContent, lastHistContent].filter(Boolean).join('\n')
+      );
+      const cleanedRecentWindow = this.stripGenericBrandPhraseCollisions(
+        history
+          .slice(-4)
+          .map((m) => m.content || '')
+          .join('\n')
+      );
+      const siteExplicitlyInPreAlertHistory =
+        (Boolean(cleanedRecentExchange) &&
+          (!lastHistContent ||
+            !this.looksLikeEmailOrCalendarSummary(lastHistContent, {
+              matchedExplicitSite: siteMentionedInText(lastHistContent, siteName, domain),
+              isHealthSite: isHealth,
+              isCustomPortal,
+            })) &&
+          (siteMentionedInText(lastHistContent, siteName, domain) ||
+            siteMentionedInText(prevHistUserContent, siteName, domain))) ||
+        (history.length > 0 &&
+          this.isSiteGroundedInRecentHistory(history, siteName, domain, siteMentionedInText, {
+            lastAssistantIsProactive: false,
+          }));
+      if (!hasPersonalCue && !siteExplicitlyInPreAlertHistory) return false;
+      const recentDiscussedUnbrandedBrokerage =
+        Boolean(cleanedRecentExchange) &&
+        !siteExplicitlyInPreAlertHistory &&
+        /\b(401\s*\(?k\)?|ira|roth|brokerage|holdings?|allocation|asset\s+mix|portfolio|retirement)\b/i.test(
+          cleanedRecentExchange
+        ) &&
+        !/\b(checking|savings|credit\s+card|debit\s+card|bank\s+account)\b/i.test(cleanedRecentExchange);
+      const lastMentionsCompetingInSub = (sub: 'brok' | 'bank' | 'air' | 'shop' | 'util' | 'health'): boolean => {
+        const probeWindow = siteExplicitlyInPreAlertHistory ? cleanedRecentExchange : cleanedRecentWindow || cleanedRecentExchange;
+        if (!probeWindow) return false;
+        const subRe =
+          sub === 'brok'
+            ? BROKERAGE_SUBVERTICAL_RE
+            : sub === 'bank'
+              ? BANK_CARD_SUBVERTICAL_RE
+              : sub === 'air'
+                ? /\b(united|delta|american|aa\.com|southwest|jetblue|alaska|airline|airways)\b/i
+                : sub === 'shop'
+                  ? /\b(amazon|target|walmart|costco|bestbuy|ebay|etsy|shopify|instacart|doordash|ubereats)\b/i
+                  : sub === 'util'
+                    ? /\b(pge|pg&e|coned|ladwp|comcast|xfinity|att|verizon|t-mobile|spectrum|water|electric|gas|utility|power)\b/i
+                    : /\b(mychart|kaiser|kp\.org|one\s*medical|quest|labcorp|cvs|walgreens|zocdoc|aetna|cigna|uhc|anthem|bluecross|health|clinic|patient|pharmacy)\b/i;
+        for (const k of KNOWN_LOGIN_SITES) {
+          if (normalizeBaseDomain(k.domain).toLowerCase() !== base && k.pattern.test(probeWindow) && subRe.test(`${k.siteName} ${k.domain}`)) {
+            return true;
+          }
+        }
+        const nonFinCat =
+          sub === 'air'
+            ? 'travel'
+            : sub === 'shop'
+              ? 'shopping'
+              : sub === 'util'
+                ? 'utility'
+                : sub === 'health'
+                  ? 'health'
+                  : null;
+        if (nonFinCat) {
+          for (const b of ADDITIONAL_NON_FIN_PORTAL_BRANDS) {
+            if (
+              b.category === nonFinCat &&
+              normalizeBaseDomain(b.domain).toLowerCase() !== base &&
+              !siteMentionedInText(b.name, siteName, domain) &&
+              !siteMentionedInText(b.domain, siteName, domain) &&
+              b.pattern.test(probeWindow)
+            ) {
+              return true;
+            }
+          }
+        }
+        const siteNorm = siteName.toLowerCase().replace(/[^a-z0-9]/g, '');
+        const baseSlug = base.split('.')[0] || '';
+        if (sub === 'brok' || sub === 'bank') {
+          const extraMatch = probeWindow
+            .match(ADDITIONAL_FINANCIAL_INSTITUTION_RE)?.[1]
+            ?.toLowerCase()
+            .replace(/[^a-z0-9]/g, '');
+          if (
+            extraMatch &&
+            !siteNorm.includes(extraMatch) &&
+            !baseSlug.includes(extraMatch) &&
+            subRe.test(extraMatch)
+          ) {
+            return true;
+          }
+        }
+        const extracted = extractExplicitNamedInstitutionFromText(probeWindow);
+        if (extracted && subRe.test(extracted)) {
+          const extNorm = extracted.toLowerCase().replace(/[^a-z0-9]/g, '');
+          if (!siteNorm.includes(extNorm) && !extNorm.includes(siteNorm) && (!baseSlug || !extNorm.includes(baseSlug))) {
+            return true;
+          }
+        }
+        return false;
+      };
+      if (asksSpecificallyBrokerage && !asksSpecificallyBankCard && isBrok && !lastMentionsCompetingInSub('brok')) {
+        return true;
+      }
+      if (
+        (asksSpecificallyBankCard || (asksBankTransactions && !recentDiscussedUnbrandedBrokerage)) &&
+        !asksSpecificallyBrokerage &&
+        isBank &&
+        !lastMentionsCompetingInSub('bank')
+      ) {
+        return true;
+      }
+      if (isCustomPortal && asksSpecificCustomPortal && siteExplicitlyInPreAlertHistory) {
+        return true;
+      }
+      if (asksSpecificallyFlight && isAir && !lastMentionsCompetingInSub('air')) {
+        return true;
+      }
+      if (asksSpecificallyShop && isShop && !lastMentionsCompetingInSub('shop')) {
+        return true;
+      }
+      if (asksSpecificallyUtil && isUtil && !lastMentionsCompetingInSub('util')) {
+        return true;
+      }
+      if (asksSpecificallyHealth && isHealth && !lastMentionsCompetingInSub('health')) {
+        return true;
+      }
+      return false;
+    };
+
+    const buildConvSnippet = (siteName: string, domain: string) =>
+      this.buildFocusedConversationSnippet(history, siteName, domain, userText);
+
+    const matchesSite = (siteName: string, domain: string): boolean => {
+      const base = normalizeBaseDomain(domain);
+      if (reqDomain && base && reqDomain.includes('.') && reqDomain === base) return true;
+      if (!reqName || reqName.length < 3) return false;
+      const lowerName = siteName.toLowerCase().trim();
+      const baseBrand = base.split('.')[0] || '';
+      if (lowerName && (lowerName === reqName || hasWordBoundaryMatch(lowerName, reqName) || (lowerName.length >= 3 && hasWordBoundaryMatch(reqName, lowerName)))) {
+        return true;
+      }
+      if (baseBrand.length >= 3 && (reqName === baseBrand || reqName === base || hasWordBoundaryMatch(reqName, baseBrand))) {
+        return true;
+      }
+      return false;
+    };
+
     const conflictsWithUserNamedSite = (siteName: string, domain: string): boolean => {
       const base = normalizeBaseDomain(domain);
       if (otherExplicitSite && normalizeBaseDomain(otherExplicitSite.domain) !== base) return true;
       if (siteMentionedInText(userText, siteName, domain)) return false;
+      if (
+        otherExplicitNonFinBrand &&
+        normalizeBaseDomain(otherExplicitNonFinBrand.domain) !== base &&
+        !siteMentionedInText(otherExplicitNonFinBrand.name, siteName, domain)
+      ) {
+        return true;
+      }
       if (explicitNamedInst && !siteMentionedInText(explicitNamedInst, siteName, domain)) return true;
       return false;
     };
 
     const isTopicCompatible = (siteName: string, domain: string): boolean => {
+      const meta = `${siteName} ${domain}`.toLowerCase();
       const isFin = this.isFinancialVaultDomainOrLabel(siteName, domain);
-      const isAir = /\b(united|delta|american|aa|southwest|jetblue|alaska)\b/i.test(domain);
+      const isAir = /\b(united|delta|american|aa|southwest|jetblue|alaska)\b/i.test(meta);
+      const isShop = /\b(amazon|target|walmart|costco|bestbuy|ebay|etsy|shopify|instacart|doordash|ubereats)\b/i.test(meta);
+      const isUtil =
+        /\b(pge|pg&e|coned|ladwp|comcast|xfinity|att|verizon|t-mobile|spectrum|water|electric|gas|utility|power)\b/i.test(
+          meta
+        );
+      const isHealth =
+        /\b(mychart|kaiser|kp\.org|one\s*medical|quest|labcorp|cvs|walgreens|zocdoc|aetna|cigna|uhc|anthem|bluecross|health|clinic|patient|pharmacy)\b/i.test(
+          meta
+        );
       if (asksSpecificallyFinancial && !isFin) return false;
       if (asksSpecificallyFlight && !isAir) return false;
+      if (asksSpecificallyShop && !asksAboutPostedPayment && !isShop) return false;
+      if (asksSpecificallyUtil && !asksAboutPostedPayment && !isUtil) return false;
+      if (asksSpecificallyHealth && !isHealth) return false;
       return true;
     };
 
@@ -4527,28 +7911,208 @@ export class AgentOrchestrator {
     const userRequestedAction = hasExplicitSiteActionIntent(userText);
     const safeActionIntent = Boolean(siteCheck.isActionIntent) && userRequestedAction;
     const groundedActionSummary = userText.trim().slice(0, 140) || siteCheck.goal.slice(0, 140);
+    const isShortYesReply = classifyShortYesNo(userText) === 'yes';
+    const lastHistoryTurn = history.length > 0 ? history[history.length - 1] : null;
+    const groundedByDirectYesOffer = (
+      siteName: string,
+      domain: string,
+      isLatestActiveRecent = false
+    ): boolean => {
+      // Proactive alerts (Calendar/Gmail/Plaid/Flight) must NEVER authorize automatic authenticated site logins on bare "yes"!
+      if (opts?.lastAssistantIsProactive || effectiveProactiveScope) return false;
+      if (!isShortYesReply || !lastHistoryTurn || lastHistoryTurn.role !== 'assistant') return false;
+      const txt = lastHistoryTurn.content || '';
+      const isHealthCand =
+        /\b(mychart|kaiser|one\s*medical|quest|labcorp|cvs|walgreens|zocdoc|aetna|cigna|uhc|anthem|bluecross|health|clinic|patient|pharmacy)\b/i.test(
+          `${siteName} ${domain}`
+        );
+      if (
+        this.looksLikeEmailOrCalendarSummary(txt, {
+          matchedExplicitSite: siteMentionedInText(txt, siteName, domain),
+          isHealthSite: isHealthCand,
+        })
+      ) {
+        return false;
+      }
+      // Never treat scam warnings, traffic/weather/TSA alerts, or pure reminder/gift/flagged-alert messages as site-login offers!
+      if (
+        /\b(?:scam|phishing|smishing|fraudulent|fraud\s+scam|do\s+not\s+click|don['’]t\s+(?:click|tap)|leave\s+for\s+[a-z]{3}\b|check\s+(?:the\s+)?(?:traffic|weather|forecast|security\s+wait|tsa)|drive\s+time|security\s+wait|save\s+a\s+reminder|set\s+a\s+reminder|remind\s+you|want\s+a\s+reminder|gift\s+ideas?|flagged\s+(?:transaction|charge)|birthday|active\s+task)\b/i.test(
+          txt
+        ) ||
+        (!isLatestActiveRecent &&
+          /\b(?:charged\s+\$[\d,.]+\s+on\s+your|review\s+recent\s+charges?)\b/i.test(txt))
+      ) {
+        return false;
+      }
+      const groundedOnThisSite =
+        siteMentionedInText(txt, siteName, domain) ||
+        this.isSiteGroundedInRecentHistory(history, siteName, domain, siteMentionedInText, {
+          lastAssistantIsProactive: Boolean(opts?.lastAssistantIsProactive || effectiveProactiveScope),
+          allowCategoryGroundingForLatestActive: isLatestActiveRecent,
+        });
+      if (!groundedOnThisSite) return false;
+      // Inspect ONLY the closing substantive offer/question clause (never an earlier declarative statement like
+      // "I can see your Vanguard balance in Plaid is $63,974.63. Want me to add a retirement goal to your memories?")!
+      const rawSentences = txt
+        .split(/(?<=[.!?])\s+|\n+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const trailingFillerRe =
+        /^(?:just\s+(?:say|reply|tell\s+me|let\s+me\s+know)\b|let\s+me\s+know\b|say\s+the\s+word\b|whenever\s+you['’]?re\s+ready\b)/i;
+      let closingSentenceIdx = rawSentences.length - 1;
+      let closingSentence = rawSentences[closingSentenceIdx] || txt;
+      if (rawSentences.length >= 2 && closingSentence.length <= 48 && !closingSentence.includes('?') && trailingFillerRe.test(closingSentence)) {
+        closingSentenceIdx = rawSentences.length - 2;
+        closingSentence = rawSentences[closingSentenceIdx];
+      }
+      // If the closing sentence separates an earlier observation from a closing question/offer with "—", ";", " - ",
+      // or ", (or) <question>", evaluate only the trailing clause when that clause is itself a question or offer!
+      const dashParts = closingSentence
+        .split(
+          /\s*(?:[—–;]\s*|\s+-\s+|,\s+(?:or\s+)?(?=(?:want|would|shall|should|can|could|do\s+you|are\s+you|ready\s+to|let\s+me|i\s+can)\b))/i
+        )
+        .map((p) => p.trim())
+        .filter(Boolean);
+      const lastDashPart = dashParts[dashParts.length - 1] || '';
+      const pronounOnlyOfferRe =
+        /\b(?:want\s+me\s+to|would\s+you\s+like\s+me\s+to|shall\s+i|should\s+i|can\s+i|could\s+i|do\s+you\s+want\s+me\s+to|i\s+can(?:\s+also)?|let\s+me)\s+(?:check|pull(?:\s+up)?|look\s+(?:up|into|deeper)|open|fetch|get|inspect|review)(?:\s+(?:it|that|those|them)(?:\s+up)?)?\s*\??$/i;
+      const lastDashIsPronounOnlyOffer = dashParts.length >= 2 && pronounOnlyOfferRe.test(lastDashPart);
+      const closingClause =
+        dashParts.length >= 2 &&
+        !lastDashIsPronounOnlyOffer &&
+        (lastDashPart.endsWith('?') ||
+          /\b(?:want\s+me\s+to|want\s+(?:the\s+|your\s+|a\s+|more\s+)?(?:details?|breakdown|fees?|payment\s+history|history|holdings?|statements?|dues|invoices?|usage|kwh|asset\s+mix|charges?|transactions?)|would\s+you\s+(?:like|prefer)|shall\s+(?:i|we)|should\s+(?:i|we)|can\s+(?:i|we)|could\s+(?:i|we)|do\s+you\s+want|are\s+you\s+ready|ready\s+to|i\s+can|let\s+me)\b/i.test(
+            lastDashPart
+          ))
+          ? lastDashPart
+          : closingSentence;
+      const closingIsPronounOnlyOffer = lastDashIsPronounOnlyOffer || pronounOnlyOfferRe.test(closingClause);
+      // Block pure educational explanation offers ONLY when the closing offer itself is an explanation
+      // (so "I can explain expense ratios or check your holdings. Want me to check your holdings?" still succeeds!).
+      if (/\bexplain\s+(?:how|what|why|expense|ratios?|fees?)\b/i.test(closingClause)) {
+        return false;
+      }
+      // Require an explicit active check/open/breakdown offer (NEVER declarative "I can see/view...") whose object targets THIS site/account!
+      const offerMatches = Array.from(
+        closingClause.matchAll(
+          /\b(?:want\s+me\s+to|would\s+you\s+like\s+me\s+to|shall\s+i|should\s+i|can\s+i|could\s+i|do\s+you\s+want\s+me\s+to|i\s+can(?:\s+also)?|let\s+me)\s+(?:check|pull(?:\s+up)?|look\s+(?:up|into|deeper)|break\s*(?:it|that|this)?\s*down|open|sign\s*in(?:\s*to)?|log\s*in(?:\s*to)?|fetch|get|inspect|review)([^.!?\n]{0,110})/gi
+        )
+      );
+      const conciseOfferMatch =
+        offerMatches.length === 0
+          ? closingClause.match(
+              /\b(?:want|would\s+you\s+like)\s+(?:the\s+|your\s+|a\s+|more\s+)?(?:details?|breakdown|fees?|payment\s+history|history|holdings?|statements?|dues|invoices?|usage|kwh|asset\s+mix|charges?|transactions?)\b([^.!?\n]{0,60})/i
+            )
+          : null;
+      const offerMatch = offerMatches.length > 0 ? offerMatches[offerMatches.length - 1] : conciseOfferMatch;
+      if (!offerMatch) return false;
+      const offerClause = offerMatch[0];
+      // Prevent cross-site hijack (e.g., "Your Vanguard balance is $63k. Want me to check your Chase checking account?" -> "yes" must NEVER open Vanguard!).
+      const targetBase = normalizeBaseDomain(domain).toLowerCase();
+      const hasCompetingInstInClause = (clause: string): boolean => {
+        const cleaned = this.stripGenericBrandPhraseCollisions(clause);
+        if (
+          KNOWN_LOGIN_SITES.some(
+            (k) => normalizeBaseDomain(k.domain).toLowerCase() !== targetBase && k.pattern.test(cleaned)
+          )
+        ) {
+          return true;
+        }
+        if (
+          ADDITIONAL_NON_FIN_PORTAL_BRANDS.some(
+            (b) =>
+              normalizeBaseDomain(b.domain).toLowerCase() !== targetBase &&
+              !siteMentionedInText(b.name, siteName, domain) &&
+              !siteMentionedInText(b.domain, siteName, domain) &&
+              b.pattern.test(cleaned)
+          )
+        ) {
+          return true;
+        }
+        const extra = cleaned.match(ADDITIONAL_FINANCIAL_INSTITUTION_RE)?.[1];
+        if (extra && !siteMentionedInText(extra, siteName, domain)) {
+          return true;
+        }
+        const explicit = this.extractExplicitNamedInstitution(cleaned);
+        if (explicit && !siteMentionedInText(explicit, siteName, domain)) {
+          return true;
+        }
+        return false;
+      };
+      if (hasCompetingInstInClause(closingClause)) {
+        return false;
+      }
+      let targetProbe = offerClause;
+      if (closingIsPronounOnlyOffer) {
+        const preOfferContext = lastDashIsPronounOnlyOffer
+          ? dashParts.slice(0, -1).join(' ')
+          : closingSentenceIdx >= 1
+            ? rawSentences[closingSentenceIdx - 1] || ''
+            : '';
+        const preOfferHasNonSiteRedFlag =
+          /\b(?:goal|goals|memory|memories|reminder|reminders|calendar|schedule|appointment|meeting|e-?mail|gmail|inbox|scam|phishing|smishing|fraud|traffic|weather|forecast|tsa|security\s+wait|birthday|anniversary|recipe|restaurant|movie|score)\b/i.test(
+            preOfferContext
+          );
+        if (preOfferContext && !preOfferHasNonSiteRedFlag && !hasCompetingInstInClause(preOfferContext)) {
+          targetProbe = `${preOfferContext} ${offerClause}`;
+        }
+      }
+      const targetsAccountOrSite =
+        siteMentionedInText(targetProbe, siteName, domain) ||
+        /\b(?:account|accounts|balance|balances|breakdown|break\s*(?:it|that|this)\s*down|401\s*\(?k\)?|ira|roth|brokerage|holdings?|portfolio|allocation|asset\s+mix|positions?|funds?|dividends?|contributions?|charges?|transactions?|spending|activity|statements?|bill|usage|kwh|therms|autopay|outage|orders?|tracking|deliveries|shipment|refund|itinerary|boarding|seat|baggage|luggage|gate|terminal|check[- ]?in|prescriptions?|refill|labs?|prep\s+instructions?|copay|deductible|visit\s+summary|portal|dashboard|website|site|login|deeper|fees?|expense\s+ratios?|details?|dues|payment\s+history|history|invoices?|maintenance)\b/i.test(
+          targetProbe
+        );
+      return targetsAccountOrSite;
+    };
 
-    const matchedRecent = activeRecent.find((r) => matchesSite(r.site.siteName, r.site.domain));
+    const matchedRecentIdx = activeRecent.findIndex((r) => matchesSite(r.site.siteName, r.site.domain));
+    const matchedRecent = matchedRecentIdx >= 0 ? activeRecent[matchedRecentIdx] : undefined;
     if (matchedRecent) {
       const rName = matchedRecent.site.siteName;
       const rDom = matchedRecent.site.domain;
+      const isLatestActive = matchedRecentIdx === 0;
+      const allowCatForMatched =
+        isLatestActive ||
+        !activeRecent.some(
+          (other, i) =>
+            i < matchedRecentIdx &&
+            this.isSiteGroundedInRecentHistory(history, other.site.siteName, other.site.domain, siteMentionedInText, {
+              lastAssistantIsProactive: Boolean(opts?.lastAssistantIsProactive || effectiveProactiveScope),
+              allowCategoryGroundingForLatestActive: true,
+            })
+        );
       const conflicts = conflictsWithUserNamedSite(rName, rDom);
       const mentionedNow = siteMentionedInText(userText, rName, rDom);
+      const emptyHistoryDomainMatch =
+        history.length === 0 &&
+        !opts?.lastAssistantIsProactive &&
+        !effectiveProactiveScope &&
+        ((asksSpecificallyFinancial && this.isFinancialVaultDomainOrLabel(rName, rDom)) ||
+          (asksSpecificallyFlight && /\b(united|delta|american|aa|southwest|jetblue|alaska)\b/i.test(rDom)));
       const groundedInRecentWindow =
         looksLikeFollowUpOrAccountAsk &&
         isTopicCompatible(rName, rDom) &&
-        this.isSiteGroundedInRecentHistory(history, rName, rDom, siteMentionedInText);
-      if (!conflicts && (mentionedNow || groundedInRecentWindow)) {
+        (emptyHistoryDomainMatch ||
+          isUnambiguousPersonalVerticalMatch(rName, rDom) ||
+          this.isSiteGroundedInRecentHistory(history, rName, rDom, siteMentionedInText, {
+            lastAssistantIsProactive: Boolean(opts?.lastAssistantIsProactive || effectiveProactiveScope),
+            allowCategoryGroundingForLatestActive: allowCatForMatched,
+          }));
+      const directYesOffer = groundedByDirectYesOffer(rName, rDom, allowCatForMatched);
+      if (!conflicts && (mentionedNow || groundedInRecentWindow || directYesOffer)) {
         const hasVault =
           Boolean(this.vault.findByDomain(rDom)) ||
           this.vault.hasSiteSession(rDom);
+        const actionSummary = directYesOffer
+          ? `Check ${rName}`
+          : userText.trim().slice(0, 140) || siteCheck.goal.slice(0, 140);
         return {
           target: {
             ...matchedRecent.site,
-            actionSummary: groundedActionSummary,
-            isActionIntent: safeActionIntent,
+            actionSummary,
+            isActionIntent: directYesOffer ? false : safeActionIntent,
             needsNavigation: siteCheck.needsNavigation,
-            conversationContext: buildConvSnippet(),
+            conversationContext: buildConvSnippet(rName, rDom),
           },
           recentAuth: matchedRecent,
           hasVaultAccess: hasVault,
@@ -4567,32 +8131,40 @@ export class AgentOrchestrator {
       if (conflictsWithUserNamedSite(label, base)) continue;
       const mentionedNow = siteMentionedInText(userText, label, base);
       const groundedInFollowUp =
-        history.length > 0 &&
         looksLikeFollowUpOrAccountAsk &&
         isTopicCompatible(label, base) &&
-        this.isSiteGroundedInRecentHistory(history, label, base, siteMentionedInText);
-      if (!mentionedNow && !groundedInFollowUp) continue;
+        (isUnambiguousPersonalVerticalMatch(label, base) ||
+          (history.length > 0 &&
+            this.isSiteGroundedInRecentHistory(history, label, base, siteMentionedInText, {
+              lastAssistantIsProactive: Boolean(opts?.lastAssistantIsProactive || effectiveProactiveScope),
+            })));
+      const directYesOffer = groundedByDirectYesOffer(label, base);
+      if (!mentionedNow && !groundedInFollowUp && !directYesOffer) continue;
 
       const known = KNOWN_LOGIN_SITES.find((k) => normalizeBaseDomain(k.domain) === base);
+      const displaySiteName = known?.siteName || label || base;
+      const actionSummary = directYesOffer
+        ? `Check ${displaySiteName}`
+        : userText.trim().slice(0, 140) || siteCheck.goal.slice(0, 140);
       const target: SiteLoginTarget = known
         ? {
             siteName: known.siteName,
             domain: known.domain,
             loginUrl: known.loginUrl,
             dashboardUrl: known.dashboardUrl,
-            actionSummary: groundedActionSummary,
-            isActionIntent: safeActionIntent,
+            actionSummary,
+            isActionIntent: directYesOffer ? false : safeActionIntent,
             needsNavigation: siteCheck.needsNavigation,
-            conversationContext: buildConvSnippet(),
+            conversationContext: buildConvSnippet(known.siteName, known.domain),
           }
         : {
             siteName: label || base,
             domain: base,
             loginUrl: `https://${base}`,
-            actionSummary: groundedActionSummary,
-            isActionIntent: safeActionIntent,
+            actionSummary,
+            isActionIntent: directYesOffer ? false : safeActionIntent,
             needsNavigation: siteCheck.needsNavigation,
-            conversationContext: buildConvSnippet(),
+            conversationContext: buildConvSnippet(label || base, base),
           };
       return { target, recentAuth: null, hasVaultAccess: true };
     }
@@ -4606,7 +8178,9 @@ export class AgentOrchestrator {
         history.length > 0 &&
         looksLikeFollowUpOrAccountAsk &&
         isTopicCompatible(k.siteName, k.domain) &&
-        this.isSiteGroundedInRecentHistory(history, k.siteName, k.domain, siteMentionedInText)
+        this.isSiteGroundedInRecentHistory(history, k.siteName, k.domain, siteMentionedInText, {
+          lastAssistantIsProactive: Boolean(opts?.lastAssistantIsProactive || effectiveProactiveScope),
+        })
       );
     });
     if (matchedKnown && !conflictsWithUserNamedSite(matchedKnown.siteName, matchedKnown.domain)) {
@@ -4619,7 +8193,7 @@ export class AgentOrchestrator {
           actionSummary: groundedActionSummary,
           isActionIntent: safeActionIntent,
           needsNavigation: siteCheck.needsNavigation,
-          conversationContext: buildConvSnippet(),
+          conversationContext: buildConvSnippet(matchedKnown.siteName, matchedKnown.domain),
         },
         recentAuth: null,
         hasVaultAccess: false,
@@ -4631,25 +8205,31 @@ export class AgentOrchestrator {
 
   private findSiteForLazyAskRescue(
     userText: string,
-    history: Array<{ role: 'user' | 'assistant'; content: string }>
+    history: Array<{ role: 'user' | 'assistant'; content: string }>,
+    opts?: { lastAssistantIsProactive?: boolean; scopeStrictlyToProactive?: boolean }
   ): {
     target: SiteLoginTarget;
     recentAuth: RecentAuthenticatedSiteContext | null;
     hasVaultAccess: boolean;
   } | null {
     // Never hijack inbox/gmail/calendar/message questions into a saved website login
-    if (this.isInboxOrCalendarQueryText(userText)) {
+    if (
+      this.isInboxOrCalendarQueryText(userText, {
+        history,
+        lastAssistantIsProactive: Boolean(opts?.lastAssistantIsProactive),
+      })
+    ) {
       return null;
     }
 
     const activeRecent = this.getActiveRecentSites();
     const cleanedUserText = this.stripGenericBrandPhraseCollisions(userText);
     const otherKnownInUserText = KNOWN_LOGIN_SITES.find((k) => k.pattern.test(cleanedUserText)) || null;
+    const otherNonFinBrandInUserText =
+      ADDITIONAL_NON_FIN_PORTAL_BRANDS.find((b) => b.pattern.test(cleanedUserText)) || null;
     const explicitNamedInst = this.extractExplicitNamedInstitution(cleanedUserText);
-    const convSnippet = history
-      .slice(-4)
-      .map((m) => `${m.role === 'user' ? 'User' : 'Haven'}: ${m.content.slice(0, 220)}`)
-      .join('\n');
+    const buildConvSnippet = (siteName: string, domain: string) =>
+      this.buildFocusedConversationSnippet(history, siteName, domain, userText);
 
     const matchesTextWordBoundary = (haystack: string, label: string, domain: string): boolean => {
       const sanitized = this.stripGenericBrandPhraseCollisions(haystack);
@@ -4680,6 +8260,13 @@ export class AgentOrchestrator {
       const base = normalizeBaseDomain(domain);
       if (otherKnownInUserText && normalizeBaseDomain(otherKnownInUserText.domain) !== base) return true;
       if (matchesTextWordBoundary(userText, label, domain)) return false;
+      if (
+        otherNonFinBrandInUserText &&
+        normalizeBaseDomain(otherNonFinBrandInUserText.domain) !== base &&
+        !matchesTextWordBoundary(otherNonFinBrandInUserText.name, label, domain)
+      ) {
+        return true;
+      }
       if (explicitNamedInst && !matchesTextWordBoundary(explicitNamedInst, label, domain)) return true;
       return false;
     };
@@ -4696,7 +8283,7 @@ export class AgentOrchestrator {
             actionSummary: userText.slice(0, 140),
             isActionIntent: false,
             needsNavigation: true,
-            conversationContext: convSnippet,
+            conversationContext: buildConvSnippet(known.siteName, known.domain),
           }
         : {
             siteName: label || base,
@@ -4705,7 +8292,7 @@ export class AgentOrchestrator {
             actionSummary: userText.slice(0, 140),
             isActionIntent: false,
             needsNavigation: true,
-            conversationContext: convSnippet,
+            conversationContext: buildConvSnippet(label || base, base),
           };
     };
 
@@ -4723,7 +8310,7 @@ export class AgentOrchestrator {
           actionSummary: userText.slice(0, 140),
           isActionIntent: false,
           needsNavigation: true,
-          conversationContext: convSnippet,
+          conversationContext: buildConvSnippet(explicitRecent.site.siteName, explicitRecent.site.domain),
         },
         recentAuth: explicitRecent,
         hasVaultAccess:
@@ -4744,35 +8331,269 @@ export class AgentOrchestrator {
       }
     }
 
-    // If user explicitly named a DIFFERENT known site not in activeRecent/Vault, NEVER rescue onto another site!
-    if (otherKnownInUserText) return null;
+    // If user explicitly named a DIFFERENT known site or portal brand not in activeRecent/Vault, NEVER rescue onto another site!
+    if (otherKnownInUserText || otherNonFinBrandInUserText) return null;
+
+    const strictProactive = opts?.scopeStrictlyToProactive ?? Boolean(opts?.lastAssistantIsProactive);
+    const asksBrokerageRescue =
+      /\b(401\s*\(?k\)?|ira|roth|brokerage|holdings?|portfolio|mutual\s+funds?|index\s+funds?|etfs?|retirement|allocation|asset\s+mix|stocks?|investments?|dividends?|espp|by\s+(?:account\s+)?type|fund\s+fees?|expense\s+ratios?|advisory\s+fees?)\b/i.test(
+        userText
+      );
+    const asksBankCardRescue =
+      /\b(checking|savings|credit\s+card|debit\s+card|bank\s+account)\b/i.test(userText);
+    const asksBankTransactionsRescue =
+      /\b(transactions?|recent\s+charges?|spending|subscriptions?)\b/i.test(userText) && !asksBrokerageRescue;
+    const asksCustomPortalRescue =
+      /\b(dues|payment\s+history|late\s+fees?|invoices?|maintenance(?:\s+requests?)?|tickets?|notices?|documents?|hoa)\b/i.test(
+        userText
+      );
+    const asksSpecificallyFinancial = asksBrokerageRescue || asksBankCardRescue;
+    const asksSpecificallyFlight = /\b(flights?|seat|seats|boarding\s+group|gate|terminal|itinerary|airline)\b/i.test(userText);
+    const asksShopRescue =
+      /\b(orders?|packages?|deliver(?:y|ies)|shipments?|tracking(?:\s+number)?)\b/i.test(userText) &&
+      !asksBankCardRescue &&
+      !asksBrokerageRescue;
+    const asksUtilRescue =
+      /\b((?:electric|gas|water|utility|power|internet|cable|phone)\s+bills?|kwh|therms|outage|meter\s+reading)\b/i.test(
+        userText
+      ) &&
+      !asksBankCardRescue &&
+      !asksBrokerageRescue;
+    const asksHealthRescue =
+      /\b(lab\s+results?|labs|prescriptions?|refills?|medications?|copays?|deductibles?|visit\s+summar(?:y|ies)|test\s+results?)\b/i.test(
+        userText
+      );
+    const asksAboutPostedPaymentRescue = /\b(post(?:ed)?|charge[ds]?|statement|transactions?|autopay)\b/i.test(userText);
+    const hasPersonalRescueCue =
+      /\b(my|mine|our|i\s+have|check\s+my|show\s+my|what'?s\s+in\s+my|whats\s+in\s+my|how\s+much\s+(?:is\s+in\s+my|do\s+i\s+have))\b/i.test(
+        userText
+      );
+    const cleanedRecentForRescue = this.stripGenericBrandPhraseCollisions(
+      history
+        .slice(-2)
+        .map((m) => m.content || '')
+        .join('\n')
+    );
+    const cleanedRecentWindowForRescue = this.stripGenericBrandPhraseCollisions(
+      history
+        .slice(-4)
+        .map((m) => m.content || '')
+        .join('\n')
+    );
+    const classifySiteVerticals = (siteName: string, domain: string) => {
+      const meta = `${siteName} ${domain}`.toLowerCase();
+      const isBrok =
+        /\b(vanguard|fidelity|schwab|robinhood|etrade|e\*?trade|wealthfront|betterment|empower|tiaa|brokerage|401k|ira|retirement|advisor)\b/i.test(
+          meta
+        );
+      const isFin = this.isFinancialVaultDomainOrLabel(siteName, domain);
+      const isAir = /\b(united|delta|american|aa\.com|southwest|jetblue|alaska)\b/i.test(meta);
+      const isShop = /\b(amazon|target|walmart|costco|bestbuy|ebay|etsy|shopify|instacart|doordash|ubereats)\b/i.test(meta);
+      const isUtil =
+        /\b(pge|pg&e|coned|ladwp|comcast|xfinity|att|verizon|t-mobile|spectrum|water|electric|gas|utility|power)\b/i.test(
+          meta
+        );
+      const isHealth =
+        /\b(mychart|kaiser|kp\.org|one\s*medical|quest|labcorp|cvs|walgreens|zocdoc|aetna|cigna|uhc|anthem|bluecross|health|clinic|patient|pharmacy)\b/i.test(
+          meta
+        );
+      return { isFin, isBrok, isBank: isFin && !isBrok, isAir, isShop, isUtil, isHealth };
+    };
+    const historyMentionsCompetingInSub = (
+      siteName: string,
+      domain: string,
+      sub: 'brok' | 'bank' | 'air' | 'shop' | 'util' | 'health',
+      useExtendedWindow = false
+    ): boolean => {
+      const probeWindow = useExtendedWindow ? cleanedRecentWindowForRescue || cleanedRecentForRescue : cleanedRecentForRescue;
+      if (!probeWindow) return false;
+      const candBase = normalizeBaseDomain(domain).toLowerCase();
+      const candNorm = siteName.toLowerCase().replace(/[^a-z0-9]/g, '');
+      const candSlug = candBase.split('.')[0] || '';
+      const subRe =
+        sub === 'brok'
+          ? BROKERAGE_SUBVERTICAL_RE
+          : sub === 'bank'
+            ? BANK_CARD_SUBVERTICAL_RE
+            : sub === 'air'
+              ? /\b(united|delta|american|aa\.com|southwest|jetblue|alaska|airline|airways)\b/i
+              : sub === 'shop'
+                ? /\b(amazon|target|walmart|costco|bestbuy|ebay|etsy|shopify|instacart|doordash|ubereats)\b/i
+                : sub === 'util'
+                  ? /\b(pge|pg&e|coned|ladwp|comcast|xfinity|att|verizon|t-mobile|spectrum|water|electric|gas|utility|power)\b/i
+                  : /\b(mychart|kaiser|kp\.org|one\s*medical|quest|labcorp|cvs|walgreens|zocdoc|aetna|cigna|uhc|anthem|bluecross|health|clinic|patient|pharmacy)\b/i;
+      for (const k of KNOWN_LOGIN_SITES) {
+        if (
+          normalizeBaseDomain(k.domain).toLowerCase() !== candBase &&
+          k.pattern.test(probeWindow) &&
+          subRe.test(`${k.siteName} ${k.domain}`)
+        ) {
+          return true;
+        }
+      }
+      const nonFinCat =
+        sub === 'air'
+          ? 'travel'
+          : sub === 'shop'
+            ? 'shopping'
+            : sub === 'util'
+              ? 'utility'
+              : sub === 'health'
+                ? 'health'
+                : null;
+      if (nonFinCat) {
+        for (const b of ADDITIONAL_NON_FIN_PORTAL_BRANDS) {
+          if (
+            b.category === nonFinCat &&
+            normalizeBaseDomain(b.domain).toLowerCase() !== candBase &&
+            !matchesTextWordBoundary(b.name, siteName, domain) &&
+            !matchesTextWordBoundary(b.domain, siteName, domain) &&
+            b.pattern.test(probeWindow)
+          ) {
+            return true;
+          }
+        }
+      }
+      if (sub === 'brok' || sub === 'bank') {
+        const extraMatch = probeWindow
+          .match(ADDITIONAL_FINANCIAL_INSTITUTION_RE)?.[1]
+          ?.toLowerCase()
+          .replace(/[^a-z0-9]/g, '');
+        if (
+          extraMatch &&
+          !candNorm.includes(extraMatch) &&
+          !candSlug.includes(extraMatch) &&
+          subRe.test(extraMatch)
+        ) {
+          return true;
+        }
+      }
+      const extracted = extractExplicitNamedInstitutionFromText(probeWindow);
+      if (extracted && subRe.test(extracted)) {
+        const extNorm = extracted.toLowerCase().replace(/[^a-z0-9]/g, '');
+        if (!candNorm.includes(extNorm) && !extNorm.includes(candNorm) && (!candSlug || !extNorm.includes(candSlug))) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const isVerticalSwitchMatch = (siteName: string, domain: string): boolean => {
+      if (strictProactive) return false;
+      const v = classifySiteVerticals(siteName, domain);
+      const isCustomPortal = !v.isFin && !v.isAir && !v.isShop && !v.isUtil && !v.isHealth;
+      const lastRescueTurn = history.length > 0 ? history[history.length - 1]?.content || '' : '';
+      const siteExplicitlyInPreAlertHistory =
+        (Boolean(cleanedRecentForRescue) &&
+          (!lastRescueTurn ||
+            !this.looksLikeEmailOrCalendarSummary(lastRescueTurn, {
+              matchedExplicitSite: matchesTextWordBoundary(lastRescueTurn, siteName, domain),
+              isHealthSite: v.isHealth,
+              isCustomPortal,
+            })) &&
+          matchesTextWordBoundary(cleanedRecentForRescue, siteName, domain)) ||
+        (history.length > 0 &&
+          this.isSiteGroundedInRecentHistory(history, siteName, domain, matchesTextWordBoundary, {
+            lastAssistantIsProactive: false,
+          }));
+      if (!hasPersonalRescueCue && !siteExplicitlyInPreAlertHistory) return false;
+      const useExt = !siteExplicitlyInPreAlertHistory;
+      const recentDiscussedUnbrandedBrokerage =
+        Boolean(cleanedRecentForRescue) &&
+        !siteExplicitlyInPreAlertHistory &&
+        /\b(401\s*\(?k\)?|ira|roth|brokerage|holdings?|allocation|asset\s+mix|portfolio|retirement)\b/i.test(
+          cleanedRecentForRescue
+        ) &&
+        !/\b(checking|savings|credit\s+card|debit\s+card|bank\s+account)\b/i.test(cleanedRecentForRescue);
+      if (asksBrokerageRescue && !asksBankCardRescue && v.isBrok && !historyMentionsCompetingInSub(siteName, domain, 'brok', useExt)) {
+        return true;
+      }
+      if (
+        (asksBankCardRescue || (asksBankTransactionsRescue && !recentDiscussedUnbrandedBrokerage)) &&
+        !asksBrokerageRescue &&
+        v.isBank &&
+        !historyMentionsCompetingInSub(siteName, domain, 'bank', useExt)
+      ) {
+        return true;
+      }
+      if (isCustomPortal && asksCustomPortalRescue && siteExplicitlyInPreAlertHistory) {
+        return true;
+      }
+      if (asksSpecificallyFlight && v.isAir && !historyMentionsCompetingInSub(siteName, domain, 'air', useExt)) {
+        return true;
+      }
+      if (asksShopRescue && v.isShop && !historyMentionsCompetingInSub(siteName, domain, 'shop', useExt)) {
+        return true;
+      }
+      if (asksUtilRescue && v.isUtil && !historyMentionsCompetingInSub(siteName, domain, 'util', useExt)) {
+        return true;
+      }
+      if (asksHealthRescue && v.isHealth && !historyMentionsCompetingInSub(siteName, domain, 'health', useExt)) {
+        return true;
+      }
+      return false;
+    };
+    const isTopicMismatchForRescue = (siteName: string, domain: string): boolean => {
+      const v = classifySiteVerticals(siteName, domain);
+      if (asksSpecificallyFinancial && !v.isFin) return true;
+      if (asksSpecificallyFlight && !v.isAir) return true;
+      if (asksShopRescue && !asksAboutPostedPaymentRescue && !v.isShop) return true;
+      if (asksUtilRescue && !asksAboutPostedPaymentRescue && !v.isUtil) return true;
+      if (asksHealthRescue && !v.isHealth) return true;
+      return false;
+    };
 
     // 2. Otherwise default to the most recently authenticated site in this session — ONLY if institution-, topic-, & recency-compatible!
-    if (activeRecent.length > 0) {
+    if (activeRecent.length > 0 && !strictProactive) {
       const latest = activeRecent[0];
       const prevAssistantGroundedForLatest = this.isSiteGroundedInRecentHistory(
         history,
         latest.site.siteName,
         latest.site.domain,
-        matchesTextWordBoundary
+        matchesTextWordBoundary,
+        { lastAssistantIsProactive: Boolean(opts?.lastAssistantIsProactive), allowCategoryGroundingForLatestActive: true }
       );
       const namedOtherInstitution =
         Boolean(explicitNamedInst) &&
         !matchesTextWordBoundary(explicitNamedInst!, latest.site.siteName, latest.site.domain);
-      const asksSpecificallyFinancial =
-        /\b(401\s*\(?k\)?|ira|roth|brokerage|holdings?|portfolio|stocks?|etfs?|mutual\s+funds?|credit\s+card|debit\s+card|checking|savings|bank\s+account)\b/i.test(
-          userText
-        );
-      const asksSpecificallyFlight = /\b(flight|seat|boarding\s+group|gate|terminal|itinerary|airline)\b/i.test(userText);
-      const latestIsFinancial = this.isFinancialVaultDomainOrLabel(latest.site.siteName, latest.site.domain);
-      const latestIsAirline = /\b(united|delta|american|aa|southwest|jetblue|alaska)\b/i.test(latest.site.domain);
+      const latestVerts = classifySiteVerticals(latest.site.siteName, latest.site.domain);
+      const emptyHistoryDomainMatch =
+        history.length === 0 &&
+        !opts?.lastAssistantIsProactive &&
+        ((asksSpecificallyFinancial && latestVerts.isFin) ||
+          (asksSpecificallyFlight && latestVerts.isAir) ||
+          (asksShopRescue && latestVerts.isShop) ||
+          (asksUtilRescue && latestVerts.isUtil) ||
+          (asksHealthRescue && latestVerts.isHealth));
+      const verticalSwitchMatch = isVerticalSwitchMatch(latest.site.siteName, latest.site.domain);
       if (
-        !prevAssistantGroundedForLatest ||
+        (!prevAssistantGroundedForLatest && !emptyHistoryDomainMatch && !verticalSwitchMatch) ||
         namedOtherInstitution ||
-        (asksSpecificallyFinancial && !latestIsFinancial) ||
-        (asksSpecificallyFlight && !latestIsAirline)
+        isTopicMismatchForRescue(latest.site.siteName, latest.site.domain)
       ) {
-        // Intervening unrelated topic, explicit other institution, or topic mismatch — do NOT open wrong site!
+        // Intervening unrelated topic, explicit other institution, or topic mismatch — check if another recent session uniquely matches the requested vertical!
+        const verticalRecentMatches = activeRecent.slice(1).filter(
+          (r) =>
+            !conflictsWithUserNamedSite(r.site.siteName, r.site.domain) &&
+            isVerticalSwitchMatch(r.site.siteName, r.site.domain) &&
+            !isTopicMismatchForRescue(r.site.siteName, r.site.domain)
+        );
+        if (verticalRecentMatches.length === 1) {
+          const picked = verticalRecentMatches[0];
+          const hasVault =
+            Boolean(this.vault.findByDomain(picked.site.domain)) ||
+            this.vault.hasSiteSession(picked.site.domain);
+          return {
+            target: {
+              ...picked.site,
+              actionSummary: userText.slice(0, 140),
+              isActionIntent: false,
+              needsNavigation: true,
+              conversationContext: buildConvSnippet(picked.site.siteName, picked.site.domain),
+            },
+            recentAuth: picked,
+            hasVaultAccess: hasVault,
+          };
+        }
       } else {
         const hasVault =
           Boolean(this.vault.findByDomain(latest.site.domain)) ||
@@ -4783,7 +8604,7 @@ export class AgentOrchestrator {
             actionSummary: userText.slice(0, 140),
             isActionIntent: false,
             needsNavigation: true,
-            conversationContext: convSnippet,
+            conversationContext: buildConvSnippet(latest.site.siteName, latest.site.domain),
           },
           recentAuth: latest,
           hasVaultAccess: hasVault,
@@ -4794,12 +8615,9 @@ export class AgentOrchestrator {
     // If user explicitly named an unmatched institution (e.g. "my Betterment IRA"), don't guess a Vault fallback either!
     if (explicitNamedInst) return null;
 
-    // 3. Finally check if recent non-inbox/non-calendar turns continuously ground a topic-compatible saved Vault login!
-    const asksSpecificallyFinancialStep3 =
-      /\b(401\s*\(?k\)?|ira|roth|brokerage|holdings?|portfolio|stocks?|etfs?|mutual\s+funds?|credit\s+card|debit\s+card|checking|savings|bank\s+account)\b/i.test(
-        userText
-      );
-    const asksSpecificallyFlightStep3 = /\b(flight|seat|boarding\s+group|gate|terminal|itinerary|airline)\b/i.test(userText);
+    // 3. Finally check if recent non-inbox/non-calendar turns continuously ground a topic-compatible saved Vault login,
+    // or if an unambiguous personal vertical switch (e.g. "Check my electric bill balance" / "Check my lab results"
+    // / "What's the status of my recent orders?" / "Check my retirement account breakdown") maps uniquely to one Vault login!
     const recentBlob = history
       .slice(-4)
       .filter(
@@ -4811,24 +8629,36 @@ export class AgentOrchestrator {
       )
       .map((m) => m.content)
       .join('\n');
+    const uniqueVerticalVaultMatches = new Map<string, { label: string; domain: string }>();
     for (const entry of this.vault.listMasked()) {
       if (this.isNonWebVaultEntry(entry.label, entry.pinnedDomains)) continue;
       if (!this.hasVaultLoginOrSession(entry)) continue;
       const label = entry.label.replace(/\s+Login$/i, '').trim();
       const validDomains = this.getValidPinnedDomains(entry);
       for (const domain of validDomains) {
-        const isFin = this.isFinancialVaultDomainOrLabel(label, domain);
-        const isAir = /\b(united|delta|american|aa|southwest|jetblue|alaska)\b/i.test(domain);
-        if (asksSpecificallyFinancialStep3 && !isFin) continue;
-        if (asksSpecificallyFlightStep3 && !isAir) continue;
+        if (conflictsWithUserNamedSite(label, domain)) continue;
+        if (isTopicMismatchForRescue(label, domain)) continue;
         if (
+          !opts?.lastAssistantIsProactive &&
           history.length > 0 &&
           matchesTextWordBoundary(recentBlob, label, domain) &&
-          this.isSiteGroundedInRecentHistory(history, label, domain, matchesTextWordBoundary)
+          this.isSiteGroundedInRecentHistory(history, label, domain, matchesTextWordBoundary, {
+            lastAssistantIsProactive: opts?.lastAssistantIsProactive,
+          })
         ) {
           return { target: buildVaultTarget(label, domain), recentAuth: null, hasVaultAccess: true };
         }
+        if (opts?.lastAssistantIsProactive && !strictProactive && isVerticalSwitchMatch(label, domain)) {
+          const base = normalizeBaseDomain(domain).toLowerCase();
+          if (base && !uniqueVerticalVaultMatches.has(base)) {
+            uniqueVerticalVaultMatches.set(base, { label, domain });
+          }
+        }
       }
+    }
+    if (uniqueVerticalVaultMatches.size === 1) {
+      const only = Array.from(uniqueVerticalVaultMatches.values())[0];
+      return { target: buildVaultTarget(only.label, only.domain), recentAuth: null, hasVaultAccess: true };
     }
     return null;
   }
@@ -4841,6 +8671,8 @@ export class AgentOrchestrator {
     originalUserText: string;
     originalUserMessageId?: string | null;
     fromProactiveAction?: boolean;
+    proactiveSourceText?: string;
+    proactiveSource?: ChatMessage['proactiveSource'];
   }): Promise<void> {
     const {
       target,
@@ -4850,6 +8682,8 @@ export class AgentOrchestrator {
       originalUserText,
       originalUserMessageId,
       fromProactiveAction,
+      proactiveSourceText,
+      proactiveSource,
     } = params;
     const savedEntry = this.vault.findByDomain(target.domain);
     const hasSavedSession = this.vault.hasSiteSession(target.domain);
@@ -4914,6 +8748,8 @@ export class AgentOrchestrator {
         originalUserMessage: originalUserText,
         ...(originalUserMessageId ? { originalUserMessageId } : {}),
         ...(fromProactiveAction ? { fromProactiveAction: true } : {}),
+        ...(fromProactiveAction && proactiveSourceText ? { proactiveSourceText } : {}),
+        ...(fromProactiveAction && proactiveSource ? { proactiveSource } : {}),
       });
       return;
     }
@@ -4922,7 +8758,7 @@ export class AgentOrchestrator {
   }
 
   private isPublicWebInfoQuery(text: string): boolean {
-    return /\b(store hours|pharmacy hours|branch hours|hours for|hours today|open until|close today|closes at|closing time|what time does|directions to|near me|near\s+[a-z0-9]|address of|phone number for|stock price|share price|membership cost|how much does .* cost|how much is)\b/i.test(
+    return /\b(store hours|pharmacy hours|branch hours|hours for|hours today|open until|close today|closes at|closing time|what time does|directions to|near me|near\s+[a-z0-9]|address of|phone number for|stock price|share price|membership cost|how much does .* cost|how much is\s+(?!(?:it|that|this|my|our|the\s+(?:bill|fee|fees|balance|dues|payment|charge|assessment|rent|copay|deductible))\b))/i.test(
       text
     );
   }
@@ -4952,15 +8788,6 @@ export class AgentOrchestrator {
       /\b(break\s*(?:it\s+|that\s+)?down|breakdown|by\s+(?:account\s+)?type|allocat(?:ed|ion)|holdings?|positions?|401\s*\(?k\)?|ira|roth|brokerage|stocks?|etfs?|mutual\s+funds?|transactions?|charges?|statements?|recent\s+activity|spending|details|history|orders?|tracking|bill\s+breakdown|usage|subscriptions?)\b/i.test(
         actionSummary
       );
-    const convSnippet = history.length
-      ? history
-          .slice(-4)
-          .map((m) => {
-            const safe = redactBeforeSlice ? redactBeforeSlice(m.content) : m.content;
-            return `${m.role === 'user' ? 'User' : 'Haven'}: ${safe.slice(0, 220)}`;
-          })
-          .join('\n')
-      : '';
     const matchesText = (haystack: string, label: string, domain: string): boolean => {
       const sanitized = this.stripGenericBrandPhraseCollisions(haystack);
       const base = normalizeBaseDomain(domain);
@@ -5012,19 +8839,73 @@ export class AgentOrchestrator {
       }
       return false;
     };
-    const enrich = (target: SiteLoginTarget): SiteLoginTarget => ({
-      ...target,
-      needsNavigation: wantsDeepDetails,
-      ...(convSnippet ? { conversationContext: convSnippet } : {}),
-    });
+    const enrich = (target: SiteLoginTarget): SiteLoginTarget => {
+      const focusedConv = this.buildFocusedConversationSnippet(
+        history,
+        target.siteName,
+        target.domain,
+        actionSummary,
+        redactBeforeSlice
+      );
+      return {
+        ...target,
+        needsNavigation: wantsDeepDetails,
+        ...(focusedConv ? { conversationContext: focusedConv } : {}),
+      };
+    };
+
+    const entries = [...this.vault.listMasked()]
+      .filter(
+        (entry) =>
+          !this.isNonWebVaultEntry(entry.label, entry.pinnedDomains) &&
+          this.hasVaultLoginOrSession(entry)
+      )
+      .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+
+    const wantsBrokerage =
+      /\b(401\s*\(?k\)?|ira|roth|brokerage|portfolio|holdings?|allocation|asset\s+mix|etf|mutual\s+fund|index\s+fund|stocks?|shares?|dividends?|invest(?:ing|ment|ments)?|retirement|advis(?:or|ory))\b/i.test(
+        cleanedAsk
+      );
+    const wantsBankingCard =
+      /\b(checking|savings|debit|credit\s+card|card\s+balance|card\s+charge|statement\s+balance|minimum\s+payment|autopay|routing|ach|wire|direct\s+deposit|atm|overdraft|charged\s+twice|charge\s+on\s+my\s+card|pending\s+charge|recent\s+charges?|transactions?|spending|subscriptions?)\b/i.test(
+        cleanedAsk
+      );
+    const isBrokerageEntry = (label: string, domain: string): boolean =>
+      /\b(vanguard|fidelity|schwab|robinhood|etrade|wealthfront|betterment|merrill|morganstanley|tdameritrade|ibkr|interactivebrokers|edwardjones|empower|tiaa|principal|transamerica|brokerage|401k|ira|invest|retirement|advisor)\b/i.test(
+        `${label} ${domain}`
+      );
+    const matchesCategory = (label: string, domain: string): boolean => {
+      if (explicitKnown || explicitInst) return true;
+      if (wantsBrokerage && !wantsBankingCard) return isBrokerageEntry(label, domain);
+      if (wantsBankingCard && !wantsBrokerage) return !isBrokerageEntry(label, domain);
+      return true;
+    };
+    const hasCategoryMatchingEntry = entries.some((entry) =>
+      entry.pinnedDomains.some(
+        (d) =>
+          this.isFinancialVaultDomainOrLabel(entry.label, d) &&
+          matchesExplicitAsk(entry.label, d) &&
+          matchesCategory(entry.label, d)
+      )
+    );
 
     // 1. Prioritize an actively authenticated financial site from this session (e.g., user just checked Chase
-    // and follows up "check my recent transactions" even if Vanguard was saved more recently in Vault!).
+    // and follows up "check my recent transactions" even if Vanguard was saved more recently in Vault!),
+    // while never letting a bank-card session override an explicit brokerage ask (e.g., "Check my 401k balance")
+    // when a brokerage Vault entry exists!
     for (const recent of this.getActiveRecentSites()) {
       if (!this.isFinancialVaultDomainOrLabel(recent.site.siteName, recent.site.domain)) continue;
       if (!matchesExplicitAsk(recent.site.siteName, recent.site.domain)) continue;
+      const mentionedExplicitlyNow = matchesText(cleanedAsk, recent.site.siteName, recent.site.domain);
       if (
-        matchesText(cleanedAsk, recent.site.siteName, recent.site.domain) ||
+        !mentionedExplicitlyNow &&
+        !matchesCategory(recent.site.siteName, recent.site.domain) &&
+        hasCategoryMatchingEntry
+      ) {
+        continue;
+      }
+      if (
+        mentionedExplicitlyNow ||
         this.isSiteGroundedInRecentHistory(history, recent.site.siteName, recent.site.domain, matchesText)
       ) {
         return enrich({
@@ -5034,14 +8915,6 @@ export class AgentOrchestrator {
         });
       }
     }
-
-    const entries = [...this.vault.listMasked()]
-      .filter(
-        (entry) =>
-          !this.isNonWebVaultEntry(entry.label, entry.pinnedDomains) &&
-          this.hasVaultLoginOrSession(entry)
-      )
-      .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
 
     const toTargetFromEntry = (entry: (typeof entries)[number]): SiteLoginTarget | null => {
       for (const domain of entry.pinnedDomains) {
@@ -5070,60 +8943,63 @@ export class AgentOrchestrator {
       return null;
     };
 
-    // 2. Next prefer a saved financial Vault entry discussed in recent non-email conversation turns!
+    // 2. Next prefer a saved financial Vault entry discussed in recent non-email, category-compatible conversation turns!
     if (history.length > 0) {
-      const recentBlob = history
-        .slice(-4)
-        .filter((m) => m.role === 'user' || !this.looksLikeEmailOrCalendarSummary(m.content))
-        .map((m) => m.content)
-        .join('\n');
-      for (const entry of entries) {
-        const domain = entry.pinnedDomains.find(
-          (d) =>
-            this.isFinancialVaultDomainOrLabel(entry.label, d) &&
-            matchesExplicitAsk(entry.label, d) &&
-            matchesText(recentBlob, entry.label, d)
-        );
-        if (domain) {
-          const hit = toTargetFromEntry(entry);
-          if (hit) return hit;
+      const recentSlice = history.slice(-4);
+      const filteredTurns: string[] = [];
+      for (let i = 0; i < recentSlice.length; i++) {
+        const m = recentSlice[i];
+        if (
+          this.isInboxOrCalendarQueryText(m.content) ||
+          this.looksLikeEmailOrCalendarSummary(m.content) ||
+          isUnrelatedEverydayTopic(m.content)
+        ) {
+          continue;
+        }
+        if (
+          m.role === 'assistant' &&
+          i > 0 &&
+          recentSlice[i - 1].role === 'user' &&
+          (this.isInboxOrCalendarQueryText(recentSlice[i - 1].content) ||
+            isUnrelatedEverydayTopic(recentSlice[i - 1].content))
+        ) {
+          continue;
+        }
+        filteredTurns.push(m.content);
+      }
+      const recentBlob = filteredTurns.join('\n');
+      if (recentBlob) {
+        for (const entry of entries) {
+          const domain = entry.pinnedDomains.find(
+            (d) =>
+              this.isFinancialVaultDomainOrLabel(entry.label, d) &&
+              matchesExplicitAsk(entry.label, d) &&
+              (!hasCategoryMatchingEntry || matchesCategory(entry.label, d)) &&
+              matchesText(recentBlob, entry.label, d)
+          );
+          if (domain) {
+            const hit = toTargetFromEntry(entry);
+            if (hit) return hit;
+          }
         }
       }
     }
 
-    // 3. Fallback: bias by brokerage/investment vs banking/credit-card intent before falling back to updatedAt desc.
-    const wantsBrokerage =
-      /\b(401k|401\(k\)|ira|roth|brokerage|portfolio|holdings?|allocation|asset\s+mix|etf|mutual\s+fund|index\s+fund|stocks?|shares?|dividends?|invest(?:ing|ment|ments)?|retirement|advis(?:or|ory))\b/i.test(
-        cleanedAsk
-      );
-    const wantsBankingCard =
-      /\b(checking|savings|debit|credit\s+card|card\s+balance|card\s+charge|statement\s+balance|minimum\s+payment|autopay|routing|ach|wire|direct\s+deposit|atm|overdraft|charged\s+twice|charge\s+on\s+my\s+card|pending\s+charge)\b/i.test(
-        cleanedAsk
-      );
-    const isBrokerageEntry = (label: string, domain: string): boolean =>
-      /\b(vanguard|fidelity|schwab|robinhood|etrade|wealthfront|betterment|merrill|morganstanley|tdameritrade|ibkr|interactivebrokers|edwardjones|empower|tiaa|principal|transamerica|brokerage|401k|ira|invest|retirement|advisor)\b/i.test(
-        `${label} ${domain}`
-      );
-    const prioritizeByCategory = (list: typeof entries): typeof entries => {
-      if (wantsBrokerage && !wantsBankingCard) {
-        return [
-          ...list.filter((e) => e.pinnedDomains.some((d) => isBrokerageEntry(e.label, d))),
-          ...list.filter((e) => !e.pinnedDomains.some((d) => isBrokerageEntry(e.label, d))),
-        ];
-      }
-      if (wantsBankingCard && !wantsBrokerage) {
-        return [
-          ...list.filter((e) => !e.pinnedDomains.some((d) => isBrokerageEntry(e.label, d))),
-          ...list.filter((e) => e.pinnedDomains.some((d) => isBrokerageEntry(e.label, d))),
-        ];
-      }
-      return list;
-    };
-    const prioritizedEntries = prioritizeByCategory(entries);
-    for (const entry of prioritizedEntries) {
+    // 3. Fallback: strictly enforce brokerage/investment vs banking/credit-card sub-vertical compatibility
+    //    so a brokerage-only Vault login (e.g. Vanguard) NEVER hijacks a credit-card/checking ask (and vice versa)!
+    const categoryCompatibleEntries = entries.filter((entry) =>
+      entry.pinnedDomains.some(
+        (d) =>
+          this.isFinancialVaultDomainOrLabel(entry.label, d) &&
+          matchesExplicitAsk(entry.label, d) &&
+          matchesCategory(entry.label, d)
+      )
+    );
+    for (const entry of categoryCompatibleEntries) {
       for (const domain of entry.pinnedDomains) {
         if (!this.isFinancialVaultDomainOrLabel(entry.label, domain)) continue;
         if (!matchesExplicitAsk(entry.label, domain)) continue;
+        if (!matchesCategory(entry.label, domain)) continue;
         const base = normalizeBaseDomain(domain);
         const known = KNOWN_LOGIN_SITES.find((k) => base === normalizeBaseDomain(k.domain));
         if (known) {
@@ -5138,7 +9014,7 @@ export class AgentOrchestrator {
         }
       }
     }
-    for (const entry of prioritizedEntries) {
+    for (const entry of categoryCompatibleEntries) {
       const hit = toTargetFromEntry(entry);
       if (hit) return hit;
     }
@@ -5193,6 +9069,9 @@ export class AgentOrchestrator {
       queuedUserMsgId?: string;
       dedupUserMsgId?: string;
       fromProactiveAction?: boolean;
+      proactiveMessageId?: string;
+      proactiveSourceText?: string;
+      proactiveSource?: ChatMessage['proactiveSource'];
     }
   ): Promise<void> {
     const text = String(rawText || '').trim();
@@ -5224,25 +9103,291 @@ export class AgentOrchestrator {
 
     // Build clean substantive conversation history strictly excluding this turn and any other still-queued user turns
     // (preserving Haven's replies to earlier turns even when pushed AFTER a queued message arrived!).
+    const activeExcludeIds = new Set<string>(this.pendingQueuedMsgIds);
     let historyBefore: Array<{ role: 'user' | 'assistant'; content: string }>;
     if (options?.queuedUserMsgId) {
-      const excludeIds = new Set<string>(this.pendingQueuedMsgIds);
-      excludeIds.add(options.queuedUserMsgId);
+      activeExcludeIds.add(options.queuedUserMsgId);
       this.pendingQueuedMsgIds.delete(options.queuedUserMsgId);
-      historyBefore = this.getConversationHistory(excludeIds);
+      historyBefore = this.getConversationHistory(activeExcludeIds);
     } else if (options?.skipPushUser) {
-      const excludeIds = new Set<string>(this.pendingQueuedMsgIds);
-      if (options?.dedupUserMsgId) excludeIds.add(options.dedupUserMsgId);
-      const rawHist = this.getConversationHistory(excludeIds.size > 0 ? excludeIds : null);
+      if (options?.dedupUserMsgId) activeExcludeIds.add(options.dedupUserMsgId);
+      const rawHist = this.getConversationHistory(activeExcludeIds.size > 0 ? activeExcludeIds : null);
       const lastHist = rawHist[rawHist.length - 1];
       historyBefore =
         !options?.dedupUserMsgId && lastHist && lastHist.role === 'user' && lastHist.content.trim() === text
           ? rawHist.slice(0, -1)
           : rawHist;
     } else {
-      const excludeIds = new Set<string>(this.pendingQueuedMsgIds);
-      if (userMsgId) excludeIds.add(userMsgId);
-      historyBefore = this.getConversationHistory(excludeIds);
+      if (userMsgId) activeExcludeIds.add(userMsgId);
+      historyBefore = this.getConversationHistory(activeExcludeIds);
+    }
+
+    // Helper: verify no newer substantive or proactive message arrived after a pending card
+    // (including live-VM cards!) so a newer proactive alert is NEVER hijacked by a superseded VM card.
+    const isCardStillAdjacent = (
+      cardMsgId: string,
+      cardOpts?: { allowManualSignInCompanion?: boolean }
+    ): boolean => {
+      const idx = this.messages.findIndex((m) => m.id === cardMsgId);
+      if (idx < 0) return false;
+      for (let i = idx + 1; i < this.messages.length; i++) {
+        const m = this.messages[i];
+        if (activeExcludeIds.has(m.id) || m.id.startsWith('welcome-')) continue;
+        if (m.isProactive) return false;
+        if (m.sender === 'user' && classifyShortYesNo(m.text) !== null) continue;
+        if (
+          m.sender === 'haven' &&
+          m.kind === 'text' &&
+          /^(?:Got it — to keep your account safe, tap \*\*Yes\*\*|Tap the \*\*|Tap \*\*Connect |Go ahead and enter your verification code)/i.test(
+            (m.text || '').trim()
+          )
+        ) {
+          continue;
+        }
+        if (
+          cardOpts?.allowManualSignInCompanion &&
+          m.sender === 'haven' &&
+          m.kind === 'text' &&
+          /(?:tap \*\*(?:Sign in on|Watch live)\*\*|I’m signed in — Check now)/i.test(m.text || '')
+        ) {
+          continue;
+        }
+        return false;
+      }
+      return true;
+    };
+
+    // 0.0 Short "yes" / "no" typed directly in chat while an interactive confirmation / sign-in / 2FA / manual sign-in / connect card is active:
+    // NEVER silently cancel a pending card on "yes" and then ask "for what?" — keep high-stakes button gates intact & guide clearly,
+    // and honor "no" / "cancel" by cleanly rejecting the active card!
+    const shortYesNo =
+      !options?.internalPrompt && !options?.fromProactiveAction ? classifyShortYesNo(text) : null;
+    if (shortYesNo) {
+      if (this.pendingApproval && isCardStillAdjacent(this.pendingApproval.messageId)) {
+        const approvalId = this.pendingApproval.approvalId;
+        const cardMsg = this.messages.find((m) => m.id === this.pendingApproval!.messageId);
+        const cardTitle = cardMsg?.approval?.title || 'confirmation';
+        if (shortYesNo === 'no') {
+          await this.resolveApproval(approvalId, 'reject');
+          return;
+        }
+        if (this.pendingApproval.requiresLiveVm && !this.vm.isRunning()) {
+          this.cancelStalePendingApproval();
+          this.completeActiveBrowserProgress();
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `The private browser closed before finishing **${cardTitle}**. Ask me again and I’ll reopen it for you.`,
+          });
+          this.scheduleNextQueuedMessage();
+          return;
+        }
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `Got it — to keep your account safe, tap **Yes** on the **${cardTitle}** card right above and I’ll take care of it right away (or tap **No** / say **cancel** if you’d rather skip).`,
+        });
+        return;
+      }
+      if (this.pendingTwoFactors.size > 0) {
+        const latest2fa = Array.from(this.pendingTwoFactors.values()).at(-1)!;
+        if (isCardStillAdjacent(latest2fa.messageId)) {
+          const siteLabel = latest2fa.site.siteName || 'this site';
+          if (shortYesNo === 'no') {
+            this.turnSeq++;
+            this.isBusy = true;
+            try {
+              this.cancelStalePendingTwoFactors();
+              this.completeActiveBrowserProgress();
+              if (this.vm.isRunning()) {
+                await this.vm.shred('Cancelled sign-in after user replied no').catch(() => {});
+              }
+              this.pushMessage({
+                sender: 'haven',
+                kind: 'text',
+                text: `No problem — I cancelled signing in to **${siteLabel}**.`,
+              });
+            } finally {
+              this.isBusy = false;
+              this.scheduleNextQueuedMessage();
+            }
+            return;
+          }
+          if (!this.vm.isRunning()) {
+            this.cancelStalePendingTwoFactors();
+            this.completeActiveBrowserProgress();
+            this.pushMessage({
+              sender: 'haven',
+              kind: 'text',
+              text: `The private browser closed before finishing **${siteLabel}**. Ask me again and I’ll reopen it for you.`,
+            });
+            this.scheduleNextQueuedMessage();
+            return;
+          }
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `Go ahead and enter your verification code (or tap the confirmation button) on the **${siteLabel}** security card right above — I’ll pick right back up as soon as you do.`,
+          });
+          return;
+        }
+      }
+      if (
+        this.pendingManualSignIn &&
+        isCardStillAdjacent(this.pendingManualSignIn.progressMsgId, { allowManualSignInCompanion: true })
+      ) {
+        const siteLabel = this.pendingManualSignIn.site.siteName || 'this site';
+        if (shortYesNo === 'no') {
+          this.turnSeq++;
+          this.isBusy = true;
+          try {
+            this.clearPendingManualSignIn();
+            this.completeActiveBrowserProgress();
+            if (this.vm.isRunning()) {
+              await this.vm.shred('Cancelled manual sign-in after user replied no').catch(() => {});
+            }
+            this.pushMessage({
+              sender: 'haven',
+              kind: 'text',
+              text: `No problem — I cancelled signing in to **${siteLabel}**.`,
+            });
+          } finally {
+            this.isBusy = false;
+            this.scheduleNextQueuedMessage();
+          }
+          return;
+        }
+        if (this.vm.isRunning()) {
+          if (userMsgId) {
+            this.updateMessage(userMsgId, { reaction: '👍' });
+          }
+          const resumed = await this.resumeAfterManualSignIn();
+          if (!resumed.ok && resumed.error && this.messages.at(-1)?.text !== resumed.error) {
+            this.pushMessage({
+              sender: 'haven',
+              kind: 'text',
+              text: resumed.error,
+            });
+          }
+          return;
+        }
+        // Browser closed/crashed while waiting for manual sign-in — clear stale prompt cleanly instead of sending bare "yes" to LLM!
+        this.clearPendingManualSignIn();
+        this.completeActiveBrowserProgress();
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `The private browser closed before finishing **${siteLabel}**. Ask me again and I’ll reopen it for you.`,
+        });
+        this.scheduleNextQueuedMessage();
+        return;
+      }
+      if (this.pendingCredentials.size > 0) {
+        const latestCred = Array.from(this.pendingCredentials.values()).at(-1)!;
+        if (isCardStillAdjacent(latestCred.messageId)) {
+          const siteLabel = latestCred.site.siteName || 'this site';
+          if (shortYesNo === 'no') {
+            this.turnSeq++;
+            this.isBusy = true;
+            try {
+              const cancelled = this.cancelStalePendingCredentials();
+              if (cancelled.hadLiveVm) {
+                this.completeActiveBrowserProgress();
+                if (this.vm.isRunning()) {
+                  await this.vm.shred('Cancelled sign-in after user replied no').catch(() => {});
+                }
+              }
+              this.pushMessage({
+                sender: 'haven',
+                kind: 'text',
+                text: `No problem — I won’t sign in to **${siteLabel}** right now.`,
+              });
+            } finally {
+              this.isBusy = false;
+              this.scheduleNextQueuedMessage();
+            }
+            return;
+          }
+          if (latestCred.hasLiveVm && !this.vm.isRunning()) {
+            this.cancelStalePendingCredentials();
+            this.completeActiveBrowserProgress();
+            this.pushMessage({
+              sender: 'haven',
+              kind: 'text',
+              text: `The private browser closed before finishing **${siteLabel}**. Ask me again and I’ll reopen it for you.`,
+            });
+            this.scheduleNextQueuedMessage();
+            return;
+          }
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `Tap the **${siteLabel}** sign-in card right above so I can sign in safely (or say **cancel** to skip).`,
+          });
+          return;
+        }
+      }
+      if (this.pendingConnects.size > 0) {
+        // Check whether an active connect_prompt card sits right above this yes/no reply
+        // (allowing at most one intervening short yes/no + Haven's tap-above reminder).
+        let activeConnectMsg: ChatMessage | null = null;
+        let seenSubstantive = 0;
+        for (let i = this.messages.length - 1; i >= 0; i--) {
+          const m = this.messages[i];
+          if (activeExcludeIds.has(m.id) || m.id.startsWith('welcome-')) continue;
+          if (m.kind === 'connect_prompt' && m.connectPrompt?.status === 'pending' && this.pendingConnects.has(m.connectPrompt.id)) {
+            activeConnectMsg = m;
+            break;
+          }
+          if (m.sender === 'user' && classifyShortYesNo(m.text) !== null) continue;
+          if (
+            m.sender === 'haven' &&
+            m.kind === 'text' &&
+            /^Tap \*\*Connect /i.test((m.text || '').trim())
+          ) {
+            continue;
+          }
+          seenSubstantive++;
+          if (seenSubstantive >= 1) break;
+        }
+        if (activeConnectMsg?.connectPrompt) {
+          // If an older non-VM OR dead-VM approval/2FA/manual-sign-in/credential card was bypassed as non-adjacent above,
+          // clear it cleanly so it cannot keep blocking `scheduleNextQueuedMessage()` after this connect card is handled!
+          let clearedDeadVmCard = false;
+          if (this.pendingApproval && (!this.pendingApproval.requiresLiveVm || !this.vm.isRunning())) {
+            if (this.pendingApproval.requiresLiveVm) clearedDeadVmCard = true;
+            this.cancelStalePendingApproval();
+          }
+          if (this.pendingTwoFactors.size > 0 && !this.vm.isRunning()) {
+            this.cancelStalePendingTwoFactors();
+            clearedDeadVmCard = true;
+          }
+          if (this.pendingManualSignIn && !this.vm.isRunning()) {
+            this.clearPendingManualSignIn();
+            clearedDeadVmCard = true;
+          }
+          if (this.pendingCredentials.size > 0) {
+            const hasLiveCred =
+              this.vm.isRunning() && Array.from(this.pendingCredentials.values()).some((c) => c.hasLiveVm);
+            if (!hasLiveCred) {
+              const res = this.cancelStalePendingCredentials();
+              if (res.hadLiveVm) clearedDeadVmCard = true;
+            }
+          }
+          if (clearedDeadVmCard) this.completeActiveBrowserProgress();
+          if (shortYesNo === 'no') {
+            await this.resolveConnectPrompt(activeConnectMsg.connectPrompt.id, 'dismiss');
+            return;
+          }
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `Tap **Connect ${activeConnectMsg.connectPrompt.name}** on the card right above to sign in securely — as soon as it’s connected, I’ll finish your request right away.`,
+          });
+          this.scheduleNextQueuedMessage();
+          return;
+        }
+      }
     }
 
     const config = this.getConfig();
@@ -5261,7 +9406,206 @@ export class AgentOrchestrator {
     let turnUsedWebSearch = false;
     const prevAssistantMsg = [...this.messages]
       .reverse()
-      .find((m) => m.sender === 'haven' && !m.id.startsWith('welcome-'))?.text;
+      .find(
+        (m) =>
+          m.sender === 'haven' &&
+          !m.id.startsWith('welcome-') &&
+          !activeExcludeIds.has(m.id) &&
+          !this.supersededProactiveIds.has(m.id) &&
+          !(
+            m.isProactive &&
+            m.proactiveSource !== 'correction' &&
+            (m.proactiveSuperseded || m.proactiveActionState?.status === 'ignored')
+          )
+      )?.text;
+    const proactiveSourceText = options?.fromProactiveAction ? (options.proactiveSourceText || '').trim() : '';
+
+    // Inspect raw messages excluding only this turn, still-queued turns, and previously ignored/superseded proactive alerts
+    // BEFORE Step 1 / Step 1.25 / Step 1.5 / Step 1.7 so proactive-alert isolation applies consistently across
+    // multi-turn follow-ups, site checks, saved-bank shortcuts, travel estimates, routing, reflection, and memory sync!
+    const priorRawMsgs = this.messages.filter(
+      (m) =>
+        !activeExcludeIds.has(m.id) &&
+        !this.supersededProactiveIds.has(m.id) &&
+        !m.id.startsWith('welcome-') &&
+        !(
+          m.isProactive &&
+          m.proactiveSource !== 'correction' &&
+          (m.proactiveSuperseded || m.proactiveActionState?.status === 'ignored')
+        )
+    );
+    const isResolvedInPlaceProactive = (m: ChatMessage): boolean =>
+      Boolean(m.isProactive) &&
+      m.proactiveSource !== 'correction' &&
+      (m.proactiveSuperseded ||
+        m.proactiveActionState?.status === 'ignored' ||
+        m.proactiveActionState?.status === 'acted');
+    let lastPriorUserTextIdx = -1;
+    for (let i = priorRawMsgs.length - 1; i >= 0; i--) {
+      const m = priorRawMsgs[i];
+      if (m.sender === 'user' && m.kind === 'text' && Boolean((m.text || '').trim())) {
+        lastPriorUserTextIdx = i;
+        break;
+      }
+    }
+    const resolvedTrailingProactiveIds = new Set<string>();
+    for (let i = priorRawMsgs.length - 1; i > lastPriorUserTextIdx; i--) {
+      const m = priorRawMsgs[i];
+      if (m.sender === 'haven' && isResolvedInPlaceProactive(m)) {
+        resolvedTrailingProactiveIds.add(m.id);
+      } else if (m.sender === 'user' || (m.sender === 'haven' && !m.isProactive)) {
+        break;
+      }
+    }
+
+    // Capture the exact immediate previous Haven message (including active proactive action labels & completed receipts,
+    // while strictly skipping proactive cards already dismissed via Ignore, resolved in place, or superseded!)
+    let rawImmediateLastAssistant = '';
+    for (let i = this.messages.length - 1; i >= 0; i--) {
+      const m = this.messages[i];
+      if (
+        activeExcludeIds.has(m.id) ||
+        resolvedTrailingProactiveIds.has(m.id) ||
+        this.supersededProactiveIds.has(m.id) ||
+        (m.isProactive &&
+          m.proactiveSource !== 'correction' &&
+          (m.proactiveSuperseded || m.proactiveActionState?.status === 'ignored'))
+      ) {
+        continue;
+      }
+      if (m.sender !== 'haven' || m.id.startsWith('welcome-')) continue;
+      const turn = messageToCompactionTurn(m);
+      if (turn?.content) {
+        rawImmediateLastAssistant = turn.content;
+        break;
+      }
+    }
+
+    let lastPriorAssistantTextIdx = -1;
+    for (let i = priorRawMsgs.length - 1; i >= 0; i--) {
+      const m = priorRawMsgs[i];
+      if (resolvedTrailingProactiveIds.has(m.id)) continue;
+      if (
+        m.sender === 'haven' &&
+        (m.kind === 'text' || m.isProactive) &&
+        Boolean((m.text || '').trim())
+      ) {
+        lastPriorAssistantTextIdx = i;
+        break;
+      }
+    }
+    const hasNewerNonProactiveHavenMsg =
+      lastPriorAssistantTextIdx >= 0 &&
+      priorRawMsgs
+        .slice(lastPriorAssistantTextIdx + 1)
+        .some(
+          (m) =>
+            m.sender === 'haven' &&
+            !m.isProactive &&
+            (m.kind === 'receipt' ||
+              m.kind === 'approval' ||
+              m.kind === 'connect_prompt' ||
+              m.kind === 'credential_prompt' ||
+              m.kind === 'two_factor_prompt')
+        );
+    const lastAssistantMsg = lastPriorAssistantTextIdx >= 0 ? priorRawMsgs[lastPriorAssistantTextIdx] : undefined;
+    const lastAssistantIsProactive =
+      lastPriorAssistantTextIdx >= 0 &&
+      lastPriorAssistantTextIdx > lastPriorUserTextIdx &&
+      !hasNewerNonProactiveHavenMsg &&
+      Boolean(lastAssistantMsg?.isProactive) &&
+      lastAssistantMsg?.proactiveSource !== 'correction';
+    const hasInterveningCardAfterLastUser =
+      lastPriorUserTextIdx >= 0 &&
+      lastPriorAssistantTextIdx > lastPriorUserTextIdx &&
+      priorRawMsgs
+        .slice(lastPriorUserTextIdx + 1, lastPriorAssistantTextIdx)
+        .some((m) => m.kind === 'credential_prompt' || m.kind === 'connect_prompt' || m.kind === 'approval' || m.kind === 'two_factor_prompt');
+    const isProactiveButtonTurn = Boolean(options?.fromProactiveAction);
+    const isChatReplyToProactive =
+      !isProactiveButtonTurn &&
+      lastAssistantIsProactive &&
+      Boolean(rawImmediateLastAssistant) &&
+      this.isFollowingUpOnProactiveAlert(text, rawImmediateLastAssistant);
+    const scopeStrictlyToProactive = isProactiveButtonTurn || isChatReplyToProactive;
+    const narrowedChatProactiveText =
+      !isProactiveButtonTurn && isChatReplyToProactive && lastAssistantMsg?.proactiveSource === 'morning_brief'
+        ? this.extractFocusedProactiveSourceText(lastAssistantMsg, text) || rawImmediateLastAssistant
+        : rawImmediateLastAssistant;
+    const focusedProactiveText = isProactiveButtonTurn ? proactiveSourceText : narrowedChatProactiveText;
+    // Proactive action buttons AND direct chat follow-ups ("yes", "When should I leave?", "What terminal?",
+    // "Yes, check traffic to LAX") answering an active proactive alert stay strictly scoped to that ONE proactive card
+    // (and ONLY the matching bullet when replying directly to a multi-bullet morning_brief!).
+    // Conversely, when the user IGNORES (in place or by moving on) trailing proactive alert(s),
+    // exclude those ignored/resolved trailing proactive alert(s) from `rawHistory`, Steps 1/1.5/1.6/1.7, memory sync, and reflection!
+    const trailingIgnoredProactiveOnlyIds = new Set<string>(resolvedTrailingProactiveIds);
+    let rawHistory: Array<{ role: 'user' | 'assistant'; content: string }>;
+    if (scopeStrictlyToProactive) {
+      // When the user engages ONE proactive alert (via chat reply or action button), supersede any OTHER unengaged
+      // sibling proactive alerts sitting in the same trailing block so they never leak into Turn 2+ history,
+      // fallback replies, memory sync, reflection, or compaction. Also supersede a multi-bullet `morning_brief`
+      // after narrowing it to specific bullet(s) so Turn 2+ only carries the engaged topic!
+      const siblingOrNarrowedIds = new Set<string>(resolvedTrailingProactiveIds);
+      const engagedId = isProactiveButtonTurn ? options?.proactiveMessageId || '' : lastAssistantMsg?.id || '';
+      // Never supersede the engaged single-topic card itself when `resolveProactiveAction` just marked it `acted`
+      // (a narrowed multi-bullet `morning_brief` was already persisted with `proactiveSuperseded: true` by resolveProactiveAction)!
+      if (engagedId) {
+        siblingOrNarrowedIds.delete(engagedId);
+      }
+      for (let i = priorRawMsgs.length - 1; i > lastPriorUserTextIdx; i--) {
+        const m = priorRawMsgs[i];
+        if (m.sender === 'haven' && m.isProactive && m.proactiveSource !== 'correction') {
+          const isEngagedMsg =
+            (engagedId && m.id === engagedId) ||
+            (isProactiveButtonTurn &&
+              !engagedId &&
+              Boolean(proactiveSourceText) &&
+              (m.text || '').replace(/\s*\[Offered options:[^\]]*\]\s*$/i, '').trim() === proactiveSourceText.trim());
+          if (isEngagedMsg) {
+            siblingOrNarrowedIds.delete(m.id);
+          } else {
+            siblingOrNarrowedIds.add(m.id);
+          }
+        } else if (m.sender === 'user' || (m.sender === 'haven' && !m.isProactive)) {
+          break;
+        }
+      }
+      if (isChatReplyToProactive && lastAssistantMsg?.proactiveSource === 'morning_brief') {
+        const rawBriefText = (lastAssistantMsg.text || '').replace(/\s*\[Offered options:[^\]]*\]\s*$/i, '').trim();
+        if (focusedProactiveText && focusedProactiveText.trim() !== rawBriefText) {
+          siblingOrNarrowedIds.add(lastAssistantMsg.id);
+        }
+      }
+      if (siblingOrNarrowedIds.size > 0) {
+        this.markProactiveMessagesSuperseded(siblingOrNarrowedIds);
+      }
+      rawHistory = focusedProactiveText ? [{ role: 'assistant' as const, content: focusedProactiveText }] : [];
+    } else if (!isProactiveButtonTurn && (lastAssistantIsProactive || resolvedTrailingProactiveIds.size > 0)) {
+      const trailingIgnoredProactiveIds = new Set<string>([...activeExcludeIds, ...resolvedTrailingProactiveIds]);
+      if (lastAssistantIsProactive) {
+        for (let i = priorRawMsgs.length - 1; i > lastPriorUserTextIdx; i--) {
+          const m = priorRawMsgs[i];
+          if (m.sender === 'haven' && m.isProactive && m.proactiveSource !== 'correction') {
+            trailingIgnoredProactiveIds.add(m.id);
+            trailingIgnoredProactiveOnlyIds.add(m.id);
+          } else if (m.sender === 'user' || (m.sender === 'haven' && !m.isProactive)) {
+            break;
+          }
+        }
+      }
+      if (trailingIgnoredProactiveOnlyIds.size > 0) {
+        this.markProactiveMessagesSuperseded(trailingIgnoredProactiveOnlyIds);
+      }
+      rawHistory = this.getConversationHistory(trailingIgnoredProactiveIds);
+    } else {
+      rawHistory = historyBefore;
+    }
+    const nonIgnoredPrevAssistantMsg =
+      trailingIgnoredProactiveOnlyIds.size > 0
+        ? [...priorRawMsgs]
+            .reverse()
+            .find((m) => m.sender === 'haven' && !trailingIgnoredProactiveOnlyIds.has(m.id))?.text
+        : prevAssistantMsg;
 
     const applyReaction = (emoji: '👍' | '😂' | '❤️' | '🎉' | null) => {
       if (userMsgId && emoji) {
@@ -5310,13 +9654,15 @@ export class AgentOrchestrator {
         return;
       }
 
-      // 0.25 If the user finished signing in or solving a human check manually in the live browser and typed "I'm in" / "done" / "continue"!
+      // 0.25 If the user finished signing in or solving a human check manually in the live browser and typed "I'm in" / "done" / "yes" / "continue"!
       if (
         !options?.skipPushUser &&
         !options?.fromProactiveAction &&
         this.pendingManualSignIn &&
         this.vm.isRunning() &&
-        /^(i'?m (signed )?in|i signed in|signed in|logged in|i'?m logged in|done|all done|all set|finished(?: it)?|ready|continue|go ahead|check now|check it|try now|i (?:finished|completed|did|solved) (?:it|that|the check|the captcha))\b/i.test(
+        (isCardStillAdjacent(this.pendingManualSignIn.progressMsgId, { allowManualSignInCompanion: true }) ||
+          /\b(i'?m (?:signed |logged )?in|i signed in|signed in|logged in|captcha|human check)\b/i.test(text)) &&
+        /^(yes|yeah|yep|yup|i'?m (signed )?in|i signed in|signed in|logged in|i'?m logged in|done|all done|all set|finished(?: it)?|ready|continue|go ahead|check now|check it|try now|i (?:finished|completed|did|solved) (?:it|that|the check|the captcha))\b/i.test(
           text
         )
       ) {
@@ -5429,9 +9775,19 @@ export class AgentOrchestrator {
         }
       }
 
-      // 0.6 INSTANT DIRECT NEWS HEADLINES FAST-PATH (~400ms straight from official RSS, crisp scannable bullets!)
-      if (!options?.internalPrompt) {
+      // 0.6 INSTANT DIRECT NEWS HEADLINES FAST-PATH (~400ms straight from official RSS, crisp scannable bullets with per-article source circles!)
+      const isGeneralRssCandidate =
+        !options?.internalPrompt &&
+        !this.isInboxOrCalendarQueryText(text) &&
+        !isPhishingOrLegitimacyQuestion(text) &&
+        !/\b(remind\s+me|set\s+(?:a\s+)?reminder|add\s+(?:a\s+)?reminder|create\s+(?:a\s+)?reminder|remember(?:\s+that)?|don'?t\s+forget|save\s+(?:a\s+)?(?:note|memory))\b/i.test(
+          text
+        );
+      if (isGeneralRssCandidate) {
         const directNews = await fetchCleanNewsFeedFastPath(text);
+        if (this.turnSeq !== currentTurnSeq) {
+          return;
+        }
         if (directNews && directNews.length > 0) {
           turnUsedWebSearch = true;
           skipReflection = true;
@@ -5444,7 +9800,7 @@ export class AgentOrchestrator {
             month: 'short',
             day: 'numeric',
           });
-          const bullets = feed.text
+          const fallbackItems = feed.text
             .split('\n')
             .map((l) => l.replace(/^\d+\.\s*/, '').trim())
             .filter(Boolean)
@@ -5452,16 +9808,24 @@ export class AgentOrchestrator {
             .map((line) => {
               const sep = line.indexOf(' — ');
               if (sep > 0) {
-                const title = line.slice(0, sep).trim();
-                const desc = line.slice(sep + 3).trim();
-                return `- **${title}:** ${desc}`;
+                return { title: line.slice(0, sep).trim(), description: line.slice(sep + 3).trim() };
               }
-              return `- **${line}**`;
+              return { title: line };
             });
+          const citedNews = buildDirectNewsCitedMessage({
+            sourceName,
+            dateLabel,
+            fallbackSiteUrl: feed.url,
+            items: feed.items?.length ? feed.items : fallbackItems,
+            redactFn: (val) => this.vault.redactSecretsForPersistence(val),
+          });
           this.pushMessage({
             sender: 'haven',
             kind: 'text',
-            text: `Here are ${sourceName}’s top headlines right now, ${dateLabel}:\n\n${bullets.join('\n')}`,
+            text: citedNews.text,
+            ...(citedNews.citations?.length
+              ? { citations: citedNews.citations, citationMarks: citedNews.citationMarks }
+              : {}),
           });
           return;
         }
@@ -5476,8 +9840,20 @@ export class AgentOrchestrator {
       // OR a scam-verification question ("is this Vanguard text legit?") to trigger site login cards!
       const isLegitOrScamAsk = isPhishingOrLegitimacyQuestion(text);
       const isInboxOrCalAsk = this.isInboxOrCalendarQueryText(text);
+      const isSelfQuestion = !options?.internalPrompt && isHavenSelfQuestion(text, this.profile.get().assistantName);
+      const isReminderCreationAsk =
+        /\b(remind\s+me\s+to\b|remind\s+me\s+(?:at|on|in|tomorrow|tonight|next|later|this\s+(?:afternoon|evening|morning))\b|set\s+(?:a\s+)?reminder\b|add\s+(?:a\s+)?reminder\b|create\s+(?:a\s+)?reminder\b)/i.test(
+          text
+        );
+      const isGeneralEduAsk = isGeneralEducationalOrPolicyQuestion(text);
       const loginSite =
-        !options?.internalPrompt && !options?.fromProactiveAction && !isLegitOrScamAsk && !isInboxOrCalAsk
+        !options?.internalPrompt &&
+        !options?.fromProactiveAction &&
+        !isLegitOrScamAsk &&
+        !isInboxOrCalAsk &&
+        !isSelfQuestion &&
+        !isReminderCreationAsk &&
+        !isGeneralEduAsk
           ? detectSiteLoginRequest(text)
           : null;
       if (loginSite) {
@@ -5549,6 +9925,12 @@ export class AgentOrchestrator {
             originalUserMessage: text,
             ...(userMsgId ? { originalUserMessageId: userMsgId } : {}),
             ...(options?.fromProactiveAction ? { fromProactiveAction: true } : {}),
+            ...(options?.fromProactiveAction && options.proactiveSourceText
+              ? { proactiveSourceText: options.proactiveSourceText }
+              : {}),
+            ...(options?.fromProactiveAction && options.proactiveSource
+              ? { proactiveSource: options.proactiveSource }
+              : {}),
           });
           return;
         }
@@ -5559,12 +9941,15 @@ export class AgentOrchestrator {
           applyReaction('👍');
           const redactPreSlice = (val: string) =>
             config.redactPiiBeforeModel && config.provider !== 'local_ollama'
-              ? this.vault.redactTextForModel(val, { preserveEmails: true }).redacted
+              ? this.vault.redactTextForModel(val, { preserveEmails: true, silent: true }).redacted
               : val;
-          const convSnippet = historyBefore
-            .slice(-4)
-            .map((m) => `${m.role === 'user' ? 'User' : 'Haven'}: ${redactPreSlice(m.content).slice(0, 220)}`)
-            .join('\n');
+          const convSnippet = this.buildFocusedConversationSnippet(
+            rawHistory,
+            loginSite.siteName,
+            loginSite.domain,
+            text,
+            redactPreSlice
+          );
           const wantsDeepDetails =
             /\b(break\s*(?:it\s+|that\s+)?down|breakdown|by\s+(?:account\s+)?type|allocat(?:ed|ion)|holdings?|positions?|401\s*\(?k\)?|ira|roth|brokerage|stocks?|etfs?|mutual\s+funds?|transactions?|charges?|statements?|recent\s+activity|spending|details|history|orders?|tracking|seat|boarding|bill\s+breakdown|usage|subscriptions?)\b/i.test(
               text
@@ -5593,22 +9978,43 @@ export class AgentOrchestrator {
       // 1.25 If the user already saved a bank via passwordless website sign-in (vault session) and asks a generic
       // bank/card question ("check my transactions", "what's in my checking account?", "did I get charged twice?"),
       // route directly to their saved bank instead of looping back into "Connect Banks & Cards"!
+      // Never hijack reminder creation ("Remind me to pay my credit card bill tomorrow"), general education,
+      // or non-bank utility/HOA/medical bills ("What's my electric bill balance?") into a saved bank login!
+      const isNonBankBillOrPortalAsk =
+        /\b(?:electric|gas|water|utility|power|internet|phone|cable|hoa|tuition|rent|medical|dental|winter|summer|daycare|childcare|vet|veterinary|hospital|clinic|insurance|pto|vacation|sick\s+leave|trash|sewer|toll|gym|membership|parking|cell|mobile|solar|pest|lawn|pool|storage)\s+(?:bill|bills|balance|balances)\b/i.test(
+          text
+        );
+      const latestActiveSite = this.getActiveRecentSites()[0];
+      const latestActiveIsNonBankPortal =
+        Boolean(latestActiveSite) &&
+        !this.isFinancialVaultDomainOrLabel(latestActiveSite.site.siteName, latestActiveSite.site.domain);
+      const hasExplicitBankOrCardNoun =
+        /\b(bank|bank account|checking|savings|card|credit card|debit card|transactions?|statement|statements|double[- ]?charge|charged twice|charged me|spending|subscriptions?)\b/i.test(
+          text
+        );
+      const hasExplicitBrokerageNoun =
+        /\b(401\s*\(?k\)?|ira|roth|brokerage|holdings?|portfolio|mutual\s+funds?|index\s+funds?|etfs?)\b/i.test(text);
       const genericPersonalBankQuery =
         !options?.fromProactiveAction &&
+        !scopeStrictlyToProactive &&
         !isLegitOrScamAsk &&
         !isInboxOrCalAsk &&
+        !isSelfQuestion &&
+        !isReminderCreationAsk &&
+        !isGeneralEduAsk &&
+        !isNonBankBillOrPortalAsk &&
         !this.isPublicWebInfoQuery(text) &&
         !(this.connectors.isConnected('plaid') || hasPlaidItems(this.dataDir)) &&
         /\b(my|mine|did i|was i|check my|show my|what'?s in my|whats in my|how much is in my)\b/i.test(text) &&
-        /\b(bank|bank account|checking|savings|card|credit card|debit card|transactions?|statement|statements|double[- ]?charge|charged twice|charged me|spending|balance|balances|subscriptions?|bills?)\b/i.test(
-          text
-        );
+        (hasExplicitBankOrCardNoun ||
+          hasExplicitBrokerageNoun ||
+          (!lastAssistantIsProactive && !latestActiveIsNonBankPortal && /\b(balance|balances|bills?)\b/i.test(text)));
       if (genericPersonalBankQuery) {
         const redactBankHist = (val: string) =>
           config.redactPiiBeforeModel && config.provider !== 'local_ollama'
-            ? this.vault.redactTextForModel(val, { preserveEmails: true }).redacted
+            ? this.vault.redactTextForModel(val, { preserveEmails: true, silent: true }).redacted
             : val;
-        const savedBank = this.findSavedBankTarget(text, historyBefore, redactBankHist);
+        const savedBank = this.findSavedBankTarget(text, rawHistory, redactBankHist);
         if (savedBank) {
           skipReflection = true;
           applyReaction('👍');
@@ -5623,6 +10029,8 @@ export class AgentOrchestrator {
             originalUserText: text,
             ...(userMsgId ? { originalUserMessageId: userMsgId } : {}),
             fromProactiveAction: Boolean(options?.fromProactiveAction),
+            ...(proactiveSourceText ? { proactiveSourceText } : {}),
+            ...(options?.proactiveSource ? { proactiveSource: options.proactiveSource } : {}),
           });
           return;
         }
@@ -5630,15 +10038,18 @@ export class AgentOrchestrator {
 
       // 1.5 If Google is signed in via official OAuth and the user mentions calendar, trips, flights, email, or contacts,
       // silently refresh live Google Calendar & Gmail (including Sent & Attendees) so Haven works with up-to-date context!
-      const recentTurnHint = historyBefore
-        .slice(-2)
-        .map((m) => m.content.slice(0, 180))
-        .join(' ');
+      const recentTurnHint = scopeStrictlyToProactive
+        ? (focusedProactiveText || '').slice(0, 260)
+        : rawHistory
+            .slice(-2)
+            .map((m) => m.content.slice(0, 180))
+            .join(' ');
       const mentionsGoogleData =
         /\b(calendar|schedule|appointment|appointments|meeting|meetings|event|events|flight|flights|trip|weekend|cancel|reschedule|move|invite|email|emails|gmail|inbox|mail|reply|trash|sent|contact)\b/i.test(
           `${text} ${/\b(it|that|this|them|time|who|when|where|details?)\b/i.test(text) ? recentTurnHint : ''}`
         );
       if (
+        !isSelfQuestion &&
         mentionsGoogleData &&
         hasGoogleOAuthTokens(this.dataDir) &&
         (this.connectors.isConnected('calendar') || this.connectors.isConnected('gmail'))
@@ -5680,6 +10091,12 @@ export class AgentOrchestrator {
               originalUserMessage: text,
               ...(userMsgId ? { originalUserMessageId: userMsgId } : {}),
               ...(options?.fromProactiveAction ? { fromProactiveAction: true } : {}),
+              ...(options?.fromProactiveAction && options.proactiveSourceText
+                ? { proactiveSourceText: options.proactiveSourceText }
+                : {}),
+              ...(options?.fromProactiveAction && options.proactiveSource
+                ? { proactiveSource: options.proactiveSource }
+                : {}),
             });
             return;
           }
@@ -5692,7 +10109,7 @@ export class AgentOrchestrator {
         /\b(bank|balance|balances|checking|savings|credit card|debit card|card|transactions?|spending|spent|charge|charges|charged|bill|bills|subscription|subscriptions|statement|direct deposit|deposit|paycheck|refund|money in my|holdings?|portfolio|stocks?|etfs?|mutual funds?|shares|ira|roth|401\s*\(?k\)?|brokerage|investments?|dividends?|positions?|allocation|breakdown|break\s*(?:it\s+)?down|account type|retirement|advisor|capital one|chase|bank of america|wells fargo|citi|amex|discover|vanguard|fidelity|schwab|robinhood)\b/i.test(
           `${text} ${/\b(it|that|amount|break\s*(?:it|that)\s*down|by\s+type|allocation|split)\b/i.test(text) ? recentTurnHint : ''}`
         );
-      if (mentionsBankData && hasPlaidItems(this.dataDir) && Date.now() - this.lastPlaidSyncMs > 60_000) {
+      if (!isSelfQuestion && mentionsBankData && hasPlaidItems(this.dataDir) && Date.now() - this.lastPlaidSyncMs > 60_000) {
         try {
           const synced = await syncAllPlaidItems(this.dataDir);
           if (synced.accounts.length > 0 || synced.transactions.length > 0 || synced.holdings.length > 0) {
@@ -5735,6 +10152,12 @@ export class AgentOrchestrator {
               originalUserMessage: text,
               ...(userMsgId ? { originalUserMessageId: userMsgId } : {}),
               ...(options?.fromProactiveAction ? { fromProactiveAction: true } : {}),
+              ...(options?.fromProactiveAction && options.proactiveSourceText
+                ? { proactiveSourceText: options.proactiveSourceText }
+                : {}),
+              ...(options?.fromProactiveAction && options.proactiveSource
+                ? { proactiveSource: options.proactiveSource }
+                : {}),
             });
             return;
           }
@@ -5765,6 +10188,12 @@ export class AgentOrchestrator {
               originalUserMessage: text,
               ...(userMsgId ? { originalUserMessageId: userMsgId } : {}),
               ...(options?.fromProactiveAction ? { fromProactiveAction: true } : {}),
+              ...(options?.fromProactiveAction && options.proactiveSourceText
+                ? { proactiveSourceText: options.proactiveSourceText }
+                : {}),
+              ...(options?.fromProactiveAction && options.proactiveSource
+                ? { proactiveSource: options.proactiveSource }
+                : {}),
             });
             return;
           }
@@ -5778,12 +10207,21 @@ export class AgentOrchestrator {
 
       // 1.7 If user asks a travel/leave-time/distance/nearby question (or follows up with an address right after a leave-time question),
       // compute REAL travel time from their current/home location — or offer 1-tap Share Location if none is saved yet!
-      const prevTwoMsgs = historyBefore.slice(-3).map((m) => m.content).join(' ');
+      const travelSourceBlob =
+        scopeStrictlyToProactive && focusedProactiveText ? `${text} ${focusedProactiveText}` : text;
+      const prevTravelContextMsg = scopeStrictlyToProactive
+        ? focusedProactiveText
+        : rawHistory.slice(-1).map((m) => m.content).join(' ');
       const travelKeywordsRe =
-        /\b(when should i leave|what time should i leave|how far|how long.*(get|take|drive|walk)|drive time|walk time|travel time|directions to|make it on time|commute|eta|nearby|near me|around here|close to me|weather here|local weather)\b/i;
+        /\b(when should i leave|when do i (?:need to )?leave|when to leave|what time should i leave|what time do i (?:need to )?leave|leave[- ]?by\s+time|how far|how long.*(get|take|drive|walk)|drive time|walk time|travel time|directions to|make it on time|commute|eta|nearby|near me|around here|close to me|weather here|local weather|how['’]?s\s+traffic|traffic\s+to)\b/i;
+      const isAddressProfileUpdate = /\b(billing|mailing|shipping|home|my\s+new)\s+address\b/i.test(text);
       const asksTravelOrNearby =
         travelKeywordsRe.test(text) ||
-        (travelKeywordsRe.test(prevTwoMsgs) && /\b\d{1,5}\s+[a-z]{3,}/i.test(text));
+        (!isAddressProfileUpdate &&
+          travelKeywordsRe.test(prevTravelContextMsg) &&
+          /\b\d{1,5}\s+[a-z0-9.'-]+\s+(?:st|street|ave|avenue|blvd|boulevard|rd|road|dr|drive|ln|lane|way|ct|court|pl|place|pkwy|parkway|hwy|highway|cir|circle|ter|terrace)\b/i.test(
+            text
+          ));
       let liveTravelContext = '';
       let shouldOfferLocationPrompt = false;
 
@@ -5804,22 +10242,49 @@ export class AgentOrchestrator {
               .trim();
 
           let explicitDest = '';
-          const addrInText = text.match(/\b(\d{1,5}\s+[A-Za-z][A-Za-z0-9.'\-\s]{2,48})/);
+          const addrInText = travelSourceBlob.match(
+            /\b(\d{1,5}\s+[A-Za-z][A-Za-z0-9.'\-\s]{1,36}\s+(?:st|street|ave|avenue|blvd|boulevard|rd|road|dr|drive|ln|lane|way|ct|court|pl|place|pkwy|parkway|hwy|highway|cir|circle|ter|terrace)\b)/i
+          );
           if (addrInText?.[1]) {
             explicitDest = stripTrailingClause(addrInText[1]);
           } else {
-            const placeAfterPrep = text.match(
+            const placeAfterPrep = travelSourceBlob.match(
               /\b(?:drive\s+to|walk\s+to|get\s+to|directions\s+to|commute\s+to|leave\s+for|how\s+far\s+is|distance\s+to|head\s+to|go\s+to)\s+(?:the\s+)?([A-Za-z0-9][A-Za-z0-9.'&\-\s]{2,50})/i
             );
             if (placeAfterPrep?.[1]) {
               const cleaned = stripTrailingClause(placeAfterPrep[1]);
-              if (cleaned && !/^(my\s+)?(meeting|appointment|event|next\s+event|class|dinner|lunch|there|it)$/i.test(cleaned)) {
+              if (
+                cleaned &&
+                !/^(?:(?:my|the|our)\s+)?(?:next\s+)?(?:meeting|appointment|event|class|dinner|lunch|flight|flights|trip|there|it)$/i.test(
+                  cleaned
+                )
+              ) {
                 explicitDest = cleaned;
+              }
+            }
+            if (!explicitDest) {
+              // Also extract concise numbered street addresses without a suffix introduced by "at"
+              // (e.g., "Dentist checkup is at 3 PM at 525 Guerrero today" -> "525 Guerrero", skipping "at 3 PM"!).
+              for (const m of travelSourceBlob.matchAll(
+                /\bat\s+(\d{1,5}\s+[A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){0,2})\b/g
+              )) {
+                const candidate = stripTrailingClause(m[1] || '');
+                if (
+                  candidate &&
+                  !/^\d{1,2}\s+(?:AM|PM)\b/i.test(candidate) &&
+                  !/\b(?:AM|PM|January|February|March|April|May|June|July|August|September|October|November|December|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|Min|Mins|Minutes|Hr|Hrs|Hours|Percent|Dollars)\b/i.test(
+                    candidate
+                  )
+                ) {
+                  explicitDest = candidate;
+                  break;
+                }
               }
             }
           }
 
-          // 2. Match a calendar event ONLY via specific non-stopword whole words (or explicit "my meeting/appointment" when no different destination was named!)
+          // 2. Match a calendar event ONLY via specific non-stopword whole words, scoring by highest token overlap
+          //    so "Monday flight to San Francisco" picks the San Francisco flight over an earlier "Monday Standup"!
           const TRAVEL_STOPWORDS = new Set([
             'the', 'and', 'for', 'its', 'when', 'what', 'time', 'should', 'leave', 'make', 'meeting',
             'appointment', 'event', 'how', 'long', 'does', 'take', 'drive', 'driving', 'walk', 'walking',
@@ -5828,22 +10293,48 @@ export class AgentOrchestrator {
             'before', 'after', 'about', 'much', 'away', 'minutes', 'hours', 'miles', 'route', 'traffic',
             'best', 'way', 'check', 'tell', 'please', 'could', 'would', 'can', 'where', 'with', 'this',
             'that', 'your', 'have', 'will', 'into', 'onto', 'over', 'just', 'really', 'right', 'now',
-            'weather', 'local', 'around', 'close', 'open',
+            'weather', 'local', 'around', 'close', 'open', 'live', 'call', 'sync', 'standup',
+            'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday',
+            'mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun',
+            'january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december',
+            'jan', 'feb', 'mar', 'apr', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec',
           ]);
-          const normWords = text
-            .toLowerCase()
-            .split(/[^a-z0-9]+/)
-            .filter((t) => t.length >= 3 && !TRAVEL_STOPWORDS.has(t));
+          const normWords = Array.from(
+            new Set(
+              travelSourceBlob
+                .toLowerCase()
+                .split(/[^a-z0-9]+/)
+                .filter((t) => t.length >= 3 && !TRAVEL_STOPWORDS.has(t))
+            )
+          );
 
-          const matchingCalEvent = this.connectors.getEvents().find((ev) => {
+          let matchingCalEvent: (ReturnType<LocalConnectorsStore['getEvents']>)[number] | undefined;
+          let bestOverlap = 0;
+          for (const ev of this.connectors.getEvents()) {
             const hayWords = new Set(
               `${ev.title} ${ev.location || ''}`
                 .toLowerCase()
                 .split(/[^a-z0-9]+/)
-                .filter((w) => w.length >= 3)
+                .filter((w) => w.length >= 3 && !TRAVEL_STOPWORDS.has(w))
             );
-            return normWords.some((tok) => hayWords.has(tok));
-          });
+            const overlap = normWords.reduce((sum, tok) => sum + (hayWords.has(tok) ? 1 : 0), 0);
+            if (overlap > bestOverlap) {
+              bestOverlap = overlap;
+              matchingCalEvent = ev;
+            }
+          }
+          // When the user asks generically about "my flight" / "the airport" without naming the destination city,
+          // match the next upcoming flight/airport calendar event instead of geocoding literal "my flight"!
+          if (
+            !matchingCalEvent &&
+            /\b(flight|flights|airport|boarding|departs?|departure)\b/i.test(travelSourceBlob)
+          ) {
+            matchingCalEvent = this.connectors.getEvents().find((ev) =>
+              /\b(flight|airline|airport|lax|sfo|jfk|ord|ewr|lga|dfw|den|sea|bos|atl|mia|las|phx|dca|iad|san|sjc|oak|bur)\b/i.test(
+                `${ev.title} ${ev.location || ''}`
+              )
+            );
+          }
 
           let destinationQuery = '';
           if (matchingCalEvent?.location?.trim()) {
@@ -5897,37 +10388,100 @@ export class AgentOrchestrator {
       const shouldRedactPrompt = Boolean(config.redactPiiBeforeModel && config.provider !== 'local_ollama');
       const redactIfExternal = (val: string) =>
         shouldRedactPrompt ? this.vault.redactTextForModel(val, { preserveEmails: true }).redacted : val;
+      const redactIfExternalSilent = (val: string) =>
+        shouldRedactPrompt ? this.vault.redactTextForModel(val, { preserveEmails: true, silent: true }).redacted : val;
 
-      const rawMemoryContext = `${profileContext}\n${this.brain.retrieveAssociativeContext(text, {
-        redactFn: shouldRedactPrompt ? redactIfExternal : undefined,
+      const rawUserMessage = options?.internalPrompt || text;
+      const memQueryText =
+        scopeStrictlyToProactive && focusedProactiveText ? `${text} ${focusedProactiveText}` : rawUserMessage;
+      const rawMemoryContext = `${profileContext}\n${this.brain.retrieveAssociativeContext(memQueryText, {
+        ...(scopeStrictlyToProactive ? { maxNotes: 8, requireMatch: true } : {}),
+        redactFn: shouldRedactPrompt ? redactIfExternalSilent : undefined,
       })}${liveTravelContext}`;
       const isCompactModel = config.provider === 'local_ollama';
+      const activeProactiveSource = isProactiveButtonTurn
+        ? options?.proactiveSource
+        : lastAssistantIsProactive
+          ? lastAssistantMsg?.proactiveSource
+          : undefined;
+      const proactiveAllowedFeeds = scopeStrictlyToProactive
+        ? this.deriveProactiveAllowedFeeds(activeProactiveSource, focusedProactiveText, text)
+        : undefined;
       const rawConnectorsContext = this.connectors.toPromptContext(
         this.getSavedBankNames(),
         userTimeZone,
         this.getSavedOtherSiteLabels(),
         shouldRedactPrompt ? redactIfExternal : undefined,
-        { compact: isCompactModel }
+        {
+          compact: isCompactModel,
+          ...(scopeStrictlyToProactive
+            ? { allowedFeeds: proactiveAllowedFeeds, suppressSavedSites: true }
+            : {}),
+        }
       );
+      const isChatReplyToCorrection =
+        !isProactiveButtonTurn &&
+        lastAssistantMsg?.proactiveSource === 'correction' &&
+        Boolean(rawImmediateLastAssistant) &&
+        (isShortFollowUpMessage(text) || this.isFollowingUpOnProactiveAlert(text, rawImmediateLastAssistant));
+      const suppressImmediateLastAssistant =
+        !isProactiveButtonTurn &&
+        ((lastAssistantIsProactive && !isChatReplyToProactive) ||
+          (lastAssistantMsg?.proactiveSource === 'correction' && !isChatReplyToCorrection));
       const rawRecentSiteContext = this.buildRecentSitePromptContext({
         maxBodyChars: isCompactModel ? 900 : 2200,
+        userText: text,
+        history: rawHistory,
+        fromProactiveAction: isProactiveButtonTurn,
+        immediateLastAssistant: scopeStrictlyToProactive
+          ? focusedProactiveText || undefined
+          : !suppressImmediateLastAssistant
+            ? rawImmediateLastAssistant
+            : undefined,
+        lastAssistantIsProactive: isProactiveButtonTurn ? true : lastAssistantIsProactive,
+        scopeStrictlyToProactive,
+        redactFn: shouldRedactPrompt ? redactIfExternalSilent : undefined,
       });
-      const rawUserMessage = options?.internalPrompt || text;
-      const rawHistory = historyBefore;
+      const rawSelfAwarenessContext = this.buildSelfAwarenessContext(config);
+      // ALWAYS redact full summary/threads/entities BEFORE truncatePreservingTail inside toPromptContext
+      // using silent redaction so saved usernames in rolling summaries never spam `.haven-vault.enc`!
+      const compactedSummary = scopeStrictlyToProactive
+        ? undefined
+        : this.conversationContext.toPromptContext({
+            compact: isCompactModel,
+            redactFn: shouldRedactPrompt ? redactIfExternalSilent : undefined,
+          }) || undefined;
 
       const memoryContext = redactIfExternal(rawMemoryContext);
       const connectorsContext = redactIfExternal(rawConnectorsContext);
       const recentSiteContext = rawRecentSiteContext ? redactIfExternal(rawRecentSiteContext) : undefined;
+      const selfAwarenessContext = redactIfExternalSilent(rawSelfAwarenessContext);
+      const immediateLastAssistant = scopeStrictlyToProactive
+        ? focusedProactiveText
+          ? redactIfExternalSilent(focusedProactiveText)
+          : undefined
+        : !suppressImmediateLastAssistant && rawImmediateLastAssistant
+          ? redactIfExternalSilent(rawImmediateLastAssistant)
+          : undefined;
       const safePromptUserMessage = redactIfExternal(rawUserMessage);
       const safeHistory = shouldRedactPrompt
         ? rawHistory.map((m) => ({ ...m, content: redactIfExternal(m.content) }))
         : rawHistory;
+
+      const prevUserTurnText = [...rawHistory].reverse().find((m) => m.role === 'user')?.content || '';
+      const includeFullSelfDoc =
+        isSelfQuestion ||
+        (isShortFollowUpMessage(text) && isHavenSelfQuestion(prevUserTurnText, this.profile.get().assistantName));
 
       const decision = await routeUserTurn(config, {
         history: safeHistory,
         userMessage: safePromptUserMessage,
         currentBrowserUrl: currentUrl,
         recentSiteContext,
+        selfAwarenessContext,
+        includeFullSelfDoc,
+        compactedSummary,
+        immediateLastAssistant,
         memoryContext,
         connectorsContext,
         userTimeZone,
@@ -5937,18 +10491,20 @@ export class AgentOrchestrator {
       const safeReply = String(decision.reply || '').trim();
 
       let resolvedReminderNote: { title: string; dueLabel: string; dueAt: string } | null = null;
-      if (decision.saveReminder?.title && !decision.googleAction) {
+      if (decision.saveReminder?.title && !decision.googleAction && !isSelfQuestion) {
         const cleanTitle = cleanReminderTitle(decision.saveReminder.title);
         const resolved = resolveReminderDue(decision.saveReminder.due || '', text, new Date(), userTimeZone);
         this.connectors.addReminder(cleanTitle, resolved.dueLabel, resolved.dueAt);
         resolvedReminderNote = { title: cleanTitle, dueLabel: resolved.dueLabel, dueAt: resolved.dueAt };
       }
 
-      if (decision.googleAction) {
+      if (decision.googleAction && !isSelfQuestion) {
         skipReflection = true;
         applyReaction('👍');
         await this.handleGoogleAction(decision.googleAction, text, safeReply, {
           fromProactiveAction: Boolean(options?.fromProactiveAction),
+          ...(proactiveSourceText ? { proactiveSourceText } : {}),
+          ...(options?.proactiveSource ? { proactiveSource: options.proactiveSource } : {}),
           originalUserMessageId: userMsgId,
         });
         return;
@@ -5958,14 +10514,25 @@ export class AgentOrchestrator {
       // by 401k/IRA/brokerage, pulling holdings, checking recent charges, bills, orders, or trip details).
       // Strictly blocked on proactive action button taps to prevent indirect prompt-injection hijacks!
       let rejectedSiteCheck = false;
-      if (decision.siteCheck && !options?.fromProactiveAction && !isLegitOrScamAsk) {
-        const resolvedSite = this.resolveSiteCheckTarget(decision.siteCheck, text, safeHistory);
+      if (decision.siteCheck && !options?.fromProactiveAction && !isLegitOrScamAsk && !isSelfQuestion) {
+        const resolvedSite = this.resolveSiteCheckTarget(decision.siteCheck, text, safeHistory, {
+          lastAssistantIsProactive: isProactiveButtonTurn ? true : lastAssistantIsProactive,
+          scopeStrictlyToProactive,
+        });
         if (resolvedSite) {
           skipReflection = true;
           applyReaction('👍');
+          const siteFullGoal = redactIfExternal(
+            decision.siteCheck.goal ||
+              (isShortFollowUpMessage(text) && classifyShortYesNo(text) !== 'no' && immediateLastAssistant
+                ? classifyShortYesNo(text) === 'yes'
+                  ? truncatePreservingTail(immediateLastAssistant, 240)
+                  : `${text} — in reply to: ${truncatePreservingTail(immediateLastAssistant, 220)}`
+                : text)
+          );
           await this.dispatchAuthenticatedSiteTarget({
             ...resolvedSite,
-            fullGoal: decision.siteCheck.goal || text,
+            fullGoal: siteFullGoal,
             originalUserText: text,
             originalUserMessageId: userMsgId,
             fromProactiveAction: Boolean(options?.fromProactiveAction),
@@ -5990,7 +10557,7 @@ export class AgentOrchestrator {
           : null;
 
       const suggestedId =
-        this.vm.isRunning() || isLegitOrScamAsk
+        this.vm.isRunning() || isLegitOrScamAsk || isSelfQuestion
           ? null
           : llmSuggestedConnector || this.detectHelpfulConnector(text);
 
@@ -6022,6 +10589,10 @@ export class AgentOrchestrator {
           originalUserMessage: text,
           ...(userMsgId ? { originalUserMessageId: userMsgId } : {}),
           ...(options?.fromProactiveAction ? { fromProactiveAction: true } : {}),
+          ...(proactiveSourceText ? { proactiveSourceText } : {}),
+          ...(options?.fromProactiveAction && options.proactiveSource
+            ? { proactiveSource: options.proactiveSource }
+            : {}),
         });
         return;
       }
@@ -6030,7 +10601,11 @@ export class AgentOrchestrator {
         safePromptUserMessage,
         decision.resolvedGoal,
         safeHistory,
-        this.profile.get().userName
+        this.profile.get().userName,
+        {
+          lastAssistantIsProactive: isProactiveButtonTurn ? true : lastAssistantIsProactive,
+          hasInterveningCardAfterLastUser: isProactiveButtonTurn ? false : hasInterveningCardAfterLastUser,
+        }
       );
       const friendlyStatus = buildFriendlyStatus(effectiveGoal, decision.statusLabel);
 
@@ -6041,27 +10616,34 @@ export class AgentOrchestrator {
       );
       const ignoredConnectorForPublic = Boolean(decision.suggestConnector && !llmSuggestedConnector && isPublicLookup);
       const looksLikeUnfinishedHeadsUp =
-        /^(checking|looking up|let me check|on it|sure[,!— -]+(i'll|let me|checking))/i.test(safeReply) &&
-        safeReply.length < 120;
+        /^(?:checking|looking up|let me (?:check|search|look|open|pull|fetch)|on it|searching|pulling up|opening|one sec|hold on|i['’]ll (?:check|look|search|open|pull|fetch)|sure[,!— -]+(?:i['’]ll|i['’]?m (?:checking|looking|searching)|let me|checking))/i.test(
+          safeReply
+        ) && safeReply.length < 140;
       const isScamCheck = isScamVerificationQuestion(text) || isScamVerificationQuestion(effectiveGoal);
       if (isScamCheck) {
         skipMemorySync = true;
         skipReflection = true;
       }
+      // Never let a short affirmative ("yes") to a private chat/reminder offer hijack into public web search
+      // via `mustVerifyLiveFact` when the router already resolved it as `mode: "chat"`!
+      const liveFactProbe = decision.mode === 'browse' ? effectiveGoal : text;
       const mustVerifyLiveFact =
         !isScamCheck &&
+        !resolvedReminderNote &&
+        (decision.mode === 'browse' || !isShortFollowUpMessage(text)) &&
         /\b(how many\b.*\b(are there|in |locations|stores|restaurants|branches|exist)|how old is\b)/i.test(
-          effectiveGoal
+          liveFactProbe
         );
       const isPersonalAppQuery =
         this.isInboxOrCalendarQueryText(text) ||
         /\b(my\s+(?:inbox|email|emails|mail|gmail|messages?|texts?|notes?|reminders?|tasks?|calendar|schedule|meetings?|appointments?|account|accounts|balance|balances|401\s*\(?k\)?|ira|roth|holdings?|portfolio|transactions?|statements?|card|cards|bank|flight|trip|itinerary|seat|boarding|bill|bills|utility|order|orders|package)|check\s+(?:my\s+)?(?:inbox|gmail|mail|email|emails|calendar|schedule|messages?|orders?|bills?)|unread\s+emails?|did\s+[a-z0-9\s,'-]{1,40}\s+(?:reply|respond|email|text|message|get\s+back))\b/i.test(
           text
         );
-      // NEVER open a suspicious phishing link or search the web when the user is asking "is this scam/real?"
-      // or when a rejected siteCheck left reply blank on a personal inbox/calendar/account/order query!
+      // NEVER open a suspicious phishing link, search the public web for self-awareness questions about Haven,
+      // or browse when a rejected siteCheck left reply blank on a personal inbox/calendar/account/order query!
       const shouldBrowse =
         !isScamCheck &&
+        !isSelfQuestion &&
         (decision.mode === 'browse' ||
           ignoredConnectorForPublic ||
           mustVerifyLiveFact ||
@@ -6078,11 +10660,25 @@ export class AgentOrchestrator {
 
       // Smart, human reaction: 👍 when committing to a real task/lookup/reminder ("got it!"),
       // 😂 for jokes, ❤️ for thanks/warmth, 🎉 for good news, and NO reaction on plain chatter!
-      const willActOrRemind = (shouldBrowse && !askingClarifyingQuestion) || Boolean(decision.saveReminder?.title);
+      const willActOrRemind = (shouldBrowse && !askingClarifyingQuestion) || Boolean(resolvedReminderNote);
       applyReaction(chooseSmartReaction(text, decision.reaction, willActOrRemind));
 
       if (!shouldBrowse || askingClarifyingQuestion) {
-        let finalChatReply = safeReply;
+        // Never ship a dead-end browse / connect / siteCheck / googleAction / reminder / "Let me check..." stub when self-question guard or rejected siteCheck blocked an action!
+        const selfBlockedActionStub =
+          isSelfQuestion &&
+          (decision.mode === 'browse' ||
+            Boolean(decision.searchQuery) ||
+            Boolean(decision.startUrl) ||
+            Boolean(decision.suggestConnector) ||
+            Boolean(decision.siteCheck) ||
+            Boolean(decision.googleAction) ||
+            Boolean(decision.saveReminder));
+        let finalChatReply =
+          selfBlockedActionStub ||
+          ((isSelfQuestion || rejectedSiteCheck) && (looksLikeUnfinishedHeadsUp || refusedLiveData))
+            ? ''
+            : safeReply;
 
         // If decision.siteCheck was skipped/rejected (e.g. proactive safety block or ungrounded target) and left
         // reply blank, synthesize a warm context-preserving answer instead of a generic static placeholder —
@@ -6095,6 +10691,10 @@ export class AgentOrchestrator {
               userMessage: safePromptUserMessage,
               currentBrowserUrl: currentUrl,
               recentSiteContext,
+              selfAwarenessContext,
+              includeFullSelfDoc,
+              compactedSummary,
+              immediateLastAssistant,
               memoryContext,
               connectorsContext,
               userTimeZone,
@@ -6117,10 +10717,14 @@ export class AgentOrchestrator {
           !options?.fromProactiveAction &&
           !isScamCheck &&
           !isLegitOrScamAsk &&
+          !isSelfQuestion &&
           !resolvedReminderNote &&
           isLazyAskForAvailableSiteData(text, finalChatReply)
         ) {
-          const rescueSite = this.findSiteForLazyAskRescue(text, safeHistory);
+          const rescueSite = this.findSiteForLazyAskRescue(text, safeHistory, {
+            lastAssistantIsProactive: isProactiveButtonTurn ? true : lastAssistantIsProactive,
+            scopeStrictlyToProactive,
+          });
           if (rescueSite) {
             skipReflection = true;
             applyReaction('👍');
@@ -6135,21 +10739,31 @@ export class AgentOrchestrator {
           }
         }
 
-        // Deterministic context-amnesia rescue: if prior conversation history exists and the model still claimed
-        // it didn't see a previous message, re-synthesize immediately with native multi-turn history!
-        if (!isScamCheck && !resolvedReminderNote && safeHistory.length > 0 && looksLikeContextAmnesiaReply(finalChatReply)) {
+        // Deterministic context-amnesia rescue: if prior conversation history (or compacted earlier context) exists
+        // and the model still claimed it didn't see a previous message or asked "for what?", re-synthesize immediately
+        // with native multi-turn history + compacted summary + immediate previous Haven turn!
+        if (
+          !isScamCheck &&
+          !resolvedReminderNote &&
+          (safeHistory.length > 0 || Boolean(compactedSummary) || Boolean(immediateLastAssistant)) &&
+          looksLikeContextAmnesiaReply(finalChatReply, text)
+        ) {
           try {
             const recovered = await synthesizeContextPreservingChatReply(config, {
               history: safeHistory,
               userMessage: safePromptUserMessage,
               currentBrowserUrl: currentUrl,
               recentSiteContext,
+              selfAwarenessContext,
+              includeFullSelfDoc,
+              compactedSummary,
+              immediateLastAssistant,
               memoryContext,
               connectorsContext,
               userTimeZone,
               locationLabel: userLocationLabel,
             });
-            if (recovered && !looksLikeContextAmnesiaReply(recovered)) {
+            if (recovered && !looksLikeContextAmnesiaReply(recovered, text)) {
               finalChatReply = recovered;
             }
           } catch {
@@ -6179,6 +10793,68 @@ export class AgentOrchestrator {
           .replace(/([.!?]['"”]?)\s*[\]\}]+\s*$/, '$1')
           .replace(/\s*o si necesitas algo más en español\?/i, '?')
           .trim();
+        // Auto-verify concrete checkable public facts (official limits, rules, medical dosages/ranges, stats, dates)
+        // via fast Groq live web search so Haven backs checkable facts with real verified inline citation circles!
+        // Falls back cleanly to `finalChatReply` if live search is unavailable or offline.
+        const shouldAutoVerifyPublicFact =
+          !options?.fromProactiveAction &&
+          !options?.internalPrompt &&
+          !isScamCheck &&
+          !isLegitOrScamAsk &&
+          !isSelfQuestion &&
+          !resolvedReminderNote &&
+          !isPersonalAppQuery &&
+          !decision.siteCheck &&
+          !decision.googleAction &&
+          !rejectedSiteCheck &&
+          !askingClarifyingQuestion &&
+          !isShortFollowUpMessage(text) &&
+          !decision.fallbackFailed &&
+          isVerifiablePublicFactQuery(text);
+        if (
+          shouldAutoVerifyPublicFact &&
+          config.provider !== 'local_ollama' &&
+          /api\.groq\.com/i.test(config.baseUrl) &&
+          config.apiKey.trim()
+        ) {
+          const redactForExternalSearch = (val: string) =>
+            config.redactPiiBeforeModel
+              ? this.vault.redactTextForModel(val, { preserveEmails: false, silent: true }).redacted
+              : this.vault.redactSecretsForPersistence(val);
+          const safeFactGoal = sanitizePublicVerifyQuery(text, redactForExternalSearch);
+          if (safeFactGoal && !/\[REDACTED_[A-Z0-9_]+\]/i.test(safeFactGoal)) {
+            // Strip street numbers, multi-word street addresses, units, & ZIPs so only coarse city/state goes externally!
+            const safeExternalLoc = sanitizeExternalLocationLabel(userLocationLabel, redactForExternalSearch);
+            this.setActivity('🔍 Checking verified sources…');
+            const verifiedSearch = await runGroqBrowserSearch(config, {
+              goal: safeFactGoal,
+              userTimeZone,
+              locationLabel: safeExternalLoc,
+              redactFn: (val) =>
+                config.redactPiiBeforeModel
+                  ? this.vault.redactTextForModel(val, { silent: true }).redacted
+                  : this.vault.redactSecretsForPersistence(val),
+            });
+            if (this.turnSeq !== currentTurnSeq) {
+              return;
+            }
+            if (verifiedSearch?.answer) {
+              turnUsedWebSearch = true;
+              skipReflection = true;
+              this.pushMessage({
+                sender: 'haven',
+                kind: 'text',
+                text: verifiedSearch.answer,
+                ...(verifiedSearch.citations?.length
+                  ? { citations: verifiedSearch.citations, citationMarks: verifiedSearch.citationMarks }
+                  : {}),
+                ...(shouldOfferLocationPrompt ? { locationPrompt: true } : {}),
+              });
+              return;
+            }
+          }
+        }
+
         if (this.turnSeq !== currentTurnSeq) {
           return;
         }
@@ -6263,6 +10939,7 @@ export class AgentOrchestrator {
       });
     } catch (err) {
       skipReflection = true;
+      console.warn('[Orchestrator] handleUserMessage error:', this.sanitizeErrorForLog(err));
       if (
         !this.pendingApproval &&
         this.pendingTwoFactors.size === 0 &&
@@ -6294,13 +10971,19 @@ export class AgentOrchestrator {
 
       const hasOpenMemoryContext =
         this.memory.hasIncompleteDetailMemories() || this.memory.listActiveTasksAndGoals().length > 0;
-      const isClarifyingAnswer = Boolean(prevAssistantMsg && prevAssistantMsg.includes('?') && text.trim().length <= 160);
+      const proactiveSourceForMem = scopeStrictlyToProactive ? focusedProactiveText : '';
+      const effectivePrevAssistantForMem = scopeStrictlyToProactive
+        ? proactiveSourceForMem
+        : nonIgnoredPrevAssistantMsg;
+      const isClarifyingAnswer = Boolean(
+        effectivePrevAssistantForMem && effectivePrevAssistantForMem.includes('?') && text.trim().length <= 160
+      );
 
       if (
         !skipMemorySync &&
         !options?.internalPrompt &&
         this.turnSeq === currentTurnSeq &&
-        shouldSyncMemoryForMessage(text, prevAssistantMsg, hasOpenMemoryContext)
+        shouldSyncMemoryForMessage(text, effectivePrevAssistantForMem, hasOpenMemoryContext)
       ) {
         const syncTask = this.runConversationalMemorySync({
           turnSeq: currentTurnSeq,
@@ -6308,7 +10991,12 @@ export class AgentOrchestrator {
           userMessage: text,
           assistantReply: replyForTurn?.text || '',
           targetReplyMsgId: replyForTurn?.id,
-          fromProactiveAction: Boolean(options?.fromProactiveAction),
+          fromProactiveAction: isProactiveButtonTurn,
+          ...(scopeStrictlyToProactive ? { scopeHistoryToProactive: true } : {}),
+          ...(proactiveSourceForMem ? { proactiveSourceText: proactiveSourceForMem } : {}),
+          ...(trailingIgnoredProactiveOnlyIds.size > 0
+            ? { excludeMessageIds: Array.from(trailingIgnoredProactiveOnlyIds) }
+            : {}),
         }).finally(() => {
           if (this.pendingMemorySync === syncTask) {
             this.pendingMemorySync = null;
@@ -6336,6 +11024,11 @@ export class AgentOrchestrator {
 
       this.isBusy = false;
 
+      // Automatic background rolling conversation compaction (zero latency added to replies; keeps long chats sharp!)
+      if (!this.isShutDown && !options?.internalPrompt && this.messageQueue.length === 0) {
+        void this.maybeCompactConversationInBackground();
+      }
+
       // High-effort background post-turn reflection & self-correction (runs silently after substantive replies!)
       if (
         !this.isShutDown &&
@@ -6352,6 +11045,14 @@ export class AgentOrchestrator {
           userMessage: text,
           assistantReply: replyForTurn.text,
           alreadySearchedWeb: turnUsedWebSearch,
+          fromProactiveAction: Boolean(options?.fromProactiveAction),
+          scopedToProactive: scopeStrictlyToProactive,
+          proactiveSourceText: scopeStrictlyToProactive ? focusedProactiveText || undefined : undefined,
+          proactiveSource: scopeStrictlyToProactive
+            ? isProactiveButtonTurn
+              ? options?.proactiveSource
+              : lastAssistantMsg?.proactiveSource
+            : undefined,
           config,
         }).finally(() => {
           if (this.pendingReflection === reflTask) {
@@ -6378,6 +11079,10 @@ export class AgentOrchestrator {
     userMessage: string;
     assistantReply: string;
     alreadySearchedWeb: boolean;
+    fromProactiveAction?: boolean;
+    scopedToProactive?: boolean;
+    proactiveSourceText?: string;
+    proactiveSource?: ChatMessage['proactiveSource'];
     config: EngineConfig;
   }): Promise<void> {
     try {
@@ -6420,43 +11125,199 @@ export class AgentOrchestrator {
       // Always redact full message BEFORE slicing!
       const replyIdx = this.messages.findIndex((m) => m.id === params.replyMsgId);
       const msgsBeforeReply = replyIdx >= 0 ? this.messages.slice(0, replyIdx) : this.messages;
-      const reflExclude = new Set<string>(this.pendingQueuedMsgIds);
+      const reflExclude = new Set<string>([...this.pendingQueuedMsgIds, ...this.supersededProactiveIds]);
       if (params.userMsgId) reflExclude.add(params.userMsgId);
       const priorSubstantive = params.userMsgId
         ? extractSubstantiveHistory(msgsBeforeReply, reflExclude)
         : extractSubstantiveHistory(msgsBeforeReply, reflExclude).slice(0, -1);
-      const recentHistory = priorSubstantive.slice(-6).map((m) => ({
-        role: m.role,
-        content: redact(m.content).slice(0, 400),
-      }));
+      const redactSilent = (val: string) =>
+        shouldRedact ? this.vault.redactTextForModel(val, { preserveEmails: true, silent: true }).redacted : val;
+      const reflPriorRaw = msgsBeforeReply.filter(
+        (m) =>
+          !reflExclude.has(m.id) &&
+          !m.id.startsWith('welcome-') &&
+          !(
+            m.isProactive &&
+            m.proactiveSource !== 'correction' &&
+            (m.proactiveSuperseded || m.proactiveActionState?.status === 'ignored')
+          )
+      );
+      const reflIsResolvedInPlaceProactive = (m: ChatMessage): boolean =>
+        Boolean(m.isProactive) &&
+        m.proactiveSource !== 'correction' &&
+        (m.proactiveSuperseded ||
+          m.proactiveActionState?.status === 'ignored' ||
+          m.proactiveActionState?.status === 'acted');
+      let reflLastUserIdx = -1;
+      for (let i = reflPriorRaw.length - 1; i >= 0; i--) {
+        const m = reflPriorRaw[i];
+        if (m.sender === 'user' && m.kind === 'text' && Boolean((m.text || '').trim())) {
+          reflLastUserIdx = i;
+          break;
+        }
+      }
+      const reflResolvedTrailingProactiveIds = new Set<string>();
+      for (let i = reflPriorRaw.length - 1; i > reflLastUserIdx; i--) {
+        const m = reflPriorRaw[i];
+        if (m.sender === 'haven' && reflIsResolvedInPlaceProactive(m)) {
+          reflResolvedTrailingProactiveIds.add(m.id);
+        } else if (m.sender === 'user' || (m.sender === 'haven' && !m.isProactive)) {
+          break;
+        }
+      }
+      let reflLastAssistantIdx = -1;
+      for (let i = reflPriorRaw.length - 1; i >= 0; i--) {
+        const m = reflPriorRaw[i];
+        if (reflResolvedTrailingProactiveIds.has(m.id)) continue;
+        if (
+          m.sender === 'haven' &&
+          (m.kind === 'text' || m.isProactive) &&
+          Boolean((m.text || '').trim())
+        ) {
+          reflLastAssistantIdx = i;
+          break;
+        }
+      }
+      const reflHasNewerNonProactiveHaven =
+        reflLastAssistantIdx >= 0 &&
+        reflPriorRaw
+          .slice(reflLastAssistantIdx + 1)
+          .some(
+            (m) =>
+              m.sender === 'haven' &&
+              !m.isProactive &&
+              (m.kind === 'receipt' ||
+                m.kind === 'approval' ||
+                m.kind === 'connect_prompt' ||
+                m.kind === 'credential_prompt' ||
+                m.kind === 'two_factor_prompt')
+          );
+      const reflLastAssistantMsg = reflLastAssistantIdx >= 0 ? reflPriorRaw[reflLastAssistantIdx] : undefined;
+      const reflLastAssistantIsProactive =
+        reflLastAssistantIdx >= 0 &&
+        reflLastAssistantIdx > reflLastUserIdx &&
+        !reflHasNewerNonProactiveHaven &&
+        Boolean(reflLastAssistantMsg?.isProactive) &&
+        reflLastAssistantMsg?.proactiveSource !== 'correction';
+      const reflImmediateProactiveText = reflLastAssistantIsProactive
+        ? (reflPriorRaw[reflLastAssistantIdx]?.text || '').trim()
+        : '';
+      const reflExplicitProactiveScope = Boolean(params.fromProactiveAction || params.scopedToProactive);
+      const reflScopeStrictlyToProactive =
+        reflExplicitProactiveScope ||
+        (reflLastAssistantIsProactive &&
+          Boolean(reflImmediateProactiveText) &&
+          this.isFollowingUpOnProactiveAlert(params.userMessage, reflImmediateProactiveText));
+      const reflFocusedProactiveText = reflExplicitProactiveScope
+        ? params.proactiveSourceText || ''
+        : reflScopeStrictlyToProactive && reflLastAssistantMsg?.proactiveSource === 'morning_brief'
+          ? this.extractFocusedProactiveSourceText(reflLastAssistantMsg, params.userMessage) ||
+            reflImmediateProactiveText
+          : reflImmediateProactiveText;
+
+      let reflHistoryBase = priorSubstantive;
+      if (
+        !reflScopeStrictlyToProactive &&
+        !params.fromProactiveAction &&
+        (reflLastAssistantIsProactive || reflResolvedTrailingProactiveIds.size > 0)
+      ) {
+        const reflIgnoredIds = new Set<string>([...reflExclude, ...reflResolvedTrailingProactiveIds]);
+        if (reflLastAssistantIsProactive) {
+          for (let i = reflPriorRaw.length - 1; i > reflLastUserIdx; i--) {
+            const m = reflPriorRaw[i];
+            if (m.sender === 'haven' && m.isProactive && m.proactiveSource !== 'correction') {
+              reflIgnoredIds.add(m.id);
+            } else if (m.sender === 'user' || (m.sender === 'haven' && !m.isProactive)) {
+              break;
+            }
+          }
+        }
+        reflHistoryBase = params.userMsgId
+          ? extractSubstantiveHistory(msgsBeforeReply, reflIgnoredIds)
+          : extractSubstantiveHistory(msgsBeforeReply, reflIgnoredIds).slice(0, -1);
+      }
+
+      const recentHistory = reflScopeStrictlyToProactive
+        ? reflFocusedProactiveText
+          ? [{ role: 'assistant' as const, content: truncatePreservingTail(redact(reflFocusedProactiveText), 500) }]
+          : []
+        : reflHistoryBase.slice(-6).map((m) => ({
+            role: m.role,
+            content: truncatePreservingTail(redact(m.content), 500),
+          }));
 
       const savedBankNames = this.getSavedBankNames();
       const savedOtherSites = this.getSavedOtherSiteLabels();
       const allSavedSites = Array.from(new Set([...savedBankNames, ...savedOtherSites].filter(Boolean)));
-      const savedSitesContext = allSavedSites.length ? redact(allSavedSites.map((s) => `- ${s}`).join('\n')) : undefined;
+      const savedSitesContext =
+        !reflScopeStrictlyToProactive && allSavedSites.length
+          ? redact(allSavedSites.map((s) => `- ${s}`).join('\n'))
+          : undefined;
       const rawRecentSite = this.buildRecentSitePromptContext({
         maxBodyChars: params.config.provider === 'local_ollama' ? 750 : 1100,
+        userText: params.userMessage,
+        history: recentHistory,
+        fromProactiveAction: Boolean(params.fromProactiveAction),
+        immediateLastAssistant: reflScopeStrictlyToProactive ? reflFocusedProactiveText || undefined : undefined,
+        lastAssistantIsProactive: reflExplicitProactiveScope || reflLastAssistantIsProactive,
+        scopeStrictlyToProactive: reflScopeStrictlyToProactive,
+        redactFn: shouldRedact ? redactSilent : undefined,
       });
       const recentSiteContext = rawRecentSite ? redact(rawRecentSite) : undefined;
+      const reflMemQuery =
+        reflScopeStrictlyToProactive && reflFocusedProactiveText
+          ? `${params.userMessage} ${reflFocusedProactiveText}`
+          : params.userMessage;
       const memoryContext = redact(
-        `${this.profile.toPromptContext()}\n${this.brain.retrieveAssociativeContext(params.userMessage, {
-          redactFn: shouldRedact ? redact : undefined,
+        `${this.profile.toPromptContext()}\n${this.brain.retrieveAssociativeContext(reflMemQuery, {
+          ...(reflScopeStrictlyToProactive ? { maxNotes: 8, requireMatch: true } : {}),
+          redactFn: shouldRedact ? redactSilent : undefined,
         })}`
       );
+      const reflProactiveSource = reflExplicitProactiveScope
+        ? params.proactiveSource
+        : reflLastAssistantIsProactive
+          ? reflLastAssistantMsg?.proactiveSource
+          : undefined;
+      const reflAllowedFeeds = reflScopeStrictlyToProactive
+        ? this.deriveProactiveAllowedFeeds(reflProactiveSource, reflFocusedProactiveText, params.userMessage)
+        : undefined;
       const connectorsContext = redact(
         this.connectors.toPromptContext(
           savedBankNames,
           userTz,
           savedOtherSites,
           shouldRedact ? redact : undefined,
-          { compact: true }
+          {
+            compact: true,
+            ...(reflScopeStrictlyToProactive
+              ? { allowedFeeds: reflAllowedFeeds, suppressSavedSites: true }
+              : {}),
+          }
         )
       );
+
+      // ALWAYS redact full summary/threads/entities BEFORE truncatePreservingTail inside toPromptContext
+      // using silent redaction so saved usernames never spam `.haven-vault.enc`!
+      const compactedSummaryForAudit = reflScopeStrictlyToProactive
+        ? undefined
+        : this.conversationContext.toPromptContext({
+            compact: true,
+            redactFn: shouldRedact ? redactSilent : undefined,
+          }) || undefined;
+      const selfAwarenessForAudit = redactSilent(this.buildSelfAwarenessContext(params.config));
+      const prevAuditUserTurn = [...recentHistory].reverse().find((m) => m.role === 'user')?.content || '';
+      const includeFullSelfForAudit =
+        isHavenSelfQuestion(params.userMessage, p.assistantName) ||
+        (isShortFollowUpMessage(params.userMessage) && isHavenSelfQuestion(prevAuditUserTurn, p.assistantName));
 
       const audit = await auditTurnForCorrection(params.config, {
         userMessage: redact(params.userMessage),
         assistantReply: redact(params.assistantReply),
         recentHistory,
+        compactedSummary: compactedSummaryForAudit,
+        selfAwarenessContext: selfAwarenessForAudit,
+        includeFullSelfDoc: includeFullSelfForAudit,
         memoryContext,
         connectorsContext,
         savedSitesContext,
@@ -6481,7 +11342,12 @@ export class AgentOrchestrator {
         return;
       }
 
-      if (audit.action === 'verify_web' && audit.verifyQuery && !params.alreadySearchedWeb) {
+      if (
+        audit.action === 'verify_web' &&
+        audit.verifyQuery &&
+        !params.alreadySearchedWeb &&
+        !isHavenSelfQuestion(params.userMessage, p.assistantName)
+      ) {
         // Strictly scrub & validate verifyQuery before sending to third-party web search (zero PII/emails/URLs/tokens!)
         const safeVerifyQuery = sanitizePublicVerifyQuery(audit.verifyQuery, shouldRedact ? redactNoEmails : undefined);
         if (!safeVerifyQuery) return;
@@ -6489,16 +11355,31 @@ export class AgentOrchestrator {
         const searchRes = await runGroqBrowserSearch(params.config, {
           goal: safeVerifyQuery,
           userTimeZone: userTz,
-          locationLabel: safeLocLabel,
+          locationLabel: sanitizeExternalLocationLabel(
+            safeLocLabel,
+            shouldRedact ? redactNoEmails : (val) => this.vault.redactSecretsForPersistence(val)
+          ),
+          redactFn: (val) =>
+            shouldRedact
+              ? this.vault.redactTextForModel(val, { silent: true }).redacted
+              : this.vault.redactSecretsForPersistence(val),
         });
         if (this.isShutDown || this.isBusy || this.turnSeq !== params.turnSeq) return;
         if (!searchRes?.answer) return;
 
+        // Prefer the specific source(s) actually cited for the verified answer over all uncited search results
+        const citedUrlSet = new Set((searchRes.citations || []).map((c) => c.url));
+        const preferredCorrectionSources =
+          citedUrlSet.size > 0 && searchRes.sources?.length
+            ? searchRes.sources.filter((s) => citedUrlSet.has(s.url))
+            : searchRes.sources;
+
         const verified = await verifyCorrectionWithWebResults(params.config, {
           userMessage: redact(params.userMessage),
           assistantReply: redact(params.assistantReply),
-          claimToCheck: audit.claimToCheck || audit.verifyQuery,
-          liveVerifiedFindings: searchRes.answer,
+          claimToCheck: redact(audit.claimToCheck || audit.verifyQuery),
+          liveVerifiedFindings: redact(searchRes.answer),
+          sources: preferredCorrectionSources?.length ? preferredCorrectionSources : searchRes.sources,
           userName: p.userName,
           assistantName: p.assistantName,
           userTimeZone: userTz,
@@ -6509,6 +11390,8 @@ export class AgentOrchestrator {
             key: `reflect-corr-${params.replyMsgId}`,
             source: 'correction',
             text: verified.message,
+            citations: verified.citations,
+            citationMarks: verified.citationMarks,
             quickReplies: verified.quickReplies,
             skipCooldown: true,
           });
@@ -6526,6 +11409,9 @@ export class AgentOrchestrator {
     assistantReply: string;
     targetReplyMsgId?: string;
     fromProactiveAction?: boolean;
+    scopeHistoryToProactive?: boolean;
+    proactiveSourceText?: string;
+    excludeMessageIds?: string[];
   }): Promise<void> {
     try {
       if (this.isShutDown) return;
@@ -6534,20 +11420,36 @@ export class AgentOrchestrator {
       const redact = (val: string) =>
         shouldRedact ? this.vault.redactTextForModel(val, { preserveEmails: true }).redacted : val;
 
-      const recentHistory = this.messages
-        .filter(
-          (m) =>
-            (m.sender === 'user' || m.sender === 'haven') &&
-            m.text.trim() &&
-            !m.id.startsWith('welcome-') &&
-            !this.pendingQueuedMsgIds.has(m.id)
-        )
-        .slice(-6)
-        .map((m) => ({
-          role: (m.sender === 'user' ? 'user' : 'assistant') as 'user' | 'assistant',
-          // ALWAYS redact full message BEFORE slicing so secrets crossing index 260 can NEVER leak!
-          content: redact(m.text).slice(0, 260),
-        }));
+      // On proactive action button taps AND direct chat replies to a proactive alert, scope memory-sync
+      // history strictly to the ONE originating proactive card (preserving the tail where the offer/question lives!).
+      // When the user ignored trailing proactive alert(s), strip those excluded IDs so they NEVER corrupt new memories!
+      const extraExcludeIds = params.excludeMessageIds?.length ? new Set(params.excludeMessageIds) : null;
+      const recentHistory =
+        params.fromProactiveAction || params.scopeHistoryToProactive
+          ? params.proactiveSourceText
+            ? [{ role: 'assistant' as const, content: truncatePreservingTail(redact(params.proactiveSourceText), 260) }]
+            : []
+          : this.messages
+            .filter(
+              (m) =>
+                (m.sender === 'user' || m.sender === 'haven') &&
+                m.text.trim() &&
+                !m.id.startsWith('welcome-') &&
+                !this.pendingQueuedMsgIds.has(m.id) &&
+                !this.supersededProactiveIds.has(m.id) &&
+                !(
+                  m.isProactive &&
+                  m.proactiveSource !== 'correction' &&
+                  (m.proactiveSuperseded || m.proactiveActionState?.status === 'ignored')
+                ) &&
+                !extraExcludeIds?.has(m.id)
+            )
+            .slice(-6)
+            .map((m) => ({
+              role: (m.sender === 'user' ? 'user' : 'assistant') as 'user' | 'assistant',
+              // ALWAYS redact full message BEFORE slicing so secrets crossing index 260 can NEVER leak!
+              content: redact(m.text).slice(0, 260),
+            }));
 
       const sanitizeContact = (val: string) =>
         String(val || '')
@@ -6644,6 +11546,7 @@ export class AgentOrchestrator {
             category: op.category,
             title: op.title,
             detail: op.detail,
+            goalArea: op.goalArea,
             subject: op.subject,
             relevantDate: op.relevantDate,
             status: op.status,
@@ -6671,6 +11574,7 @@ export class AgentOrchestrator {
             category: op.category,
             title: op.title,
             detail: op.detail,
+            goalArea: op.goalArea,
             subject: op.subject,
             relevantDate: op.relevantDate,
             status: op.status,
@@ -6688,6 +11592,9 @@ export class AgentOrchestrator {
       } catch {
         // Ignore individual invalid/unsafe memory ops without failing the batch
       }
+    }
+    if (applied.some((a) => a.op === 'deleted' || a.op === 'updated')) {
+      this.clearCachedIdeas();
     }
     return applied;
   }
@@ -8168,8 +13075,8 @@ export class AgentOrchestrator {
 
     // Redact prompt context before external cloud LLM calls (never expose raw PII/secrets from memory, connectors, or location!)
     const shouldRedactPrompt = config.redactPiiBeforeModel && config.provider !== 'local_ollama';
-    const redactPromptVal = (val: string) =>
-      shouldRedactPrompt ? this.vault.redactTextForModel(val, { preserveEmails: true }).redacted : val;
+    const redactPromptSilent = (val: string) =>
+      shouldRedactPrompt ? this.vault.redactTextForModel(val, { silent: true }).redacted : val;
     const safeGoal = shouldRedactPrompt ? this.vault.redactTextForModel(originalGoal).redacted : originalGoal;
     const rawLocation = this.profile.getLocationSummary();
     const safeLocation =
@@ -8192,14 +13099,17 @@ export class AgentOrchestrator {
     // If user wanted an action (trade, buy, sell, pay, transfer, update, logout), hand off to the
     // interactive action loop right from the signed-in page — protected by mandatory Yes/No confirmation!
     if (site.isActionIntent) {
-      const rawMemCtx = this.brain.retrieveAssociativeContext(originalGoal, {
-        redactFn: shouldRedactPrompt ? redactPromptVal : undefined,
+      const rawMemCtx = this.brain.retrieveAssociativeContext(`${site.siteName} ${originalGoal}`, {
+        maxNotes: 8,
+        requireMatch: true,
+        redactFn: shouldRedactPrompt ? redactPromptSilent : undefined,
       });
       const rawConnCtx = this.connectors.toPromptContext(
         this.getSavedBankNames(),
         this.profile.getTimeZone(),
         this.getSavedOtherSiteLabels(),
-        shouldRedactPrompt ? redactPromptVal : undefined
+        shouldRedactPrompt ? redactPromptSilent : undefined,
+        { compact: true, allowedFeeds: new Set(), suppressSavedSites: true }
       );
       steps[steps.length - 1] = { id: waitStepId, label: `Loaded ${site.siteName} account`, status: 'done' };
       syncCard();
@@ -8215,8 +13125,8 @@ export class AgentOrchestrator {
         rememberSession,
         existingProgress: { messageId: progressMsgId, steps },
         config,
-        memoryContext: shouldRedactPrompt ? this.vault.redactTextForModel(rawMemCtx).redacted : rawMemCtx,
-        connectorsContext: shouldRedactPrompt ? this.vault.redactTextForModel(rawConnCtx).redacted : rawConnCtx,
+        memoryContext: redactPromptSilent(rawMemCtx),
+        connectorsContext: redactPromptSilent(rawConnCtx),
       });
       return;
     }
@@ -8267,14 +13177,17 @@ export class AgentOrchestrator {
       });
 
       if (!sufficiency.sufficient) {
-        const rawMemCtx = this.brain.retrieveAssociativeContext(originalGoal, {
-        redactFn: shouldRedactPrompt ? redactPromptVal : undefined,
-      });
+        const rawMemCtx = this.brain.retrieveAssociativeContext(`${site.siteName} ${originalGoal}`, {
+          maxNotes: 8,
+          requireMatch: true,
+          redactFn: shouldRedactPrompt ? redactPromptSilent : undefined,
+        });
         const rawConnCtx = this.connectors.toPromptContext(
           this.getSavedBankNames(),
           this.profile.getTimeZone(),
           this.getSavedOtherSiteLabels(),
-          shouldRedactPrompt ? redactPromptVal : undefined
+          shouldRedactPrompt ? redactPromptSilent : undefined,
+          { compact: true, allowedFeeds: new Set(), suppressSavedSites: true }
         );
         steps[steps.length - 1] = {
           id: waitStepId,
@@ -8298,8 +13211,8 @@ export class AgentOrchestrator {
           rememberSession,
           existingProgress: { messageId: progressMsgId, steps },
           config,
-          memoryContext: shouldRedactPrompt ? this.vault.redactTextForModel(rawMemCtx).redacted : rawMemCtx,
-          connectorsContext: shouldRedactPrompt ? this.vault.redactTextForModel(rawConnCtx).redacted : rawConnCtx,
+          memoryContext: redactPromptSilent(rawMemCtx),
+          connectorsContext: redactPromptSilent(rawConnCtx),
         });
         return;
       }
@@ -8390,7 +13303,12 @@ export class AgentOrchestrator {
       skipPushUser: true,
       ...(pending.originalUserMessageId ? { dedupUserMsgId: pending.originalUserMessageId } : {}),
       ...(pending.fromProactiveAction ? { fromProactiveAction: true } : {}),
-      internalPrompt: `The user JUST connected their real ${meta.name}! Now fulfill their original request (answer directly using real data in ${meta.name}, OR emit googleAction if they asked to add/delete a calendar event or send/reply/delete an email): "${pending.originalUserMessage}"`,
+      ...(pending.proactiveSourceText ? { proactiveSourceText: pending.proactiveSourceText } : {}),
+      ...(pending.proactiveSource ? { proactiveSource: pending.proactiveSource } : {}),
+      internalPrompt:
+        pending.connectorId === 'plaid'
+          ? `The user JUST connected their real ${meta.name}! Now fulfill their original request directly using real data in ${meta.name}: "${pending.originalUserMessage}"`
+          : `The user JUST connected their real ${meta.name}! Now fulfill their original request (answer directly using real data in ${meta.name}, OR emit googleAction if they asked to add/delete a calendar event or send/reply/delete an email): "${pending.originalUserMessage}"`,
     });
     return true;
   }
@@ -8399,7 +13317,13 @@ export class AgentOrchestrator {
     action: GoogleActionIntent,
     rawUserText: string,
     safeReply: string,
-    opts?: { fromProactiveAction?: boolean; originalUserMessageId?: string | null }
+    opts?: {
+      fromProactiveAction?: boolean;
+      proactiveMessageId?: string;
+      proactiveSourceText?: string;
+      proactiveSource?: ChatMessage['proactiveSource'];
+      originalUserMessageId?: string | null;
+    }
   ): Promise<void> {
     const requireProactiveApproval = Boolean(opts?.fromProactiveAction);
     const isCal =
@@ -8437,6 +13361,8 @@ export class AgentOrchestrator {
         originalUserMessage: rawUserText,
         ...(opts?.originalUserMessageId ? { originalUserMessageId: opts.originalUserMessageId } : {}),
         ...(requireProactiveApproval ? { fromProactiveAction: true } : {}),
+        ...(opts?.proactiveSourceText ? { proactiveSourceText: opts.proactiveSourceText } : {}),
+        ...(opts?.proactiveSource ? { proactiveSource: opts.proactiveSource } : {}),
       });
       return;
     }
@@ -9140,20 +14066,25 @@ export class AgentOrchestrator {
       let resolvedSubject = (action.subject || '').trim();
       let resolvedBody = (action.body || '').trim();
 
-      const priorHavenMsg = [...this.messages]
-        .reverse()
-        .find((m) => m.sender === 'haven' && m.kind === 'text');
+      const priorHavenMsg = opts?.fromProactiveAction
+        ? undefined
+        : [...this.messages]
+            .reverse()
+            .find((m) => m.sender === 'haven' && m.kind === 'text');
       const isFollowUpToEmailPrompt = Boolean(
-        priorHavenMsg &&
+        !opts?.fromProactiveAction &&
+          priorHavenMsg &&
           /what email address should i send it to|what would you like me to say in the email to|which .* should i email|missing its (?:domain )?ending|looks incomplete|did you mean one of these/i.test(
             priorHavenMsg.text
           )
       );
-      const recentUserTexts = this.messages
-        .filter((m) => m.sender === 'user')
-        .slice(-4)
-        .reverse()
-        .map((m) => m.text);
+      const recentUserTexts = opts?.fromProactiveAction
+        ? []
+        : this.messages
+            .filter((m) => m.sender === 'user')
+            .slice(-4)
+            .reverse()
+            .map((m) => m.text);
 
       // 1. Check for an explicit email (complete OR partial/missing-TLD like "michael@gmail") in current turn / action
       const userNorm = normalizeAndValidateEmail(rawUserText);
@@ -9821,10 +14752,16 @@ export class AgentOrchestrator {
       !fromProactiveAction && (Boolean(explicitUserUrl) || /hacker\s*news|y\s*combinator/i.test(goal));
 
     const rawLocSummary = this.profile.getLocationSummary();
-    const safeLocationSummary =
-      rawLocSummary && config.redactPiiBeforeModel && config.provider !== 'local_ollama'
-        ? this.vault.redactTextForModel(rawLocSummary, { preserveEmails: false }).redacted
-        : rawLocSummary;
+    const safeLocationSummary = sanitizeExternalLocationLabel(
+      rawLocSummary,
+      config.redactPiiBeforeModel && config.provider !== 'local_ollama'
+        ? (val) => this.vault.redactTextForModel(val, { preserveEmails: false, silent: true }).redacted
+        : (val) => this.vault.redactSecretsForPersistence(val)
+    );
+    const citationRedactFn = (val: string) =>
+      config.redactPiiBeforeModel && config.provider !== 'local_ollama'
+        ? this.vault.redactTextForModel(val, { silent: true }).redacted
+        : this.vault.redactSecretsForPersistence(val);
 
     try {
     if (!skipInitialNavigation) {
@@ -9847,20 +14784,32 @@ export class AgentOrchestrator {
         const cleanFeed = await fetchCleanNewsFeedFastPath(goal);
         if (cleanFeed && cleanFeed.length > 0) {
           this.setActivity('✍️ Writing your reply…');
+          const feedExtraResults = (cleanFeed[0].items || [])
+            .filter((it) => Boolean(it.link))
+            .map((it, i) => ({
+              index: i + 1,
+              title: it.title,
+              url: it.link!,
+              snippet: it.description || it.title,
+            }));
           const feedAns = await assessAndSynthesizeLookup(config, {
             goal,
             pages: cleanFeed,
-            availableResults: [],
+            availableResults: feedExtraResults,
             visitedUrls: cleanFeed.map((p) => p.url),
             isFinalAttempt: true,
             userTimeZone: this.profile.getTimeZone(),
             locationLabel: safeLocationSummary,
+            redactFn: citationRedactFn,
           });
           if (feedAns.answered && feedAns.answer) {
             this.pushMessage({
               sender: 'haven',
               kind: 'text',
               text: feedAns.answer,
+              ...(feedAns.citations?.length
+                ? { citations: feedAns.citations, citationMarks: feedAns.citationMarks }
+                : {}),
               ...(offerLocationPrompt ? { locationPrompt: true } : {}),
             });
             return;
@@ -9873,17 +14822,23 @@ export class AgentOrchestrator {
         const espnPages = await fetchEspnSportsFastPath(goal, this.profile.getTimeZone());
         if (espnPages && espnPages.length > 0) {
           this.setActivity('✍️ Writing your reply…');
-          const sportsAns = await synthesizeWebAnswer(config, {
+          const espnExtraSources = espnPages.flatMap((p) => p.extraSources || []);
+          const sportsCited = await synthesizeCitedWebAnswer(config, {
             goal,
             pages: espnPages,
+            extraSources: espnExtraSources,
             userTimeZone: this.profile.getTimeZone(),
             locationLabel: safeLocationSummary,
+            redactFn: citationRedactFn,
           });
-          if (sportsAns && sportsAns.trim().length >= 12) {
+          if (sportsCited.text && sportsCited.text.trim().length >= 12) {
             this.pushMessage({
               sender: 'haven',
               kind: 'text',
-              text: sportsAns,
+              text: sportsCited.text,
+              ...(sportsCited.citations?.length
+                ? { citations: sportsCited.citations, citationMarks: sportsCited.citationMarks }
+                : {}),
               ...(offerLocationPrompt ? { locationPrompt: true } : {}),
             });
             return;
@@ -9900,12 +14855,16 @@ export class AgentOrchestrator {
           goal: externalSearchGoal,
           userTimeZone: this.profile.getTimeZone(),
           locationLabel: safeLocationSummary,
+          redactFn: citationRedactFn,
         });
         if (groqSearch?.answer) {
           this.pushMessage({
             sender: 'haven',
             kind: 'text',
             text: groqSearch.answer,
+            ...(groqSearch.citations?.length
+              ? { citations: groqSearch.citations, citationMarks: groqSearch.citationMarks }
+              : {}),
             ...(offerLocationPrompt ? { locationPrompt: true } : {}),
           });
           return;
@@ -9955,9 +14914,17 @@ export class AgentOrchestrator {
             isFinalAttempt: true,
             userTimeZone: this.profile.getTimeZone(),
             locationLabel: safeLocationSummary,
+            redactFn: citationRedactFn,
           });
           if (check.answered && check.answer) {
-            this.pushMessage({ sender: 'haven', kind: 'text', text: check.answer });
+            this.pushMessage({
+              sender: 'haven',
+              kind: 'text',
+              text: check.answer,
+              ...(check.citations?.length
+                ? { citations: check.citations, citationMarks: check.citationMarks }
+                : {}),
+            });
             this.vm.setSilent(false);
             return;
           }
@@ -10241,6 +15208,8 @@ export class AgentOrchestrator {
       };
 
       let finalAnswer = '';
+      let finalCitations: MessageCitation[] | undefined;
+      let finalCitationMarks: InlineCitationMark[] | undefined;
       const timeSensitiveQuery = isTimeSensitiveLiveQuery(goal);
       for (let round = 0; round < 3; round++) {
         let validPages = gatheredPages.filter((p) => !looksBlockedOrEmpty(p.text));
@@ -10253,9 +15222,12 @@ export class AgentOrchestrator {
             goal: externalSearchGoal,
             userTimeZone: this.profile.getTimeZone(),
             locationLabel: safeLocationSummary,
+            redactFn: citationRedactFn,
           });
           if (rescued?.answer) {
             finalAnswer = rescued.answer;
+            finalCitations = rescued.citations;
+            finalCitationMarks = rescued.citationMarks;
             break;
           }
         }
@@ -10304,10 +15276,13 @@ export class AgentOrchestrator {
           isFinalAttempt,
           userTimeZone: this.profile.getTimeZone(),
           locationLabel: safeLocationSummary,
+          redactFn: citationRedactFn,
         });
 
         if (assessment.answered && assessment.answer) {
           finalAnswer = assessment.answer;
+          finalCitations = assessment.citations;
+          finalCitationMarks = assessment.citationMarks;
           break;
         }
 
@@ -10376,12 +15351,21 @@ export class AgentOrchestrator {
         // Nothing left to inspect — finalize cleanly on next pass
         if (!finalAnswer && validPages.length > 0) {
           this.setActivity('✍️ Writing your reply…');
-          finalAnswer = await synthesizeWebAnswer(config, {
+          const citedFinal = await synthesizeCitedWebAnswer(config, {
             goal,
             pages: validPages,
+            extraSources: availableResults.slice(0, 6).map((r) => ({
+              url: r.url,
+              title: r.title,
+              snippet: r.snippet,
+            })),
             userTimeZone: this.profile.getTimeZone(),
             locationLabel: safeLocationSummary,
+            redactFn: citationRedactFn,
           });
+          finalAnswer = citedFinal.text;
+          finalCitations = citedFinal.citations;
+          finalCitationMarks = citedFinal.citationMarks;
           break;
         }
       }
@@ -10395,6 +15379,9 @@ export class AgentOrchestrator {
         text:
           finalAnswer ||
           "I checked online, though I couldn’t confirm an exact answer for that right now — want me to look at a specific site?",
+        ...(finalAnswer && finalCitations?.length && finalCitationMarks?.length
+          ? { citations: finalCitations, citationMarks: finalCitationMarks }
+          : {}),
         ...(offerLocationPrompt ? { locationPrompt: true } : {}),
       });
       return;

@@ -67,6 +67,9 @@
   2. Official ESPN public live sports JSON scoreboard fast-path (~0.2s, guarded against non-sports/past-date false positives)
   3. **Groq native `browser_search`** (`openai/gpt-oss-120b` → `openai/gpt-oss-20b`, ~2–4s, zero datacenter CAPTCHAs)
   4. **Hardened Playwright fallback** (`Brave → Google → DuckDuckGo HTML → Mojeek`, simplified-query retry, navigation-safe `extractPageContext()` retries, 3-round self-correcting `assessAndSynthesizeLookup`, immediate VM shred).
+- **Google AI Overview–Style Inline Source Citations (`citations.ts`, `llmProviders.ts`, `agentOrchestrator.ts`, `RichText.tsx`, `MessageCards.tsx`):**
+  - Renders a subtle clickable circular link chip right after sentences/bullets stating concrete checkable public web facts (opening a viewport-clamped compact source popover with publisher/domain, title, snippet, multi-source grouping, and new-tab links) while keeping casual chat, advice, drafting, Gmail/Calendar/Memory, and authenticated portals citation-free.
+  - Wired across Groq `browser_search` (Harmony cursor & `executed_tools` extraction), direct RSS headlines (per-article links), ESPN live scores, Playwright/Brave/Wikipedia synthesis, auto-verified public factual lookups (`isVerifiablePublicFactQuery`), post-turn verified web corrections, and encrypted disk persistence / `.haven` backup reload — backed by strict URL/SSRF/shortener/private-portal/pre-slice-redaction guardrails and **11 automated regression tests** in `server/tests/citations.test.ts`.
 
 ### F. Website-Native Browser Agent, Trade Staging & Dedicated Desktop Chrome VM (`b0a8b40`, `dacf877`)
 - **Shadow DOM & Brokerage Form Mastery (`vmManager.ts`):**
@@ -127,9 +130,13 @@
 ## 6. Live Auto-Synced State
 
 <!-- AUTO-SYNC:START -->
-> Auto-synced from git on `main` (`89ddd7b`, 2026-12-04) via `scripts/sync-brain.mjs`.
+> Auto-synced from git on `main` (`5a9177f`, 2026-12-08) via `scripts/sync-brain.mjs`.
 
 ### Recent Shipped Commits (All Tracks)
+- `5a9177f` (2026-12-08) — Add Google AI Overview-style inline source citations for checkable web facts _[client, docs, server, tests]_
+- `e68f489` (2026-12-08) — Optimize Groq TPM budget via conditional SELF.md, 3-bucket routing, and redacted error logging _[docs, server, tests]_
+- `4fa4d4a` (2026-12-08) — Add Goals & Ideas experience, Haven self-awareness, encrypted compaction, and single-topic focus _[client, docs, server-brain, server]_
+- `9fdd8e3` (2026-12-06) — Harden conversational context resilience, autonomous site resourcefulness, and domain/VM safety _[client, docs, server-brain, server]_
 - `89ddd7b` (2026-12-04) — Add Track A browser VM, VLM vision routing, and cross-site 2FA lessons to docs/LESSONS_LEARNED.md _[docs]_
 - `41fae33` (2026-12-04) — Add workspace-wide docs/LESSONS_LEARNED.md and wire into AGENTS, BRAIN, hooks, and blind-review skill _[sync-hooks, docs, scripts]_
 - `71c2dad` (2026-12-04) — Format clean human-readable 2FA prompts without raw page nav chrome _[docs, server, tests]_
@@ -141,17 +148,13 @@
 - `943a2bd` (2026-12-02) — Add automatic cross-conversation sync hooks and auto-updating BRAIN.md _[sync-hooks, docs, root, scripts]_
 - `dacf877` (2026-12-01) — Add dedicated persistent desktop Chrome VM worker and BrowserDriver layer _[browser-worker, docs, scripts, server]_
 - `56a1a81` (2026-12-01) — Restore standalone server build compatibility on main _[server]_
-- `11fea01` (2026-12-01) — Make proactivity always-on, add active tasks and post-turn self-correction _[client, server, tests]_
-- `855651c` (2026-11-30) — Upgrade personal memory and autonomous Calendar/Gmail proactive outreach _[client, root, server, tests]_
-- `7d01f7c` (2026-11-30) — Add Haven project brain (AGENTS.md, docs/BRAIN.md, browser architecture) and workspace skills _[sync-hooks, docs]_
-- `b0a8b40` (2026-11-30) — Harden trade submit safety gate, dropdown account matching, and LLM timeout fallbacks _[server]_
 
 ### Live Codebase Inventory (Tracked / Staged)
-- **Server (`server/src/`, 19):** `agentOrchestrator.ts`, `brainStore.ts`, `browserDriver.ts`, `connectors.ts`, `cryptoHelper.ts`, `feedbackStore.ts`, `index.ts`, `linkSafety.ts`, `llmProviders.ts`, `locationService.ts`, `memoryStore.ts`, `profileStore.ts`, `pushService.ts`, `realIntegrations.ts`, `timeUtils.ts`, `types.ts`, `vault.ts`, `vmManager.ts`, `workspaceManager.ts`
-- **Server (`server/brain/`, 3):** `PROACTIVE.md`, `REFLECTION.md`, `SOUL.md`
+- **Server (`server/src/`, 22):** `agentOrchestrator.ts`, `brainStore.ts`, `browserDriver.ts`, `citations.ts`, `connectors.ts`, `conversationCompactor.ts`, `cryptoHelper.ts`, `feedbackStore.ts`, `ideasEngine.ts`, `index.ts`, `linkSafety.ts`, `llmProviders.ts`, `locationService.ts`, `memoryStore.ts`, `profileStore.ts`, `pushService.ts`, `realIntegrations.ts`, `timeUtils.ts`, `types.ts`, `vault.ts`, `vmManager.ts`, `workspaceManager.ts`
+- **Server (`server/brain/`, 4):** `PROACTIVE.md`, `REFLECTION.md`, `SELF.md`, `SOUL.md`
 - **Client UI (`client/src/components/`, 13):** `BrainInspectorModal.tsx`, `BrowserModal.tsx`, `EditorialBackdrop.tsx`, `FeedbackModal.tsx`, `HavenAvatar.tsx`, `MemoryView.tsx`, `MessageCards.tsx`, `NavMenuDrawer.tsx`, `OnboardingFlow.tsx`, `PersonalizeView.tsx`, `PrivacyDrawer.tsx`, `RealConnectModal.tsx`, `RichText.tsx`
 - **Desktop Chrome VM Worker (`browser-worker/`):** `package.json`, `provision-vm.sh`, `server.mjs`
-- **Automated Tests (`server/tests/`):** `browserDriver.test.ts`, `conversationalResilience.test.ts`, `memoryAndProactive.test.ts`
+- **Automated Tests (`server/tests/`):** `browserDriver.test.ts`, `citations.test.ts`, `conversationalResilience.test.ts`, `goalsAndIdeas.test.ts`, `memoryAndProactive.test.ts`, `selfAwarenessAndCompaction.test.ts`
 - **Scripts (`scripts/`):** `deploy-browser-worker.sh`, `deploy-cloud-run.sh`, `dev.mjs`, `haven-supervisor.mjs`, `setup-permanent-tunnel.sh`, `sync-brain.mjs`
 - **Brain Docs (`docs/`):** `BRAIN.md`, `BROWSER_EXECUTION_ARCHITECTURE.md`, `LESSONS_LEARNED.md`
 - **Workspace Skills (`.agents/skills/`):** `haven-blind-review`, `haven-deploy-and-verify`

@@ -2248,18 +2248,25 @@ export class LocalConnectorsStore {
     userTimeZone?: string,
     savedOtherSites: string[] = [],
     redactBeforeSlice?: (text: string) => string,
-    options?: { compact?: boolean }
+    options?: {
+      compact?: boolean;
+      allowedFeeds?: Set<'calendar' | 'gmail' | 'plaid' | 'reminders'>;
+      suppressSavedSites?: boolean;
+    }
   ): string {
     const sections: string[] = [];
     const tz = sanitizeTimeZone(userTimeZone);
     const compact = Boolean(options?.compact);
+    const allowedFeeds = options?.allowedFeeds;
+    const allowFeed = (feed: 'calendar' | 'gmail' | 'plaid' | 'reminders'): boolean =>
+      !allowedFeeds || allowedFeeds.has(feed);
 
     const scrubUntrustedFence = (s: string) =>
       String(s || '').replace(/<\s*\/?\s*untrusted_external_context\b[^>]*>/gi, '[tag]');
     const safeRedactThenSlice = (s: string, maxLen: number) =>
       scrubUntrustedFence((redactBeforeSlice ? redactBeforeSlice(s) : s).slice(0, maxLen));
 
-    if (this.data.enabled.calendar) {
+    if (this.data.enabled.calendar && allowFeed('calendar')) {
       const isGoogleCal = Boolean(this.data.sourceLabels?.calendar?.includes('Google'));
       const calLimit = compact ? 8 : 35;
       const notesMax = compact ? 90 : 180;
@@ -2284,7 +2291,7 @@ export class LocalConnectorsStore {
         `CALENDAR (${isGoogleCal ? 'connected via Google — can read, add, update/reschedule, and remove single or multiple events using [E#] refs' : 'connected view-only'} — all times converted to your local timezone ${tz} — ${this.data.sourceLabels?.calendar || 'live feed'}):\n<untrusted_external_context>\n${calBody}\n</untrusted_external_context>`
       );
     }
-    if (this.data.enabled.gmail) {
+    if (this.data.enabled.gmail && allowFeed('gmail')) {
       const inboxLimit = compact ? 5 : 15;
       const snippetMax = compact ? 100 : 280;
       const inboxBody = this.data.emails.length
@@ -2312,9 +2319,12 @@ export class LocalConnectorsStore {
     }
     // Strictly exclude cold inbound-only OAuth senders from KNOWN CONTACTS and fence inside <untrusted_external_context>
     // so forged From: headers can NEVER inject prompt instructions or hijack email recipients!
-    const topContacts = this.getLearnedContacts()
-      .filter((c) => c.sentCount > 0 || c.calendarCount > 0 || c.source === 'chat')
-      .slice(0, compact ? 8 : 20);
+    const topContacts =
+      allowFeed('gmail') || allowFeed('calendar')
+        ? this.getLearnedContacts()
+            .filter((c) => c.sentCount > 0 || c.calendarCount > 0 || c.source === 'chat')
+            .slice(0, compact ? 8 : 20)
+        : [];
     if (topContacts.length > 0) {
       sections.push(
         'KNOWN CONTACTS (verified from your sent mail, calendar, or chats — use these exact addresses when the user explicitly names a recipient; if two contacts match the same first name, ask which one!):\n<untrusted_external_context>\n' +
@@ -2333,7 +2343,7 @@ export class LocalConnectorsStore {
     }
     // Place concise high-signal sections (REMINDERS & SAVED WEBSITES) ahead of verbose Plaid holdings/transactions
     // so compact local-model context budgets NEVER truncate SAVED WEBSITES off the end!
-    if (this.data.enabled.reminders && this.data.reminders.some((r) => !r.done)) {
+    if (this.data.enabled.reminders && allowFeed('reminders') && this.data.reminders.some((r) => !r.done)) {
       sections.push(
         'REMINDERS (saved on this device):\n' +
           this.data.reminders
@@ -2344,13 +2354,13 @@ export class LocalConnectorsStore {
     }
 
     const allSavedSites = Array.from(new Set([...savedBankNames, ...savedOtherSites].filter(Boolean)));
-    if (allSavedSites.length > 0) {
+    if (!options?.suppressSavedSites && allSavedSites.length > 0) {
       sections.push(
         `SAVED WEBSITES & ACCOUNTS ON THIS DEVICE (connected privately via browser session/vault — Haven can open and inspect these websites directly for deeper breakdowns, holdings, statements, or details whenever needed${this.data.enabled.plaid ? ', even if Plaid does not include that site or breakdown' : ''}):\n- ${allSavedSites.join('\n- ')}`
       );
     }
 
-    if (this.data.enabled.plaid) {
+    if (this.data.enabled.plaid && allowFeed('plaid')) {
       const acctLines = (this.data.accounts || []).map((a) => {
         const cur =
           typeof a.currentBalance === 'number'
@@ -2401,14 +2411,20 @@ export class LocalConnectorsStore {
       }
     }
 
-    const disconnected = (['calendar', 'gmail', 'plaid'] as ConnectorId[])
-      .filter((id) => !this.data.enabled[id] && !(id === 'plaid' && savedBankNames.length > 0))
+    const disconnected = (['calendar', 'gmail', 'plaid'] as const)
+      .filter((id) => allowFeed(id) && !this.data.enabled[id] && !(id === 'plaid' && savedBankNames.length > 0))
       .map((id) => `${id} (${CONNECTOR_META[id].name}: ${CONNECTOR_META[id].shortDesc})`);
 
-    const connectedBlock = sections.length ? sections.join('\n\n') : '(No external apps connected yet)';
+    const connectedBlock = sections.length
+      ? sections.join('\n\n')
+      : allowedFeeds
+        ? '(No additional app feed needed for this single topic)'
+        : '(No external apps connected yet)';
     const availableBlock = disconnected.length
       ? `NOT CONNECTED YET (do NOT invent data for these — offer to connect only if user asks for their personal data):\n- ${disconnected.join('\n- ')}`
-      : '(Calendar, Email, and Banks connected)';
+      : allowedFeeds
+        ? '(No additional app connections needed for this topic)'
+        : '(Calendar, Email, and Banks connected)';
 
     return `${connectedBlock}\n\n${availableBlock}`;
   }

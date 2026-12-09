@@ -79,8 +79,8 @@ export const NavMenuDrawer: React.FC<NavMenuDrawerProps> = ({
     },
     {
       id: 'haven_memory',
-      label: 'Memories',
-      subtitle: 'Tasks, people & dates',
+      label: 'Memories & Goals',
+      subtitle: 'Goals, ideas, people & dates',
       icon: <BookOpen className="w-5 h-5" />,
       badge: memoryCount > 0 ? memoryCount : undefined,
     },

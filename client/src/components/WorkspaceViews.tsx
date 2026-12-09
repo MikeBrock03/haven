@@ -727,6 +727,7 @@ interface PrivacyAccountViewProps {
     brain?: BrainSnapshot;
     activity?: ActivityItem[];
     audit?: PrivacyAuditEntry[];
+    ideas?: import('../types').HavenIdea[];
     vault: VaultEntryMeta[];
     connectors: ConnectorsSnapshot;
     integrations?: IntegrationReadiness;
@@ -943,6 +944,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
         brain?: BrainSnapshot;
         activity?: ActivityItem[];
         audit?: PrivacyAuditEntry[];
+        ideas?: import('../types').HavenIdea[];
         vault?: VaultEntryMeta[];
         connectors?: ConnectorsSnapshot;
         integrations?: IntegrationReadiness;
@@ -967,6 +969,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
         brain: res.data.brain,
         activity: Array.isArray(res.data.activity) ? res.data.activity : [],
         audit: Array.isArray(res.data.audit) ? res.data.audit : [],
+        ideas: Array.isArray(res.data.ideas) ? res.data.ideas : [],
         vault: res.data.vault || [],
         connectors: res.data.connectors || { connectors: [], nudgedKeys: [] },
         integrations: res.data.integrations,

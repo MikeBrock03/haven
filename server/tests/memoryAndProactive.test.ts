@@ -52,6 +52,7 @@ import {
 } from '../src/memoryStore.js';
 import { LocalProfileStore } from '../src/profileStore.js';
 import { PushNotificationService, validatePushSubscription } from '../src/pushService.js';
+import { getZonedParts } from '../src/timeUtils.js';
 import type { EngineConfig } from '../src/types.js';
 import { EncryptedVault } from '../src/vault.js';
 import { EphemeralVMManager } from '../src/vmManager.js';
@@ -539,11 +540,13 @@ describe('AgentOrchestrator — end-to-end proactive delivery, transactional saf
     const vault = new EncryptedVault(dir);
     const memory = new EncryptedMemoryStore(dir);
     const profile = new LocalProfileStore(dir);
+    const laHour = getZonedParts(new Date(), 'America/Los_Angeles').hour;
+    const nonMorningTz = laHour >= 6 && laHour < 13 ? 'Asia/Tokyo' : 'America/Los_Angeles';
     profile.update({
       userName: 'Michael',
       assistantName: 'Haven',
       onboardingCompleted: true,
-      timeZone: 'America/Los_Angeles',
+      timeZone: nonMorningTz,
       quietHoursStart: 0,
       quietHoursEnd: 0, // disable quiet hours for deterministic test timing
     });
@@ -1094,10 +1097,12 @@ describe('Blind-review P0 & P1 security, reliability & edge-case regressions', (
     const vault = new EncryptedVault(dir);
     const memory = new EncryptedMemoryStore(dir);
     const profile = new LocalProfileStore(dir);
+    const laHour = getZonedParts(new Date(), 'America/Los_Angeles').hour;
+    const nonMorningTz = laHour >= 6 && laHour < 13 ? 'Asia/Tokyo' : 'America/Los_Angeles';
     profile.update({
       userName: 'Michael',
       onboardingCompleted: true,
-      timeZone: 'America/Los_Angeles',
+      timeZone: nonMorningTz,
       quietHoursStart: 0,
       quietHoursEnd: 0,
     });

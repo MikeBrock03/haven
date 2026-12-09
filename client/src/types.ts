@@ -239,12 +239,28 @@ export interface ProactiveActionState {
   mutedSender?: string;
 }
 
+export interface MessageCitation {
+  id: string;
+  url: string;
+  title: string;
+  domain: string;
+  publisher?: string;
+  snippet?: string;
+}
+
+export interface InlineCitationMark {
+  charOffset: number;
+  citationIds: string[];
+}
+
 export interface ChatMessage {
   id: string;
   sender: 'user' | 'haven' | 'system';
   text: string;
   timestamp: string;
   reaction?: string;
+  citations?: MessageCitation[];
+  citationMarks?: InlineCitationMark[];
   kind?:
     | 'text'
     | 'browser_progress'
@@ -303,11 +319,22 @@ export interface VMState {
 
 export type MemoryCategory = 'task' | 'goal' | 'person' | 'preference' | 'plan' | 'idea' | 'lesson';
 
+export type GoalArea =
+  | 'health'
+  | 'finance'
+  | 'career'
+  | 'home'
+  | 'travel'
+  | 'relationships'
+  | 'interests'
+  | 'everyday';
+
 export interface MemoryItem {
   id: string;
   category: MemoryCategory;
   title: string;
   detail: string;
+  goalArea?: GoalArea;
   subject?: string;
   relevantDate?: string;
   status?: 'active' | 'done';
@@ -319,6 +346,17 @@ export interface MemoryItem {
   source: 'learned' | 'manual';
   createdAt: string;
   updatedAt: string;
+}
+
+export interface HavenIdea {
+  id: string;
+  title: string;
+  whyItFits: string;
+  actionLabel: string;
+  prompt: string;
+  area: GoalArea;
+  source: 'personalized' | 'starter';
+  createdAt: string;
 }
 
 export interface BrainNoteSummary {

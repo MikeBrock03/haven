@@ -70,6 +70,7 @@ interface OnboardingFlowProps {
     brain?: import('../types').BrainSnapshot;
     activity?: import('../types').ActivityItem[];
     audit?: import('../types').PrivacyAuditEntry[];
+    ideas?: import('../types').HavenIdea[];
     vault: VaultEntryMeta[];
     connectors: ConnectorsSnapshot;
     integrations?: IntegrationReadiness;
@@ -581,6 +582,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
         brain?: import('../types').BrainSnapshot;
         activity?: import('../types').ActivityItem[];
         audit?: import('../types').PrivacyAuditEntry[];
+        ideas?: import('../types').HavenIdea[];
         vault?: VaultEntryMeta[];
         connectors?: ConnectorsSnapshot;
         integrations?: IntegrationReadiness;
@@ -629,6 +631,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
         brain: data.brain,
         activity: Array.isArray(data.activity) ? data.activity : [],
         audit: Array.isArray(data.audit) ? data.audit : [],
+        ideas: Array.isArray(data.ideas) ? data.ideas : [],
         vault: data.vault || [],
         connectors: data.connectors || { connectors: [], nudgedKeys: [] },
         integrations: data.integrations,

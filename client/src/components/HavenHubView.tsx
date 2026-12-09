@@ -31,6 +31,8 @@ import type {
   AvatarStyle,
   BrainSnapshot,
   ChatMessage,
+  GoalArea,
+  HavenIdea,
   IntegrationReadiness,
   MemoryCategory,
   MemoryItem,
@@ -61,8 +63,12 @@ interface HavenHubViewProps {
   activity: ActivityItem[];
   messages: ChatMessage[];
   onJumpToMessage?: (messageId: string) => void;
-  // Memory props
+  // Memory, Goals & Ideas props
   memory: MemoryItem[];
+  ideas?: HavenIdea[];
+  ideasLoading?: boolean;
+  ideasError?: string | null;
+  ideasInvalidationSeq?: number;
   brain: BrainSnapshot | null;
   focusMemoryId?: string | null;
   onClearFocusMemory?: () => void;
@@ -70,6 +76,7 @@ interface HavenHubViewProps {
     category: MemoryCategory;
     title: string;
     detail: string;
+    goalArea?: GoalArea;
     subject?: string;
     relevantDate?: string;
   }) => Promise<void>;
@@ -79,6 +86,7 @@ interface HavenHubViewProps {
       category?: MemoryCategory;
       title?: string;
       detail?: string;
+      goalArea?: GoalArea | null;
       subject?: string | null;
       relevantDate?: string | null;
       status?: 'active' | 'done' | null;
@@ -86,7 +94,12 @@ interface HavenHubViewProps {
     }
   ) => Promise<void>;
   onDeleteMemory: (id: string) => Promise<void>;
+  onLoadIdeas?: () => Promise<void>;
+  onRefreshIdeas?: () => Promise<void>;
+  onDismissIdea?: (id: string) => Promise<void>;
+  onRunIdea?: (idea: HavenIdea) => Promise<void>;
   onStartChatWithPrompt?: (promptText: string) => void;
+  onSendChatPrompt?: (promptText: string) => void;
   onSweepBrain?: () => Promise<{ deleted: number; updated: number; linked: number; merged: number }>;
   onOpenBrainInspector?: (initialPath?: string) => void;
 }
@@ -699,13 +712,22 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
   messages,
   onJumpToMessage,
   memory,
+  ideas = [],
+  ideasLoading = false,
+  ideasError = null,
+  ideasInvalidationSeq = 0,
   brain,
   focusMemoryId = null,
   onClearFocusMemory,
   onAddMemory,
   onUpdateMemory,
   onDeleteMemory,
+  onLoadIdeas,
+  onRefreshIdeas,
+  onDismissIdea,
+  onRunIdea,
   onStartChatWithPrompt,
+  onSendChatPrompt,
   onSweepBrain,
   onOpenBrainInspector,
 }) => {
@@ -1604,10 +1626,14 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
           </div>
         )}
 
-        {/* TAB 3: MEMORY (How Haven thinks + List/Visual Living Memory) */}
+        {/* TAB 3: MEMORY (How Haven thinks + Notes/Visual Orbit + Goals + Ideas) */}
         {activeTab === 'memory' && (
           <MemoryView
             items={memory}
+            ideas={ideas}
+            ideasLoading={ideasLoading}
+            ideasError={ideasError}
+            ideasInvalidationSeq={ideasInvalidationSeq}
             assistantName={displayAssistant}
             largeText={isLarge}
             brain={brain}
@@ -1620,7 +1646,12 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
             onAdd={onAddMemory}
             onUpdate={onUpdateMemory}
             onDelete={onDeleteMemory}
+            onLoadIdeas={onLoadIdeas}
+            onRefreshIdeas={onRefreshIdeas}
+            onDismissIdea={onDismissIdea}
+            onRunIdea={onRunIdea}
             onStartChatWithPrompt={onStartChatWithPrompt}
+            onSendChatPrompt={onSendChatPrompt}
             onOpenBrainInspector={onOpenBrainInspector}
           />
         )}

@@ -1322,7 +1322,10 @@ export class EncryptedVault {
     return { ok: true, value, masked };
   }
 
-  redactTextForModel(text: string, opts?: { preserveEmails?: boolean }): { redacted: string; count: number } {
+  redactTextForModel(
+    text: string,
+    opts?: { preserveEmails?: boolean; silent?: boolean }
+  ): { redacted: string; count: number } {
     // Normalize HTML &nbsp; / iOS narrow NBSP / thin spaces to regular ASCII spaces upfront so DOM/email
     // text scraped from bank or healthcare portals can NEVER bypass redaction patterns!
     let out = text.replace(VAULT_UNICODE_HSPACE_RE, ' ');
@@ -1606,7 +1609,7 @@ export class EncryptedVault {
       });
     }
 
-    if (count > 0) {
+    if (count > 0 && !opts?.silent) {
       this.recordAudit({
         category: 'pii_redacted',
         summary: `Hid ${count} personal detail${count === 1 ? '' : 's'} before AI inspection`,
@@ -1642,5 +1645,30 @@ export class EncryptedVault {
     if (sorted.length === 0) return text;
     const secretRe = new RegExp(sorted.map(buildMarkdownSplitSecretPattern).join('|'), 'g');
     return normalized.replace(secretRe, '••••');
+  }
+
+  /**
+   * Non-auditing secret scrubber for encrypted workspace persistence (e.g. `.haven-context.enc`):
+   * replaces all active vault secret field values (passwords, PINs, CVVs, cards, SSNs, tokens, security answers,
+   * account/routing numbers, etc.) plus card/SSN patterns without polluting the privacy audit log or falsely
+   * wiping ordinary display identifiers like usernames/emails.
+   */
+  redactSecretsForPersistence(text: string): string {
+    let out = String(text || '');
+    if (!out) return out;
+    const NON_SECRET_IDENTIFIERS = new Set(['username', 'email', 'login', 'userid', 'label', 'sitename', 'url', 'domain']);
+    for (const entry of this.entries) {
+      for (const [field, value] of Object.entries(entry.fields)) {
+        if (NON_SECRET_IDENTIFIERS.has(field.toLowerCase())) continue;
+        if (value && value.length >= 4 && out.includes(value)) {
+          out = out.split(value).join(`[SEALED::${entry.vaultRef}.${field}]`);
+        }
+      }
+    }
+    out = out
+      .replace(/(?<![A-Za-z0-9])(?:\d[ -]*?){13,16}(?![A-Za-z0-9])/g, '[REDACTED_CARD]')
+      .replace(/(?<![A-Za-z0-9])\d{3}[-.\s]?\d{2}[-.\s]?\d{4}(?![A-Za-z0-9])/g, '[REDACTED_SSN]')
+      .replace(/(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{16,}|gsk_[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,})(?![A-Za-z0-9])/g, '[REDACTED_API_KEY]');
+    return out;
   }
 }
