@@ -1361,7 +1361,9 @@ export class LocalConnectorsStore {
         this.data.events = events;
       }
       this.data.enabled.calendar = true;
-      this.data.connectedAt.calendar = this.data.connectedAt.calendar || new Date().toISOString();
+      this.data.connectedAt.calendar = options?.forceEnable
+        ? new Date().toISOString()
+        : this.data.connectedAt.calendar || new Date().toISOString();
       this.data.sourceLabels = {
         ...(this.data.sourceLabels || {}),
         calendar: `Google Calendar${labelSuffix}`,
@@ -1378,7 +1380,9 @@ export class LocalConnectorsStore {
         this.data.sentEmails = options.sentEmails;
       }
       this.data.enabled.gmail = true;
-      this.data.connectedAt.gmail = this.data.connectedAt.gmail || new Date().toISOString();
+      this.data.connectedAt.gmail = options?.forceEnable
+        ? new Date().toISOString()
+        : this.data.connectedAt.gmail || new Date().toISOString();
       this.data.sourceLabels = {
         ...(this.data.sourceLabels || {}),
         gmail: `Gmail${labelSuffix}`,

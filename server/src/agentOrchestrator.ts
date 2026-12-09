@@ -3093,7 +3093,11 @@ export class AgentOrchestrator {
       const lastUserMsg = [...this.messages].reverse().find((m) => m.sender === 'user')?.text;
       const safeLangSample = lastUserMsg ? redact(lastUserMsg) : undefined;
       const buildMemCtx = (hint?: string) =>
-        redact(`${this.profile.toPromptContext()}\n${this.brain.retrieveAssociativeContext(hint)}`);
+        redact(
+          `${this.profile.toPromptContext()}\n${this.brain.retrieveAssociativeContext(hint, {
+            redactFn: shouldRedact ? redact : undefined,
+          })}`
+        );
 
       const inQuietHours = !opts?.manualTrigger && this.profile.isInQuietHours(now);
       const msSinceLastProactive = now.getTime() - this.connectors.getLastProactiveSentMs();
@@ -5351,7 +5355,7 @@ export class AgentOrchestrator {
             this.pushMessage({
               sender: 'haven',
               kind: 'text',
-              text: `Got it — I won’t alert you about **${muted}** anymore. You can always unmute it anytime in Personalize.`,
+              text: `Got it — I won’t alert you about **${muted}** anymore. You can always unmute it anytime in Settings (tap my name at the top of chat).`,
             });
             return;
           }
@@ -5894,7 +5898,9 @@ export class AgentOrchestrator {
       const redactIfExternal = (val: string) =>
         shouldRedactPrompt ? this.vault.redactTextForModel(val, { preserveEmails: true }).redacted : val;
 
-      const rawMemoryContext = `${profileContext}\n${this.brain.retrieveAssociativeContext(text)}${liveTravelContext}`;
+      const rawMemoryContext = `${profileContext}\n${this.brain.retrieveAssociativeContext(text, {
+        redactFn: shouldRedactPrompt ? redactIfExternal : undefined,
+      })}${liveTravelContext}`;
       const isCompactModel = config.provider === 'local_ollama';
       const rawConnectorsContext = this.connectors.toPromptContext(
         this.getSavedBankNames(),
@@ -6432,7 +6438,11 @@ export class AgentOrchestrator {
         maxBodyChars: params.config.provider === 'local_ollama' ? 750 : 1100,
       });
       const recentSiteContext = rawRecentSite ? redact(rawRecentSite) : undefined;
-      const memoryContext = redact(`${this.profile.toPromptContext()}\n${this.brain.retrieveAssociativeContext(params.userMessage)}`);
+      const memoryContext = redact(
+        `${this.profile.toPromptContext()}\n${this.brain.retrieveAssociativeContext(params.userMessage, {
+          redactFn: shouldRedact ? redact : undefined,
+        })}`
+      );
       const connectorsContext = redact(
         this.connectors.toPromptContext(
           savedBankNames,
@@ -8182,7 +8192,9 @@ export class AgentOrchestrator {
     // If user wanted an action (trade, buy, sell, pay, transfer, update, logout), hand off to the
     // interactive action loop right from the signed-in page — protected by mandatory Yes/No confirmation!
     if (site.isActionIntent) {
-      const rawMemCtx = this.brain.retrieveAssociativeContext(originalGoal);
+      const rawMemCtx = this.brain.retrieveAssociativeContext(originalGoal, {
+        redactFn: shouldRedactPrompt ? redactPromptVal : undefined,
+      });
       const rawConnCtx = this.connectors.toPromptContext(
         this.getSavedBankNames(),
         this.profile.getTimeZone(),
@@ -8255,7 +8267,9 @@ export class AgentOrchestrator {
       });
 
       if (!sufficiency.sufficient) {
-        const rawMemCtx = this.brain.retrieveAssociativeContext(originalGoal);
+        const rawMemCtx = this.brain.retrieveAssociativeContext(originalGoal, {
+        redactFn: shouldRedactPrompt ? redactPromptVal : undefined,
+      });
         const rawConnCtx = this.connectors.toPromptContext(
           this.getSavedBankNames(),
           this.profile.getTimeZone(),

@@ -38,21 +38,8 @@ const DATA_ROOT = path.resolve(process.env.HAVEN_DATA_DIR || process.cwd());
 fs.mkdirSync(DATA_ROOT, { recursive: true, mode: 0o700 });
 const IS_CLOUD_RUN = Boolean(process.env.K_SERVICE);
 
-// Ensure a Private Access PIN exists for owner remote protection (auto-bypassed ONLY on direct Mac localhost!)
-function ensureAccessPin(): string {
-  const existing = (process.env.HAVEN_ACCESS_PIN || '').trim();
-  if (existing) return existing;
-  const generated = String(crypto.randomInt(100000, 999999));
-  if (!IS_CLOUD_RUN && !process.env.HAVEN_DATA_DIR) {
-    try {
-      saveEnvVarsLocally({ HAVEN_ACCESS_PIN: generated });
-    } catch {
-      process.env.HAVEN_ACCESS_PIN = generated;
-    }
-  }
-  return generated;
-}
-const initialOwnerPin = ensureAccessPin();
+// Pass ONLY an explicit HAVEN_ACCESS_PIN env override into WorkspaceManager so unset env vars never regenerate a random PIN on Cloud Run cold starts!
+const configuredEnvOwnerPin = (process.env.HAVEN_ACCESS_PIN || '').trim();
 
 function isDirectLocalRequest(req: http.IncomingMessage): boolean {
   // NEVER bypass auth on Cloud Run / cloud reverse proxies!
@@ -121,7 +108,7 @@ let engineConfig: EngineConfig = {
 const workspaces = new WorkspaceManager({
   rootDir: DATA_ROOT,
   getConfig: () => engineConfig,
-  ownerPin: initialOwnerPin,
+  ownerPin: configuredEnvOwnerPin,
 });
 const feedbackStore = new FeedbackStore(DATA_ROOT);
 const feedbackTimestamps = new Map<string, number[]>();
@@ -136,10 +123,10 @@ function getBrainSweepThrottleError(workspaceId: string): string | null {
   else brainSweepTimestamps.set(workspaceId, recent);
   const latest = recent[recent.length - 1];
   if (latest && now - latest < 60_000) {
-    return 'You just tidied your brain notes — please wait a minute before running again.';
+    return 'You just organized your notes — please wait a minute before running again.';
   }
   if (recent.length >= 6) {
-    return 'You have tidied your brain notes several times this hour — please try again a bit later.';
+    return 'You have organized your notes several times this hour — please try again a bit later.';
   }
   return null;
 }
@@ -170,7 +157,46 @@ function recordFeedbackAttempt(workspaceId: string): void {
 // Pre-warm Michael's owner workspace cleanly on startup
 workspaces.getOrCreateRuntime('owner');
 
+function asString(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+function asBodyObject(body: unknown): Record<string, unknown> {
+  return body && typeof body === 'object' && !Array.isArray(body)
+    ? (body as Record<string, unknown>)
+    : {};
+}
+
+function wrapExpressHandler(fn: express.RequestHandler): express.RequestHandler {
+  if (fn.length === 4) return fn;
+  return function wrappedExpressHandler(req, res, next) {
+    try {
+      const result = fn(req, res, next) as unknown;
+      if (result && typeof (result as Promise<unknown>).then === 'function') {
+        (result as Promise<unknown>).catch(next);
+      }
+    } catch (err) {
+      next(err);
+    }
+  };
+}
+
 const app = express();
+// Express 4 does not catch rejected promises from async handlers; wrap route registration once so no route can crash Node 22.
+for (const method of ['get', 'post', 'put', 'patch', 'delete'] as const) {
+  const orig = app[method].bind(app) as (...args: unknown[]) => unknown;
+  const wrapArg = (arg: unknown): unknown => {
+    if (typeof arg === 'function') return wrapExpressHandler(arg as express.RequestHandler);
+    if (Array.isArray(arg)) return arg.map(wrapArg);
+    return arg;
+  };
+  (app as unknown as Record<string, (...args: unknown[]) => unknown>)[method] = (...args: unknown[]) => {
+    if (method === 'get' && args.length === 1 && typeof args[0] === 'string') {
+      return orig(...args);
+    }
+    return orig(...args.map(wrapArg));
+  };
+}
 app.set('trust proxy', IS_CLOUD_RUN ? 1 : true);
 app.use(
   cors({
@@ -179,6 +205,8 @@ app.use(
     },
   })
 );
+// Allow encrypted .haven backup restores up to 10 MB while keeping all other JSON endpoints tightly capped at 2 MB
+app.use('/api/backup/restore', express.json({ limit: '10mb' }));
 app.use(express.json({ limit: '2mb' }));
 
 // Unified rate limiter across ALL remote auth endpoints (/api/auth/*, /api/*, /ws)
@@ -212,6 +240,13 @@ function pruneRateLimitMaps(now: number): void {
       const fresh = list.filter((ts) => now - ts < 60 * 60 * 1000);
       if (fresh.length === 0) brainSweepTimestamps.delete(k);
       else brainSweepTimestamps.set(k, fresh);
+    }
+  }
+  if (pinUpdateWindow.size > 500) {
+    for (const [k, list] of pinUpdateWindow.entries()) {
+      const fresh = list.filter((ts) => now - ts < PIN_UPDATE_WINDOW_MS);
+      if (fresh.length === 0) pinUpdateWindow.delete(k);
+      else pinUpdateWindow.set(k, fresh);
     }
   }
 }
@@ -420,9 +455,12 @@ function handleLoginOrVerify(req: express.Request, res: express.Response) {
     return;
   }
 
-  const { handle, pin, passcode } = req.body as { handle?: string; pin?: string; passcode?: string };
-  const secret = String(pin ?? passcode ?? '').trim();
-  const auth = workspaces.authenticateLogin({ handle, pin: secret });
+  const body = asBodyObject(req.body);
+  const handle = asString(body.handle);
+  const pin = asString(body.pin);
+  const passcode = asString(body.passcode);
+  const secret = (pin || passcode).trim();
+  const auth = workspaces.authenticateLogin({ handle: handle || undefined, pin: secret });
   if (auth) {
     authFailures.delete(ip);
     res.json({
@@ -439,7 +477,7 @@ function handleLoginOrVerify(req: express.Request, res: express.Response) {
     ok: false,
     error: locked
       ? 'Too many wrong passcodes — please wait 60 seconds and try again.'
-      : handle?.trim()
+      : handle.trim()
         ? 'That email or passcode didn’t match. Double-check and try again.'
         : 'That passcode didn’t match. Double-check your Haven passcode and try again.',
   });
@@ -449,7 +487,7 @@ app.post('/api/auth/verify', handleLoginOrVerify);
 app.post('/api/auth/login', handleLoginOrVerify);
 
 // Isolated public self-signup workspace registration (open to any visitor, rate-limited per IP!)
-app.post('/api/auth/register', (req, res) => {
+app.post('/api/auth/register', async (req, res) => {
   const ip = getClientIp(req);
   const waitSec = getLockoutRemainingSec(ip);
   if (waitSec > 0) {
@@ -467,17 +505,12 @@ app.post('/api/auth/register', (req, res) => {
     return;
   }
 
-  const { name, handle, passcode, inviteCode } = req.body as {
-    name?: string;
-    handle?: string;
-    passcode?: string;
-    inviteCode?: string;
-  };
+  const body = asBodyObject(req.body);
   const result = workspaces.registerTester({
-    name: String(name || ''),
-    handle: String(handle || ''),
-    passcode: String(passcode || ''),
-    inviteCode: String(inviteCode || ''),
+    name: asString(body.name),
+    handle: asString(body.handle),
+    passcode: asString(body.passcode),
+    inviteCode: asString(body.inviteCode),
   });
 
   if (!result.ok) {
@@ -492,6 +525,7 @@ app.post('/api/auth/register', (req, res) => {
   if (!isDirectLocalRequest(req)) {
     recordRegistration(ip);
   }
+  await flushAllPendingFileWritesAsync();
   res.status(201).json({
     ok: true,
     unlocked: true,
@@ -546,21 +580,49 @@ app.use('/api', (req, res, next) => {
   next();
 });
 
+const pinUpdateWindow = new Map<string, number[]>();
+const PIN_UPDATE_MAX_PER_HOUR = 5;
+const PIN_UPDATE_WINDOW_MS = 60 * 60_000;
+
 // Change the authenticated user's OWN passcode (testers NEVER touch Michael's owner PIN!)
-app.post('/api/auth/pin', (req, res) => {
+app.post('/api/auth/pin', async (req, res) => {
   const ws = getReqWorkspace(res);
-  const { newPin } = req.body as { newPin?: string };
-  const clean = String(newPin || '').trim();
-  if (clean.length < 6 || clean.length > 32) {
-    res.status(400).json({ error: 'Passcode must be at least 6 characters long.' });
+  const now = Date.now();
+  const recent = (pinUpdateWindow.get(ws.id) || []).filter((ts) => now - ts < PIN_UPDATE_WINDOW_MS);
+  if (recent.length >= PIN_UPDATE_MAX_PER_HOUR) {
+    res.status(429).json({ error: 'Too many passcode changes — please wait a little while and try again.' });
     return;
   }
+  const body = asBodyObject(req.body);
+  const clean = asString(body.newPin).trim();
+  if (clean.length < 6 || clean.length > 32) {
+    res.status(400).json({ error: 'Passcode must be 6–32 characters long.' });
+    return;
+  }
+  recent.push(now);
+  pinUpdateWindow.set(ws.id, recent);
   const ok = workspaces.updateWorkspacePasscode(ws.id, clean);
   if (!ok) {
     res.status(400).json({ error: 'Could not update passcode.' });
     return;
   }
-  res.json({ ok: true });
+  await flushAllPendingFileWritesAsync();
+  // Snapshot pre-rotation sockets BEFORE sending the response so a client reconnecting immediately
+  // with rotatedToken is never mistakenly closed by the delayed sweep.
+  const priorSockets = Array.from(ws.sockets);
+  const rotatedToken = workspaces.signSessionToken(ws.id, ws.role);
+  res.json({ ok: true, token: rotatedToken });
+  // Disconnect pre-rotation WebSockets so other devices holding the old token/PIN lock out immediately
+  // (the calling browser updates its token from the response above and reconnects seamlessly).
+  setTimeout(() => {
+    for (const sock of priorSockets) {
+      try {
+        sock.close(4001, 'Passcode updated');
+      } catch {
+        // ignore
+      }
+    }
+  }, 150);
 });
 
 // Owner-only tester & invite management
@@ -577,19 +639,20 @@ app.get('/api/admin/testers', (_req, res) => {
   });
 });
 
-app.post('/api/admin/invite-code', (req, res) => {
+app.post('/api/admin/invite-code', async (req, res) => {
   const ws = getReqWorkspace(res);
   if (ws.role !== 'owner') {
     res.status(403).json({ error: 'Owner access required.' });
     return;
   }
-  const { inviteCode } = req.body as { inviteCode?: string };
-  const clean = String(inviteCode || '').trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
+  const body = asBodyObject(req.body);
+  const clean = asString(body.inviteCode).trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
   if (clean.length < 6 || clean.length > 24) {
     res.status(400).json({ error: 'Invite code must be 6–24 letters or numbers.' });
     return;
   }
   const updated = workspaces.setInviteCode(clean);
+  await flushAllPendingFileWritesAsync();
   res.json({ ok: true, inviteCode: updated });
 });
 
@@ -599,7 +662,9 @@ app.delete('/api/admin/testers/:id', async (req, res) => {
     res.status(403).json({ error: 'Owner access required.' });
     return;
   }
+  locationMutationSeq.delete(req.params.id);
   const deleted = await workspaces.deleteTesterWorkspace(req.params.id);
+  await flushAllPendingFileWritesAsync();
   res.json({ ok: deleted, testers: workspaces.listTestersSummary() });
 });
 
@@ -635,7 +700,7 @@ app.get('/api/admin/browser-worker/health', async (_req, res) => {
 });
 
 // Tester Feedback & Feature Requests (any signed-in user can submit; owner-only inbox!)
-app.post('/api/feedback', (req, res) => {
+app.post('/api/feedback', async (req, res) => {
   const ws = getReqWorkspace(res);
   if (isFeedbackThrottled(ws.id)) {
     res.status(429).json({ error: 'You’ve sent a lot of feedback recently — please wait a bit and try again.' });
@@ -668,6 +733,7 @@ app.post('/api/feedback', (req, res) => {
     pageContext: typeof pageContext === 'string' ? pageContext : undefined,
   });
   recordFeedbackAttempt(ws.id);
+  await flushAllPendingFileWritesAsync();
   res.status(201).json({ ok: true, item: saved });
 });
 
@@ -680,7 +746,7 @@ app.get('/api/admin/feedback', (_req, res) => {
   res.json({ ok: true, items: feedbackStore.list(), unreadCount: feedbackStore.countUnread() });
 });
 
-app.patch('/api/admin/feedback/:id', (req, res) => {
+app.patch('/api/admin/feedback/:id', async (req, res) => {
   const ws = getReqWorkspace(res);
   if (ws.role !== 'owner') {
     res.status(403).json({ error: 'Only the Haven owner can update tester feedback.' });
@@ -696,10 +762,11 @@ app.patch('/api/admin/feedback/:id', (req, res) => {
     res.status(404).json({ error: 'Feedback item not found.' });
     return;
   }
+  await flushAllPendingFileWritesAsync();
   res.json({ ok: true, item: updated, items: feedbackStore.list() });
 });
 
-app.delete('/api/admin/feedback/:id', (req, res) => {
+app.delete('/api/admin/feedback/:id', async (req, res) => {
   const ws = getReqWorkspace(res);
   if (ws.role !== 'owner') {
     res.status(403).json({ error: 'Only the Haven owner can delete tester feedback.' });
@@ -710,6 +777,7 @@ app.delete('/api/admin/feedback/:id', (req, res) => {
     res.status(404).json({ error: 'Feedback item not found.' });
     return;
   }
+  await flushAllPendingFileWritesAsync();
   res.json({ ok: true, items: feedbackStore.list() });
 });
 
@@ -775,6 +843,7 @@ app.get('/api/bootstrap', async (req, res) => {
     vm: ws.vm.getState(),
     vault: ws.vault.listMasked(),
     audit: ws.vault.getAuditLog(),
+    activity: ws.activity.list(),
     memory: ws.memory.list(),
     profile: ws.profile.get(),
     connectors: ws.connectors.getSnapshot(),
@@ -818,20 +887,19 @@ app.get('/api/bootstrap', async (req, res) => {
 
 app.post('/api/chat', async (req, res) => {
   const ws = getReqWorkspace(res);
-  const { text, viewport, timeZone } = req.body as {
-    text?: string;
-    viewport?: 'mobile' | 'desktop';
-    timeZone?: string;
-  };
-  if (!text?.trim()) {
+  const body = asBodyObject(req.body);
+  const text = asString(body.text);
+  const viewport = body.viewport;
+  const timeZone = asString(body.timeZone);
+  if (!text.trim()) {
     res.status(400).json({ error: 'Message text is required' });
     return;
   }
-  if (typeof timeZone === 'string' && timeZone.trim() && timeZone.trim() !== ws.profile.getTimeZone()) {
+  if (timeZone.trim() && timeZone.trim() !== ws.profile.getTimeZone()) {
     ws.profile.update({ timeZone: timeZone.trim() });
   }
   if (viewport === 'mobile' || viewport === 'desktop') {
-    await ws.vm.setViewportMode(viewport);
+    await ws.vm.setViewportMode(viewport).catch(() => {});
   }
   res.json({ ok: true });
   void ws.agent.handleUserMessage(text);
@@ -839,7 +907,7 @@ app.post('/api/chat', async (req, res) => {
 
 app.post('/api/connect-prompt/:id', async (req, res) => {
   const ws = getReqWorkspace(res);
-  const { decision } = req.body as { decision?: 'allow' | 'dismiss' };
+  const { decision } = asBodyObject(req.body) as { decision?: 'allow' | 'dismiss' };
   if (decision !== 'allow' && decision !== 'dismiss') {
     res.status(400).json({ ok: false, error: 'decision must be allow or dismiss' });
     return;
@@ -860,7 +928,7 @@ app.post('/api/connect-prompt/:id', async (req, res) => {
 
 app.post('/api/approval/:id', async (req, res) => {
   const ws = getReqWorkspace(res);
-  const { decision } = req.body as { decision?: 'approve' | 'reject' };
+  const { decision } = asBodyObject(req.body) as { decision?: 'approve' | 'reject' };
   if (decision !== 'approve' && decision !== 'reject') {
     res.status(400).json({ ok: false, error: 'decision must be approve or reject' });
     return;
@@ -882,17 +950,15 @@ app.post('/api/approval/:id', async (req, res) => {
 
 app.post('/api/proactive/:messageId/action', async (req, res) => {
   const ws = getReqWorkspace(res);
-  const { actionId, viewport, timeZone } = (req.body || {}) as {
-    actionId?: string;
-    viewport?: 'mobile' | 'desktop';
-    timeZone?: string;
-  };
-  const cleanActionId = typeof actionId === 'string' ? actionId.trim() : '';
+  const body = asBodyObject(req.body);
+  const viewport = body.viewport;
+  const timeZone = asString(body.timeZone);
+  const cleanActionId = asString(body.actionId).trim();
   if (!cleanActionId || cleanActionId.length > 64) {
     res.status(400).json({ error: 'actionId is required' });
     return;
   }
-  if (typeof timeZone === 'string' && timeZone.trim() && timeZone.trim() !== ws.profile.getTimeZone()) {
+  if (timeZone.trim() && timeZone.trim() !== ws.profile.getTimeZone()) {
     ws.profile.update({ timeZone: timeZone.trim() });
   }
   if (viewport === 'mobile' || viewport === 'desktop') {
@@ -905,6 +971,7 @@ app.post('/api/proactive/:messageId/action', async (req, res) => {
     res.status(404).json({ ok: false, error: result.error || 'Proactive action not found' });
     return;
   }
+  await flushAllPendingFileWritesAsync();
   res.json({
     ok: true,
     stale: Boolean(result.stale),
@@ -918,7 +985,7 @@ app.post('/api/proactive/:messageId/action', async (req, res) => {
   }
 });
 
-app.post('/api/proactive/muted', (req, res) => {
+app.post('/api/proactive/muted', async (req, res) => {
   const ws = getReqWorkspace(res);
   const { target } = (req.body || {}) as { target?: string };
   const muted = typeof target === 'string' ? ws.connectors.muteProactiveSender(target) : null;
@@ -926,10 +993,11 @@ app.post('/api/proactive/muted', (req, res) => {
     res.status(400).json({ error: 'Please specify a valid sender or company name to mute.' });
     return;
   }
+  await flushAllPendingFileWritesAsync();
   res.json({ ok: true, muted, connectors: ws.connectors.getSnapshot() });
 });
 
-app.delete('/api/proactive/muted', (req, res) => {
+app.delete('/api/proactive/muted', async (req, res) => {
   const ws = getReqWorkspace(res);
   const bodyTarget = typeof (req.body as { target?: unknown } | undefined)?.target === 'string'
     ? (req.body as { target: string }).target
@@ -941,24 +1009,25 @@ app.delete('/api/proactive/muted', (req, res) => {
     return;
   }
   const removed = ws.connectors.unmuteProactiveSender(target);
+  await flushAllPendingFileWritesAsync();
   res.json({ ok: true, removed, connectors: ws.connectors.getSnapshot() });
 });
 
-app.delete('/api/proactive/muted/:target', (req, res) => {
+app.delete('/api/proactive/muted/:target', async (req, res) => {
   const ws = getReqWorkspace(res);
   // Express already URL-decodes req.params.target — never double-decode (which throws URIError on '%'!)
   const removed = ws.connectors.unmuteProactiveSender(req.params.target || '');
+  await flushAllPendingFileWritesAsync();
   res.json({ ok: true, removed, connectors: ws.connectors.getSnapshot() });
 });
 
 app.post('/api/credential-prompt/:id', async (req, res) => {
   const ws = getReqWorkspace(res);
-  const { decision, username, password, rememberSession } = req.body as {
-    decision?: 'approve' | 'reject';
-    username?: string;
-    password?: string;
-    rememberSession?: boolean;
-  };
+  const body = asBodyObject(req.body);
+  const decision = body.decision;
+  const username = typeof body.username === 'string' ? body.username : undefined;
+  const password = typeof body.password === 'string' ? body.password : undefined;
+  const rememberSession = body.rememberSession;
   if (decision !== 'approve' && decision !== 'reject') {
     res.status(400).json({ ok: false, error: 'decision must be approve or reject' });
     return;
@@ -1090,7 +1159,7 @@ app.get('/api/integrations/status', (req, res) => {
   const readiness = getIntegrationReadiness(PORT, isPublic ? publicBase : undefined);
   res.json({
     ...readiness,
-    lanUrls: ws.role === 'owner' ? readiness.lanUrls : [],
+    lanUrls: ws.role === 'owner' && !IS_CLOUD_RUN ? readiness.lanUrls : [],
     hasGoogleOAuthTokens: hasGoogleOAuthTokens(ws.dataDir),
     hasPlaidItems: hasPlaidItems(ws.dataDir),
   });
@@ -1102,27 +1171,20 @@ app.post('/api/integrations/configure', (req, res) => {
     res.status(403).json({ error: 'Only the Haven host owner can edit server integration keys.' });
     return;
   }
-  const {
-    googleClientId,
-    googleClientSecret,
-    plaidClientId,
-    plaidSecret,
-    plaidEnv,
-  } = req.body as {
-    googleClientId?: string;
-    googleClientSecret?: string;
-    plaidClientId?: string;
-    plaidSecret?: string;
-    plaidEnv?: string;
-  };
+  const body = asBodyObject(req.body);
+  const googleClientId = asString(body.googleClientId).trim();
+  const googleClientSecret = asString(body.googleClientSecret).trim();
+  const plaidClientId = asString(body.plaidClientId).trim();
+  const plaidSecret = asString(body.plaidSecret).trim();
+  const plaidEnv = asString(body.plaidEnv);
   const updates: Record<string, string> = {};
-  if (googleClientId?.trim() && googleClientSecret?.trim()) {
-    updates.GOOGLE_CLIENT_ID = googleClientId.trim();
-    updates.GOOGLE_CLIENT_SECRET = googleClientSecret.trim();
+  if (googleClientId && googleClientSecret) {
+    updates.GOOGLE_CLIENT_ID = googleClientId;
+    updates.GOOGLE_CLIENT_SECRET = googleClientSecret;
   }
-  if (plaidClientId?.trim() && plaidSecret?.trim()) {
-    updates.PLAID_CLIENT_ID = plaidClientId.trim();
-    updates.PLAID_SECRET = plaidSecret.trim();
+  if (plaidClientId && plaidSecret) {
+    updates.PLAID_CLIENT_ID = plaidClientId;
+    updates.PLAID_SECRET = plaidSecret;
     updates.PLAID_ENV = plaidEnv === 'production' ? 'production' : 'sandbox';
   }
   if (!Object.keys(updates).length) {
@@ -1134,8 +1196,15 @@ app.post('/api/integrations/configure', (req, res) => {
     const publicBase = resolvePublicBaseUrl(req);
     const isPublic = !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(publicBase);
     const readiness = getIntegrationReadiness(PORT, isPublic ? publicBase : undefined);
-    workspaces.broadcastAll('integrations_update', readiness);
-    res.json({ ok: true, integrations: readiness });
+    // Strip host LAN IPs when broadcasting to all workspaces so non-owner sockets never see private host LAN URLs!
+    workspaces.broadcastAll('integrations_update', { ...readiness, lanUrls: [] });
+    res.json({
+      ok: true,
+      integrations: {
+        ...readiness,
+        lanUrls: !IS_CLOUD_RUN ? readiness.lanUrls : [],
+      },
+    });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
   }
@@ -1286,6 +1355,14 @@ app.get('/api/oauth/google/callback', async (req, res) => {
       summary: `Connected Google Calendar & Gmail${email ? ` (${email})` : ''}`,
       detail: `Official Google Sign-In · Loaded ${events.length} events and ${emails.length} recent emails`,
     });
+    ws.activity.record({
+      category: 'task',
+      icon: 'app',
+      title: 'Connected Google Calendar & Gmail',
+      detail: 'Calendar & Gmail are ready to help',
+      status: 'done',
+    });
+    await flushAllPendingFileWritesAsync();
     // Quietly run a proactive check shortly after Google connects (skips if user is actively resuming a chat turn!)
     const connectedWid = verifiedState.wid;
     setTimeout(() => {
@@ -1347,6 +1424,7 @@ app.post('/api/oauth/google/sync', async (_req, res) => {
       inboxOk,
       sentOk,
     });
+    await flushAllPendingFileWritesAsync();
     res.json({
       ok: true,
       email,
@@ -1390,10 +1468,18 @@ app.post('/api/plaid/link-token', async (req, res) => {
 
 app.post('/api/plaid/exchange', async (req, res) => {
   const ws = getReqWorkspace(res);
-  const { public_token, institution } = req.body as {
-    public_token?: string;
-    institution?: { name?: string; institution_id?: string };
-  };
+  const body = asBodyObject(req.body);
+  const public_token = asString(body.public_token).trim();
+  const rawInst =
+    body.institution && typeof body.institution === 'object' && !Array.isArray(body.institution)
+      ? (body.institution as Record<string, unknown>)
+      : null;
+  const institution = rawInst
+    ? {
+        name: asString(rawInst.name) || undefined,
+        institution_id: asString(rawInst.institution_id) || undefined,
+      }
+    : undefined;
   if (!public_token) {
     res.status(400).json({ error: 'public_token required' });
     return;
@@ -1411,6 +1497,14 @@ app.post('/api/plaid/exchange', async (req, res) => {
       summary: `Connected ${synced.institutionName} via Plaid (read-only)`,
       detail: `Loaded ${synced.accounts.length} accounts, ${synced.holdings.length} holdings, and ${synced.transactions.length} recent transactions`,
     });
+    ws.activity.record({
+      category: 'task',
+      icon: 'bank',
+      title: `Connected ${synced.institutionName}`,
+      detail: `View-only · ${synced.accounts.length} ${synced.accounts.length === 1 ? 'account' : 'accounts'}`,
+      status: 'done',
+    });
+    await flushAllPendingFileWritesAsync();
     res.json({
       ok: true,
       count: synced.transactions.length,
@@ -1441,6 +1535,7 @@ app.post('/api/plaid/sync', async (_req, res) => {
         synced.institutionNames,
         synced.holdings
       );
+      await flushAllPendingFileWritesAsync();
     }
     res.json({
       ok: true,
@@ -1461,22 +1556,24 @@ app.get('/api/profile', (_req, res) => {
   res.json({ profile: ws.profile.get() });
 });
 
-app.post('/api/profile', (req, res) => {
+const locationMutationSeq = new Map<string, number>();
+
+app.post('/api/profile', async (req, res) => {
   const ws = getReqWorkspace(res);
-  const updated = ws.profile.update(req.body || {});
+  const body = asBodyObject(req.body);
+  if (body.currentLocation !== undefined) {
+    locationMutationSeq.set(ws.id, (locationMutationSeq.get(ws.id) || 0) + 1);
+  }
+  const updated = ws.profile.update(body);
+  await flushAllPendingFileWritesAsync();
   res.json({ ok: true, profile: updated });
 });
 
 // Privacy-first opt-in Location & Timezone API (reverse-geocodes neighborhood/city, encrypted per workspace!)
 app.post('/api/location', async (req, res) => {
   const ws = getReqWorkspace(res);
-  const { lat, lon, timeZone, homeLocation, clear } = (req.body || {}) as {
-    lat?: number;
-    lon?: number;
-    timeZone?: string;
-    homeLocation?: string;
-    clear?: boolean;
-  };
+  const body = asBodyObject(req.body);
+  const { lat, lon, timeZone, homeLocation, clear } = body;
   try {
     const patch: Record<string, unknown> = {};
     if (typeof timeZone === 'string' && timeZone.trim()) {
@@ -1486,15 +1583,30 @@ app.post('/api/location', async (req, res) => {
       patch.homeLocation = homeLocation.trim().slice(0, 120);
     }
     if (clear) {
+      locationMutationSeq.set(ws.id, (locationMutationSeq.get(ws.id) || 0) + 1);
       patch.currentLocation = null;
     } else if (lat !== undefined || lon !== undefined) {
-      const nLat = Number(lat);
-      const nLon = Number(lon);
+      const validLat = typeof lat === 'number' || (typeof lat === 'string' && lat.trim() !== '');
+      const validLon = typeof lon === 'number' || (typeof lon === 'string' && lon.trim() !== '');
+      const nLat = validLat ? Number(lat) : Number.NaN;
+      const nLon = validLon ? Number(lon) : Number.NaN;
       if (!Number.isFinite(nLat) || !Number.isFinite(nLon) || nLat < -90 || nLat > 90 || nLon < -180 || nLon > 180) {
         res.status(400).json({ error: 'Invalid location coordinates.' });
         return;
       }
+      const locSeq = (locationMutationSeq.get(ws.id) || 0) + 1;
+      locationMutationSeq.set(ws.id, locSeq);
       const label = await reverseGeocodeLocation(nLat, nLon);
+      // Abort if the workspace was deleted while reverse-geocoding!
+      if (!workspaces.hasAccount(ws.id)) {
+        res.status(401).json({ error: 'pin_required' });
+        return;
+      }
+      // Abort completely if a newer Clear, location update, profile location write, or backup restore occurred while reverse-geocoding!
+      if (locationMutationSeq.get(ws.id) !== locSeq) {
+        res.json({ ok: true, profile: ws.profile.get() });
+        return;
+      }
       patch.currentLocation = {
         lat: Math.round(nLat * 100000) / 100000,
         lon: Math.round(nLon * 100000) / 100000,
@@ -1502,7 +1614,8 @@ app.post('/api/location', async (req, res) => {
         updatedAt: new Date().toISOString(),
       };
     }
-    const updated = ws.profile.update(patch);
+    const updated = Object.keys(patch).length > 0 ? ws.profile.update(patch) : ws.profile.get();
+    await flushAllPendingFileWritesAsync();
     res.json({ ok: true, profile: updated });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
@@ -1515,7 +1628,7 @@ app.get('/api/memory', (_req, res) => {
   res.json({ items: ws.memory.list() });
 });
 
-app.post('/api/memory', (req, res) => {
+app.post('/api/memory', async (req, res) => {
   const ws = getReqWorkspace(res);
   const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
     category?: MemoryCategory;
@@ -1556,7 +1669,7 @@ app.post('/api/memory', (req, res) => {
     )
   ) {
     res.status(400).json({
-      error: 'Please store passwords, card numbers, or sensitive IDs in Saved Logins & Info rather than notes.',
+      error: 'Please store passwords, card numbers, or sensitive IDs in Passwords & Logins rather than notes.',
     });
     return;
   }
@@ -1574,13 +1687,23 @@ app.post('/api/memory', (req, res) => {
       source: 'manual',
     });
     ws.agent.touchActivity();
+    ws.activity.record({
+      dedupeKey: `mem-add:${item.id}`,
+      category: 'memory',
+      icon: 'memory',
+      title: `Saved note: ${item.title}`,
+      detail: item.detail || undefined,
+      status: 'done',
+      memoryId: item.id,
+    });
+    await flushAllPendingFileWritesAsync();
     res.json({ ok: true, item, items: ws.memory.list() });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Could not save memory note.' });
   }
 });
 
-app.patch('/api/memory/:id', (req, res) => {
+app.patch('/api/memory/:id', async (req, res) => {
   const ws = getReqWorkspace(res);
   const existing = ws.memory.getById(req.params.id);
   if (!existing) {
@@ -1633,7 +1756,7 @@ app.patch('/api/memory/:id', (req, res) => {
     : '';
   if (isUnsafeSecretMemory(nextTitle, `${nextDetail} ${nextLinksText}`.trim(), nextSubject, nextNeedsDetail)) {
     res.status(400).json({
-      error: 'Please store passwords, card numbers, or sensitive IDs in Saved Logins & Info rather than notes.',
+      error: 'Please store passwords, card numbers, or sensitive IDs in Passwords & Logins rather than notes.',
     });
     return;
   }
@@ -1674,16 +1797,28 @@ app.patch('/api/memory/:id', (req, res) => {
       return;
     }
     ws.agent.touchActivity();
+    if (body.status === 'done' && existing.status !== 'done') {
+      ws.activity.record({
+        dedupeKey: `mem-done:${updated.id}`,
+        category: 'memory',
+        icon: 'memory',
+        title: `${updated.category === 'goal' ? 'Reached goal' : 'Finished task'}: ${updated.title}`,
+        status: 'done',
+        memoryId: updated.id,
+      });
+    }
+    await flushAllPendingFileWritesAsync();
     res.json({ ok: true, item: updated, items: ws.memory.list() });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Could not update memory note.' });
   }
 });
 
-app.delete('/api/memory/:id', (req, res) => {
+app.delete('/api/memory/:id', async (req, res) => {
   const ws = getReqWorkspace(res);
   ws.agent.touchActivity();
   const deleted = ws.memory.delete(req.params.id);
+  await flushAllPendingFileWritesAsync();
   res.json({ ok: deleted, items: ws.memory.list() });
 });
 
@@ -1728,15 +1863,32 @@ app.post('/api/brain/sweep', async (_req, res) => {
     }
     if (result.skippedReason === 'stale') {
       res.status(409).json({
-        error: 'Your memories changed while tidying — please wait a minute and try again.',
+        error: 'Your notes changed while organizing — please wait a minute and try again.',
       });
       return;
     }
     if (result.skippedReason === 'error' || !result.ran) {
       res.status(502).json({
-        error: 'Could not tidy brain notes right now — please wait a minute and try again.',
+        error: 'Could not organize your notes right now — please wait a minute and try again.',
       });
       return;
+    }
+    if (!coalescingExisting) {
+      const sweepParts: string[] = [];
+      const prunedNotes = Math.max(0, result.deleted - result.merged);
+      if (prunedNotes > 0) sweepParts.push(`${prunedNotes} old ${prunedNotes === 1 ? 'note' : 'notes'} cleared`);
+      if (result.merged > 0) sweepParts.push(`${result.merged} ${result.merged === 1 ? 'duplicate' : 'duplicates'} combined`);
+      if (result.updated > 0) sweepParts.push(`${result.updated} ${result.updated === 1 ? 'note' : 'notes'} updated`);
+      if (result.linked > 0) sweepParts.push(`${result.linked} new ${result.linked === 1 ? 'link' : 'links'}`);
+      const snapAfter = ws.brain.getSnapshot();
+      ws.activity.record({
+        dedupeKey: `brain-sweep:${snapAfter.lastSweepAt || Date.now()}`,
+        category: 'memory',
+        icon: 'organize',
+        title: 'Organized your notes',
+        detail: sweepParts.length ? sweepParts.join(' · ') : 'Everything was already neat and up to date',
+        status: 'done',
+      });
     }
     await flushAllPendingFileWritesAsync();
     res.json({
@@ -1748,7 +1900,7 @@ app.post('/api/brain/sweep', async (_req, res) => {
   } catch (err) {
     console.error('[BrainSweep] manual error:', err);
     res.status(502).json({
-      error: 'Could not tidy brain notes right now — please wait a minute and try again.',
+      error: 'Could not organize your notes right now — please wait a minute and try again.',
     });
   } finally {
     if (ownsInFlight) {
@@ -1773,6 +1925,7 @@ app.put('/api/brain/note', async (req, res) => {
     const result = ws.brain.saveUserNote(body.path, body.content, {
       createOnly: body.createOnly === true,
     });
+    await flushAllPendingFileWritesAsync();
     res.json({
       ok: true,
       note: result.note,
@@ -1784,7 +1937,7 @@ app.put('/api/brain/note', async (req, res) => {
   }
 });
 
-app.delete('/api/brain/note', (req, res) => {
+app.delete('/api/brain/note', async (req, res) => {
   const ws = getReqWorkspace(res);
   ws.agent.touchActivity();
   const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { path?: unknown };
@@ -1800,6 +1953,7 @@ app.delete('/api/brain/note', (req, res) => {
   }
   try {
     const result = ws.brain.deleteUserNote(rawPath);
+    await flushAllPendingFileWritesAsync();
     res.json({
       ok: true,
       deleted: result.deleted,
@@ -1814,8 +1968,8 @@ app.delete('/api/brain/note', (req, res) => {
 // Real Calendar (.ics iCal feed), Real Email (strictly read-only TLS IMAP), Real Bank Vault & Disconnect APIs
 app.post('/api/connect/calendar/ics', async (req, res) => {
   const ws = getReqWorkspace(res);
-  const { url } = req.body as { url?: string };
-  if (!url?.trim()) {
+  const url = asString(asBodyObject(req.body).url).trim();
+  if (!url) {
     res.status(400).json({ error: 'Please paste your calendar link.' });
     return;
   }
@@ -1835,6 +1989,7 @@ app.post('/api/connect/calendar/ics', async (req, res) => {
       summary: `Connected real calendar (${sourceLabel})`,
       detail: `Loaded ${events.length} real events privately on your device`,
     });
+    await flushAllPendingFileWritesAsync();
     res.json({
       ok: true,
       count: events.length,
@@ -1862,6 +2017,7 @@ app.post('/api/connect/calendar/refresh', async (_req, res) => {
       existing?.sourceLabel || new URL(normalizedUrl).hostname,
       normalizedUrl
     );
+    await flushAllPendingFileWritesAsync();
     res.json({ ok: true, count: events.length, previewEvents: events.slice(0, 3), connectors: snap });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
@@ -1870,33 +2026,33 @@ app.post('/api/connect/calendar/refresh', async (_req, res) => {
 
 app.post('/api/connect/email/imap', async (req, res) => {
   const ws = getReqWorkspace(res);
-  const { email, appPassword, host } = req.body as {
-    email?: string;
-    appPassword?: string;
-    host?: string;
-  };
-  if (!email?.trim() || !appPassword?.trim()) {
+  const body = asBodyObject(req.body);
+  const email = asString(body.email).trim();
+  const appPassword = asString(body.appPassword).trim();
+  const host = asString(body.host).trim();
+  if (!email || !appPassword) {
     res.status(400).json({ error: 'Please enter your email address and App Password.' });
     return;
   }
   try {
     const result = await fetchRealImapInbox({
-      email: email.trim(),
-      appPassword: appPassword.trim(),
-      host: host?.trim() || undefined,
+      email,
+      appPassword,
+      host: host || undefined,
     });
     ws.vault.upsertSiteLogin({
-      siteName: `Email (${email.trim()})`,
+      siteName: `Email (${email})`,
       domain: result.host,
-      username: email.trim(),
+      username: email,
       password: appPassword.replace(/\s+/g, ''),
     });
-    const snap = ws.connectors.connectRealEmail(result.emails, email.trim());
+    const snap = ws.connectors.connectRealEmail(result.emails, email);
     ws.vault.recordAudit({
       category: 'egress_allow',
-      summary: `Connected real email (${email.trim()}) strictly read-only`,
+      summary: `Connected real email (${email}) strictly read-only`,
       detail: `Loaded ${result.emails.length} recent inbox headers via TLS IMAP (${result.host})`,
     });
+    await flushAllPendingFileWritesAsync();
     res.json({
       ok: true,
       count: result.emails.length,
@@ -1910,24 +2066,22 @@ app.post('/api/connect/email/imap', async (req, res) => {
   }
 });
 
-app.post('/api/connect/bank', (req, res) => {
+app.post('/api/connect/bank', async (req, res) => {
   const ws = getReqWorkspace(res);
-  const { siteName, domain, username, password } = req.body as {
-    siteName?: string;
-    domain?: string;
-    username?: string;
-    password?: string;
-  };
-  const cleanSite = siteName?.trim() || '';
-  const cleanDomain = normalizeBaseDomain(domain || '');
-  if (!cleanSite || !cleanDomain || isSharedMultiTenantDomain(cleanDomain) || !username?.trim() || !password?.trim()) {
+  const body = asBodyObject(req.body);
+  const cleanSite = asString(body.siteName).trim();
+  const rawDomain = asString(body.domain).trim();
+  const username = asString(body.username).trim();
+  const password = asString(body.password);
+  const cleanDomain = normalizeBaseDomain(rawDomain);
+  if (!cleanSite || !cleanDomain || isSharedMultiTenantDomain(cleanDomain) || !username || !password.trim()) {
     res.status(400).json({ error: 'Please enter a valid website domain, username, and password.' });
     return;
   }
   ws.vault.upsertSiteLogin({
     siteName: cleanSite,
-    domain: domain!.trim(),
-    username: username.trim(),
+    domain: rawDomain,
+    username,
     password,
   });
   ws.vault.recordAudit({
@@ -1935,20 +2089,19 @@ app.post('/api/connect/bank', (req, res) => {
     summary: `Locked ${cleanSite} sign-in in your private workspace`,
     detail: `Domain-pinned strictly to ${cleanDomain}`,
   });
+  await flushAllPendingFileWritesAsync();
   res.json({ ok: true, entries: ws.vault.listMasked() });
 });
 
 app.post('/api/connect/bank/interactive-open', async (req, res) => {
   const ws = getReqWorkspace(res);
-  const { siteName, domain, loginUrl, viewport, credentialPromptId } = req.body as {
-    siteName?: string;
-    domain?: string;
-    loginUrl?: string;
-    viewport?: 'mobile' | 'desktop';
-    credentialPromptId?: string;
-  };
-  const cleanDomain = normalizeBaseDomain(domain || '');
-  const trimmedLoginUrl = loginUrl?.trim() || '';
+  const body = asBodyObject(req.body);
+  const siteName = asString(body.siteName).trim();
+  const domain = asString(body.domain);
+  const trimmedLoginUrl = asString(body.loginUrl).trim();
+  const viewport = body.viewport;
+  const credentialPromptId = asString(body.credentialPromptId).trim() || undefined;
+  const cleanDomain = normalizeBaseDomain(domain);
   const targetUrl =
     trimmedLoginUrl &&
     /^https?:\/\//i.test(trimmedLoginUrl) &&
@@ -1957,7 +2110,7 @@ app.post('/api/connect/bank/interactive-open', async (req, res) => {
       : cleanDomain
         ? `https://${cleanDomain}`
         : '';
-  if (!siteName?.trim() || !cleanDomain || isSharedMultiTenantDomain(cleanDomain) || !targetUrl) {
+  if (!siteName || !cleanDomain || isSharedMultiTenantDomain(cleanDomain) || !targetUrl) {
     res.status(400).json({ error: 'Please choose a valid bank website to sign in.' });
     return;
   }
@@ -1980,7 +2133,7 @@ app.post('/api/connect/bank/interactive-open', async (req, res) => {
     }
     await ws.vm.ensureBooted();
     await ws.vm.clearContextCookies(cleanDomain);
-    await ws.vm.navigate(targetUrl, `Opening ${siteName.trim()}`);
+    await ws.vm.navigate(targetUrl, `Opening ${siteName}`);
     ws.vm.setStatus('takeover');
     const frame = await ws.vm.waitForLoginPageReady(10000);
     ws.vm.setStatus('takeover');
@@ -2000,9 +2153,9 @@ app.post('/api/connect/bank/interactive-open', async (req, res) => {
 
 app.post('/api/connect/bank/interactive-save', async (req, res) => {
   const ws = getReqWorkspace(res);
-  const { siteName, domain } = req.body as { siteName?: string; domain?: string };
-  const cleanSite = (siteName || '').trim();
-  const cleanDomain = normalizeBaseDomain(domain || '');
+  const body = asBodyObject(req.body);
+  const cleanSite = asString(body.siteName).trim();
+  const cleanDomain = normalizeBaseDomain(asString(body.domain));
   if (!cleanSite || !cleanDomain || isSharedMultiTenantDomain(cleanDomain)) {
     res.status(400).json({ error: 'Missing or invalid bank website domain.' });
     return;
@@ -2069,7 +2222,16 @@ app.post('/api/connect/bank/interactive-save', async (req, res) => {
       summary: `Saved private browser session for ${cleanSite}`,
       detail: `Signed in directly on ${cleanDomain} — no password entered in Haven`,
     });
+    ws.activity.record({
+      category: 'task',
+      icon: 'bank',
+      title: `Saved sign-in for ${cleanSite}`,
+      detail: cleanDomain,
+      status: 'done',
+      privacyTag: 'Private browser cleared',
+    });
     await ws.vm.shred(`Saved ${cleanSite} session`);
+    await flushAllPendingFileWritesAsync();
     res.json({ ok: true, entries: ws.vault.listMasked(), vm: ws.vm.getState() });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
@@ -2080,11 +2242,12 @@ app.post('/api/connect/bank/interactive-save', async (req, res) => {
 
 app.post('/api/connectors/:id/disconnect', async (req, res) => {
   const ws = getReqWorkspace(res);
-  const id = req.params.id as ConnectorId;
-  if (!(id in CONNECTOR_META)) {
+  const rawId = req.params.id;
+  if (!Object.prototype.hasOwnProperty.call(CONNECTOR_META, rawId)) {
     res.status(400).json({ error: 'Invalid connector id' });
     return;
   }
+  const id = rawId as ConnectorId;
   const snap = ws.connectors.disconnect(id);
   if ((id === 'calendar' || id === 'gmail') && !ws.connectors.isConnected('calendar') && !ws.connectors.isConnected('gmail')) {
     clearGoogleOAuthTokens(ws.dataDir);
@@ -2097,25 +2260,28 @@ app.post('/api/connectors/:id/disconnect', async (req, res) => {
     summary: `Disconnected ${CONNECTOR_META[id].name}`,
     detail: 'Cached items cleared from this device',
   });
+  await flushAllPendingFileWritesAsync();
   res.json({ ok: true, connectors: snap });
 });
 
-app.post('/api/connectors/:id', (req, res) => {
+app.post('/api/connectors/:id', async (req, res) => {
   const ws = getReqWorkspace(res);
-  const id = req.params.id as ConnectorId;
-  const { enabled } = req.body as { enabled?: boolean };
-  if (!(id in CONNECTOR_META) || typeof enabled !== 'boolean') {
+  const rawId = req.params.id;
+  const { enabled } = asBodyObject(req.body);
+  if (!Object.prototype.hasOwnProperty.call(CONNECTOR_META, rawId) || typeof enabled !== 'boolean') {
     res.status(400).json({ error: 'valid connector id and boolean enabled required' });
     return;
   }
+  const id = rawId as ConnectorId;
   if (!enabled) {
     const snap = ws.connectors.disconnect(id);
     if ((id === 'calendar' || id === 'gmail') && !ws.connectors.isConnected('calendar') && !ws.connectors.isConnected('gmail')) {
       clearGoogleOAuthTokens(ws.dataDir);
     }
     if (id === 'plaid') {
-      void removeAllPlaidItems(ws.dataDir).catch(() => {});
+      await removeAllPlaidItems(ws.dataDir).catch(() => {});
     }
+    await flushAllPendingFileWritesAsync();
     res.json({ ok: true, connectors: snap });
     return;
   }
@@ -2126,6 +2292,7 @@ app.post('/api/connectors/:id', (req, res) => {
     return;
   }
   const snap = ws.connectors.setEnabled(id, true);
+  await flushAllPendingFileWritesAsync();
   res.json({ ok: true, connectors: snap });
 });
 
@@ -2140,12 +2307,16 @@ const BACKUP_FILE_NAMES = [
   '.haven-google-oauth.enc',
   '.haven-plaid-items.enc',
   '.haven-messages.enc',
+  '.haven-activity.enc',
 ] as const;
 
 app.post('/api/backup/export', async (req, res) => {
   const ws = getReqWorkspace(res);
-  const { passphrase } = req.body as { passphrase?: string };
-  const cleanPhrase = (passphrase || '').trim();
+  const body =
+    req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+      ? (req.body as Record<string, unknown>)
+      : {};
+  const cleanPhrase = typeof body.passphrase === 'string' ? body.passphrase.trim() : '';
   if (cleanPhrase.length < 6) {
     res.status(400).json({ error: 'Please pick a recovery phrase that is at least 6 characters long.' });
     return;
@@ -2188,6 +2359,14 @@ app.post('/api/backup/export', async (req, res) => {
       summary: 'Created encrypted Recovery Backup file',
       detail: 'Protected with your private recovery phrase for moving to a new device',
     });
+    ws.activity.record({
+      category: 'task',
+      icon: 'backup',
+      title: 'Saved an encrypted backup',
+      detail: 'Protected with your private recovery phrase',
+      status: 'done',
+    });
+    await flushAllPendingFileWritesAsync();
     res.json({
       ok: true,
       filename: `haven-backup-${new Date().toISOString().slice(0, 10)}.haven`,
@@ -2211,22 +2390,34 @@ app.post('/api/backup/restore', async (req, res) => {
     });
     return;
   }
-  const { passphrase, backupJson } = req.body as { passphrase?: string; backupJson?: string };
-  const cleanPhrase = (passphrase || '').trim();
-  if (!cleanPhrase || !backupJson?.trim()) {
+  const body =
+    req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+      ? (req.body as Record<string, unknown>)
+      : {};
+  const cleanPhrase = typeof body.passphrase === 'string' ? body.passphrase.trim() : '';
+  const rawBackupJson = typeof body.backupJson === 'string' ? body.backupJson : '';
+  if (!cleanPhrase || !rawBackupJson.trim()) {
     res.status(400).json({ error: 'Please choose your .haven backup file and enter your recovery phrase.' });
     return;
   }
   let restoreLockAcquired = false;
   try {
-    const parsed = JSON.parse(backupJson) as {
+    const parsed = JSON.parse(rawBackupJson) as {
       format?: string;
       salt?: string;
       iv?: string;
       tag?: string;
       ciphertext?: string;
     };
-    if (parsed.format !== 'haven-recovery-v1' || !parsed.salt || !parsed.iv || !parsed.tag || !parsed.ciphertext) {
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      parsed.format !== 'haven-recovery-v1' ||
+      typeof parsed.salt !== 'string' ||
+      typeof parsed.iv !== 'string' ||
+      typeof parsed.tag !== 'string' ||
+      typeof parsed.ciphertext !== 'string'
+    ) {
       res.status(400).json({ error: 'That file does not look like a Haven recovery backup.' });
       return;
     }
@@ -2239,7 +2430,14 @@ app.post('/api/backup/restore', async (req, res) => {
     ]).toString('utf8');
 
     const bundle = JSON.parse(plain) as { format?: string; files?: Record<string, string> };
-    if (bundle.format !== 'haven-recovery-v1' || !bundle.files) {
+    if (
+      !bundle ||
+      typeof bundle !== 'object' ||
+      bundle.format !== 'haven-recovery-v1' ||
+      !bundle.files ||
+      typeof bundle.files !== 'object' ||
+      Array.isArray(bundle.files)
+    ) {
       res.status(400).json({ error: 'Backup contents could not be verified.' });
       return;
     }
@@ -2254,7 +2452,9 @@ app.post('/api/backup/restore', async (req, res) => {
 
     await ws.vm.wipePersistentProfile().catch(() => {});
 
-    // Cancel any trailing deferred writes AFTER awaiting VM wipe (zero async yield before writing/unlinking files!)
+    // Invalidate any in-flight /api/location reverse-geocode AND cancel trailing deferred writes AFTER awaiting VM wipe
+    // (zero async yield before writing/unlinking files!)
+    locationMutationSeq.set(ws.id, (locationMutationSeq.get(ws.id) || 0) + 1);
     ws.agent.cancelPendingMessageWrites();
     cancelPendingWritesUnder(ws.dataDir);
 
@@ -2282,21 +2482,41 @@ app.post('/api/backup/restore', async (req, res) => {
     const restoredVault = ws.vault.reloadFromDisk();
     const restoredConnectors = ws.connectors.reloadFromDisk();
     const restoredMessages = ws.agent.reloadMessagesFromDisk();
+    ws.activity.reloadFromDisk({ silent: true });
     ws.vault.recordAudit({
       category: 'vault_inject',
       summary: 'Restored Haven from Recovery Backup',
       detail: 'Profile, memories, linked brain notes, saved logins, and connected feeds restored on this device',
     });
+    ws.activity.record({
+      category: 'task',
+      icon: 'backup',
+      title: 'Restored Haven from backup',
+      detail: 'Your notes, logins, and connected apps are back on this device',
+      status: 'done',
+    });
     // Ensure any post-reload migration writes (e.g. legacy stripping or slug migration) flush durably before HTTP 200!
     await flushAllPendingFileWritesAsync();
 
+    const isOwner = ws.role === 'owner';
+    const publicBase = resolvePublicBaseUrl(req);
+    const isPublic = !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(publicBase);
+    const readiness = getIntegrationReadiness(PORT, isPublic ? publicBase : undefined);
     res.json({
       ok: true,
       profile: restoredProfile,
       memory: restoredMemory,
       brain: restoredBrain,
+      activity: ws.activity.list(),
+      audit: ws.vault.getAuditLog(),
       vault: restoredVault,
       connectors: restoredConnectors,
+      integrations: {
+        ...readiness,
+        lanUrls: isOwner && !IS_CLOUD_RUN ? readiness.lanUrls : [],
+        hasGoogleOAuthTokens: hasGoogleOAuthTokens(ws.dataDir),
+        hasPlaidItems: hasPlaidItems(ws.dataDir),
+      },
       messages: restoredMessages,
     });
   } catch {
@@ -2314,7 +2534,7 @@ app.post('/api/backup/restore', async (req, res) => {
 app.post('/api/vm/viewport', async (req, res) => {
   const ws = getReqWorkspace(res);
   try {
-    const { mode } = req.body as { mode?: 'mobile' | 'desktop' };
+    const { mode } = asBodyObject(req.body);
     if (mode === 'mobile' || mode === 'desktop') {
       await ws.vm.setViewportMode(mode);
     }
@@ -2348,6 +2568,7 @@ app.post('/api/vm/shred', async (req, res) => {
       });
       return;
     }
+    await flushAllPendingFileWritesAsync();
     res.json({ ok: true, vm: ws.vm.getState() });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
@@ -2370,6 +2591,7 @@ app.post('/api/vm/resume-after-signin', async (_req, res) => {
       res.status(400).json({ error: result.error || 'Finish signing in first, then tap again.' });
       return;
     }
+    await flushAllPendingFileWritesAsync();
     res.json({ ok: true, vm: ws.vm.getState(), entries: ws.vault.listMasked() });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
@@ -2379,7 +2601,7 @@ app.post('/api/vm/resume-after-signin', async (_req, res) => {
 app.post('/api/vm/takeover', async (req, res) => {
   const ws = getReqWorkspace(res);
   try {
-    const { active } = req.body as { active?: boolean };
+    const active = Boolean(asBodyObject(req.body).active);
     if (active) {
       if (!ws.agent.tryBeginInteractiveBrowserLock()) {
         res.status(409).json({
@@ -2417,12 +2639,7 @@ app.post('/api/vm/takeover', async (req, res) => {
 
 app.post('/api/vm/input', async (req, res) => {
   const ws = getReqWorkspace(res);
-  const body = req.body as
-    | { type: 'click'; xRatio: number; yRatio: number }
-    | { type: 'type'; text: string }
-    | { type: 'key'; key: string }
-    | { type: 'scroll'; deltaY: number }
-    | { type: 'navigate'; url: string };
+  const body = asBodyObject(req.body);
 
   if (!ws.vm.isRunning() || ws.vm.getState().status !== 'takeover') {
     res.status(409).json({
@@ -2448,17 +2665,33 @@ app.post('/api/vm/input', async (req, res) => {
     }
     let frame;
     if (body.type === 'click') {
+      if (typeof body.xRatio !== 'number' || typeof body.yRatio !== 'number' || !Number.isFinite(body.xRatio) || !Number.isFinite(body.yRatio)) {
+        res.status(400).json({ ok: false, error: 'Invalid click coordinates.' });
+        return;
+      }
       frame = await ws.vm.userClick(body.xRatio, body.yRatio);
     } else if (body.type === 'type') {
+      if (typeof body.text !== 'string') {
+        res.status(400).json({ ok: false, error: 'Invalid text input.' });
+        return;
+      }
       frame = await ws.vm.userType(body.text);
     } else if (body.type === 'key') {
+      if (typeof body.key !== 'string' || !body.key.trim()) {
+        res.status(400).json({ ok: false, error: 'Invalid key input.' });
+        return;
+      }
       frame = await ws.vm.userKey(body.key);
     } else if (body.type === 'scroll') {
+      if (typeof body.deltaY !== 'number' || !Number.isFinite(body.deltaY)) {
+        res.status(400).json({ ok: false, error: 'Invalid scroll amount.' });
+        return;
+      }
       frame = await ws.vm.scrollPage(body.deltaY);
     } else if (body.type === 'navigate') {
       let safeNavUrl = '';
       try {
-        const raw = String(body.url || '').trim();
+        const raw = asString((body as { url?: unknown }).url).trim();
         const parsed = new URL(raw.includes('://') ? raw : `https://${raw}`);
         if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
           res.status(400).json({ ok: false, error: 'Only http:// and https:// URLs are allowed.' });
@@ -2485,28 +2718,51 @@ app.get('/api/vault', (_req, res) => {
   res.json({ entries: ws.vault.listMasked() });
 });
 
-app.post('/api/vault', (req, res) => {
+app.post('/api/vault', async (req, res) => {
   const ws = getReqWorkspace(res);
-  const { id, label, vaultRef, pinnedDomains, fields } = req.body as {
-    id?: string;
-    label: string;
-    vaultRef: string;
-    pinnedDomains: string[];
-    fields: Record<string, string>;
-  };
+  const body = asBodyObject(req.body);
+  const label = asString(body.label).replace(/[\r\n]+/g, ' ').trim().slice(0, 80);
+  const vaultRef = asString(body.vaultRef).trim();
+  const id = asString(body.id).trim() || undefined;
   if (!label || !vaultRef) {
-    res.status(400).json({ error: 'label and vaultRef required' });
+    res.status(400).json({ error: 'Website name and reference are required.' });
     return;
   }
-  const rawDomains = Array.isArray(pinnedDomains)
-    ? pinnedDomains.map((d) => String(d || '').trim()).filter(Boolean)
+  const rawFields =
+    body.fields && typeof body.fields === 'object' && !Array.isArray(body.fields)
+      ? (body.fields as Record<string, unknown>)
+      : null;
+  if (!rawFields) {
+    res.status(400).json({ error: 'Please include at least one login field to save.' });
+    return;
+  }
+  const safeFields: Record<string, string> = {};
+  const forbiddenFieldKeys = new Set(['__proto__', 'constructor', 'prototype']);
+  for (const [k, v] of Object.entries(rawFields)) {
+    const cleanKey = k.replace(/[^A-Za-z0-9_-]+/g, '').slice(0, 40);
+    if (
+      cleanKey &&
+      !forbiddenFieldKeys.has(cleanKey.toLowerCase()) &&
+      typeof v === 'string' &&
+      v.length > 0 &&
+      Object.keys(safeFields).length < 20
+    ) {
+      safeFields[cleanKey] = v.slice(0, 512);
+    }
+  }
+  if (Object.keys(safeFields).length === 0) {
+    res.status(400).json({ error: 'Please enter a username/email or password to save.' });
+    return;
+  }
+  const rawDomains = Array.isArray(body.pinnedDomains)
+    ? body.pinnedDomains.map((d) => asString(d).trim()).filter(Boolean)
     : [];
   const validDomains = rawDomains.filter((d) => {
     const base = normalizeBaseDomain(d);
     return Boolean(base) && !isSharedMultiTenantDomain(base);
   });
-  if (rawDomains.length > 0 && validDomains.length === 0) {
-    res.status(400).json({ error: 'Please specify a valid website domain (not a shared hosting root).' });
+  if (validDomains.length === 0) {
+    res.status(400).json({ error: 'Please enter a full website address (for example united.com).' });
     return;
   }
   const saved = ws.vault.upsertEntry({
@@ -2514,8 +2770,9 @@ app.post('/api/vault', (req, res) => {
     label,
     vaultRef,
     pinnedDomains: validDomains,
-    fields: fields || {},
+    fields: safeFields,
   });
+  await flushAllPendingFileWritesAsync();
   res.json({ ok: true, entry: saved, entries: ws.vault.listMasked() });
 });
 
@@ -2531,6 +2788,7 @@ app.delete('/api/vault/:id', async (req, res) => {
     // cookies/localStorage/IndexedDB for that site can never linger on disk (remaining sites auto-restore from vault).
     await ws.vm.wipePersistentProfile().catch(() => {});
   }
+  await flushAllPendingFileWritesAsync();
   res.json({ ok: deleted, entries: ws.vault.listMasked() });
 });
 
@@ -2541,15 +2799,26 @@ app.post('/api/config', async (req, res) => {
     res.status(403).json({ error: 'Owner access required.' });
     return;
   }
-  const incoming = req.body as Partial<EngineConfig>;
+  const body = asBodyObject(req.body);
+  const rawApiKey = typeof body.apiKey === 'string' ? body.apiKey : undefined;
   const nextKey =
-    incoming.apiKey !== undefined && !incoming.apiKey.startsWith('••••')
-      ? incoming.apiKey
+    rawApiKey !== undefined && !rawApiKey.startsWith('••••')
+      ? rawApiKey
       : engineConfig.apiKey;
 
   engineConfig = {
     ...engineConfig,
-    ...incoming,
+    ...(body.provider === 'local_ollama' || body.provider === 'private_vpc' ? { provider: body.provider } : {}),
+    ...(typeof body.baseUrl === 'string' && body.baseUrl.trim() ? { baseUrl: body.baseUrl.trim() } : {}),
+    ...(typeof body.model === 'string' && body.model.trim() ? { model: body.model.trim() } : {}),
+    ...(typeof body.requireApprovalForPayments === 'boolean'
+      ? { requireApprovalForPayments: body.requireApprovalForPayments }
+      : {}),
+    ...(typeof body.redactPiiBeforeModel === 'boolean' ? { redactPiiBeforeModel: body.redactPiiBeforeModel } : {}),
+    ...(typeof body.strictDomainPinning === 'boolean' ? { strictDomainPinning: body.strictDomainPinning } : {}),
+    ...(typeof body.autoShredIdleSec === 'number' && Number.isFinite(body.autoShredIdleSec) && body.autoShredIdleSec >= 30
+      ? { autoShredIdleSec: Math.round(body.autoShredIdleSec) }
+      : {}),
     apiKey: nextKey,
   };
   workspaces.updateIdleTimeouts(engineConfig.autoShredIdleSec);
@@ -2563,14 +2832,14 @@ app.post('/api/config/test', async (req, res) => {
     res.status(403).json({ error: 'Owner access required.' });
     return;
   }
-  const incoming = req.body as Partial<EngineConfig>;
+  const body = asBodyObject(req.body);
+  const rawApiKey = typeof body.apiKey === 'string' ? body.apiKey : undefined;
   const testCfg: EngineConfig = {
     ...engineConfig,
-    ...incoming,
-    apiKey:
-      incoming.apiKey && !incoming.apiKey.startsWith('••••')
-        ? incoming.apiKey
-        : engineConfig.apiKey,
+    ...(body.provider === 'local_ollama' || body.provider === 'private_vpc' ? { provider: body.provider } : {}),
+    ...(typeof body.baseUrl === 'string' && body.baseUrl.trim() ? { baseUrl: body.baseUrl.trim() } : {}),
+    ...(typeof body.model === 'string' && body.model.trim() ? { model: body.model.trim() } : {}),
+    apiKey: rawApiKey && !rawApiKey.startsWith('••••') ? rawApiKey : engineConfig.apiKey,
   };
   const result = await testEngineConnection(testCfg);
   res.json(result);
@@ -2579,6 +2848,11 @@ app.post('/api/config/test', async (req, res) => {
 app.get('/api/audit', (_req, res) => {
   const ws = getReqWorkspace(res);
   res.json({ audit: ws.vault.getAuditLog() });
+});
+
+app.get('/api/activity', (_req, res) => {
+  const ws = getReqWorkspace(res);
+  res.json({ items: ws.activity.list() });
 });
 
 // Serve built React PWA for direct iPhone / LAN / HTTPS tunnel access on single port 4310
@@ -2590,6 +2864,38 @@ if (fs.existsSync(CLIENT_DIST)) {
     res.sendFile(path.join(CLIENT_DIST, 'index.html'));
   });
 }
+
+// Terminal JSON error handler (catches malformed JSON, oversized payloads, and async route rejections cleanly!)
+app.use(
+  (
+    err: { status?: number; statusCode?: number; type?: string; message?: string } | Error,
+    _req: express.Request,
+    res: express.Response,
+    _next: express.NextFunction
+  ) => {
+    if (res.headersSent) return;
+    const statusObj = err as { status?: number; statusCode?: number; type?: string; message?: string };
+    const status =
+      typeof statusObj?.status === 'number'
+        ? statusObj.status
+        : typeof statusObj?.statusCode === 'number'
+          ? statusObj.statusCode
+          : 500;
+    if (status === 413 || statusObj?.type === 'entity.too.large') {
+      res.status(413).json({ error: 'That file or request is too large — please try a smaller one.' });
+      return;
+    }
+    if (status === 400 && statusObj?.type === 'entity.parse.failed') {
+      res.status(400).json({ error: 'Invalid request format.' });
+      return;
+    }
+    console.error('[HTTP] Unhandled route error:', err instanceof Error ? err.message : String(err));
+    const safeStatus = status >= 400 && status < 600 ? status : 500;
+    res.status(safeStatus).json({
+      error: safeStatus >= 500 ? 'Something went wrong — please try again.' : statusObj?.message || 'Invalid request.',
+    });
+  }
+);
 
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws' });

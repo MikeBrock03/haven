@@ -1,6 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowUp,
+  ChevronRight,
   Lock,
   AppWindow,
   Menu,
@@ -9,6 +10,7 @@ import {
   MessageSquarePlus,
 } from 'lucide-react';
 import type {
+  ActivityItem,
   BrainSnapshot,
   BrowserFrame,
   ChatMessage,
@@ -29,11 +31,15 @@ import type {
 import { HavenAvatar } from './components/HavenAvatar';
 import { MessageBubble } from './components/MessageCards';
 import { BrowserModal, type InteractiveConnectSession } from './components/BrowserModal';
-import { PrivacyDrawer, type PrivacyDrawerTab } from './components/PrivacyDrawer';
-import { MemoryView } from './components/MemoryView';
+import { HavenHubView, type HavenHubTab } from './components/HavenHubView';
+import {
+  ConnectedAppsView,
+  SavedLoginsView,
+  PrivacyAccountView,
+  type AuthedJsonFetch,
+} from './components/WorkspaceViews';
 import { BrainInspectorModal } from './components/BrainInspectorModal';
 import { NavMenuDrawer, type NavDestination } from './components/NavMenuDrawer';
-import { PersonalizeView } from './components/PersonalizeView';
 import { OnboardingFlow } from './components/OnboardingFlow';
 import { FeedbackModal } from './components/FeedbackModal';
 import {
@@ -46,16 +52,19 @@ import {
   apiFetch,
   clearPendingInviteCode,
   clearSessionAuth,
+  clearSessionAuthIfMatching,
   consumePendingInviteCode,
   discoverLiveEndpoint,
   getAccessPin,
   getApiBase,
+  getAuthCredentialSnapshot,
   getEnvApiBase,
   getSessionToken,
   setAccessPin,
   setApiBase,
   setSessionToken,
   wsUrl,
+  type AuthCredentialSnapshot,
 } from './lib/api';
 
 const DEFAULT_STARTERS = [
@@ -81,7 +90,7 @@ const DEFAULT_STARTERS = [
   },
 ];
 
-type MainView = 'chat' | 'memory' | 'personalize';
+type MainView = 'chat' | 'haven' | 'apps' | 'logins' | 'privacy';
 
 const PENDING_CONNECT_PROMPT_STORAGE_KEY = 'haven_pending_connect_prompt';
 const PENDING_CONNECT_PROMPT_TTL_MS = 15 * 60_000;
@@ -243,6 +252,10 @@ export default function App() {
   });
   const [vault, setVault] = useState<VaultEntryMeta[]>([]);
   const [audit, setAudit] = useState<PrivacyAuditEntry[]>([]);
+  const [activity, setActivity] = useState<ActivityItem[]>([]);
+  const [havenTab, setHavenTab] = useState<HavenHubTab>('settings');
+  const [focusMemoryId, setFocusMemoryId] = useState<string | null>(null);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
   const [config, setConfig] = useState<EngineConfigClient>({
     provider: 'local_ollama',
     baseUrl: 'http://127.0.0.1:11434/v1',
@@ -263,8 +276,6 @@ export default function App() {
   });
   const [listening, setListening] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [drawerTab, setDrawerTab] = useState<PrivacyDrawerTab>('story');
   const [browserModalOpen, setBrowserModalOpen] = useState(false);
   const [modalFrame, setModalFrame] = useState<BrowserFrame | null>(null);
   const [interactiveConnectSession, setInteractiveConnectSession] = useState<InteractiveConnectSession | null>(null);
@@ -283,7 +294,6 @@ export default function App() {
   const [pinError, setPinError] = useState<string | null>(null);
   const [account, setAccount] = useState<WorkspaceAccountSummary | null>(null);
   const [serverAccessPin, setServerAccessPin] = useState('');
-  const [inviteCode, setInviteCode] = useState('');
   const [testers, setTesters] = useState<WorkspaceAccountSummary[]>([]);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [feedbackItems, setFeedbackItems] = useState<FeedbackItem[]>([]);
@@ -305,6 +315,11 @@ export default function App() {
   assistantNameRef.current = profile.assistantName || 'Haven';
   const bottomRef = useRef<HTMLDivElement>(null);
   const chatScrollRef = useRef<HTMLElement>(null);
+  const messageRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const msgJumpScrollTimerRef = useRef<number | null>(null);
+  const msgJumpGuardTimerRef = useRef<number | null>(null);
+  const msgHighlightTimerRef = useRef<number | null>(null);
+  const jumpingToMsgRef = useRef(false);
   const speechRef = useRef<BrowserSpeechRecognition | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const sessionEpochRef = useRef(0);
@@ -316,18 +331,23 @@ export default function App() {
   >(null);
   const brainEpochRef = useRef(0);
   const brainFetchSeqRef = useRef(0);
+  const profileSaveSeqRef = useRef(0);
+  const profileSaveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const profileSavesInFlightRef = useRef(0);
+  const locationClearEpochRef = useRef(0);
+  const latestWsProfileRef = useRef<UserProfile | null>(null);
   const activeWsRef = useRef<WebSocket | null>(null);
   const wsReconnectTimerRef = useRef<number | null>(null);
   const prevAccountIdRef = useRef<string | null>(null);
   const plaidOauthHandledRef = useRef(false);
   const syncedPushKeyRef = useRef<string>('');
 
-  const setPinLocked = (locked: boolean) => {
+  const setPinLocked = useCallback((locked: boolean) => {
     pinRequiredRef.current = locked;
     setPinRequired(locked);
-  };
+  }, []);
 
-  const closeActiveWs = () => {
+  const closeActiveWs = useCallback(() => {
     if (wsReconnectTimerRef.current) {
       window.clearTimeout(wsReconnectTimerRef.current);
       wsReconnectTimerRef.current = null;
@@ -343,9 +363,9 @@ export default function App() {
         // ignore
       }
     }
-  };
+  }, []);
 
-  const resetBrainState = () => {
+  const resetBrainState = useCallback(() => {
     brainEpochRef.current += 1;
     brainFetchSeqRef.current += 1;
     setBrainOpen(false);
@@ -353,7 +373,270 @@ export default function App() {
     setBrainInitialPath(null);
     setBrainError(null);
     setBrainLoading(false);
-  };
+  }, []);
+
+  /**
+   * Atomically clears all workspace-scoped React state on sign-out, 401/429 lockout, or account switch
+   * so one user's private messages, memories, vault metadata, or activity can NEVER flash into another account.
+   */
+  const clearWorkspaceSessionState = useCallback(
+    (opts?: {
+      keepTextSize?: 'normal' | 'large';
+      nextAccount?: WorkspaceAccountSummary | null;
+      nextUserName?: string;
+    }) => {
+      inFlightCardIdsRef.current.clear();
+      retryableConnectedPromptIdsRef.current.clear();
+      profileSaveSeqRef.current += 1;
+      profileSaveChainRef.current = Promise.resolve();
+      profileSavesInFlightRef.current = 0;
+      locationClearEpochRef.current += 1;
+      latestWsProfileRef.current = null;
+      syncedPushKeyRef.current = '';
+      setNotificationsEnabled(false);
+      setMenuOpen(false);
+      setActiveView('chat');
+      setHavenTab('settings');
+      jumpingToMsgRef.current = false;
+      if (msgJumpScrollTimerRef.current) {
+        window.clearTimeout(msgJumpScrollTimerRef.current);
+        msgJumpScrollTimerRef.current = null;
+      }
+      if (msgJumpGuardTimerRef.current) {
+        window.clearTimeout(msgJumpGuardTimerRef.current);
+        msgJumpGuardTimerRef.current = null;
+      }
+      if (msgHighlightTimerRef.current) {
+        window.clearTimeout(msgHighlightTimerRef.current);
+        msgHighlightTimerRef.current = null;
+      }
+      setFocusMemoryId(null);
+      setHighlightedMsgId(null);
+      setUnreadProactive(false);
+      setModalFrame(null);
+      setBrowserModalOpen(false);
+      setInteractiveConnectSession(null);
+      setWaitingReply(false);
+      setActivityStatus({ active: false, text: '' });
+      setPendingConnectPrompt(null);
+      setConnectModalMode(null);
+      setVm({
+        vmId: null,
+        status: 'sleeping',
+        region: 'local-isolated',
+        isolationType: 'Private browser session',
+        bootedAt: null,
+        idleSecondsRemaining: null,
+        currentUrl: null,
+        currentTitle: null,
+        activeDomains: [],
+        memoryWipedCount: 0,
+        lastFrame: null,
+      });
+      clearStoredPendingConnectPrompt();
+      setAccount(opts?.nextAccount ?? null);
+      setProfile({
+        userName: opts?.nextUserName || '',
+        assistantName: 'Haven',
+        avatarStyle: 'doorway',
+        textSize: opts?.keepTextSize || 'normal',
+        onboardingCompleted: false,
+      });
+      setMessages([]);
+      setVault([]);
+      setMemory([]);
+      resetBrainState();
+      setAudit([]);
+      setActivity([]);
+      setConnectors({ connectors: [], nudgedKeys: [] });
+      setIntegrations((prev) => ({
+        ...prev,
+        lanUrls: [],
+        hasGoogleOAuthTokens: false,
+        hasPlaidItems: false,
+      }));
+      setConfig({
+        provider: 'local_ollama',
+        baseUrl: '',
+        model: '',
+        apiKey: '',
+        hasApiKey: false,
+        availableModels: [],
+        requireApprovalForPayments: true,
+        redactPiiBeforeModel: true,
+        strictDomainPinning: true,
+        autoShredIdleSec: 300,
+      });
+      setInput('');
+      try {
+        speechRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      setListening(false);
+      if (toastTimerRef.current) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+      setToast(null);
+      setServerAccessPin('');
+      setTesters([]);
+      setFeedbackItems([]);
+      setFeedbackOpen(false);
+    },
+    [resetBrainState]
+  );
+
+  const handleSessionExpired = useCallback(
+    (notice = 'Your session expired — please sign in again.', failedCreds?: AuthCredentialSnapshot) => {
+      if (failedCreds) {
+        const cur = getAuthCredentialSnapshot();
+        if (cur.token !== failedCreds.token || cur.pin !== failedCreds.pin) {
+          // Another tab already rotated the passcode or signed in with fresh credentials — sync instead of wiping!
+          if (cur.token || cur.pin) {
+            setBootstrapTick((t) => t + 1);
+            return;
+          }
+        }
+        clearSessionAuthIfMatching(failedCreds);
+      } else {
+        clearSessionAuth();
+      }
+      sessionEpochRef.current += 1;
+      closeActiveWs();
+      clearWorkspaceSessionState();
+      setPinError(notice);
+      setSignInPromptOpen(true);
+      setPinLocked(true);
+    },
+    [clearWorkspaceSessionState, closeActiveWs, setPinLocked]
+  );
+
+  const formatBrainNetworkError = useCallback((err: unknown, fallback: string): string => {
+    if (err instanceof TypeError || (err instanceof Error && /failed to fetch|load failed|networkerror/i.test(err.message))) {
+      return 'Couldn’t reach Haven right now — please check your connection and try again.';
+    }
+    return err instanceof Error && err.message ? err.message : fallback;
+  }, []);
+
+  const mapFriendlyApiError = useCallback((raw: unknown, fallback: string): string => {
+    if (typeof raw !== 'string') return fallback;
+    const trimmed = raw.trim();
+    if (!trimmed) return fallback;
+    if (trimmed === 'pin_required' || trimmed === 'unauthorized') {
+      return 'Your session expired — please sign in again.';
+    }
+    if (trimmed === 'rate_limited') {
+      return 'Too many attempts — please wait a moment and try again.';
+    }
+    if (/failed to fetch|load failed|networkerror/i.test(trimmed)) {
+      return 'Couldn’t reach Haven right now — please check your connection and try again.';
+    }
+    return trimmed;
+  }, []);
+
+  const resolveBrain429Error = useCallback((data: { error?: unknown; pinRequired?: unknown }): string => {
+    const fallback = 'Too many attempts — please wait a moment and try again.';
+    const friendly =
+      typeof data.error === 'string' && data.error.trim() && data.error !== 'rate_limited'
+        ? data.error
+        : fallback;
+    if (data.pinRequired) {
+      sessionEpochRef.current += 1;
+      closeActiveWs();
+      clearWorkspaceSessionState();
+      setPinError(friendly);
+      setSignInPromptOpen(true);
+      setPinLocked(true);
+    }
+    return friendly;
+  }, [clearWorkspaceSessionState, closeActiveWs, setPinLocked]);
+
+  const authedJsonFetch: AuthedJsonFetch = useCallback(
+    async <T = Record<string, unknown>>(
+      path: string,
+      init?: RequestInit,
+      fallbackError = 'Something went wrong — please try again.'
+    ) => {
+      const epoch = sessionEpochRef.current;
+      const authAtStart = getAuthCredentialSnapshot();
+      let res: Response;
+      try {
+        res = await apiFetch(path, init);
+      } catch (err) {
+        if (epoch !== sessionEpochRef.current || pinRequiredRef.current) {
+          return {
+            ok: false,
+            status: 0,
+            stale: true,
+            data: {} as T,
+            error: 'Your session changed — please sign in again.',
+          };
+        }
+        return {
+          ok: false,
+          status: 0,
+          data: {} as T,
+          error: formatBrainNetworkError(err, fallbackError),
+        };
+      }
+      // Check session epoch BEFORE 401 so a stale response from a prior session can never lock out a fresh sign-in.
+      if (epoch !== sessionEpochRef.current || pinRequiredRef.current) {
+        return {
+          ok: false,
+          status: res.status,
+          stale: true,
+          data: {} as T,
+          error: 'Your session changed — please sign in again.',
+        };
+      }
+      const rawData = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (epoch !== sessionEpochRef.current || pinRequiredRef.current) {
+        return {
+          ok: false,
+          status: res.status,
+          stale: true,
+          data: {} as T,
+          error: 'Your session changed — please sign in again.',
+        };
+      }
+      if (res.status === 401) {
+        handleSessionExpired(undefined, authAtStart);
+        return {
+          ok: false,
+          status: 401,
+          data: rawData as T,
+          error: 'Your session expired — please sign in again.',
+        };
+      }
+      if (res.status === 429) {
+        const friendly = resolveBrain429Error(rawData as { error?: unknown; pinRequired?: unknown });
+        return {
+          ok: false,
+          status: 429,
+          data: rawData as T,
+          error: friendly,
+        };
+      }
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          data: rawData as T,
+          error:
+            res.status === 413
+              ? 'That file is too large to upload — please check the file and try again.'
+              : mapFriendlyApiError(rawData.error, fallbackError),
+        };
+      }
+      return {
+        ok: true,
+        status: res.status,
+        data: rawData as T,
+      };
+    },
+    [formatBrainNetworkError, handleSessionExpired, mapFriendlyApiError, resolveBrain429Error]
+  );
 
   useEffect(() => {
     const nextAcctId = account?.id || null;
@@ -422,6 +705,7 @@ export default function App() {
 
     const connectWs = () => {
       if (disposed || !authorizedForWs || pinRequiredRef.current) return;
+      const wsAuthAtOpen = getAuthCredentialSnapshot();
       try {
         if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
           return;
@@ -444,12 +728,48 @@ export default function App() {
         if (activeWsRef.current === ws) activeWsRef.current = null;
         if (disposed || pinRequiredRef.current) return;
         setWaitingReply(false);
+        if (ev.code === 4001) {
+          // Wait briefly (250ms, zero network call) in case this browser's own POST /api/auth/pin response
+          // is still writing the rotated token into localStorage; if credentials changed, reconnect seamlessly,
+          // otherwise lock out immediately without reconnecting with the dead token (prevents household IP 429!).
+          if (wsReconnectTimerRef.current) window.clearTimeout(wsReconnectTimerRef.current);
+          wsReconnectTimerRef.current = window.setTimeout(() => {
+            wsReconnectTimerRef.current = null;
+            if (disposed || pinRequiredRef.current) return;
+            const cur = getAuthCredentialSnapshot();
+            if ((cur.token !== wsAuthAtOpen.token || cur.pin !== wsAuthAtOpen.pin) && (cur.token || cur.pin)) {
+              connectWs();
+              return;
+            }
+            sessionEpochRef.current += 1;
+            clearSessionAuthIfMatching(wsAuthAtOpen);
+            authorizedForWs = false;
+            closeActiveWs();
+            clearWorkspaceSessionState();
+            setPinError('Your passcode was updated — please sign in with your new passcode.');
+            setSignInPromptOpen(true);
+            setPinLocked(true);
+          }, 250);
+          return;
+        }
         if (ev.code === 4401) {
+          const cur = getAuthCredentialSnapshot();
+          if ((cur.token !== wsAuthAtOpen.token || cur.pin !== wsAuthAtOpen.pin) && (cur.token || cur.pin)) {
+            // Another tab rotated passcode/credentials while this socket was connecting — reconnect with fresh credentials!
+            if (wsReconnectTimerRef.current) window.clearTimeout(wsReconnectTimerRef.current);
+            wsReconnectTimerRef.current = window.setTimeout(() => {
+              wsReconnectTimerRef.current = null;
+              connectWs();
+            }, 350);
+            return;
+          }
           sessionEpochRef.current += 1;
-          clearSessionAuth();
+          clearSessionAuthIfMatching(wsAuthAtOpen);
           authorizedForWs = false;
           closeActiveWs();
-          resetBrainState();
+          clearWorkspaceSessionState();
+          setPinError('Your session expired — please sign in again.');
+          setSignInPromptOpen(true);
           setPinLocked(true);
           return;
         }
@@ -457,8 +777,9 @@ export default function App() {
           sessionEpochRef.current += 1;
           authorizedForWs = false;
           closeActiveWs();
-          resetBrainState();
+          clearWorkspaceSessionState();
           setPinError('Too many attempts — please wait a moment and try again.');
+          setSignInPromptOpen(true);
           setPinLocked(true);
           return;
         }
@@ -495,7 +816,14 @@ export default function App() {
             setActivityStatus(st);
             if (!st.active) setWaitingReply(false);
           } else if (msg.type === 'profile_update') {
-            setProfile(msg.payload as UserProfile);
+            const incomingProfile = msg.payload as UserProfile;
+            if (profileSavesInFlightRef.current > 0) {
+              // Defer intermediate WS broadcasts while queued local profile saves are in flight so optimistic UI never flickers!
+              latestWsProfileRef.current = incomingProfile;
+            } else {
+              latestWsProfileRef.current = null;
+              setProfile(incomingProfile);
+            }
           } else if (msg.type === 'notification') {
             const n = msg.payload as { title: string; body: string };
             showBanner(n.title || assistantNameRef.current, n.body);
@@ -510,6 +838,8 @@ export default function App() {
           } else if (msg.type === 'audit_entry') {
             const entry = msg.payload as PrivacyAuditEntry;
             setAudit((prev) => [entry, ...prev].slice(0, 120));
+          } else if (msg.type === 'activity_update') {
+            setActivity(msg.payload as ActivityItem[]);
           } else if (msg.type === 'vault_update') {
             setVault(msg.payload as VaultEntryMeta[]);
           } else if (msg.type === 'memory_update') {
@@ -533,18 +863,27 @@ export default function App() {
 
     const refreshBootstrap = (attempt = 0) => {
       const reqEpoch = sessionEpochRef.current;
+      const profileSeqAtStart = profileSaveSeqRef.current;
+      const profileSavesInFlightAtStart = profileSavesInFlightRef.current;
+      const authAtStart = getAuthCredentialSnapshot();
       const isStale = () => disposed || reqEpoch !== sessionEpochRef.current;
       apiFetch('/api/bootstrap')
         .then(async (r) => {
           if (isStale()) return null;
           if (r.status === 401) {
+            const cur = getAuthCredentialSnapshot();
+            if ((cur.token !== authAtStart.token || cur.pin !== authAtStart.pin) && (cur.token || cur.pin)) {
+              // Another tab rotated credentials while bootstrap was in flight — retry cleanly with the new token!
+              refreshBootstrap();
+              return null;
+            }
             sessionEpochRef.current += 1;
-            const hadStoredCred = Boolean(getSessionToken() || getAccessPin());
-            // Immediately purge rejected token/PIN so tab switches never re-send stale credentials and self-lockout!
-            clearSessionAuth();
+            const hadStoredCred = Boolean(authAtStart.token || authAtStart.pin);
+            // Immediately purge rejected token/PIN (only if unchanged) so tab switches never re-send stale credentials!
+            clearSessionAuthIfMatching(authAtStart);
             authorizedForWs = false;
             closeActiveWs();
-            resetBrainState();
+            clearWorkspaceSessionState();
             setServerOffline(false);
             if (hadStoredCred) {
               setPinError('Your session expired — please sign in again.');
@@ -558,9 +897,10 @@ export default function App() {
             sessionEpochRef.current += 1;
             authorizedForWs = false;
             closeActiveWs();
-            resetBrainState();
+            clearWorkspaceSessionState();
             setServerOffline(false);
             setPinError('Too many attempts — please wait a moment and try again.');
+            setSignInPromptOpen(true);
             setPinLocked(true);
             setBootstrapped(true);
             return null;
@@ -598,14 +938,20 @@ export default function App() {
           if (data.vm) setVm(data.vm);
           setVault(data.vault || []);
           setAudit(data.audit || []);
+          setActivity(Array.isArray(data.activity) ? data.activity : []);
           setMemory(data.memory || []);
-          if (data.profile) setProfile(data.profile);
+          if (
+            data.profile &&
+            profileSavesInFlightAtStart === 0 &&
+            profileSeqAtStart === profileSaveSeqRef.current &&
+            profileSavesInFlightRef.current === 0
+          ) {
+            setProfile(data.profile);
+          }
           if (data.connectors) setConnectors(data.connectors);
           if (data.integrations) setIntegrations(data.integrations);
           if (typeof data.accessPin === 'string') setServerAccessPin(data.accessPin);
           else setServerAccessPin('');
-          if (typeof data.inviteCode === 'string') setInviteCode(data.inviteCode);
-          else setInviteCode('');
           if (Array.isArray(data.testers)) setTesters(data.testers);
           else setTesters([]);
           if (Array.isArray(data.feedbackItems)) setFeedbackItems(data.feedbackItems);
@@ -624,26 +970,28 @@ export default function App() {
               setNotificationsEnabled(serverHasSub);
               navigator.serviceWorker.ready
                 .then(async (reg) => {
-                  if (disposed) return;
+                  if (isStale() || pinRequiredRef.current) return;
                   const expectedKey = urlBase64ToUint8Array(data.push.publicKey);
                   let existingSub = await reg.pushManager.getSubscription();
+                  if (isStale() || pinRequiredRef.current) return;
                   if (existingSub && !pushServerKeyMatches(existingSub.options?.applicationServerKey, expectedKey)) {
                     await existingSub.unsubscribe().catch(() => {});
                     existingSub = null;
                   }
+                  if (isStale() || pinRequiredRef.current) return;
                   const sub =
                     existingSub ||
                     (await reg.pushManager.subscribe({
                       userVisibleOnly: true,
                       applicationServerKey: expectedKey as BufferSource,
                     }));
-                  if (sub && !disposed) {
+                  if (sub && !isStale() && !pinRequiredRef.current) {
                     const subRes = await apiFetch('/api/push/subscribe', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify(sub),
                     });
-                    if (!disposed) {
+                    if (!isStale() && !pinRequiredRef.current) {
                       if (subRes.ok) {
                         syncedPushKeyRef.current = syncMarker;
                         setNotificationsEnabled(true);
@@ -654,7 +1002,7 @@ export default function App() {
                   }
                 })
                 .catch(() => {
-                  if (!disposed && !serverHasSub) {
+                  if (!isStale() && !pinRequiredRef.current && !serverHasSub) {
                     setNotificationsEnabled(false);
                   }
                 });
@@ -676,7 +1024,13 @@ export default function App() {
           // Silently sync browser's real IANA timezone (e.g. America/Los_Angeles) so calendar times, reminders & clock are ALWAYS exact!
           try {
             const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-            if (browserTz && browserTz !== data.profile?.timeZone) {
+            if (
+              browserTz &&
+              browserTz !== data.profile?.timeZone &&
+              profileSavesInFlightAtStart === 0 &&
+              profileSeqAtStart === profileSaveSeqRef.current &&
+              profileSavesInFlightRef.current === 0
+            ) {
               apiFetch('/api/profile', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -684,7 +1038,16 @@ export default function App() {
               })
                 .then((r) => (r.ok ? r.json() : null))
                 .then((pData) => {
-                  if (!disposed && pData?.profile) setProfile(pData.profile);
+                  if (
+                    !isStale() &&
+                    !pinRequiredRef.current &&
+                    pData?.profile &&
+                    profileSavesInFlightAtStart === 0 &&
+                    profileSeqAtStart === profileSaveSeqRef.current &&
+                    profileSavesInFlightRef.current === 0
+                  ) {
+                    setProfile(pData.profile);
+                  }
                 })
                 .catch(() => {});
             }
@@ -692,34 +1055,102 @@ export default function App() {
             // ignore
           }
 
-          // If user already granted browser location permission, quietly refresh their neighborhood once per session (zero popup/nag!)
-          if (typeof navigator !== 'undefined' && navigator.geolocation && navigator.permissions?.query) {
+          // If user already has live location actively enabled AND browser permission is granted, quietly refresh their neighborhood
+          // once every 15m — NEVER silently re-enable or re-upload live GPS after the user explicitly clicked "Clear"!
+          if (
+            data.profile?.currentLocation &&
+            typeof navigator !== 'undefined' &&
+            navigator.geolocation &&
+            navigator.permissions?.query
+          ) {
+            const clearEpochAtStart = locationClearEpochRef.current;
+            const sessionEpochAtStart = sessionEpochRef.current;
             navigator.permissions
               .query({ name: 'geolocation' as PermissionName })
               .then((perm) => {
-                if (perm.state !== 'granted' || disposed) return;
+                if (
+                  perm.state !== 'granted' ||
+                  isStale() ||
+                  pinRequiredRef.current ||
+                  clearEpochAtStart !== locationClearEpochRef.current ||
+                  profileSavesInFlightAtStart !== 0 ||
+                  profileSeqAtStart !== profileSaveSeqRef.current ||
+                  profileSavesInFlightRef.current > 0
+                ) {
+                  return;
+                }
                 const lastUpdated = data.profile?.currentLocation?.updatedAt
                   ? new Date(data.profile.currentLocation.updatedAt).getTime()
                   : 0;
                 if (Date.now() - lastUpdated < 15 * 60_000) return;
                 navigator.geolocation.getCurrentPosition(
                   (pos) => {
-                    if (disposed) return;
+                    if (
+                      isStale() ||
+                      pinRequiredRef.current ||
+                      clearEpochAtStart !== locationClearEpochRef.current ||
+                      profileSavesInFlightAtStart !== 0 ||
+                      profileSeqAtStart !== profileSaveSeqRef.current ||
+                      profileSavesInFlightRef.current > 0
+                    ) {
+                      return;
+                    }
+                    const bgSeq = ++profileSaveSeqRef.current;
+                    profileSavesInFlightRef.current += 1;
                     const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-                    apiFetch('/api/location', {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({
-                        lat: pos.coords.latitude,
-                        lon: pos.coords.longitude,
-                        timeZone: tz,
-                      }),
-                    })
-                      .then((r) => (r.ok ? r.json() : null))
-                      .then((lData) => {
-                        if (!disposed && lData?.profile) setProfile(lData.profile);
-                      })
-                      .catch(() => {});
+                    const runBgLocRefresh = async () => {
+                      let appliedProfile = false;
+                      try {
+                        if (
+                          isStale() ||
+                          pinRequiredRef.current ||
+                          clearEpochAtStart !== locationClearEpochRef.current
+                        ) {
+                          return;
+                        }
+                        const r = await apiFetch('/api/location', {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({
+                            lat: pos.coords.latitude,
+                            lon: pos.coords.longitude,
+                            timeZone: tz,
+                          }),
+                        });
+                        const lData = r.ok ? await r.json().catch(() => null) : null;
+                        if (
+                          !isStale() &&
+                          !pinRequiredRef.current &&
+                          clearEpochAtStart === locationClearEpochRef.current &&
+                          lData?.profile
+                        ) {
+                          if (bgSeq === profileSaveSeqRef.current) {
+                            latestWsProfileRef.current = null;
+                            setProfile(lData.profile);
+                            appliedProfile = true;
+                          } else {
+                            latestWsProfileRef.current = lData.profile;
+                          }
+                        }
+                      } catch {
+                        // background refresh failure is non-fatal
+                      } finally {
+                        if (sessionEpochAtStart === sessionEpochRef.current) {
+                          profileSavesInFlightRef.current = Math.max(0, profileSavesInFlightRef.current - 1);
+                          if (
+                            profileSavesInFlightRef.current === 0 &&
+                            !appliedProfile &&
+                            latestWsProfileRef.current
+                          ) {
+                            const deferred = latestWsProfileRef.current;
+                            latestWsProfileRef.current = null;
+                            setProfile(deferred);
+                          }
+                        }
+                      }
+                    };
+                    const queued = profileSaveChainRef.current.catch(() => {}).then(runBgLocRefresh);
+                    profileSaveChainRef.current = queued.catch(() => {});
                   },
                   () => {},
                   { enableHighAccuracy: false, timeout: 8000, maximumAge: 600000 }
@@ -905,6 +1336,7 @@ export default function App() {
           receivedRedirectUri,
           onSuccess: async (publicToken, metadata) => {
             const oauthEpoch = sessionEpochRef.current;
+            const authAtStart = getAuthCredentialSnapshot();
             try {
               clearStoredPlaidToken();
               const ex = await apiFetch('/api/plaid/exchange', {
@@ -917,21 +1349,24 @@ export default function App() {
               });
               if (disposed || oauthEpoch !== sessionEpochRef.current || pinRequiredRef.current) return;
               if (ex.status === 401) {
-                clearStoredPendingConnectPrompt();
-                sessionEpochRef.current += 1;
-                clearSessionAuth();
-                closeActiveWs();
-                resetBrainState();
-                setWaitingReply(false);
-                setPinLocked(true);
+                handleSessionExpired(undefined, authAtStart);
                 return;
               }
               const exData = await ex.json().catch(() => ({}));
               if (disposed || oauthEpoch !== sessionEpochRef.current || pinRequiredRef.current) return;
+              if (ex.status === 429) {
+                const friendly = resolveBrain429Error(exData);
+                if (exData.pinRequired) return;
+                showBanner(assistantNameRef.current, friendly);
+                return;
+              }
               if (!ex.ok) {
                 showBanner(
                   assistantNameRef.current,
-                  exData.error || 'Could not finish connecting your bank via Plaid — please try again.'
+                  mapFriendlyApiError(
+                    exData.error,
+                    'Could not finish connecting your bank via Plaid — please try again.'
+                  )
                 );
               } else {
                 if (exData.connectors) setConnectors(exData.connectors);
@@ -1015,9 +1450,11 @@ export default function App() {
   useEffect(() => {
     if (activeView !== 'chat') return;
     setUnreadProactive(false);
+    if (jumpingToMsgRef.current || msgJumpScrollTimerRef.current) return;
     const hasConversationOrProactive = messages.some((m) => m.sender === 'user' || m.isProactive);
     if (!hasConversationOrProactive && !waitingReply) return;
     const t = setTimeout(() => {
+      if (jumpingToMsgRef.current || msgJumpScrollTimerRef.current) return;
       const container = chatScrollRef.current;
       if (container && container.scrollHeight > container.clientHeight + 24) {
         bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -1033,36 +1470,79 @@ export default function App() {
   ]);
 
   const handleSaveProfile = async (patch: Partial<UserProfile>) => {
+    const seq = ++profileSaveSeqRef.current;
+    const startEpoch = sessionEpochRef.current;
+    profileSavesInFlightRef.current += 1;
     const isStaticOnboardingPreview =
       typeof window !== 'undefined' &&
       new URLSearchParams(window.location.search).get('onboarding') === '1';
-    try {
-      const res = await apiFetch('/api/profile', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(patch),
-      });
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || 'Could not save your settings right now.');
+
+    const runSave = async () => {
+      let appliedProfile = false;
+      try {
+        if (startEpoch !== sessionEpochRef.current) {
+          throw new Error('stale_session');
+        }
+        const res = await authedJsonFetch<{ profile?: UserProfile }>(
+          '/api/profile',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(patch),
+          },
+          'Could not save your settings right now — please try again.'
+        );
+        if (res.ok) {
+          if (startEpoch === sessionEpochRef.current && res.data.profile) {
+            if (seq === profileSaveSeqRef.current) {
+              latestWsProfileRef.current = null;
+              setProfile(res.data.profile);
+              appliedProfile = true;
+            } else {
+              // Preserve earlier confirmed server snapshot so a subsequent queued failure still reconciles cleanly even without WS!
+              latestWsProfileRef.current = res.data.profile;
+            }
+          }
+          return;
+        }
+        if (isStaticOnboardingPreview && !res.stale && res.status !== 401) {
+          // Allow testing onboarding cleanly even on static GitHub Pages preview when local Mac server is offline
+          if (seq === profileSaveSeqRef.current && startEpoch === sessionEpochRef.current) {
+            latestWsProfileRef.current = null;
+            setProfile((prev) => ({ ...prev, ...patch }));
+            appliedProfile = true;
+          }
+          return;
+        }
+        if (!res.stale && res.status !== 401 && !(res.status === 429 && (res.data as { pinRequired?: boolean }).pinRequired)) {
+          showBanner(
+            assistantNameRef.current,
+            res.error || 'Could not save your settings right now — please try again.'
+          );
+        }
+        throw new Error(res.error || 'Could not save your settings right now — please try again.');
+      } finally {
+        if (startEpoch === sessionEpochRef.current) {
+          profileSavesInFlightRef.current = Math.max(0, profileSavesInFlightRef.current - 1);
+          if (profileSavesInFlightRef.current === 0 && !appliedProfile && latestWsProfileRef.current) {
+            const deferred = latestWsProfileRef.current;
+            latestWsProfileRef.current = null;
+            setProfile(deferred);
+          }
+        }
       }
-      const data = await res.json();
-      if (data.profile) setProfile(data.profile);
-    } catch (err) {
-      if (isStaticOnboardingPreview) {
-        // Allow testing onboarding cleanly even on static GitHub Pages preview when local Mac server is offline
-        setProfile((prev) => ({ ...prev, ...patch }));
-        return;
-      }
-      showBanner(
-        assistantNameRef.current,
-        err instanceof Error ? err.message : 'Could not save your settings right now — please try again.'
-      );
-      throw err;
-    }
+    };
+
+    // Serialize profile POSTs in strict tap order so an earlier cellular request can NEVER overwrite a newer choice on the server!
+    const queued = profileSaveChainRef.current.catch(() => {}).then(runSave);
+    profileSaveChainRef.current = queued.catch(() => {});
+    return queued;
   };
 
   const handleEnableNotifications = async () => {
+    const startEpoch = sessionEpochRef.current;
+    const acctId = account?.id || 'owner';
+    const isExpired = () => startEpoch !== sessionEpochRef.current || pinRequiredRef.current;
     try {
       if (typeof Notification === 'undefined') {
         setNotificationsEnabled(false);
@@ -1073,6 +1553,7 @@ export default function App() {
         return;
       }
       const perm = await Notification.requestPermission();
+      if (isExpired()) return;
       if (perm !== 'granted') {
         setNotificationsEnabled(false);
         showBanner(
@@ -1093,13 +1574,17 @@ export default function App() {
       }
       let activeVapidKey = vapidPublicKey;
       if (!activeVapidKey) {
-        const keyRes = await apiFetch('/api/push/public-key');
-        if (keyRes.ok) {
-          const keyData = await keyRes.json().catch(() => ({}));
-          if (typeof keyData.publicKey === 'string' && keyData.publicKey) {
-            activeVapidKey = keyData.publicKey;
-            setVapidPublicKey(activeVapidKey);
-          }
+        const keyRes = await authedJsonFetch<{ publicKey?: string; pinRequired?: boolean }>(
+          '/api/push/public-key',
+          undefined,
+          'Could not load push alert keys from Haven right now — please try again in a moment.'
+        );
+        if (isExpired() || keyRes.stale || keyRes.status === 401 || (keyRes.status === 429 && keyRes.data.pinRequired)) {
+          return;
+        }
+        if (keyRes.ok && typeof keyRes.data.publicKey === 'string' && keyRes.data.publicKey) {
+          activeVapidKey = keyRes.data.publicKey;
+          setVapidPublicKey(activeVapidKey);
         }
       }
       if (!activeVapidKey) {
@@ -1111,10 +1596,13 @@ export default function App() {
         return;
       }
       const reg = await navigator.serviceWorker.ready;
+      if (isExpired()) return;
       const expectedKey = urlBase64ToUint8Array(activeVapidKey);
       let existingSub = await reg.pushManager.getSubscription();
+      if (isExpired()) return;
       if (existingSub && !pushServerKeyMatches(existingSub.options?.applicationServerKey, expectedKey)) {
         await existingSub.unsubscribe().catch(() => {});
+        if (isExpired()) return;
         existingSub = null;
       }
       const sub =
@@ -1123,23 +1611,32 @@ export default function App() {
           userVisibleOnly: true,
           applicationServerKey: expectedKey as BufferSource,
         }));
-      const subRes = await apiFetch('/api/push/subscribe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(sub),
-      });
+      if (isExpired()) return;
+      const subRes = await authedJsonFetch<{ pinRequired?: boolean }>(
+        '/api/push/subscribe',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(sub),
+        },
+        'Could not register phone alerts with Haven right now — please tap Turn on alerts again.'
+      );
+      if (isExpired() || subRes.stale || subRes.status === 401 || (subRes.status === 429 && subRes.data.pinRequired)) {
+        return;
+      }
       if (!subRes.ok) {
         setNotificationsEnabled(false);
         showBanner(
           assistantNameRef.current,
-          'Could not register phone alerts with Haven right now — please tap Turn on phone alerts again.'
+          subRes.error || 'Could not register phone alerts with Haven right now — please tap Turn on alerts again.'
         );
         return;
       }
-      syncedPushKeyRef.current = `${account?.id || 'owner'}::${activeVapidKey}`;
+      syncedPushKeyRef.current = `${acctId}::${activeVapidKey}`;
       setNotificationsEnabled(true);
-      await apiFetch('/api/push/test', { method: 'POST' });
+      await authedJsonFetch('/api/push/test', { method: 'POST' });
     } catch {
+      if (isExpired()) return;
       setNotificationsEnabled(false);
       showBanner(
         assistantNameRef.current,
@@ -1149,20 +1646,20 @@ export default function App() {
   };
 
   const handleSendTestNotification = async () => {
-    try {
-      const res = await apiFetch('/api/push/test', { method: 'POST' });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.subscribers || !data.delivered) {
-        // Stale or missing server subscription -> recover automatically by re-registering!
-        setNotificationsEnabled(false);
-        await handleEnableNotifications();
-      }
-    } catch {
+    const res = await authedJsonFetch<{ subscribers?: number; delivered?: number; pinRequired?: boolean }>(
+      '/api/push/test',
+      { method: 'POST' },
+      'Could not send a test push alert right now — tap Turn on alerts to reconnect.'
+    );
+    if (res.stale || res.status === 401 || (res.status === 429 && res.data.pinRequired)) return;
+    if (res.status === 429) {
+      showBanner(assistantNameRef.current, res.error || 'Too many attempts — please wait a moment and try again.');
+      return;
+    }
+    if (!res.ok || !res.data.subscribers || !res.data.delivered) {
+      // Stale or missing server subscription -> recover automatically by re-registering!
       setNotificationsEnabled(false);
-      showBanner(
-        assistantNameRef.current,
-        'Could not send a test push alert right now — tap Turn on phone alerts to reconnect.'
-      );
+      await handleEnableNotifications();
     }
   };
 
@@ -1170,51 +1667,109 @@ export default function App() {
     resumeInChat?: boolean;
   }): Promise<{ ok: boolean; label?: string; error?: string }> => {
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      showBanner(assistantNameRef.current, 'This browser does not support location sharing — you can type your neighborhood in Personalize.');
+      showBanner(assistantNameRef.current, 'This browser does not support location sharing — you can type your home city in Settings.');
       return { ok: false, error: 'Location is not supported by this browser.' };
     }
+    const startEpoch = sessionEpochRef.current;
+    const clearEpochAtStart = locationClearEpochRef.current;
+    const isExpired = () => startEpoch !== sessionEpochRef.current || pinRequiredRef.current;
+    const wasCleared = () => clearEpochAtStart !== locationClearEpochRef.current;
     return new Promise((resolve) => {
       navigator.geolocation.getCurrentPosition(
-        async (pos) => {
-          try {
-            const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-            const res = await apiFetch('/api/location', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                lat: pos.coords.latitude,
-                lon: pos.coords.longitude,
-                timeZone: tz,
-              }),
-            });
-            const data = await res.json().catch(() => ({}));
-            if (!res.ok) {
-              const msg = data.error || 'Could not save your location right now.';
-              showBanner(assistantNameRef.current, msg);
-              resolve({ ok: false, error: msg });
-              return;
-            }
-            if (data.profile) setProfile(data.profile);
-            const label = data.profile?.currentLocation?.label || 'your current area';
-            showBanner(assistantNameRef.current, `Location updated — near ${label}.`);
-            if (opts?.resumeInChat) {
-              // Automatically re-answer the user's last travel/weather/nearby question now that location is saved!
-              const lastUser = [...messages].reverse().find((m) => m.sender === 'user')?.text?.trim();
-              const followUp = lastUser
-                ? `${lastUser} (using my current location)`
-                : 'Using my current location, can you update that answer?';
-              void sendMessage(followUp);
-            }
-            resolve({ ok: true, label });
-          } catch {
-            showBanner(assistantNameRef.current, 'Could not reach Haven to save your location.');
-            resolve({ ok: false, error: 'Network error saving location.' });
+        (pos) => {
+          if (isExpired()) {
+            resolve({ ok: false, error: 'Your session changed — please sign in again.' });
+            return;
           }
+          if (wasCleared()) {
+            resolve({ ok: false, error: 'Live location was cleared.' });
+            return;
+          }
+          const seq = ++profileSaveSeqRef.current;
+          profileSavesInFlightRef.current += 1;
+          const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+          const runLocSave = async () => {
+            let appliedProfile = false;
+            try {
+              if (isExpired()) {
+                resolve({ ok: false, error: 'Your session changed — please sign in again.' });
+                return;
+              }
+              if (wasCleared()) {
+                resolve({ ok: false, error: 'Live location was cleared.' });
+                return;
+              }
+              const res = await authedJsonFetch<{ profile?: UserProfile; pinRequired?: boolean }>(
+                '/api/location',
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    lat: pos.coords.latitude,
+                    lon: pos.coords.longitude,
+                    timeZone: tz,
+                  }),
+                },
+                'Could not save your location right now.'
+              );
+              if (isExpired() || res.stale) {
+                resolve({ ok: false, error: res.error || 'Your session changed — please sign in again.' });
+                return;
+              }
+              if (wasCleared()) {
+                resolve({ ok: false, error: 'Live location was cleared.' });
+                return;
+              }
+              if (!res.ok) {
+                const msg = res.error || 'Could not save your location right now.';
+                if (res.status !== 401 && !(res.status === 429 && res.data.pinRequired)) {
+                  showBanner(assistantNameRef.current, msg);
+                }
+                resolve({ ok: false, error: msg });
+                return;
+              }
+              if (res.data.profile) {
+                if (seq === profileSaveSeqRef.current) {
+                  latestWsProfileRef.current = null;
+                  setProfile(res.data.profile);
+                  appliedProfile = true;
+                } else {
+                  latestWsProfileRef.current = res.data.profile;
+                }
+              }
+              const label = res.data.profile?.currentLocation?.label || 'your current area';
+              showBanner(assistantNameRef.current, `Location updated — near ${label}.`);
+              if (opts?.resumeInChat && !isExpired()) {
+                // Automatically re-answer the user's last travel/weather/nearby question now that location is saved!
+                const lastUser = [...messages].reverse().find((m) => m.sender === 'user')?.text?.trim();
+                const followUp = lastUser
+                  ? `${lastUser} (using my current location)`
+                  : 'Using my current location, can you update that answer?';
+                void sendMessage(followUp);
+              }
+              resolve({ ok: true, label });
+            } finally {
+              if (startEpoch === sessionEpochRef.current) {
+                profileSavesInFlightRef.current = Math.max(0, profileSavesInFlightRef.current - 1);
+                if (profileSavesInFlightRef.current === 0 && !appliedProfile && latestWsProfileRef.current) {
+                  const deferred = latestWsProfileRef.current;
+                  latestWsProfileRef.current = null;
+                  setProfile(deferred);
+                }
+              }
+            }
+          };
+          const queued = profileSaveChainRef.current.catch(() => {}).then(runLocSave);
+          profileSaveChainRef.current = queued.catch(() => {});
         },
         (err) => {
+          if (isExpired()) {
+            resolve({ ok: false, error: 'Your session changed — please sign in again.' });
+            return;
+          }
           const msg =
             err.code === 1
-              ? 'Location access was blocked in your browser settings — you can enable it there or type your neighborhood in Personalize.'
+              ? 'Location access was blocked in your browser settings — you can enable it there or type your home city in Settings.'
               : 'Could not determine your location right now — please try again.';
           showBanner(assistantNameRef.current, msg);
           resolve({ ok: false, error: msg });
@@ -1225,20 +1780,54 @@ export default function App() {
   };
 
   const handleClearLocation = async () => {
-    try {
-      const res = await apiFetch('/api/location', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ clear: true }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && data.profile) {
-        setProfile(data.profile);
-        showBanner(assistantNameRef.current, 'Cleared your live location.');
+    locationClearEpochRef.current += 1;
+    const seq = ++profileSaveSeqRef.current;
+    const startEpoch = sessionEpochRef.current;
+    profileSavesInFlightRef.current += 1;
+    const runLocClear = async () => {
+      let appliedProfile = false;
+      try {
+        if (startEpoch !== sessionEpochRef.current) return;
+        const res = await authedJsonFetch<{ profile?: UserProfile; pinRequired?: boolean }>(
+          '/api/location',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ clear: true }),
+          },
+          'Could not clear your live location right now.'
+        );
+        if (res.stale || startEpoch !== sessionEpochRef.current) return;
+        if (!res.ok) {
+          if (res.status !== 401 && !(res.status === 429 && res.data.pinRequired)) {
+            showBanner(assistantNameRef.current, res.error || 'Could not clear your live location right now.');
+          }
+          return;
+        }
+        if (res.data.profile) {
+          if (seq === profileSaveSeqRef.current) {
+            latestWsProfileRef.current = null;
+            setProfile(res.data.profile);
+            appliedProfile = true;
+          } else {
+            latestWsProfileRef.current = res.data.profile;
+          }
+          showBanner(assistantNameRef.current, 'Cleared your live location.');
+        }
+      } finally {
+        if (startEpoch === sessionEpochRef.current) {
+          profileSavesInFlightRef.current = Math.max(0, profileSavesInFlightRef.current - 1);
+          if (profileSavesInFlightRef.current === 0 && !appliedProfile && latestWsProfileRef.current) {
+            const deferred = latestWsProfileRef.current;
+            latestWsProfileRef.current = null;
+            setProfile(deferred);
+          }
+        }
       }
-    } catch {
-      // ignore
-    }
+    };
+    const queued = profileSaveChainRef.current.catch(() => {}).then(runLocClear);
+    profileSaveChainRef.current = queued.catch(() => {});
+    return queued;
   };
 
   const sendMessage = async (textOverride?: string) => {
@@ -1246,6 +1835,7 @@ export default function App() {
     if (!body || waitingReply || inFlightCardIdsRef.current.has('__chat_send__')) return;
     inFlightCardIdsRef.current.add('__chat_send__');
     const epoch = sessionEpochRef.current;
+    const authAtStart = getAuthCredentialSnapshot();
     setWaitingReply(true);
     setActiveView('chat');
     const viewport = window.innerWidth < 640 ? 'mobile' : 'desktop';
@@ -1263,14 +1853,8 @@ export default function App() {
       });
       if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return;
       if (res.status === 401) {
-        sessionEpochRef.current += 1;
-        clearSessionAuth();
-        closeActiveWs();
-        resetBrainState();
         setWaitingReply(false);
-        setBrowserModalOpen(false);
-        setInteractiveConnectSession(null);
-        setPinLocked(true);
+        handleSessionExpired(undefined, authAtStart);
         return;
       }
       if (res.status === 429) {
@@ -1339,6 +1923,7 @@ export default function App() {
       clearStoredPendingConnectPrompt();
     };
     const epoch = sessionEpochRef.current;
+    const authAtStart = getAuthCredentialSnapshot();
     if (decision === 'allow') setWaitingReply(true);
     try {
       const res = await apiFetch(`/api/connect-prompt/${promptId}`, {
@@ -1349,16 +1934,12 @@ export default function App() {
       if (res.status === 401) {
         inFlightCardIdsRef.current.delete(promptId);
         if (epoch !== sessionEpochRef.current || pinRequiredRef.current) {
-          return { ok: false, error: 'Session expired' };
+          return { ok: false, error: 'Your session expired — please sign in again.' };
         }
-        clearPendingConnectState();
-        sessionEpochRef.current += 1;
-        clearSessionAuth();
-        closeActiveWs();
-        resetBrainState();
         setWaitingReply(false);
-        setPinLocked(true);
-        return { ok: false, error: 'Session expired' };
+        clearPendingConnectState();
+        handleSessionExpired(undefined, authAtStart);
+        return { ok: false, error: 'Your session expired — please sign in again.' };
       }
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
@@ -1439,14 +2020,25 @@ export default function App() {
     profile: UserProfile;
     memory: MemoryItem[];
     brain?: BrainSnapshot;
+    activity?: ActivityItem[];
+    audit?: PrivacyAuditEntry[];
     vault: VaultEntryMeta[];
     connectors: ConnectorsSnapshot;
+    integrations?: IntegrationReadiness;
     messages?: ChatMessage[];
   }) => {
     sessionEpochRef.current += 1;
     brainEpochRef.current += 1;
+    profileSaveSeqRef.current += 1;
+    profileSaveChainRef.current = Promise.resolve();
+    profileSavesInFlightRef.current = 0;
+    locationClearEpochRef.current += 1;
+    latestWsProfileRef.current = null;
     if (data.profile) setProfile(data.profile);
     if (data.memory) setMemory(data.memory);
+    if (Array.isArray(data.activity)) setActivity(data.activity);
+    else setActivity([]);
+    setAudit(Array.isArray(data.audit) ? data.audit : []);
     inFlightCardIdsRef.current.clear();
     retryableConnectedPromptIdsRef.current.clear();
     brainFetchSeqRef.current += 1;
@@ -1473,6 +2065,7 @@ export default function App() {
     clearStoredPendingConnectPrompt();
     if (data.vault) setVault(data.vault);
     if (data.connectors) setConnectors(data.connectors);
+    if (data.integrations) setIntegrations(data.integrations);
     if (Array.isArray(data.messages)) setMessages(data.messages);
   };
 
@@ -1485,6 +2078,7 @@ export default function App() {
     }
     inFlightCardIdsRef.current.add(approvalId);
     const epoch = sessionEpochRef.current;
+    const authAtStart = getAuthCredentialSnapshot();
     if (decision === 'approve') setWaitingReply(true);
     try {
       const res = await apiFetch(`/api/approval/${approvalId}`, {
@@ -1495,15 +2089,11 @@ export default function App() {
       if (res.status === 401) {
         inFlightCardIdsRef.current.delete(approvalId);
         if (epoch !== sessionEpochRef.current || pinRequiredRef.current) {
-          return { ok: false, error: 'Session expired' };
+          return { ok: false, error: 'Your session expired — please sign in again.' };
         }
-        sessionEpochRef.current += 1;
-        clearSessionAuth();
-        closeActiveWs();
-        resetBrainState();
         setWaitingReply(false);
-        setPinLocked(true);
-        return { ok: false, error: 'Session expired' };
+        handleSessionExpired(undefined, authAtStart);
+        return { ok: false, error: 'Your session expired — please sign in again.' };
       }
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
@@ -1571,6 +2161,7 @@ export default function App() {
       // ignore
     }
     const epoch = sessionEpochRef.current;
+    const authAtStart = getAuthCredentialSnapshot();
     try {
       const res = await apiFetch(`/api/proactive/${encodeURIComponent(messageId)}/action`, {
         method: 'POST',
@@ -1579,12 +2170,8 @@ export default function App() {
       });
       if (res.status === 401) {
         if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return;
-        sessionEpochRef.current += 1;
-        clearSessionAuth();
-        closeActiveWs();
-        resetBrainState();
-        setWaitingReply(false);
-        setPinLocked(true);
+        if (isPromptAction) setWaitingReply(false);
+        handleSessionExpired(undefined, authAtStart);
         return;
       }
       const data = (await res.json().catch(() => ({}))) as {
@@ -1627,45 +2214,27 @@ export default function App() {
     }
   };
 
-  const handleUnmuteProactiveSender = async (target: string) => {
-    const epoch = sessionEpochRef.current;
-    try {
-      const res = await apiFetch(`/api/proactive/muted?target=${encodeURIComponent(target)}`, {
+  const handleUnmuteProactiveSender = async (target: string): Promise<boolean> => {
+    const res = await authedJsonFetch<{ connectors?: ConnectorsSnapshot; pinRequired?: boolean }>(
+      `/api/proactive/muted?target=${encodeURIComponent(target)}`,
+      {
         method: 'DELETE',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ target }),
-      });
-      if (res.status === 401) {
-        if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return;
-        sessionEpochRef.current += 1;
-        clearSessionAuth();
-        closeActiveWs();
-        resetBrainState();
-        setPinLocked(true);
-        return;
+      },
+      'Could not unmute that sender right now.'
+    );
+    if (res.stale) return false;
+    if (!res.ok) {
+      if (res.status !== 401 && !(res.status === 429 && res.data.pinRequired)) {
+        showBanner(assistantNameRef.current, res.error || 'Could not unmute that sender right now.');
       }
-      const data = (await res.json().catch(() => ({}))) as {
-        error?: string;
-        pinRequired?: boolean;
-        connectors?: ConnectorsSnapshot;
-      };
-      if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return;
-      if (res.status === 429) {
-        const friendly = resolveBrain429Error(data);
-        if (!data.pinRequired) showBanner(assistantNameRef.current, friendly);
-        return;
-      }
-      if (!res.ok) {
-        showBanner(assistantNameRef.current, data.error || 'Could not unmute that sender right now.');
-        return;
-      }
-      if (data.connectors) {
-        setConnectors(data.connectors);
-      }
-    } catch {
-      if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return;
-      showBanner(assistantNameRef.current, 'Could not unmute that sender right now.');
+      return false;
     }
+    if (res.data.connectors) {
+      setConnectors(res.data.connectors);
+    }
+    return true;
   };
 
   const handleResolveCredential = async (
@@ -1677,6 +2246,7 @@ export default function App() {
     }
     inFlightCardIdsRef.current.add(promptId);
     const epoch = sessionEpochRef.current;
+    const authAtStart = getAuthCredentialSnapshot();
     if (payload.decision === 'approve') setWaitingReply(true);
     try {
       const res = await apiFetch(`/api/credential-prompt/${promptId}`, {
@@ -1687,15 +2257,11 @@ export default function App() {
       if (res.status === 401) {
         inFlightCardIdsRef.current.delete(promptId);
         if (epoch !== sessionEpochRef.current || pinRequiredRef.current) {
-          return { ok: false, error: 'Session expired' };
+          return { ok: false, error: 'Your session expired — please sign in again.' };
         }
-        sessionEpochRef.current += 1;
-        clearSessionAuth();
-        closeActiveWs();
-        resetBrainState();
         setWaitingReply(false);
-        setPinLocked(true);
-        return { ok: false, error: 'Session expired' };
+        handleSessionExpired(undefined, authAtStart);
+        return { ok: false, error: 'Your session expired — please sign in again.' };
       }
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
@@ -1756,6 +2322,7 @@ export default function App() {
     }
     inFlightCardIdsRef.current.add(promptId);
     const epoch = sessionEpochRef.current;
+    const authAtStart = getAuthCredentialSnapshot();
     if (payload.decision === 'submit' || payload.decision === 'approved_push') setWaitingReply(true);
     try {
       const res = await apiFetch(`/api/two-factor/${promptId}`, {
@@ -1765,14 +2332,10 @@ export default function App() {
       });
       if (res.status === 401) {
         if (epoch === sessionEpochRef.current && !pinRequiredRef.current) {
-          sessionEpochRef.current += 1;
-          clearSessionAuth();
-          closeActiveWs();
-          resetBrainState();
           setWaitingReply(false);
-          setPinLocked(true);
+          handleSessionExpired(undefined, authAtStart);
         }
-        return { ok: false, error: 'Your session expired — please unlock Haven and try again.' };
+        return { ok: false, error: 'Your session expired — please sign in again.' };
       }
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
@@ -1828,6 +2391,7 @@ export default function App() {
 
   const toggleTakeoverInternal = async (active: boolean): Promise<boolean> => {
     const epoch = sessionEpochRef.current;
+    const authAtStart = getAuthCredentialSnapshot();
     try {
       const res = await apiFetch('/api/vm/takeover', {
         method: 'POST',
@@ -1836,14 +2400,7 @@ export default function App() {
       });
       if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return false;
       if (res.status === 401) {
-        sessionEpochRef.current += 1;
-        clearSessionAuth();
-        closeActiveWs();
-        resetBrainState();
-        setWaitingReply(false);
-        setBrowserModalOpen(false);
-        setInteractiveConnectSession(null);
-        setPinLocked(true);
+        handleSessionExpired(undefined, authAtStart);
         return false;
       }
       const data = (await res.json().catch(() => ({}))) as {
@@ -1880,6 +2437,7 @@ export default function App() {
 
   const handleSendVmInput = async (payload: Record<string, unknown>) => {
     const epoch = sessionEpochRef.current;
+    const authAtStart = getAuthCredentialSnapshot();
     try {
       const res = await apiFetch('/api/vm/input', {
         method: 'POST',
@@ -1888,14 +2446,7 @@ export default function App() {
       });
       if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return;
       if (res.status === 401) {
-        sessionEpochRef.current += 1;
-        clearSessionAuth();
-        closeActiveWs();
-        resetBrainState();
-        setWaitingReply(false);
-        setBrowserModalOpen(false);
-        setInteractiveConnectSession(null);
-        setPinLocked(true);
+        handleSessionExpired(undefined, authAtStart);
         return;
       }
       const data = (await res.json().catch(() => ({}))) as {
@@ -1917,19 +2468,13 @@ export default function App() {
 
   const handleShredVm = async () => {
     const epoch = sessionEpochRef.current;
+    const authAtStart = getAuthCredentialSnapshot();
     const wasInteractiveConnect = interactiveConnectSession?.mode === 'connect';
     try {
       const res = await apiFetch('/api/vm/shred', { method: 'POST' });
       if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return;
       if (res.status === 401) {
-        sessionEpochRef.current += 1;
-        clearSessionAuth();
-        closeActiveWs();
-        resetBrainState();
-        setWaitingReply(false);
-        setBrowserModalOpen(false);
-        setInteractiveConnectSession(null);
-        setPinLocked(true);
+        handleSessionExpired(undefined, authAtStart);
         return;
       }
       const data = (await res.json().catch(() => ({}))) as {
@@ -1970,6 +2515,7 @@ export default function App() {
     bank: InteractiveBankTarget & { credentialPromptId?: string }
   ) => {
     const epoch = sessionEpochRef.current;
+    const authAtStart = getAuthCredentialSnapshot();
     const viewport = window.innerWidth < 640 ? 'mobile' : 'desktop';
     const res = await apiFetch('/api/connect/bank/interactive-open', {
       method: 'POST',
@@ -1978,15 +2524,10 @@ export default function App() {
     });
     if (res.status === 401) {
       if (epoch !== sessionEpochRef.current || pinRequiredRef.current) {
-        throw new Error('Your session expired — please unlock Haven and try again.');
+        throw new Error('Your session expired — please sign in again.');
       }
-      sessionEpochRef.current += 1;
-      clearSessionAuth();
-      closeActiveWs();
-      resetBrainState();
-      setWaitingReply(false);
-      setPinLocked(true);
-      throw new Error('Your session expired — please unlock Haven and try again.');
+      handleSessionExpired(undefined, authAtStart);
+      throw new Error('Your session expired — please sign in again.');
     }
     const data = (await res.json().catch(() => ({}))) as {
       error?: string;
@@ -2006,7 +2547,6 @@ export default function App() {
     if (data.vm) setVm(data.vm);
     if (data.frame) setModalFrame(data.frame);
     setConnectModalMode(null);
-    setDrawerOpen(false);
     setInteractiveConnectSession({
       siteName: bank.siteName,
       domain: bank.domain,
@@ -2019,17 +2559,13 @@ export default function App() {
     if (!interactiveConnectSession) return null;
     const target = interactiveConnectSession;
     const epoch = sessionEpochRef.current;
+    const authAtStart = getAuthCredentialSnapshot();
     if (target.mode === 'resume') {
       const res = await apiFetch('/api/vm/resume-after-signin', { method: 'POST' });
       if (res.status === 401) {
         if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return null;
-        sessionEpochRef.current += 1;
-        clearSessionAuth();
-        closeActiveWs();
-        resetBrainState();
-        setWaitingReply(false);
-        setPinLocked(true);
-        return 'Your session expired — please unlock Haven and try again.';
+        handleSessionExpired(undefined, authAtStart);
+        return 'Your session expired — please sign in again.';
       }
       const data = (await res.json().catch(() => ({}))) as {
         error?: string;
@@ -2057,13 +2593,8 @@ export default function App() {
     });
     if (res.status === 401) {
       if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return null;
-      sessionEpochRef.current += 1;
-      clearSessionAuth();
-      closeActiveWs();
-      resetBrainState();
-      setWaitingReply(false);
-      setPinLocked(true);
-      return 'Your session expired — please unlock Haven and try again.';
+      handleSessionExpired(undefined, authAtStart);
+      return 'Your session expired — please sign in again.';
     }
     const data = (await res.json().catch(() => ({}))) as {
       error?: string;
@@ -2109,6 +2640,7 @@ export default function App() {
     }
     closingBrowserModalRef.current = true;
     const epoch = sessionEpochRef.current;
+    const authAtStart = getAuthCredentialSnapshot();
     try {
       if (wasInteractiveConnect) {
         const res = await apiFetch('/api/vm/shred', {
@@ -2118,14 +2650,7 @@ export default function App() {
         });
         if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return;
         if (res.status === 401) {
-          sessionEpochRef.current += 1;
-          clearSessionAuth();
-          closeActiveWs();
-          resetBrainState();
-          setWaitingReply(false);
-          setBrowserModalOpen(false);
-          setInteractiveConnectSession(null);
-          setPinLocked(true);
+          handleSessionExpired(undefined, authAtStart);
           return;
         }
         const data = (await res.json().catch(() => ({}))) as {
@@ -2179,7 +2704,6 @@ export default function App() {
     const ok = await toggleTakeoverInternal(true);
     if (!ok) return;
     if (frame) setModalFrame((prev) => prev || frame);
-    setDrawerOpen(false);
     setInteractiveConnectSession({ siteName: site.siteName, domain: site.domain, mode: 'resume' });
     setBrowserModalOpen(true);
   };
@@ -2192,37 +2716,63 @@ export default function App() {
     } else if (frame) {
       setModalFrame(frame);
     }
-    setDrawerOpen(false);
     setBrowserModalOpen(true);
   };
 
   const handleToggleConnector = async (id: ConnectorId, enabled: boolean) => {
-    const res = await apiFetch(`/api/connectors/${id}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ enabled }),
-    });
-    const data = await res.json();
-    if (data.connectors) setConnectors(data.connectors);
+    const res = await authedJsonFetch<{ connectors?: ConnectorsSnapshot }>(
+      `/api/connectors/${encodeURIComponent(id)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      },
+      'Could not update that app right now — please try again.'
+    );
+    if (!res.ok) {
+      throw new Error(res.error || 'Could not update that app right now — please try again.');
+    }
+    if (res.data.connectors) setConnectors(res.data.connectors);
   };
 
   const handleSaveConfig = async (patch: Partial<EngineConfigClient>) => {
-    const res = await apiFetch('/api/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-    });
-    const data = await res.json();
-    if (data.config) setConfig(data.config);
+    const res = await authedJsonFetch<{ config?: EngineConfigClient }>(
+      '/api/config',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      },
+      'Could not save settings right now — please try again.'
+    );
+    if (!res.ok) {
+      throw new Error(res.error || 'Could not save settings right now — please try again.');
+    }
+    if (res.data.config) setConfig(res.data.config);
   };
 
   const handleTestConfig = async (patch: Partial<EngineConfigClient>) => {
-    const res = await apiFetch('/api/config/test', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-    });
-    return res.json();
+    const res = await authedJsonFetch<{ ok?: boolean; message?: string; models?: string[] }>(
+      '/api/config/test',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      },
+      'Could not test connection right now — please try again.'
+    );
+    if (!res.ok) {
+      return {
+        ok: false,
+        message: res.data.message || res.error || 'Could not test connection right now.',
+        models: res.data.models,
+      };
+    }
+    return {
+      ok: Boolean(res.data.ok),
+      message: res.data.message || (res.data.ok ? 'Connected!' : 'Could not connect.'),
+      models: res.data.models,
+    };
   };
 
   const handleAddVaultEntry = async (entry: {
@@ -2231,19 +2781,31 @@ export default function App() {
     pinnedDomains: string[];
     fields: Record<string, string>;
   }) => {
-    const res = await apiFetch('/api/vault', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(entry),
-    });
-    const data = await res.json();
-    if (data.entries) setVault(data.entries);
+    const res = await authedJsonFetch<{ entries?: VaultEntryMeta[] }>(
+      '/api/vault',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(entry),
+      },
+      'Could not save that login right now.'
+    );
+    if (!res.ok) {
+      throw new Error(res.error || 'Could not save that login right now.');
+    }
+    if (res.data.entries) setVault(res.data.entries);
   };
 
   const handleDeleteVaultEntry = async (id: string) => {
-    const res = await apiFetch(`/api/vault/${id}`, { method: 'DELETE' });
-    const data = await res.json();
-    if (data.entries) setVault(data.entries);
+    const res = await authedJsonFetch<{ entries?: VaultEntryMeta[] }>(
+      `/api/vault/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+      'Could not remove that login right now.'
+    );
+    if (!res.ok) {
+      throw new Error(res.error || 'Could not remove that login right now.');
+    }
+    if (res.data.entries) setVault(res.data.entries);
   };
 
   const handleAddMemory = async (item: {
@@ -2253,16 +2815,19 @@ export default function App() {
     subject?: string;
     relevantDate?: string;
   }) => {
-    const res = await apiFetch('/api/memory', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(item),
-    });
-    const data = await res.json().catch(() => ({}));
+    const res = await authedJsonFetch<{ items?: MemoryItem[] }>(
+      '/api/memory',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(item),
+      },
+      'Could not save that note.'
+    );
     if (!res.ok) {
-      throw new Error(data.error || 'Could not save that note.');
+      throw new Error(res.error || 'Could not save that note.');
     }
-    if (data.items) setMemory(data.items);
+    if (res.data.items) setMemory(res.data.items);
   };
 
   const handleUpdateMemory = async (
@@ -2277,54 +2842,37 @@ export default function App() {
       needsDetail?: string | null;
     }
   ) => {
-    const res = await apiFetch(`/api/memory/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-    });
-    const data = await res.json().catch(() => ({}));
+    const res = await authedJsonFetch<{ items?: MemoryItem[] }>(
+      `/api/memory/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      },
+      'Could not update that note.'
+    );
     if (!res.ok) {
-      throw new Error(data.error || 'Could not update that note.');
+      throw new Error(res.error || 'Could not update that note.');
     }
-    if (data.items) setMemory(data.items);
+    if (res.data.items) setMemory(res.data.items);
   };
 
   const handleDeleteMemory = async (id: string) => {
-    const res = await apiFetch(`/api/memory/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    const data = await res.json().catch(() => ({}));
+    const res = await authedJsonFetch<{ items?: MemoryItem[] }>(
+      `/api/memory/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+      'Could not remove that note.'
+    );
     if (!res.ok) {
-      throw new Error(data.error || 'Could not remove that note.');
+      throw new Error(res.error || 'Could not remove that note.');
     }
-    if (data.items) setMemory(data.items);
-  };
-
-  const formatBrainNetworkError = (err: unknown, fallback: string): string => {
-    if (err instanceof TypeError || (err instanceof Error && /failed to fetch|load failed|networkerror/i.test(err.message))) {
-      return 'Couldn’t reach Haven right now — please check your connection and try again.';
-    }
-    return err instanceof Error && err.message ? err.message : fallback;
-  };
-
-  const resolveBrain429Error = (data: { error?: unknown; pinRequired?: unknown }): string => {
-    const fallback = 'Too many attempts — please wait a moment and try again.';
-    const friendly =
-      typeof data.error === 'string' && data.error.trim() && data.error !== 'rate_limited'
-        ? data.error
-        : fallback;
-    if (data.pinRequired) {
-      sessionEpochRef.current += 1;
-      closeActiveWs();
-      resetBrainState();
-      setWaitingReply(false);
-      setPinError(friendly);
-      setPinLocked(true);
-    }
-    return friendly;
+    if (res.data.items) setMemory(res.data.items);
   };
 
   const fetchBrainSnapshot = async () => {
     const epoch = brainEpochRef.current;
     const seq = ++brainFetchSeqRef.current;
+    const authAtStart = getAuthCredentialSnapshot();
     setBrainLoading(true);
     setBrainError(null);
     try {
@@ -2332,11 +2880,7 @@ export default function App() {
       const data = await res.json().catch(() => ({}));
       if (epoch !== brainEpochRef.current || seq !== brainFetchSeqRef.current || pinRequiredRef.current) return;
       if (res.status === 401) {
-        sessionEpochRef.current += 1;
-        clearSessionAuth();
-        closeActiveWs();
-        resetBrainState();
-        setPinLocked(true);
+        handleSessionExpired(undefined, authAtStart);
         return;
       }
       if (res.status === 429) {
@@ -2371,31 +2915,28 @@ export default function App() {
     merged: number;
   }> => {
     const epoch = brainEpochRef.current;
+    const authAtStart = getAuthCredentialSnapshot();
     let res: Response;
     try {
       res = await apiFetch('/api/brain/sweep', {
         method: 'POST',
       });
     } catch (err) {
-      throw new Error(formatBrainNetworkError(err, 'Could not tidy brain notes right now.'));
+      throw new Error(formatBrainNetworkError(err, 'Could not organize your notes right now.'));
     }
     const data = await res.json().catch(() => ({}));
     if (epoch !== brainEpochRef.current || pinRequiredRef.current) {
       throw new Error('Your session changed — please sign in again.');
     }
     if (res.status === 401) {
-      sessionEpochRef.current += 1;
-      clearSessionAuth();
-      closeActiveWs();
-      resetBrainState();
-      setPinLocked(true);
+      handleSessionExpired(undefined, authAtStart);
       throw new Error('Your session expired — please sign in again.');
     }
     if (res.status === 429) {
       throw new Error(resolveBrain429Error(data));
     }
     if (!res.ok) {
-      throw new Error(data.error || 'Could not tidy brain notes right now.');
+      throw new Error(data.error || 'Could not organize your notes right now.');
     }
     if (data.brain) {
       brainFetchSeqRef.current += 1;
@@ -2417,6 +2958,7 @@ export default function App() {
     opts?: { createOnly?: boolean }
   ) => {
     const epoch = brainEpochRef.current;
+    const authAtStart = getAuthCredentialSnapshot();
     let res: Response;
     try {
       res = await apiFetch('/api/brain/note', {
@@ -2436,11 +2978,7 @@ export default function App() {
       throw new Error('Your session changed — please sign in again.');
     }
     if (res.status === 401) {
-      sessionEpochRef.current += 1;
-      clearSessionAuth();
-      closeActiveWs();
-      resetBrainState();
-      setPinLocked(true);
+      handleSessionExpired(undefined, authAtStart);
       throw new Error('Your session expired — please sign in again.');
     }
     if (res.status === 429) {
@@ -2459,6 +2997,7 @@ export default function App() {
 
   const handleDeleteBrainNote = async (notePath: string) => {
     const epoch = brainEpochRef.current;
+    const authAtStart = getAuthCredentialSnapshot();
     let res: Response;
     try {
       res = await apiFetch('/api/brain/note', {
@@ -2474,11 +3013,7 @@ export default function App() {
       throw new Error('Your session changed — please sign in again.');
     }
     if (res.status === 401) {
-      sessionEpochRef.current += 1;
-      clearSessionAuth();
-      closeActiveWs();
-      resetBrainState();
-      setPinLocked(true);
+      handleSessionExpired(undefined, authAtStart);
       throw new Error('Your session expired — please sign in again.');
     }
     if (res.status === 429) {
@@ -2495,24 +3030,64 @@ export default function App() {
     if (Array.isArray(data.memory)) setMemory(data.memory as MemoryItem[]);
   };
 
-  const openPrivacyTo = (tab: PrivacyDrawerTab) => {
-    setDrawerTab(tab);
-    setDrawerOpen(true);
+  useEffect(() => {
+    return () => {
+      if (msgJumpScrollTimerRef.current) window.clearTimeout(msgJumpScrollTimerRef.current);
+      if (msgJumpGuardTimerRef.current) window.clearTimeout(msgJumpGuardTimerRef.current);
+      if (msgHighlightTimerRef.current) window.clearTimeout(msgHighlightTimerRef.current);
+    };
+  }, []);
+
+  const openHavenHub = (tab: HavenHubTab = 'settings', opts?: { memoryId?: string }) => {
+    setHavenTab(tab);
+    if (opts?.memoryId) setFocusMemoryId(opts.memoryId);
+    setActiveView('haven');
+    if ((tab === 'memory' || tab === 'history') && !brainSnapshot && !brainLoading) {
+      void fetchBrainSnapshot();
+    }
+  };
+
+  const handleSelectHavenTab = (tab: HavenHubTab) => {
+    setHavenTab(tab);
+    if ((tab === 'memory' || tab === 'history') && !brainSnapshot && !brainLoading) {
+      void fetchBrainSnapshot();
+    }
+  };
+
+  const handleJumpToMessage = (messageId: string) => {
+    jumpingToMsgRef.current = true;
+    setActiveView('chat');
+    if (msgJumpScrollTimerRef.current) window.clearTimeout(msgJumpScrollTimerRef.current);
+    if (msgJumpGuardTimerRef.current) window.clearTimeout(msgJumpGuardTimerRef.current);
+    if (msgHighlightTimerRef.current) window.clearTimeout(msgHighlightTimerRef.current);
+    setHighlightedMsgId(messageId);
+    msgJumpScrollTimerRef.current = window.setTimeout(() => {
+      messageRefs.current.get(messageId)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      msgJumpScrollTimerRef.current = null;
+      msgJumpGuardTimerRef.current = window.setTimeout(() => {
+        jumpingToMsgRef.current = false;
+        msgJumpGuardTimerRef.current = null;
+      }, 260);
+    }, 90);
+    msgHighlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedMsgId((cur) => (cur === messageId ? null : cur));
+      msgHighlightTimerRef.current = null;
+    }, 2200);
   };
 
   const handleMenuNavigate = (dest: NavDestination) => {
     if (dest === 'chat') {
       setActiveView('chat');
-    } else if (dest === 'memory') {
-      setActiveView('memory');
-    } else if (dest === 'personalize') {
-      setActiveView('personalize');
+    } else if (dest === 'haven_settings') {
+      openHavenHub('settings');
+    } else if (dest === 'haven_memory') {
+      openHavenHub('memory');
     } else if (dest === 'apps') {
-      openPrivacyTo('apps');
-    } else if (dest === 'saved') {
-      openPrivacyTo('saved');
+      setActiveView('apps');
+    } else if (dest === 'logins') {
+      setActiveView('logins');
     } else if (dest === 'privacy') {
-      openPrivacyTo('story');
+      setActiveView('privacy');
     }
   };
 
@@ -2569,13 +3144,12 @@ export default function App() {
   const statusText = subtitle();
   const statusHasLeadingEmoji = /^[\p{Extended_Pictographic}]/u.test(statusText);
 
-  const currentNavDestination: NavDestination = drawerOpen
-    ? drawerTab === 'apps'
-      ? 'apps'
-      : drawerTab === 'saved'
-        ? 'saved'
-        : 'privacy'
-    : activeView;
+  const currentNavDestination: NavDestination =
+    activeView === 'haven'
+      ? havenTab === 'memory'
+        ? 'haven_memory'
+        : 'haven_settings'
+      : activeView;
 
   if (!bootstrapped) {
     return (
@@ -2609,10 +3183,9 @@ export default function App() {
       } else {
         setAccessPin(params.passcode.trim());
       }
-      if (data.account) setAccount(data.account);
       sessionEpochRef.current += 1;
       closeActiveWs();
-      resetBrainState();
+      clearWorkspaceSessionState({ nextAccount: data.account || null });
       setSignInPromptOpen(false);
       // Wait for bootstrap effect to hydrate profile.onboardingCompleted + flip pinRequired(false) atomically (zero flash!)
       setBootstrapTick((t) => t + 1);
@@ -2649,10 +3222,13 @@ export default function App() {
         setAccessPin('');
       }
       clearPendingInviteCode();
-      if (data.account) setAccount(data.account);
       sessionEpochRef.current += 1;
       closeActiveWs();
-      resetBrainState();
+      clearWorkspaceSessionState({
+        keepTextSize: params.textSize === 'large' ? 'large' : 'normal',
+        nextAccount: data.account || null,
+        nextUserName: params.name.trim(),
+      });
       // Persist guest-selected AA Large text size BEFORE bootstrapTick fetches /api/bootstrap (zero race!)
       if (params.textSize === 'large') {
         await apiFetch('/api/profile', {
@@ -2699,54 +3275,9 @@ export default function App() {
       // always complete sign-out cleanly
     }
     sessionEpochRef.current += 1;
-    inFlightCardIdsRef.current.clear();
-    retryableConnectedPromptIdsRef.current.clear();
     clearSessionAuth();
     closeActiveWs();
-    syncedPushKeyRef.current = '';
-    setNotificationsEnabled(false);
-    setDrawerOpen(false);
-    setMenuOpen(false);
-    setModalFrame(null);
-    setBrowserModalOpen(false);
-    setInteractiveConnectSession(null);
-    setWaitingReply(false);
-    setActivityStatus({ active: false, text: '' });
-    setPendingConnectPrompt(null);
-    setConnectModalMode(null);
-    setVm({
-      vmId: null,
-      status: 'sleeping',
-      region: 'local-isolated',
-      isolationType: 'Private browser session',
-      bootedAt: null,
-      idleSecondsRemaining: null,
-      currentUrl: null,
-      currentTitle: null,
-      activeDomains: [],
-      memoryWipedCount: 0,
-      lastFrame: null,
-    });
-    clearStoredPendingConnectPrompt();
-    setAccount(null);
-    setProfile({
-      userName: '',
-      assistantName: 'Haven',
-      avatarStyle: 'doorway',
-      textSize: 'normal',
-      onboardingCompleted: false,
-    });
-    setMessages([]);
-    setVault([]);
-    setMemory([]);
-    resetBrainState();
-    setAudit([]);
-    setConnectors({ connectors: [], nudgedKeys: [] });
-    setServerAccessPin('');
-    setInviteCode('');
-    setTesters([]);
-    setFeedbackItems([]);
-    setFeedbackOpen(false);
+    clearWorkspaceSessionState();
     setPinError(null);
     setSignInPromptOpen(true);
     setPinLocked(true);
@@ -2822,11 +3353,13 @@ export default function App() {
           needsAuth={pinRequired}
           openSignInInitially={signInPromptOpen}
           authNotice={pinError}
+          authedFetch={authedJsonFetch}
           onRegisterWorkspace={handleRegisterWorkspace}
           onSignInWorkspace={handleSignInWorkspace}
           onSaveProfile={handleSaveProfile}
           onConnectorsUpdated={setConnectors}
           onVaultUpdated={setVault}
+          onDeleteVaultEntry={handleDeleteVaultEntry}
           onIntegrationsUpdated={setIntegrations}
           onStartInteractiveBank={handleStartInteractiveBank}
           onBackupRestored={handleBackupRestored}
@@ -2871,94 +3404,97 @@ export default function App() {
 
       {/* Edge-to-Edge Native App Shell on iPhone, Framed Porcelain Sheet on Desktop */}
       <div className="h-full w-full max-w-[660px] bg-white sm:rounded-[30px] sm:border sm:border-black/[0.06] sm:shadow-[0_26px_80px_-28px_rgba(24,24,27,0.16)] flex flex-col overflow-hidden pt-[env(safe-area-inset-top)]">
-        {/* Native Centered-Profile App Bar with Clear Labeled Menu & Feedback Buttons */}
-        <header className="shrink-0 px-3 sm:px-4 pt-1.5 pb-1.5 sm:pt-2.5 sm:pb-2.5 bg-white/95 backdrop-blur-md border-b border-black/[0.06] grid grid-cols-[1fr_auto_1fr] gap-1 items-center z-20">
-          {/* Left: Clear Labeled Menu Button (44px+ touch target, zero icon mystery!) */}
-          <div className="flex items-center justify-start">
-            <button
-              type="button"
-              onClick={() => setMenuOpen(true)}
-              className="relative h-11 px-3 rounded-2xl bg-[#F5F4F0] hover:bg-[#EAE8E0] text-[#18181B] inline-flex items-center gap-1.5 font-semibold text-[14px] transition active:scale-[0.96]"
-              title="Open menu"
-              aria-label="Open menu"
-            >
-              <Menu className="w-5 h-5 stroke-[2.1] shrink-0" />
-              <span>Menu</span>
-              {unreadProactive && activeView !== 'chat' && (
-                <span className="absolute top-1.5 right-1.5 h-2.5 w-2.5 rounded-full bg-[#1D6F52] ring-2 ring-[#F5F4F0]" />
-              )}
-            </button>
-          </div>
-
-          {/* Center: Living Animated Avatar + Custom Name + Live Transparent Status */}
-          <button
-            type="button"
-            onClick={() => setActiveView((v) => (v === 'personalize' ? 'chat' : 'personalize'))}
-            className="flex flex-col items-center justify-center min-w-0 max-w-[164px] sm:max-w-[260px] group py-0.5 rounded-2xl hover:bg-[#F7F6F1]/80 transition px-1.5"
-            title={`Customize ${assistantName}`}
-            aria-label={`${assistantName} profile — tap to personalize`}
-          >
-            <HavenAvatar
-              size="md"
-              styleVariant={profile.avatarStyle}
-              mood={isWorking ? 'thinking' : 'idle'}
-            />
-            <h1
-              className={`mt-1 font-semibold tracking-[-0.02em] text-[#18181B] leading-tight truncate max-w-full ${
-                isLarge ? 'text-[18px]' : 'text-[16px]'
-              }`}
-            >
-              {assistantName}
-            </h1>
-            <div
-              className={`mt-0.5 inline-flex items-center gap-1.5 max-w-full px-2.5 py-0.5 rounded-full transition ${
-                isWorking
-                  ? 'bg-[#EEF6F1] text-[#174A38] font-medium'
-                  : 'text-zinc-600'
-              } ${isLarge ? 'text-[13.5px]' : 'text-[12.5px]'}`}
-            >
-              {(!isWorking || !statusHasLeadingEmoji) && (
-                <span
-                  className={`h-2 w-2 rounded-full shrink-0 ${
-                    isWorking ? 'bg-[#1D6F52] animate-pulse' : 'bg-[#1D6F52]'
-                  }`}
-                />
-              )}
-              <span className="truncate">{statusText}</span>
-            </div>
-          </button>
-
-          {/* Right: Live Browser View When Active, Otherwise Always-Reachable Feedback Button */}
-          <div className="flex items-center justify-end">
-            {vmIsLive ? (
-              <button
-                type="button"
-                onClick={() => handleOpenBrowser(vm.lastFrame || undefined, false)}
-                className="h-11 px-3 rounded-2xl bg-[#EEF6F1] hover:bg-[#DFEFE5] text-[#174A38] inline-flex items-center justify-center gap-1.5 text-[13px] font-semibold transition"
-                title="View active private browser"
-                aria-label="View active private browser"
-              >
-                <AppWindow className="w-[18px] h-[18px] stroke-[2]" />
-                <span className="hidden sm:inline">View</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setFeedbackOpen(true)}
-                className="h-11 px-2.5 sm:px-3 rounded-2xl bg-[#F5F4F0] hover:bg-[#EAE8E0] text-[#18181B] inline-flex items-center justify-center gap-1.5 text-[13px] sm:text-[13.5px] font-semibold transition active:scale-[0.96] whitespace-nowrap"
-                title="Send feedback or feature request"
-                aria-label="Send feedback or feature request"
-              >
-                <MessageSquarePlus className="w-4 h-4 text-[#146C4B] stroke-[2.1] shrink-0" />
-                <span>Feedback</span>
-              </button>
-            )}
-          </div>
-        </header>
-
-        {/* Main Screen: Messages, Personalize, or Memory */}
+        {/* Main Screen: Single Unified Shell (Sub-views own their single clean [← Chat] bar — zero double headers!) */}
         {activeView === 'chat' ? (
           <>
+            {/* Native Centered-Profile Chat Header */}
+            <header className="shrink-0 px-3 sm:px-4 pt-1.5 pb-1.5 sm:pt-2.5 sm:pb-2.5 bg-white/95 backdrop-blur-md border-b border-black/[0.06] grid grid-cols-[minmax(84px,1fr)_auto_minmax(84px,1fr)] gap-1.5 items-center z-20">
+              {/* Left: Clear Labeled Menu Button */}
+              <div className="flex items-center justify-start">
+                <button
+                  type="button"
+                  onClick={() => setMenuOpen(true)}
+                  className="relative h-11 px-3 rounded-2xl bg-[#F5F4F0] hover:bg-[#EAE8E0] text-[#18181B] inline-flex items-center gap-1.5 font-semibold text-[14px] transition active:scale-[0.96]"
+                  title="Open menu"
+                  aria-label="Open menu"
+                >
+                  <Menu className="w-5 h-5 stroke-[2.1] shrink-0" />
+                  <span>Menu</span>
+                  {unreadProactive && (
+                    <span className="absolute top-1.5 right-1.5 h-2.5 w-2.5 rounded-full bg-[#1D6F52] ring-2 ring-[#F5F4F0]" />
+                  )}
+                </button>
+              </div>
+
+              {/* Center: Living Avatar + Tappable Contact Name (›) + Live Status */}
+              <button
+                type="button"
+                onClick={() => openHavenHub('settings')}
+                className="flex flex-col items-center justify-center min-w-0 max-w-[178px] sm:max-w-[260px] group py-0.5 rounded-2xl hover:bg-[#F7F6F1] active:scale-[0.98] transition px-2"
+                title={`Open ${assistantName} settings, history and memory`}
+                aria-label={`${assistantName} — tap for settings, history and memory`}
+              >
+                <HavenAvatar
+                  size="md"
+                  styleVariant={profile.avatarStyle}
+                  mood={isWorking ? 'thinking' : 'idle'}
+                />
+                <div className="mt-1 inline-flex items-center gap-0.5 max-w-full">
+                  <h1
+                    className={`font-semibold tracking-[-0.02em] text-[#18181B] leading-tight truncate ${
+                      isLarge ? 'text-[18px]' : 'text-[16px]'
+                    }`}
+                  >
+                    {assistantName}
+                  </h1>
+                  <ChevronRight className="w-3.5 h-3.5 text-zinc-400 group-hover:text-zinc-700 shrink-0 transition" />
+                </div>
+                <div
+                  className={`mt-0.5 inline-flex items-center gap-1.5 max-w-full px-2 py-0.5 rounded-full transition ${
+                    isWorking
+                      ? 'bg-[#EEF6F1] text-[#174A38] font-medium'
+                      : 'text-zinc-600'
+                  } ${isLarge ? 'text-[13.5px]' : 'text-[12.5px]'}`}
+                >
+                  {(!isWorking || !statusHasLeadingEmoji) && (
+                    <span
+                      className={`h-2 w-2 rounded-full shrink-0 ${
+                        isWorking ? 'bg-[#1D6F52] animate-pulse' : 'bg-[#1D6F52]'
+                      }`}
+                    />
+                  )}
+                  <span className="truncate">{statusText}</span>
+                </div>
+              </button>
+
+              {/* Right: Live Browser Watch When Active, Otherwise Always-Reachable Feedback Button */}
+              <div className="flex items-center justify-end">
+                {vmIsLive ? (
+                  <button
+                    type="button"
+                    onClick={() => handleOpenBrowser(vm.lastFrame || undefined, false)}
+                    className="h-11 px-3 rounded-2xl bg-[#EEF6F1] hover:bg-[#DFEFE5] text-[#174A38] inline-flex items-center justify-center gap-1.5 text-[13.5px] font-semibold transition whitespace-nowrap"
+                    title="Watch active private browser"
+                    aria-label="Watch active private browser"
+                  >
+                    <AppWindow className="w-[18px] h-[18px] stroke-[2] shrink-0" />
+                    <span>Watch</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setFeedbackOpen(true)}
+                    className="h-11 px-2.5 sm:px-3 rounded-2xl bg-[#F5F4F0] hover:bg-[#EAE8E0] text-[#18181B] inline-flex items-center justify-center gap-1.5 text-[13px] sm:text-[13.5px] font-semibold transition active:scale-[0.96] whitespace-nowrap"
+                    title="Send feedback or feature request"
+                    aria-label="Send feedback or feature request"
+                  >
+                    <MessageSquarePlus className="w-4 h-4 text-[#146C4B] stroke-[2.1] shrink-0" />
+                    <span>Feedback</span>
+                  </button>
+                )}
+              </div>
+            </header>
+
             {serverOffline && (
               <div className="shrink-0 mx-3.5 sm:mx-5 mt-2.5 rounded-[20px] bg-[#FAF8F4] border border-amber-300/70 p-3.5 flex items-center justify-between gap-3 shadow-xs">
                 <div className="text-[14px] font-medium text-[#18181B]">
@@ -2975,11 +3511,11 @@ export default function App() {
             )}
 
             <main ref={chatScrollRef} className="flex-1 overflow-y-auto px-4 sm:px-6 pt-4 pb-5">
-              {/* Quiet Trust Strip — Name & Look live cleanly inside Menu after onboarding! */}
+              {/* Quiet Trust Strip */}
               <div className="flex flex-col items-center text-center pb-3 mb-2">
                 <button
                   type="button"
-                  onClick={() => openPrivacyTo('story')}
+                  onClick={() => setActiveView('privacy')}
                   className={`min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#F7F5F0] hover:bg-[#EAE8E0] text-zinc-700 font-medium transition ${
                     isLarge ? 'text-[14.5px]' : 'text-[13px]'
                   }`}
@@ -3001,40 +3537,53 @@ export default function App() {
                   const next = messages[idx + 1];
                   const isFirstInGroup = !prev || prev.sender !== msg.sender || Boolean(msg.isProactive);
                   const isLastInGroup = !next || next.sender !== msg.sender || Boolean(next?.isProactive);
+                  const isJumpHighlighted = highlightedMsgId === msg.id;
                   return (
-                    <MessageBubble
+                    <div
                       key={msg.id}
-                      message={msg}
-                      isFirstInGroup={isFirstInGroup}
-                      isLastInGroup={isLastInGroup}
-                      avatarStyle={profile.avatarStyle}
-                      assistantName={assistantName}
-                      largeText={isLarge}
-                      onOpenBrowser={handleOpenBrowser}
-                      onOpenManualSignIn={handleOpenManualSignIn}
-                      onLaunchInteractiveSite={(site) => {
-                        void handleStartInteractiveBank(site).catch((err) => {
-                          showBanner(
-                            assistantNameRef.current,
-                            err instanceof Error
-                              ? err.message
-                              : `Could not open ${site.siteName} right now — please try again.`
-                          );
-                        });
+                      ref={(el) => {
+                        if (el) messageRefs.current.set(msg.id, el);
+                        else messageRefs.current.delete(msg.id);
                       }}
-                      onResolveApproval={handleResolveApproval}
-                      onResolveCredential={handleResolveCredential}
-                      onResolveTwoFactor={handleResolveTwoFactor}
-                      onRequestPermissionSheet={handleOpenRealConnectFromCard}
-                      onDismissConnect={(id) => handleResolveConnect(id, 'dismiss')}
-                      onOpenPrivacy={() => openPrivacyTo('story')}
-                      hasLocation={Boolean(profile.currentLocation || profile.homeLocation?.trim())}
-                      onShareLocation={() => handleShareLocation({ resumeInChat: true })}
-                      isLatestMessage={idx === messages.length - 1 && !waitingReply}
-                      onQuickReply={(replyText) => void sendMessage(replyText)}
-                      onProactiveAction={handleProactiveAction}
-                      onOpenMemory={() => setActiveView('memory')}
-                    />
+                      className={
+                        isJumpHighlighted
+                          ? 'rounded-[24px] ring-2 ring-[#146C4B]/40 bg-[#EEF6F1]/55 px-1.5 -mx-1.5 transition'
+                          : undefined
+                      }
+                    >
+                      <MessageBubble
+                        message={msg}
+                        isFirstInGroup={isFirstInGroup}
+                        isLastInGroup={isLastInGroup}
+                        avatarStyle={profile.avatarStyle}
+                        assistantName={assistantName}
+                        largeText={isLarge}
+                        onOpenBrowser={handleOpenBrowser}
+                        onOpenManualSignIn={handleOpenManualSignIn}
+                        onLaunchInteractiveSite={(site) => {
+                          void handleStartInteractiveBank(site).catch((err) => {
+                            showBanner(
+                              assistantNameRef.current,
+                              err instanceof Error
+                                ? err.message
+                                : `Could not open ${site.siteName} right now — please try again.`
+                            );
+                          });
+                        }}
+                        onResolveApproval={handleResolveApproval}
+                        onResolveCredential={handleResolveCredential}
+                        onResolveTwoFactor={handleResolveTwoFactor}
+                        onRequestPermissionSheet={handleOpenRealConnectFromCard}
+                        onDismissConnect={(id) => handleResolveConnect(id, 'dismiss')}
+                        onOpenPrivacy={() => setActiveView('privacy')}
+                        hasLocation={Boolean(profile.currentLocation || profile.homeLocation?.trim())}
+                        onShareLocation={() => handleShareLocation({ resumeInChat: true })}
+                        isLatestMessage={idx === messages.length - 1 && !waitingReply}
+                        onQuickReply={(replyText) => void sendMessage(replyText)}
+                        onProactiveAction={handleProactiveAction}
+                        onOpenMemory={() => openHavenHub('memory')}
+                      />
+                    </div>
                   );
                 })}
 
@@ -3123,10 +3672,15 @@ export default function App() {
               </form>
             </footer>
           </>
-        ) : activeView === 'personalize' ? (
-          <PersonalizeView
+        ) : activeView === 'haven' ? (
+          <HavenHubView
+            activeTab={havenTab}
+            onSelectTab={handleSelectHavenTab}
             profile={profile}
-            onSave={handleSaveProfile}
+            isWorking={isWorking}
+            unreadChat={unreadProactive}
+            onBackToChat={() => setActiveView('chat')}
+            onSaveProfile={handleSaveProfile}
             onShareLocation={handleShareLocation}
             onClearLocation={handleClearLocation}
             notificationsEnabled={notificationsEnabled}
@@ -3134,40 +3688,94 @@ export default function App() {
             onSendTestNotification={handleSendTestNotification}
             mutedProactiveSenders={connectors.mutedProactiveSenders || []}
             onUnmuteProactiveSender={handleUnmuteProactiveSender}
-            onBackToChat={() => setActiveView('chat')}
-          />
-        ) : (
-          <MemoryView
-            items={memory}
-            assistantName={assistantName}
-            largeText={isLarge}
-            onAdd={handleAddMemory}
-            onUpdate={handleUpdateMemory}
-            onDelete={handleDeleteMemory}
-            onBackToChat={() => setActiveView('chat')}
+            integrations={integrations}
+            activity={activity}
+            messages={messages}
+            onJumpToMessage={handleJumpToMessage}
+            memory={memory}
+            brain={brainSnapshot}
+            focusMemoryId={focusMemoryId}
+            onClearFocusMemory={() => setFocusMemoryId(null)}
+            onAddMemory={handleAddMemory}
+            onUpdateMemory={handleUpdateMemory}
+            onDeleteMemory={handleDeleteMemory}
             onStartChatWithPrompt={(promptText) => {
               setActiveView('chat');
               setInput(promptText);
             }}
+            onSweepBrain={handleSweepBrain}
             onOpenBrainInspector={handleOpenBrainInspector}
+          />
+        ) : activeView === 'apps' ? (
+          <ConnectedAppsView
+            connectors={connectors}
+            vault={vault}
+            integrations={integrations}
+            largeText={isLarge}
+            unreadChat={unreadProactive}
+            onToggleConnector={handleToggleConnector}
+            onOpenRealConnect={(mode) => setConnectModalMode(mode)}
+            onBackToChat={() => setActiveView('chat')}
+          />
+        ) : activeView === 'logins' ? (
+          <SavedLoginsView
+            vault={vault}
+            largeText={isLarge}
+            unreadChat={unreadProactive}
+            onAddVaultEntry={handleAddVaultEntry}
+            onDeleteVaultEntry={handleDeleteVaultEntry}
+            onBackToChat={() => setActiveView('chat')}
+          />
+        ) : (
+          <PrivacyAccountView
+            profile={profile}
+            account={account}
+            testers={testers}
+            onTestersUpdated={setTesters}
+            feedbackItems={feedbackItems}
+            onFeedbackUpdated={setFeedbackItems}
+            onSignOut={handleSignOut}
+            authedFetch={authedJsonFetch}
+            config={config}
+            audit={audit}
+            integrations={integrations}
+            accessPin={serverAccessPin}
+            onAccessPinChanged={(nextPin, nextToken) => {
+              if (nextToken && getSessionToken()) {
+                setSessionToken(nextToken);
+              }
+              if (account?.role === 'owner') {
+                setServerAccessPin(nextPin);
+                if (getAccessPin()) {
+                  setAccessPin(nextPin);
+                }
+              }
+            }}
+            onIntegrationsUpdated={setIntegrations}
+            vm={vm}
+            onBackupRestored={handleBackupRestored}
+            onSaveConfig={handleSaveConfig}
+            onTestConfig={handleTestConfig}
+            onShredVm={handleShredVm}
+            onReplayOnboarding={() => void handleSaveProfile({ onboardingCompleted: false }).catch(() => {})}
+            unreadChat={unreadProactive}
+            onBackToChat={() => setActiveView('chat')}
           />
         )}
       </div>
 
-      {/* Left Sandwich Navigation Menu Drawer */}
+      {/* Streamlined Left Navigation Menu Drawer */}
       <NavMenuDrawer
         open={menuOpen}
         onClose={() => setMenuOpen(false)}
         activeDestination={currentNavDestination}
         onNavigate={handleMenuNavigate}
         profile={profile}
-        onToggleTextSize={(size) => void handleSaveProfile({ textSize: size })}
         memoryCount={memory.length}
         connectedAppsCount={connectedCount}
         savedVaultCount={vault.length}
         unreadChat={unreadProactive}
         isWorking={isWorking}
-        onOpenFeedback={() => setFeedbackOpen(true)}
         unreadFeedbackCount={
           account?.role === 'owner'
             ? feedbackItems.filter((f) => f.status === 'new').length
@@ -3177,12 +3785,14 @@ export default function App() {
 
       {/* Official Connection Modal (Google OAuth, Plaid Link, Apple Calendar) */}
       <RealConnectModal
+        key={account?.id || 'guest'}
         mode={connectModalMode}
         assistantName={assistantName}
         largeText={isLarge}
         integrations={integrations}
         vault={vault}
         connectors={connectors.connectors}
+        authedFetch={authedJsonFetch}
         onClose={() => {
           setConnectModalMode(null);
           setPendingConnectPrompt(null);
@@ -3221,48 +3831,6 @@ export default function App() {
         onShred={handleShredVm}
       />
 
-      {/* Privacy, Connected Apps & Saved Info Drawer */}
-      <PrivacyDrawer
-        open={drawerOpen}
-        initialTab={drawerTab}
-        profile={profile}
-        account={account}
-        inviteCode={inviteCode}
-        testers={testers}
-        onTestersUpdated={setTesters}
-        feedbackItems={feedbackItems}
-        onFeedbackUpdated={setFeedbackItems}
-        onSignOut={handleSignOut}
-        onClose={() => setDrawerOpen(false)}
-        config={config}
-        vault={vault}
-        audit={audit}
-        connectors={connectors}
-        integrations={integrations}
-        accessPin={serverAccessPin}
-        onAccessPinChanged={(nextPin) => {
-          if (account?.role === 'owner') {
-            setServerAccessPin(nextPin);
-            setAccessPin(nextPin);
-          }
-        }}
-        onIntegrationsUpdated={setIntegrations}
-        notificationsEnabled={notificationsEnabled}
-        onEnableNotifications={handleEnableNotifications}
-        onSendTestNotification={handleSendTestNotification}
-        vm={vm}
-        onToggleConnector={handleToggleConnector}
-        onOpenRealConnect={(mode) => setConnectModalMode(mode)}
-        onBackupRestored={handleBackupRestored}
-        onSaveConfig={handleSaveConfig}
-        onTestConfig={handleTestConfig}
-        onAddVaultEntry={handleAddVaultEntry}
-        onDeleteVaultEntry={handleDeleteVaultEntry}
-        onShredVm={handleShredVm}
-        onReplayOnboarding={() => void handleSaveProfile({ onboardingCompleted: false })}
-        onOpenBrainInspector={handleOpenBrainInspector}
-      />
-
       {/* Buried Linked-Markdown Brain Inspector & Editor */}
       <BrainInspectorModal
         open={brainOpen}
@@ -3285,14 +3853,14 @@ export default function App() {
         onClose={() => setFeedbackOpen(false)}
         pageContext={activeView}
         largeText={isLarge}
+        authedFetch={authedJsonFetch}
         onSubmitted={() => {
           if (account?.role === 'owner') {
-            apiFetch('/api/admin/feedback')
-              .then((r) => (r.ok ? r.json() : null))
-              .then((d) => {
-                if (Array.isArray(d?.items)) setFeedbackItems(d.items);
-              })
-              .catch(() => {});
+            void authedJsonFetch<{ items?: FeedbackItem[] }>('/api/admin/feedback').then((res) => {
+              if (!res.stale && res.ok && Array.isArray(res.data?.items)) {
+                setFeedbackItems(res.data.items);
+              }
+            });
           }
         }}
       />

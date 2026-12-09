@@ -205,8 +205,35 @@ export function sanitizeRelevantDate(raw: unknown): string | undefined {
   return undefined;
 }
 
+const MEM_UNICODE_HSPACE_RE = /[\u00A0\u202F\u2007\u2009\u200A]/g;
+const MEM_PREP_QUAL =
+  "(?:[ \\t]{1,3}(?:for|on|to|at|of)(?:[ \\t]{1,3}(?!(?:is|are|was|were)\\b)[A-Za-z0-9][A-Za-z0-9'&._-]{0,23}){1,4})?";
+const MEM_BENIGN_PROSE =
+  "(?:saved|stored|safe|kept|locked|located|written|backed[ \\t]+up|missing|forgotten|required|updated|changed|cleared|deleted|removed|active|enabled|disabled|set|ready|created|copied|confirmed|verified|encrypted|private|protected|needed|valid|invalid|wrong|incorrect|expired|configured|never|don't|do|keep|please|remember|use|make|check|change|update|reset|enter|type|it|it's|this|that|you|your|we|i|not|no|none|in|on|at|to|for|with|from|will|can|should|must)";
+const MEM_VSEP_OPT = '(?:[ \\t]{0,32}\\r?\\n){0,2}[ \\t]{0,32}';
+const MEM_VSEP_REQ = '(?:(?:[ \\t]{0,32}\\r?\\n){1,2}[ \\t]{0,32}|[ \\t]{1,3})';
+const MEM_SOFT_ASSIGN_OP = `(?:is(?:[ \\t]{0,2}[:=]|(?=${MEM_VSEP_REQ}(?!\\s|${MEM_BENIGN_PROSE}(?=$|[\\s.,;?—–)\\]}<>]))))|[:=]|(?:[—–]|(?<=[ \\t])-(?=[ \\t]))(?=${MEM_VSEP_OPT}(?!\\s|${MEM_BENIGN_PROSE}(?=$|[\\s.,;?—–)\\]}<>]))))`;
+const MEM_NUM_ASSIGN_OP = '(?:is(?:[ \\t]{0,2}[:=]|(?=[ \\t\\r\\n]))|[:=]|[—–]|(?<=[ \\t])-(?=[ \\t\\r\\n]))';
+const MEM_EXPLICIT_SECRET_RE = new RegExp(
+  `(?:^|[^A-Za-z0-9])(password|passcode|passphrase|(?:recovery|backup|secret)[ \\t_-]{1,3}(?:phrase|code)|pin(?:[ \\t_-]{1,3}code)?|cvv|cvc|(?:security|verification|one[ \\t_-]{1,3}time|2fa|mfa|auth|login)[ \\t_-]{1,3}code|otp|social[ \\t_-]{1,3}security(?:[ \\t_-]{1,3}number)?|ssn|routing(?:[ \\t_-]{0,3}(?:number|#|no\\.?))?|api[ \\t_-]{0,3}key|secret(?:[ \\t_-]{0,3}key)?|(?:access|refresh|auth|id)[ \\t_-]{0,3}token|bearer)[*_\`"'“”‘’\\]]{0,4}${MEM_PREP_QUAL}[*_\`"'“”‘’\\]]{0,4}[ \\t]{0,3}${MEM_SOFT_ASSIGN_OP}`,
+  'i'
+);
+const MEM_MULTILINE_SECRET_RE = new RegExp(
+  `(?:^|\\r?\\n)[ \\t]{0,32}(?:[-*•][ \\t]{1,3})?[*_\`"'“”‘’\\[]{0,4}(?:(?!(?:change|update|reset|forgot|forget|recover|renew|check|review|setup|rotate|enable|disable|talk|ask|call|visit|schedule|remind)\\b)[A-Za-z0-9'-]{1,20}[ \\t]{1,3}){0,2}(?:password|passcode|passphrase|(?:recovery|backup|secret)[ \\t_-]{1,3}(?:phrase|code)|api[ \\t_-]{0,3}key|secret[ \\t_-]{0,3}key|(?:access|refresh|auth|id)[ \\t_-]{0,3}token)${MEM_PREP_QUAL}[*_\`"'“”‘’\\]]{0,4}[ \\t]{0,4}(?:\\r?\\n[ \\t]{0,32}){1,2}(?!(?:stored|saved|kept|located|locked|written|backed\\s+up)\\s+(?:in|on|at)\\b)\\S`,
+  'i'
+);
+const MEM_ACCT_NUM_RE = new RegExp(
+  `(?:^|[^A-Za-z0-9])(?:account|routing|card)[*_\`"'“”‘’\\]]{0,4}(?:(?:[ \\t_-]{0,3}(?:#|no\\.?|number)[*_\`"'“”‘’\\]]{0,4}${MEM_PREP_QUAL}[*_\`"'“”‘’\\]]{0,4}(?:[ \\t]{0,3}${MEM_NUM_ASSIGN_OP})?|${MEM_PREP_QUAL}[*_\`"'“”‘’\\]]{0,4}[ \\t]{0,3}${MEM_NUM_ASSIGN_OP})[*_\`"'“”‘’\\]]{0,4}${MEM_VSEP_OPT}[*_\`"'“”‘’\\]]{0,4}(?:\\d[\\d \\t\\u00A0\\u202F\\u2011\\u2212–—.-]{1,56}\\d|(?=[A-Za-z0-9-]{0,19}\\d)[A-Za-z0-9][A-Za-z0-9-]{4,19}(?=$|[^A-Za-z0-9-]))|${MEM_VSEP_REQ}[*_\`"'“”‘’\\]]{0,4}(?:\\d(?:[ \\t\\u00A0\\u202F\\u2011\\u2212–—.-]{0,4}\\d){4,18}(?=$|[^A-Za-z0-9])|(?=(?:[A-Za-z-]{0,18}\\d){2})[A-Za-z0-9][A-Za-z0-9-]{4,19}(?=$|[^A-Za-z0-9-])))`,
+  'i'
+);
+const MEM_CODE_NUM_RE = new RegExp(
+  `(?:^|[^A-Za-z0-9])(?:passcode|pin(?:[ \\t_-]{1,3}code)?|cvv|cvc|(?:security|verification|one[ \\t_-]{1,3}time|2fa|mfa|auth|backup|recovery|login)[ \\t_-]{1,3}code|otp)[*_\`"'“”‘’\\]]{0,4}${MEM_PREP_QUAL}[*_\`"'“”‘’\\]]{0,4}(?:[ \\t]{0,3}(?:${MEM_NUM_ASSIGN_OP}|#)${MEM_VSEP_OPT}|${MEM_VSEP_REQ})[*_\`"'“”‘’\\]]{0,4}(?:(?:[A-Z]{1,3}-)?\\d[\\d \\t\\u00A0\\u202F\\u2011\\u2212–—.-]{1,32}\\d|(?=[A-Za-z0-9-]{0,11}\\d)[A-Za-z0-9][A-Za-z0-9-]{3,11}(?=$|[^A-Za-z0-9-]))`,
+  'i'
+);
+
 /**
- * Prevents raw secrets (passwords, card numbers, SSNs, redaction placeholders, or tokens)
+ * Prevents raw secrets (passwords, passphrases, card numbers, SSNs, bank account/routing numbers,
+ * 2FA/OTP/PIN/CVV codes, redaction placeholders, or OAuth/API tokens)
  * from ever being stored in conversational memory (across title, detail, subject, AND needsDetail).
  */
 export function isUnsafeSecretMemory(
@@ -215,24 +242,112 @@ export function isUnsafeSecretMemory(
   subject = '',
   needsDetail = ''
 ): boolean {
-  const blob = `${title} ${detail} ${subject} ${needsDetail}`;
-  if (/\[SEALED::[^\]]+\]/i.test(blob)) return true;
-  if (/\[REDACTED_[A-Z_]+\]/i.test(blob)) return true;
-  if (/(?:^|[^0-9])\d{3}[-.\s]\d{2}[-.\s]\d{4}(?=$|[^0-9])/.test(blob)) return true; // SSN (dashed, dotted, or spaced)
-  if (/(?:^|[^0-9])\d(?:[ -]?\d){12,18}(?=$|[^0-9])/.test(blob)) return true; // payment card / long account number
-  if (
-    /(?:^|[^a-zA-Z0-9])(?:sk-(?:proj-|ant-)?[a-zA-Z0-9_-]{16,}|gsk_[a-zA-Z0-9_-]{16,}|ghp_[a-zA-Z0-9]{20,}|AIza[0-9A-Za-z_-]{20,})(?=$|[^a-zA-Z0-9])/i.test(
-      blob
-    )
-  ) {
-    return true;
+  const normTitle = title.replace(MEM_UNICODE_HSPACE_RE, ' ');
+  const normDetail = detail.replace(MEM_UNICODE_HSPACE_RE, ' ');
+  const normSubject = subject.replace(MEM_UNICODE_HSPACE_RE, ' ');
+  const normNeedsDetail = needsDetail.replace(MEM_UNICODE_HSPACE_RE, ' ');
+
+  // Explicit Title + Details label/value pair check (e.g. Title: "Chase Password", "Password for Chase", "Password - Chase",
+  // "Haven recovery phrase", "Recovery phrase for Haven", "Chase Account", "Account number for Vanguard")
+  // while preserving benign reminders ("Change/Reset password for Chase" + "before next month") and "Account ending in 4111".
+  const cleanTitle = normTitle.replace(/[*_`]+/g, '').trim();
+  const cleanDetail = normDetail.replace(/[*_`]+/g, '').trim();
+  if (cleanTitle && cleanDetail) {
+    const hasActionVerb =
+      /\b(?:change|update|reset|forgot|forget|recover|renew|check|review|setup|set\s+up|rotate|enable|disable|talk|ask|call|visit|schedule|remind)\b/i.test(
+        cleanTitle
+      );
+    const isMetaLocationNote =
+      /^(?:stored|saved|kept|located|locked|written|backed\s+up)\s+(?:in|on|at)\b|^in\s+(?:my\s+)?(?:1password|bitwarden|lastpass|dashlane|keychain|vault|safe|notebook|binder|drawer|folder)\b/i.test(
+        cleanDetail
+      );
+    const titleSecretCore =
+      '(?:password|passphrase|passcode|(?:recovery|backup|secret)[ \\t_-]{1,3}(?:phrase|code)|pin(?:[ \\t_-]{1,3}code)?|cvv|cvc|ssn|social[ \\t_-]{1,3}security(?:[ \\t_-]{1,3}number)?|routing(?:[ \\t_-]{1,3}(?:number|#|no\\.?))?|api[ \\t_-]{0,3}key|secret[ \\t_-]{0,3}key|(?:access|refresh|auth|id)[ \\t_-]{0,3}token|(?:2fa|mfa|auth|security|verification|one[ \\t_-]{1,3}time|login)[ \\t_-]{1,3}code|otp)';
+    const titleAcctCore = '(?:account|routing|card)(?:[ \\t_-]{1,3}(?:number|#|no\\.?))?';
+    if (
+      !hasActionVerb &&
+      !isMetaLocationNote &&
+      (new RegExp(`(?:^|[^A-Za-z0-9])${titleSecretCore}(?:[ \\t]*(?:\\([^)\\n]{1,24}\\)|#\\d{1,3}))?[ \\t]*$`, 'i').test(
+        cleanTitle
+      ) ||
+        new RegExp(
+          `^(?:(?:my|our|the|your)[ \\t]{1,3})?${titleSecretCore}(?:[ \\t]{1,3}(?:for|on|to|at|of)\\b|[ \\t]{0,3}[—–:]|[ \\t]{1,3}-[ \\t]{1,3})`,
+          'i'
+        ).test(cleanTitle))
+    ) {
+      return true;
+    }
+    if (
+      !hasActionVerb &&
+      !isMetaLocationNote &&
+      (new RegExp(`(?:^|[^A-Za-z0-9])${titleAcctCore}(?:[ \\t]*(?:\\([^)\\n]{1,24}\\)|#\\d{1,3}))?[ \\t]*$`, 'i').test(
+        cleanTitle
+      ) ||
+        new RegExp(
+          `^(?:(?:my|our|the|your)[ \\t]{1,3})?${titleAcctCore}(?:[ \\t]{1,3}(?:for|on|to|at|of)\\b|[ \\t]{0,3}[—–:]|[ \\t]{1,3}-[ \\t]{1,3})`,
+          'i'
+        ).test(cleanTitle)) &&
+      !/(?:ending\s+in|last\s*(?:4|four))\s+\d{4}\b/i.test(cleanDetail) &&
+      /(?:^|[^A-Za-z0-9])(?:\d(?:[ \t\u00A0\u202F\u2011\u2212–—.-]{0,4}\d){4,18}|(?=[A-Za-z0-9-]{0,19}\d)[A-Za-z0-9][A-Za-z0-9-]{4,19})(?=$|[^A-Za-z0-9-])/.test(
+        cleanDetail
+      )
+    ) {
+      return true;
+    }
   }
-  if (
-    /(?:^|[^a-zA-Z0-9])(password|passcode|pin(?:\s+code)?|cvv|security code|social security|ssn|routing number|api[_ -]?key|secret[_ -]?key)[*_`"'\]\s]*(?:is(?=$|[^a-zA-Z0-9])|:|=)/i.test(
-      blob
-    )
-  ) {
-    return true;
+
+  const rawBlobSpace = `${normTitle} ${normDetail} ${normSubject} ${normNeedsDetail}`;
+  const rawBlobNewline = `${normTitle}\n${normDetail}\n${normSubject}\n${normNeedsDetail}`;
+  const blobs = Array.from(
+    new Set([
+      rawBlobSpace,
+      rawBlobSpace.replace(/[*`]+/g, ''),
+      rawBlobSpace.replace(/[*_`]+/g, ''),
+      rawBlobNewline,
+      rawBlobNewline.replace(/[*`]+/g, ''),
+      rawBlobNewline.replace(/[*_`]+/g, ''),
+    ])
+  );
+
+  for (const blob of blobs) {
+    if (/\[SEALED(?:::[^\[\]\n]{1,120})?\]/i.test(blob)) return true;
+    if (/\[REDACTED_[A-Z_]{1,40}\]/i.test(blob)) return true;
+    // SSN (dashed, dotted, spaced, iOS Unicode hyphens/spaces, Markdown-split, or compact 9-digit)
+    if (
+      /(?:^|[^A-Za-z0-9])\d{3}[*_`]{0,3}[-. \t\u00A0\u202F\u2011\u2212–—]?[*_`]{0,3}\d{2}[*_`]{0,3}[-. \t\u00A0\u202F\u2011\u2212–—]?[*_`]{0,3}\d{4}(?=$|[^A-Za-z0-9])/.test(
+        blob
+      )
+    ) {
+      return true;
+    }
+    // Payment card / long account number (13-19 digits with spaces, NBSP, dashes, dots, or Markdown wrappers)
+    if (/(?:^|[^A-Za-z0-9])\d(?:[ \t\u00A0\u202F\u2011\u2212–—.*_`-]{0,4}\d){12,18}(?=$|[^A-Za-z0-9])/.test(blob)) {
+      return true;
+    }
+    // API keys, Stripe keys, OAuth/Plaid/Bearer tokens, and JWTs (strictly O(N), zero backtracking)
+    if (
+      /(?:^|[^A-Za-z0-9])(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{12,}|(?:sk|rk)_{1,3}(?:live|test)_{1,3}[A-Za-z0-9]{12,}|gsk_{1,3}[A-Za-z0-9_-]{12,}|ghp_{1,3}[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}|ya29\.[A-Za-z0-9._-]{16,}|access-(?:sandbox|development|production)-[A-Za-z0-9-]{12,}|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|Bearer(?:[ \t]{0,2}[:=][ \t]{0,3}|[ \t]{1,4})[A-Za-z0-9._/+=-]{12,})/i.test(
+        blob
+      )
+    ) {
+      return true;
+    }
+    // Explicit secret assignments (including "for <site>" phrasing and em/en/spaced-dash separators; preserves benign meta-location prose)
+    if (MEM_EXPLICIT_SECRET_RE.test(blob)) {
+      return true;
+    }
+    // Standalone-line colonless multi-line secret (including optional bullet or qualifiers like "WiFi password\nTulsaHome99!" or "Password for Chase\nTulsa2026!")
+    if (MEM_MULTILINE_SECRET_RE.test(blob)) {
+      return true;
+    }
+    // Bank/brokerage account/routing/card numbers (single- or multi-line, "for <site>", dash separators, numeric OR alphanumeric with digits)
+    if (MEM_ACCT_NUM_RE.test(blob)) {
+      return true;
+    }
+    // Colonless, #-prefixed, dash-separated, "for <site>", or multi-line numeric OR alphanumeric 2FA/MFA/OTP/PIN/CVV/backup/recovery/security codes
+    if (MEM_CODE_NUM_RE.test(blob)) {
+      return true;
+    }
   }
   return false;
 }
@@ -487,7 +602,18 @@ export class EncryptedMemoryStore {
         }
         let needsPersist = false;
         const cleaned = list
-          .filter((m) => m && typeof m.title === 'string' && m.title.trim() && !isLegacyStarterRuleMemory(m))
+          .filter((m) => {
+            if (!m || typeof m.title !== 'string' || !m.title.trim() || isLegacyStarterRuleMemory(m)) {
+              return false;
+            }
+            const cleanTitle = m.title.trim().slice(0, 120);
+            const cleanDetail = typeof m.detail === 'string' ? m.detail.trim().slice(0, 400) : '';
+            const subj = typeof m.subject === 'string' && m.subject.trim() ? m.subject.trim().slice(0, 60) : '';
+            const needs =
+              typeof m.needsDetail === 'string' && m.needsDetail.trim() ? m.needsDetail.trim().slice(0, 160) : '';
+            // Never allow legacy or tampered restored backups to re-introduce raw secrets into conversational memory!
+            return !isUnsafeSecretMemory(cleanTitle, cleanDetail, subj, needs);
+          })
           .map((m) => {
             const category = sanitizeMemoryCategory(m.category);
             const isTaskOrGoal = category === 'task' || category === 'goal';

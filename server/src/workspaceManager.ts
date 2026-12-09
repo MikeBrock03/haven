@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { WebSocket } from 'ws';
+import { EncryptedActivityStore, recordActivityFromChatMessage } from './activityStore.js';
 import { AgentOrchestrator } from './agentOrchestrator.js';
 import { EncryptedBrainStore } from './brainStore.js';
 import { LocalConnectorsStore } from './connectors.js';
@@ -17,7 +18,7 @@ import { EncryptedMemoryStore } from './memoryStore.js';
 import { LocalProfileStore } from './profileStore.js';
 import { PushNotificationService, removePushEndpointFromDisk } from './pushService.js';
 import { saveEnvVarsLocally } from './realIntegrations.js';
-import type { EngineConfig } from './types.js';
+import type { ChatMessage, EngineConfig } from './types.js';
 import { clearGoogleOAuthTokens, removeAllPlaidItems } from './realIntegrations.js';
 import { RemoteBrowserWorkerClient, getRemoteWorkerConfigFromEnv } from './browserDriver.js';
 import { EncryptedVault } from './vault.js';
@@ -49,6 +50,7 @@ export interface WorkspaceRuntime {
   vault: EncryptedVault;
   memory: EncryptedMemoryStore;
   brain: EncryptedBrainStore;
+  activity: EncryptedActivityStore;
   profile: LocalProfileStore;
   connectors: LocalConnectorsStore;
   push: PushNotificationService;
@@ -106,6 +108,7 @@ export class WorkspaceManager {
   private sessionSecret: string;
   private inviteCode: string;
   private ownerPin: string;
+  private ownerPinEnvBaseline: string;
   private accounts = new Map<string, WorkspaceAccountRecord>();
   private runtimes = new Map<string, WorkspaceRuntime>();
 
@@ -118,9 +121,14 @@ export class WorkspaceManager {
 
     fs.mkdirSync(this.workspacesDir, { recursive: true, mode: 0o700 });
 
-    // Persist stable session signing secret & invite code (on local Mac in server/.env, AND in persistent DATA_ROOT!)
+    // Persist stable session signing secret, invite code, and owner PIN override (on local Mac in server/.env, AND in persistent DATA_ROOT!)
     const secretsFile = path.join(this.rootDir, '.haven-runtime-secrets.enc');
-    let persistedSecrets: { sessionSecret?: string; inviteCode?: string; ownerPin?: string } = {};
+    let persistedSecrets: {
+      sessionSecret?: string;
+      inviteCode?: string;
+      ownerPin?: string;
+      ownerPinEnvBaseline?: string;
+    } = {};
     try {
       if (fs.existsSync(secretsFile)) {
         persistedSecrets = decryptJson(fs.readFileSync(secretsFile, 'utf8'));
@@ -129,15 +137,38 @@ export class WorkspaceManager {
       // ignore
     }
 
+    const envOwnerPinBaseline = (params.ownerPin || '').trim();
+    this.ownerPinEnvBaseline = envOwnerPinBaseline;
+
     let secret = (process.env.HAVEN_SESSION_SECRET || persistedSecrets.sessionSecret || '').trim();
     // Prefer persisted runtime inviteCode when present so admin invite-code changes survive Cloud Run restarts!
     let invite = (persistedSecrets.inviteCode || process.env.HAVEN_INVITE_CODE || '').trim();
-    if (!process.env.HAVEN_ACCESS_PIN && persistedSecrets.ownerPin) {
-      this.ownerPin = persistedSecrets.ownerPin;
-    }
-
     const envUpdates: Record<string, string> = {};
+    // Prefer persisted runtime ownerPin whenever:
+    //  1) HAVEN_ACCESS_PIN env var is unset (envOwnerPinBaseline === ''), OR
+    //  2) HAVEN_ACCESS_PIN env var still equals the recorded baseline (operator did not deploy an emergency reset).
+    // Only generate a random 6-digit PIN if neither an env PIN nor a persisted PIN exists!
     let secretsDirty = false;
+    if (
+      persistedSecrets.ownerPin &&
+      (!envOwnerPinBaseline ||
+        persistedSecrets.ownerPinEnvBaseline === envOwnerPinBaseline ||
+        (!persistedSecrets.ownerPinEnvBaseline && !process.env.HAVEN_ACCESS_PIN))
+    ) {
+      this.ownerPin = persistedSecrets.ownerPin;
+      if (persistedSecrets.ownerPinEnvBaseline !== envOwnerPinBaseline) {
+        secretsDirty = true;
+      }
+    } else if (envOwnerPinBaseline) {
+      this.ownerPin = envOwnerPinBaseline;
+      if (persistedSecrets.ownerPinEnvBaseline !== envOwnerPinBaseline || persistedSecrets.ownerPin !== envOwnerPinBaseline) {
+        secretsDirty = true;
+      }
+    } else {
+      this.ownerPin = String(crypto.randomInt(100000, 999999));
+      envUpdates.HAVEN_ACCESS_PIN = this.ownerPin;
+      secretsDirty = true;
+    }
     if (secret.length < 32) {
       secret = crypto.randomBytes(32).toString('hex');
       envUpdates.HAVEN_SESSION_SECRET = secret;
@@ -149,16 +180,10 @@ export class WorkspaceManager {
       envUpdates.HAVEN_INVITE_CODE = invite;
       secretsDirty = true;
     }
+    this.sessionSecret = secret;
+    this.inviteCode = invite;
     if (secretsDirty || !fs.existsSync(secretsFile)) {
-      try {
-        fs.writeFileSync(
-          secretsFile,
-          encryptJson({ sessionSecret: secret, inviteCode: invite, ownerPin: this.ownerPin }),
-          { mode: 0o600 }
-        );
-      } catch (err) {
-        console.error('[Workspaces] Could not persist runtime secrets file:', err);
-      }
+      this.persistRuntimeSecrets();
       if (!process.env.K_SERVICE && !process.env.HAVEN_DATA_DIR && Object.keys(envUpdates).length > 0) {
         try {
           saveEnvVarsLocally(envUpdates);
@@ -167,11 +192,26 @@ export class WorkspaceManager {
         }
       }
     }
-    this.sessionSecret = secret;
-    this.inviteCode = invite;
 
     this.loadRegistry();
     this.ensureOwnerAccount();
+  }
+
+  private persistRuntimeSecrets() {
+    try {
+      const secretsFile = path.join(this.rootDir, '.haven-runtime-secrets.enc');
+      writeFileSafe(
+        secretsFile,
+        encryptJson({
+          sessionSecret: this.sessionSecret,
+          inviteCode: this.inviteCode,
+          ownerPin: this.ownerPin,
+          ownerPinEnvBaseline: this.ownerPinEnvBaseline,
+        })
+      );
+    } catch (err) {
+      console.error('[Workspaces] Could not persist runtime secrets file:', err);
+    }
   }
 
   private loadRegistry() {
@@ -242,16 +282,7 @@ export class WorkspaceManager {
   setInviteCode(newCode: string): string {
     const clean = newCode.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 24);
     this.inviteCode = clean;
-    try {
-      const secretsFile = path.join(this.rootDir, '.haven-runtime-secrets.enc');
-      fs.writeFileSync(
-        secretsFile,
-        encryptJson({ sessionSecret: this.sessionSecret, inviteCode: clean, ownerPin: this.ownerPin }),
-        { mode: 0o600 }
-      );
-    } catch (err) {
-      console.error('[Workspaces] Could not persist invite code to runtime secrets:', err);
-    }
+    this.persistRuntimeSecrets();
     if (!process.env.K_SERVICE && !process.env.HAVEN_DATA_DIR) {
       try {
         saveEnvVarsLocally({ HAVEN_INVITE_CODE: clean });
@@ -284,11 +315,21 @@ export class WorkspaceManager {
     }
   }
 
+  private computePinDigest(rec: WorkspaceAccountRecord): string {
+    return crypto
+      .createHmac('sha256', this.sessionSecret)
+      .update(`pv:${rec.id}:${rec.pinSalt}:${rec.pinHash}`)
+      .digest('base64url')
+      .slice(0, 16);
+  }
+
   signSessionToken(workspaceId: string, role: WorkspaceRole): string {
+    const rec = this.accounts.get(workspaceId);
     const payload = Buffer.from(
       JSON.stringify({
         wid: workspaceId,
         role,
+        ...(rec ? { pv: this.computePinDigest(rec) } : {}),
         iat: Date.now(),
         exp: Date.now() + 30 * 24 * 60 * 60 * 1000,
       }),
@@ -312,11 +353,16 @@ export class WorkspaceManager {
       const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
         wid?: string;
         role?: WorkspaceRole;
+        pv?: string;
         exp?: number;
       };
       if (!parsed.wid || !parsed.exp || parsed.exp < Date.now()) return null;
       const rec = this.accounts.get(parsed.wid);
       if (!rec) return null;
+      if (typeof parsed.pv !== 'string' || !parsed.pv) return null;
+      const expectedPv = Buffer.from(this.computePinDigest(rec));
+      const actualPv = Buffer.from(parsed.pv);
+      if (actualPv.length !== expectedPv.length || !crypto.timingSafeEqual(actualPv, expectedPv)) return null;
       return { workspaceId: rec.id, role: rec.role };
     } catch {
       return null;
@@ -432,10 +478,7 @@ export class WorkspaceManager {
     }
     const cleanPass = params.passcode.trim();
     if (cleanPass.length < 6 || cleanPass.length > 32) {
-      return { ok: false, error: 'Please choose a passcode that is at least 6 characters long.', status: 400 };
-    }
-    if (this.ownerPinMatches(cleanPass)) {
-      return { ok: false, error: 'Please choose a different personal passcode.', status: 400 };
+      return { ok: false, error: 'Please choose a passcode that is 6–32 characters long.', status: 400 };
     }
     const ownerEmail = getOwnerEmailAlias();
     const reservedOwnerHandles = new Set(['michael', 'owner', ...(ownerEmail ? [ownerEmail] : [])]);
@@ -491,18 +534,9 @@ export class WorkspaceManager {
         }
       }
       this.setOwnerPin(clean);
-      try {
-        fs.writeFileSync(
-          path.join(this.rootDir, '.haven-runtime-secrets.enc'),
-          encryptJson({ sessionSecret: this.sessionSecret, inviteCode: this.inviteCode, ownerPin: clean }),
-          { mode: 0o600 }
-        );
-      } catch {
-        // non-fatal
-      }
+      this.persistRuntimeSecrets();
       return true;
     }
-    if (this.ownerPinMatches(clean)) return false;
     const rec = this.accounts.get(workspaceId);
     if (!rec) return false;
     const hashed = hashPasscode(clean);
@@ -549,6 +583,7 @@ export class WorkspaceManager {
     const vault = new EncryptedVault(dataDir);
     const memory = new EncryptedMemoryStore(dataDir);
     const brain = new EncryptedBrainStore(dataDir, memory);
+    const activity = new EncryptedActivityStore(dataDir, (text) => vault.scrubVaultSecretsOnly(text));
     const profile = new LocalProfileStore(dataDir);
     const connectors = new LocalConnectorsStore(dataDir);
     const push = new PushNotificationService(dataDir);
@@ -577,7 +612,16 @@ export class WorkspaceManager {
       getConfig: this.getConfig,
     });
 
-    agent.subscribe(({ type, payload }) => broadcast(type, payload));
+    agent.subscribe(({ type, payload }) => {
+      if (type === 'message_add' || type === 'message_update') {
+        try {
+          recordActivityFromChatMessage(activity, payload as ChatMessage);
+        } catch {
+          // non-fatal
+        }
+      }
+      broadcast(type, payload);
+    });
     let lastVmStatus = vm.getState().status;
     vm.onStateChange((state) => {
       if (state.status === 'booting' && lastVmStatus !== 'booting') {
@@ -591,6 +635,7 @@ export class WorkspaceManager {
     vault.onChange((entries) => broadcast('vault_update', entries));
     memory.onChange((items) => broadcast('memory_update', items));
     brain.onChange((snap) => broadcast('brain_update', snap));
+    activity.onChange((items) => broadcast('activity_update', items));
     profile.onChange((p) => broadcast('profile_update', p));
     connectors.onChange((snap) => broadcast('connectors_update', snap));
 
@@ -603,6 +648,7 @@ export class WorkspaceManager {
       vault,
       memory,
       brain,
+      activity,
       profile,
       connectors,
       push,

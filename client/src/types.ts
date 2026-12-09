@@ -99,6 +99,37 @@ export interface PrivacyAuditEntry {
   vmExecuted?: string;
 }
 
+export type ActivityCategory = 'task' | 'alert' | 'memory';
+
+export type ActivityIcon =
+  | 'calendar'
+  | 'email'
+  | 'web'
+  | 'bank'
+  | 'reminder'
+  | 'alert'
+  | 'memory'
+  | 'organize'
+  | 'approval'
+  | 'backup'
+  | 'app';
+
+export type ActivityStatus = 'done' | 'approved' | 'declined' | 'ignored' | 'snoozed' | 'auto';
+
+export interface ActivityItem {
+  id: string;
+  timestamp: string;
+  category: ActivityCategory;
+  icon: ActivityIcon;
+  title: string;
+  detail?: string;
+  status?: ActivityStatus;
+  privacyTag?: string;
+  messageId?: string;
+  memoryId?: string;
+  dedupeKey?: string;
+}
+
 export interface BrowserFrame {
   screenshotDataUrl: string;
   url: string;

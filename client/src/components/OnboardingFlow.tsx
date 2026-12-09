@@ -35,6 +35,9 @@ import {
   type RealConnectMode,
 } from './RealConnectModal';
 import { apiFetch } from '../lib/api';
+import type { AuthedJsonFetch } from './WorkspaceViews';
+
+const MAX_ONBOARDING_BACKUP_BYTES = 10 * 1024 * 1024;
 
 interface OnboardingFlowProps {
   profile: UserProfile;
@@ -44,6 +47,7 @@ interface OnboardingFlowProps {
   needsAuth?: boolean;
   openSignInInitially?: boolean;
   authNotice?: string | null;
+  authedFetch?: AuthedJsonFetch;
   onRegisterWorkspace?: (params: {
     name: string;
     handle: string;
@@ -57,14 +61,18 @@ interface OnboardingFlowProps {
   onSaveProfile: (patch: Partial<UserProfile>) => Promise<void>;
   onConnectorsUpdated: (snap: ConnectorsSnapshot) => void;
   onVaultUpdated: (entries: VaultEntryMeta[]) => void;
+  onDeleteVaultEntry?: (id: string) => Promise<void>;
   onIntegrationsUpdated: (info: IntegrationReadiness) => void;
   onStartInteractiveBank?: (bank: InteractiveBankTarget) => Promise<void>;
   onBackupRestored: (data: {
     profile: UserProfile;
     memory: MemoryItem[];
     brain?: import('../types').BrainSnapshot;
+    activity?: import('../types').ActivityItem[];
+    audit?: import('../types').PrivacyAuditEntry[];
     vault: VaultEntryMeta[];
     connectors: ConnectorsSnapshot;
+    integrations?: IntegrationReadiness;
     messages?: ChatMessage[];
   }) => void;
 }
@@ -180,11 +188,13 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   needsAuth = false,
   openSignInInitially = false,
   authNotice = null,
+  authedFetch,
   onRegisterWorkspace,
   onSignInWorkspace,
   onSaveProfile,
   onConnectorsUpdated,
   onVaultUpdated,
+  onDeleteVaultEntry,
   onIntegrationsUpdated,
   onStartInteractiveBank,
   onBackupRestored,
@@ -241,6 +251,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   const [userName, setUserName] = useState(resumingStep4 ? profile.userName || '' : '');
   const [regHandle, setRegHandle] = useState('');
   const [regPasscode, setRegPasscode] = useState('');
+  const [showRegPasscode, setShowRegPasscode] = useState(false);
   const [regBusy, setRegBusy] = useState(false);
   const [regError, setRegError] = useState<string | null>(null);
 
@@ -248,6 +259,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   const [signInOpen, setSignInOpen] = useState<boolean>(openSignInInitially);
   const [loginHandle, setLoginHandle] = useState('');
   const [loginPasscode, setLoginPasscode] = useState('');
+  const [showLoginPasscode, setShowLoginPasscode] = useState(false);
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(authNotice);
 
@@ -263,6 +275,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
 
   useEffect(() => {
     if (authNotice) {
+      setLoginBusy(false);
       setLoginError(authNotice);
       if (needsAuth) setSignInOpen(true);
     }
@@ -290,11 +303,64 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   const [connectModal, setConnectModal] = useState<RealConnectMode | null>(null);
   const [restoreModalOpen, setRestoreModalOpen] = useState(false);
   const [restorePhrase, setRestorePhrase] = useState('');
+  const [showRestorePhrase, setShowRestorePhrase] = useState(false);
   const [restoreJson, setRestoreJson] = useState('');
   const [restoreFileName, setRestoreFileName] = useState('');
   const [restoreBusy, setRestoreBusy] = useState(false);
   const [restoreErr, setRestoreErr] = useState<string | null>(null);
   const [enteringChat, setEnteringChat] = useState(false);
+
+  // Clear all transient onboarding/restore state whenever the session locks out or signs out (prevents cross-account leaks on shared devices!)
+  useEffect(() => {
+    if (!needsAuth) return;
+    setConnectModal(null);
+    setRestoreModalOpen(false);
+    setRestorePhrase('');
+    setShowRestorePhrase(false);
+    setShowRegPasscode(false);
+    setShowLoginPasscode(false);
+    setRestoreJson('');
+    setRestoreFileName('');
+    setRestoreErr(null);
+    setRestoreBusy(false);
+    setEnteringChat(false);
+    setUserName('');
+    setRegHandle('');
+    setRegPasscode('');
+    setLoginHandle('');
+    setLoginPasscode('');
+    setAssistantName('Haven');
+    setAvatarStyle('doorway');
+    userEditedProfileRef.current = false;
+    setStep((cur) => (cur > 2 ? 1 : cur));
+  }, [needsAuth]);
+
+  // Clear sensitive credentials & recovery-phrase drafts whenever modals close or user leaves Step 2
+  const prevSignInOpenRef = useRef(signInOpen);
+  useEffect(() => {
+    const wasOpen = prevSignInOpenRef.current;
+    prevSignInOpenRef.current = signInOpen;
+    if (!signInOpen && wasOpen) {
+      setLoginPasscode('');
+      setShowLoginPasscode(false);
+      setLoginError(null);
+    }
+  }, [signInOpen]);
+  useEffect(() => {
+    if (!restoreModalOpen) {
+      setRestorePhrase('');
+      setShowRestorePhrase(false);
+      setRestoreJson('');
+      setRestoreFileName('');
+      setRestoreErr(null);
+    }
+  }, [restoreModalOpen]);
+  useEffect(() => {
+    if (step !== 2) {
+      setRegPasscode('');
+      setShowRegPasscode(false);
+    }
+  }, [step]);
 
   // Close open dialogs cleanly on Escape key
   useEffect(() => {
@@ -395,7 +461,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   const handleSelectTextSize = (size: 'normal' | 'large') => {
     setTextSize(size);
     if (!needsAuth) {
-      void onSaveProfile({ textSize: size });
+      void onSaveProfile({ textSize: size }).catch(() => {});
     }
   };
 
@@ -474,6 +540,8 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
         textSize,
         onboardingCompleted: true,
       });
+    } catch {
+      // App already shows a clear error banner
     } finally {
       setEnteringChat(false);
     }
@@ -481,10 +549,24 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
 
   const handlePickBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
-    setRestoreFileName(file.name);
-    setRestoreErr(null);
-    setRestoreJson(await file.text());
+    if (file.size > MAX_ONBOARDING_BACKUP_BYTES) {
+      setRestoreJson('');
+      setRestoreFileName('');
+      setRestoreErr('That file is too large — please choose a valid .haven backup file (under 10 MB).');
+      return;
+    }
+    try {
+      const text = await file.text();
+      setRestoreFileName(file.name);
+      setRestoreErr(null);
+      setRestoreJson(text);
+    } catch {
+      setRestoreJson('');
+      setRestoreFileName('');
+      setRestoreErr('Could not read that file — please try choosing it again.');
+    }
   };
 
   const handleRestoreSubmit = async (e: React.FormEvent) => {
@@ -493,26 +575,71 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
     setRestoreBusy(true);
     setRestoreErr(null);
     try {
-      const res = await apiFetch('/api/backup/restore', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passphrase: restorePhrase.trim(), backupJson: restoreJson }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setRestoreErr(data.error || 'Could not restore that backup.');
-        return;
+      type RestorePayload = {
+        profile?: UserProfile;
+        memory?: MemoryItem[];
+        brain?: import('../types').BrainSnapshot;
+        activity?: import('../types').ActivityItem[];
+        audit?: import('../types').PrivacyAuditEntry[];
+        vault?: VaultEntryMeta[];
+        connectors?: ConnectorsSnapshot;
+        integrations?: IntegrationReadiness;
+        messages?: ChatMessage[];
+        error?: string;
+      };
+      let data: RestorePayload = {};
+      if (authedFetch) {
+        const res = await authedFetch<RestorePayload>(
+          '/api/backup/restore',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ passphrase: restorePhrase.trim(), backupJson: restoreJson }),
+          },
+          'Could not restore that backup.'
+        );
+        if (res.stale) return;
+        if (!res.ok || !res.data.profile) {
+          setRestoreErr(res.error || 'Could not restore that backup.');
+          return;
+        }
+        data = res.data;
+      } else {
+        const res = await apiFetch('/api/backup/restore', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ passphrase: restorePhrase.trim(), backupJson: restoreJson }),
+        });
+        data = (await res.json().catch(() => ({}))) as RestorePayload;
+        if (!res.ok || !data.profile) {
+          const rawErr = typeof data.error === 'string' ? data.error : '';
+          setRestoreErr(
+            rawErr === 'pin_required' || res.status === 401
+              ? 'Your session expired — please sign in again.'
+              : rawErr === 'rate_limited' || res.status === 429
+                ? 'Too many attempts — please wait a moment and try again.'
+                : rawErr || 'Could not restore that backup.'
+          );
+          return;
+        }
       }
       onBackupRestored({
-        profile: { ...data.profile, onboardingCompleted: true },
+        profile: { ...data.profile!, onboardingCompleted: true },
         memory: data.memory || [],
         brain: data.brain,
+        activity: Array.isArray(data.activity) ? data.activity : [],
+        audit: Array.isArray(data.audit) ? data.audit : [],
         vault: data.vault || [],
         connectors: data.connectors || { connectors: [], nudgedKeys: [] },
+        integrations: data.integrations,
         messages: Array.isArray(data.messages) ? data.messages : undefined,
       });
       setRestoreModalOpen(false);
-      await onSaveProfile({ onboardingCompleted: true });
+      setRestorePhrase('');
+      setShowRestorePhrase(false);
+      setRestoreJson('');
+      setRestoreFileName('');
+      await onSaveProfile({ onboardingCompleted: true }).catch(() => {});
     } catch {
       setRestoreErr('Could not restore backup right now.');
     } finally {
@@ -948,7 +1075,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                   )}
 
                   <div>
-                    <label htmlFor="onboard-user-name" className="block text-[12.5px] font-semibold text-[#57534E] mb-1 pl-1">
+                    <label htmlFor="onboard-user-name" className={`block font-semibold text-[#57534E] mb-1 pl-1 ${isLarge ? 'text-[14.5px]' : 'text-[12.5px]'}`}>
                       First name
                     </label>
                     <input
@@ -973,7 +1100,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                   {needsAuth && (
                     <>
                       <div>
-                        <label htmlFor="onboard-email" className="block text-[12.5px] font-semibold text-[#57534E] mb-1 pl-1">
+                        <label htmlFor="onboard-email" className={`block font-semibold text-[#57534E] mb-1 pl-1 ${isLarge ? 'text-[14.5px]' : 'text-[12.5px]'}`}>
                           Email address
                         </label>
                         <input
@@ -993,24 +1120,35 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                         />
                       </div>
                       <div>
-                        <label htmlFor="onboard-passcode" className="block text-[12.5px] font-semibold text-[#57534E] mb-1 pl-1">
+                        <label htmlFor="onboard-passcode" className={`block font-semibold text-[#57534E] mb-1 pl-1 ${isLarge ? 'text-[14.5px]' : 'text-[12.5px]'}`}>
                           Private passcode
                         </label>
-                        <input
-                          id="onboard-passcode"
-                          name="password"
-                          type="password"
-                          required
-                          minLength={6}
-                          autoComplete="new-password"
-                          value={regPasscode}
-                          onChange={(e) => {
-                            setRegPasscode(e.target.value);
-                            if (regError) setRegError(null);
-                          }}
-                          placeholder="At least 6 characters"
-                          className="w-full px-4 py-3.5 rounded-[18px] bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] placeholder:text-[#A8A29E] outline-none transition"
-                        />
+                        <div className="flex items-center rounded-[18px] bg-[#F6F4EE] focus-within:bg-white border border-black/[0.1] focus-within:border-[#146C4B] pr-1.5 transition">
+                          <input
+                            id="onboard-passcode"
+                            name="password"
+                            type={showRegPasscode ? 'text' : 'password'}
+                            required
+                            minLength={6}
+                            maxLength={32}
+                            autoComplete="new-password"
+                            value={regPasscode}
+                            onChange={(e) => {
+                              setRegPasscode(e.target.value);
+                              if (regError) setRegError(null);
+                            }}
+                            placeholder="At least 6 characters"
+                            className="flex-1 min-w-0 px-4 py-3.5 bg-transparent text-[16px] text-[#1C1917] placeholder:text-[#A8A29E] outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowRegPasscode((v) => !v)}
+                            className="shrink-0 min-h-[44px] px-3 rounded-xl text-[13.5px] font-semibold text-[#57534E] hover:bg-black/[0.05] transition"
+                            aria-label={showRegPasscode ? 'Hide private passcode' : 'Show private passcode'}
+                          >
+                            {showRegPasscode ? 'Hide' : 'Show'}
+                          </button>
+                        </div>
                       </div>
                     </>
                   )}
@@ -1299,7 +1437,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                         <div className="text-[13.5px] text-[#57534E] leading-snug">
                           {appleCalConnected
                             ? `${calConnector?.sourceLabel || 'Apple Calendar'} · ${calConnector?.itemCount || 0} events`
-                            : 'iCloud .ics link (view-only · use Google to edit)'}
+                            : 'Apple Calendar share link (view-only · use Google to edit)'}
                         </div>
                       </div>
                     </div>
@@ -1328,7 +1466,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                     <Lock className="w-4 h-4 text-[#146C4B] shrink-0 mt-0.5" />
                     <span>
                       Everything stays encrypted in your private workspace — save a Recovery Backup anytime under{' '}
-                      <strong className="text-[#1C1917]">Menu &rarr; Privacy &amp; How It Works</strong>.
+                      <strong className="text-[#1C1917]">Menu &rarr; Privacy &amp; Account</strong>.
                     </span>
                   </div>
                   <button
@@ -1419,8 +1557,8 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
           aria-modal="true"
           aria-label="Sign in to Haven"
         >
-          <div className="animate-modal w-full sm:max-w-[430px] rounded-t-[30px] sm:rounded-[30px] bg-white shadow-[0_32px_90px_-16px_rgba(0,0,0,0.34)] border border-black/[0.07] p-6 sm:p-7 space-y-4 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
-            <div className="flex items-start justify-between gap-3">
+          <div className="animate-modal w-full sm:max-w-[430px] max-h-[90dvh] flex flex-col overflow-hidden rounded-t-[30px] sm:rounded-[30px] bg-white shadow-[0_32px_90px_-16px_rgba(0,0,0,0.34)] border border-black/[0.07]">
+            <div className="flex items-start justify-between gap-3 px-6 pt-6 pb-3 sm:px-7 sm:pt-7 shrink-0">
               <div className="flex items-center gap-3">
                 <HavenAvatar size="md" styleVariant={avatarStyle} mood="idle" />
                 <div>
@@ -1443,6 +1581,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
               </button>
             </div>
 
+            <div className="flex-1 min-h-0 overflow-y-auto px-6 sm:px-7 pt-1 space-y-4 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
             {loginError && (
               <div className="rounded-2xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-[14px] text-rose-700 flex items-center gap-2">
                 <AlertCircle className="w-4 h-4 shrink-0" />
@@ -1452,7 +1591,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
 
             <form noValidate onSubmit={(e) => void handleSignInSubmit(e)} className="space-y-3">
               <div>
-                <label htmlFor="signin-email" className="block text-[12.5px] font-semibold text-[#57534E] mb-1 pl-1">
+                <label htmlFor="signin-email" className={`block font-semibold text-[#57534E] mb-1 pl-1 ${isLarge ? 'text-[14.5px]' : 'text-[12.5px]'}`}>
                   Email address
                 </label>
                 <input
@@ -1472,23 +1611,33 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                 />
               </div>
               <div>
-                <label htmlFor="signin-passcode" className="block text-[12.5px] font-semibold text-[#57534E] mb-1 pl-1">
+                <label htmlFor="signin-passcode" className={`block font-semibold text-[#57534E] mb-1 pl-1 ${isLarge ? 'text-[14.5px]' : 'text-[12.5px]'}`}>
                   Passcode
                 </label>
-                <input
-                  id="signin-passcode"
-                  name="password"
-                  type="password"
-                  autoComplete="current-password"
-                  required
-                  value={loginPasscode}
-                  onChange={(e) => {
-                    setLoginPasscode(e.target.value);
-                    if (loginError) setLoginError(null);
-                  }}
-                  placeholder="Your Haven passcode"
-                  className="w-full px-4 py-3.5 rounded-2xl bg-[#F6F4EE] focus:bg-white border-2 border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none transition"
-                />
+                <div className="flex items-center rounded-2xl bg-[#F6F4EE] focus-within:bg-white border-2 border-black/[0.1] focus-within:border-[#146C4B] pr-1.5 transition">
+                  <input
+                    id="signin-passcode"
+                    name="password"
+                    type={showLoginPasscode ? 'text' : 'password'}
+                    autoComplete="current-password"
+                    required
+                    value={loginPasscode}
+                    onChange={(e) => {
+                      setLoginPasscode(e.target.value);
+                      if (loginError) setLoginError(null);
+                    }}
+                    placeholder="Your Haven passcode"
+                    className="flex-1 min-w-0 px-4 py-3.5 bg-transparent text-[16px] text-[#1C1917] outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowLoginPasscode((v) => !v)}
+                    className="shrink-0 min-h-[44px] px-3 rounded-xl text-[13.5px] font-semibold text-[#57534E] hover:bg-black/[0.05] transition"
+                    aria-label={showLoginPasscode ? 'Hide passcode' : 'Show passcode'}
+                  >
+                    {showLoginPasscode ? 'Hide' : 'Show'}
+                  </button>
+                </div>
               </div>
               <button
                 type="submit"
@@ -1510,6 +1659,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
             >
               New to Haven? Create a private account &rarr;
             </button>
+            </div>
           </div>
         </div>
       )}
@@ -1523,9 +1673,11 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
         vault={vault}
         connectors={connectors}
         returnStep={4}
+        authedFetch={authedFetch}
         onClose={() => setConnectModal(null)}
         onConnectorsUpdated={onConnectorsUpdated}
         onVaultUpdated={onVaultUpdated}
+        onDeleteVaultEntry={onDeleteVaultEntry}
         onIntegrationsUpdated={onIntegrationsUpdated}
         onStartInteractiveBank={async (bank) => {
           await onStartInteractiveBank?.(bank);
@@ -1555,14 +1707,14 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
         <div
           className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center bg-[#141416]/45 backdrop-blur-[5px] p-0 sm:p-4"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setRestoreModalOpen(false);
+            if (e.target === e.currentTarget && !restoreBusy) setRestoreModalOpen(false);
           }}
           role="dialog"
           aria-modal="true"
           aria-label="Restore from Recovery Backup"
         >
-          <div className="animate-modal w-full sm:max-w-[440px] rounded-t-[30px] sm:rounded-[30px] bg-white shadow-[0_32px_90px_-16px_rgba(0,0,0,0.34)] border border-black/[0.07] p-6 space-y-4 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
-            <div className="flex items-start justify-between gap-3">
+          <div className="animate-modal w-full sm:max-w-[440px] max-h-[90dvh] flex flex-col overflow-hidden rounded-t-[30px] sm:rounded-[30px] bg-white shadow-[0_32px_90px_-16px_rgba(0,0,0,0.34)] border border-black/[0.07]">
+            <div className="flex items-start justify-between gap-3 px-6 pt-6 pb-3 shrink-0">
               <div>
                 <h2 className="font-display font-bold text-[20px] text-[#1C1917]">
                   Restore your Haven
@@ -1573,14 +1725,16 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
               </div>
               <button
                 type="button"
+                disabled={restoreBusy}
                 onClick={() => setRestoreModalOpen(false)}
-                className="h-11 w-11 rounded-full bg-black/[0.07] hover:bg-black/[0.12] text-[#1C1917] flex items-center justify-center shrink-0"
+                className="h-11 w-11 rounded-full bg-black/[0.07] hover:bg-black/[0.12] disabled:opacity-40 text-[#1C1917] flex items-center justify-center shrink-0"
                 aria-label="Close restore window"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
+            <div className="flex-1 min-h-0 overflow-y-auto px-6 pt-1 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
             <form onSubmit={handleRestoreSubmit} className="space-y-3">
               {restoreErr && (
                 <div className="rounded-xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-[14px] text-rose-700 flex items-center gap-2">
@@ -1592,24 +1746,46 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                 ref={fileInputRef}
                 type="file"
                 accept=".haven,.json"
+                aria-label="Choose .haven backup file"
                 onChange={(e) => void handlePickBackupFile(e)}
                 className="hidden"
               />
               <button
                 type="button"
+                disabled={restoreBusy}
                 onClick={() => fileInputRef.current?.click()}
-                className="w-full min-h-[48px] px-4 rounded-xl bg-[#F7F5F0] hover:bg-[#EFECE4] border border-black/[0.1] text-[14.5px] font-semibold text-[#1C1917] transition"
+                className="w-full min-h-[48px] px-4 rounded-xl bg-[#F7F5F0] hover:bg-[#EFECE4] border border-black/[0.1] disabled:opacity-50 text-[14.5px] font-semibold text-[#1C1917] transition"
               >
                 {restoreFileName ? `Selected: ${restoreFileName}` : 'Choose .haven backup file'}
               </button>
-              <input
-                type="password"
-                required
-                value={restorePhrase}
-                onChange={(e) => setRestorePhrase(e.target.value)}
-                placeholder="Enter your recovery phrase"
-                className="w-full px-4 py-3 rounded-xl bg-[#F7F5F0] focus:bg-white border border-black/[0.12] focus:border-[#146C4B] text-[16px] outline-none"
-              />
+              <div className="space-y-1">
+                <label
+                  htmlFor="onboarding-restore-phrase"
+                  className="block text-[13.5px] font-semibold text-[#1C1917]"
+                >
+                  Recovery phrase
+                </label>
+                <div className="flex items-center rounded-xl bg-[#F7F5F0] focus-within:bg-white border border-black/[0.12] focus-within:border-[#146C4B] pr-1.5 transition">
+                  <input
+                    id="onboarding-restore-phrase"
+                    type={showRestorePhrase ? 'text' : 'password'}
+                    autoComplete="current-password"
+                    required
+                    value={restorePhrase}
+                    onChange={(e) => setRestorePhrase(e.target.value)}
+                    placeholder="Enter your recovery phrase"
+                    className="flex-1 min-w-0 px-4 py-3 bg-transparent text-[16px] outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowRestorePhrase((v) => !v)}
+                    className="shrink-0 min-h-[44px] px-3 rounded-lg text-[13.5px] font-semibold text-[#57534E] hover:bg-black/[0.05] transition"
+                    aria-label={showRestorePhrase ? 'Hide recovery phrase' : 'Show recovery phrase'}
+                  >
+                    {showRestorePhrase ? 'Hide' : 'Show'}
+                  </button>
+                </div>
+              </div>
               <button
                 type="submit"
                 disabled={restoreBusy || !restoreJson || !restorePhrase.trim()}
@@ -1618,6 +1794,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                 {restoreBusy ? 'Restoring…' : 'Restore to this device'}
               </button>
             </form>
+            </div>
           </div>
         </div>
       )}

@@ -1,26 +1,28 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { X, Bug, Sparkles, MessageSquare, CheckCircle2, Loader2, AlertCircle } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import type { FeedbackKind } from '../types';
+import type { AuthedJsonFetch } from './WorkspaceViews';
 
 interface FeedbackModalProps {
   open: boolean;
   onClose: () => void;
   pageContext?: string;
   largeText?: boolean;
+  authedFetch?: AuthedJsonFetch;
   onSubmitted?: () => void;
 }
 
 const CATEGORIES: Array<{ id: FeedbackKind; label: string; placeholder: string; icon: React.ReactNode }> = [
   {
     id: 'bug',
-    label: 'Bug / Issue',
+    label: 'Problem',
     placeholder: 'What went wrong or felt broken? (e.g. "Calendar time was off" or "Button didn’t open")',
     icon: <Bug className="w-4 h-4 shrink-0" />,
   },
   {
     id: 'feature',
-    label: 'Feature Idea',
+    label: 'Idea',
     placeholder: 'What do you wish Haven could do for you?',
     icon: <Sparkles className="w-4 h-4 shrink-0" />,
   },
@@ -37,6 +39,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
   onClose,
   pageContext = 'chat',
   largeText = false,
+  authedFetch,
   onSubmitted,
 }) => {
   const [kind, setKind] = useState<FeedbackKind>('feature');
@@ -44,8 +47,11 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [sent, setSent] = useState(false);
+  const submitSeqRef = useRef(0);
 
   useEffect(() => {
+    submitSeqRef.current += 1;
+    setBusy(false);
     if (!open) {
       setMessage('');
       setError(null);
@@ -73,26 +79,58 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
     e.preventDefault();
     const clean = message.trim();
     if (clean.length < 3 || busy) return;
+    const seq = ++submitSeqRef.current;
     setBusy(true);
     setError(null);
     try {
-      const res = await apiFetch('/api/feedback', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ kind, message: clean, pageContext }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setError(data.error || 'Could not send feedback right now — please try again.');
-        return;
+      if (authedFetch) {
+        const res = await authedFetch(
+          '/api/feedback',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ kind, message: clean, pageContext }),
+          },
+          'Could not send feedback right now — please try again.'
+        );
+        if (res.stale || seq !== submitSeqRef.current) return;
+        if (!res.ok) {
+          setError(res.error || 'Could not send feedback right now — please try again.');
+          return;
+        }
+      } else {
+        const res = await apiFetch('/api/feedback', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ kind, message: clean, pageContext }),
+        });
+        if (seq !== submitSeqRef.current) return;
+        const data = await res.json().catch(() => ({}));
+        if (seq !== submitSeqRef.current) return;
+        if (!res.ok) {
+          const rawErr = typeof data.error === 'string' ? data.error : '';
+          setError(
+            rawErr === 'pin_required' || res.status === 401
+              ? 'Your session expired — please sign in again.'
+              : rawErr === 'rate_limited' || res.status === 429
+                ? 'Too many attempts — please wait a moment and try again.'
+                : rawErr || 'Could not send feedback right now — please try again.'
+          );
+          return;
+        }
       }
+      if (seq !== submitSeqRef.current) return;
       setMessage('');
       setSent(true);
       onSubmitted?.();
     } catch {
-      setError('Could not reach Haven right now — please try again.');
+      if (seq === submitSeqRef.current) {
+        setError('Could not reach Haven right now — please try again.');
+      }
     } finally {
-      setBusy(false);
+      if (seq === submitSeqRef.current) {
+        setBusy(false);
+      }
     }
   };
 
@@ -106,14 +144,14 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
       aria-modal="true"
       aria-label="Send feedback or feature request"
     >
-      <div className="animate-modal w-full sm:max-w-[460px] rounded-t-[30px] sm:rounded-[30px] bg-white shadow-[0_32px_90px_-16px_rgba(0,0,0,0.34)] border border-black/[0.07] p-6 sm:p-7 space-y-4 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
-        <div className="flex items-start justify-between gap-3">
+      <div className="animate-modal w-full sm:max-w-[460px] max-h-[90dvh] flex flex-col overflow-hidden rounded-t-[30px] sm:rounded-[30px] bg-white shadow-[0_32px_90px_-16px_rgba(0,0,0,0.34)] border border-black/[0.07]">
+        <div className="flex items-start justify-between gap-3 px-6 pt-6 pb-3 sm:px-7 sm:pt-7 shrink-0">
           <div>
             <h2 className={`font-display font-bold text-[#1C1917] leading-tight ${largeText ? 'text-[23px]' : 'text-[21px]'}`}>
               Send Feedback &amp; Ideas
             </h2>
             <p className={`text-[#57534E] mt-0.5 ${largeText ? 'text-[15px]' : 'text-[13.5px]'}`}>
-              Spot a bug or have a feature request? Send it straight to the builder.
+              Something not working or have an idea? Send a note straight to our team.
             </p>
           </div>
           <button
@@ -127,6 +165,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
           </button>
         </div>
 
+        <div className="flex-1 min-h-0 overflow-y-auto px-6 sm:px-7 pt-1 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
         {sent ? (
           <div className="rounded-[24px] bg-[#EEF6F1] border border-[#146C4B]/20 p-5 text-center space-y-3">
             <div className="h-12 w-12 rounded-full bg-[#146C4B] text-white flex items-center justify-center mx-auto">
@@ -187,9 +226,12 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
               })}
             </div>
 
-            <div>
-              <label htmlFor="haven-feedback-text" className="sr-only">
-                Your feedback or feature request
+            <div className="space-y-1.5">
+              <label
+                htmlFor="haven-feedback-text"
+                className={`block font-semibold text-[#44403C] ${largeText ? 'text-[15px]' : 'text-[13.5px]'}`}
+              >
+                Your note
               </label>
               <textarea
                 id="haven-feedback-text"
@@ -220,11 +262,12 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
                   <span>Sending…</span>
                 </>
               ) : (
-                <span>Submit {activeCategory.label}</span>
+                <span>Send feedback</span>
               )}
             </button>
           </form>
         )}
+        </div>
       </div>
     </div>
   );

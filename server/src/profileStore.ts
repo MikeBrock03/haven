@@ -9,6 +9,7 @@ const SALT = 'haven-profile-salt-v1';
 const VALID_STYLES = new Set<AvatarStyle>(['doorway', 'pebble', 'sunbeam', 'sprout', 'owl', 'cloud']);
 
 function sanitizeHour(val: unknown, fallback: number): number {
+  if (typeof val !== 'number' && (typeof val !== 'string' || !val.trim())) return fallback;
   const n = Number(val);
   if (!Number.isFinite(n)) return fallback;
   const rounded = Math.floor(n);
@@ -34,12 +35,16 @@ const DEFAULT_PROFILE: UserProfile = {
 function sanitizeUserLocation(raw: unknown): UserLocation | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
+  const validLatInput = typeof obj.lat === 'number' || (typeof obj.lat === 'string' && obj.lat.trim() !== '');
+  const validLonInput = typeof obj.lon === 'number' || (typeof obj.lon === 'string' && obj.lon.trim() !== '');
+  if (!validLatInput || !validLonInput) return null;
   const lat = Number(obj.lat);
   const lon = Number(obj.lon);
   if (!Number.isFinite(lat) || !Number.isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
     return null;
   }
-  const label = typeof obj.label === 'string' && obj.label.trim() ? obj.label.trim().slice(0, 100) : 'Current location';
+  const rawLabel = typeof obj.label === 'string' ? obj.label.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim() : '';
+  const label = rawLabel ? rawLabel.slice(0, 100) : 'Current location';
   const updatedAt = typeof obj.updatedAt === 'string' && obj.updatedAt ? obj.updatedAt : new Date().toISOString();
   return { lat, lon, label, updatedAt };
 }
@@ -68,17 +73,23 @@ export class LocalProfileStore {
       if (fs.existsSync(this.profileFile)) {
         const parsed = decryptJson<Partial<UserProfile>>(fs.readFileSync(this.profileFile, 'utf8'));
         this.profile = {
-          userName: typeof parsed.userName === 'string' ? parsed.userName.trim().slice(0, 40) : '',
+          userName:
+            typeof parsed.userName === 'string'
+              ? parsed.userName.replace(/[\r\n]+/g, ' ').trim().slice(0, 40)
+              : '',
           assistantName:
-            typeof parsed.assistantName === 'string' && parsed.assistantName.trim()
-              ? parsed.assistantName.trim().slice(0, 32)
+            typeof parsed.assistantName === 'string' && parsed.assistantName.replace(/[\r\n]+/g, ' ').trim()
+              ? parsed.assistantName.replace(/[\r\n]+/g, ' ').trim().slice(0, 32)
               : 'Haven',
           avatarStyle:
             parsed.avatarStyle && VALID_STYLES.has(parsed.avatarStyle) ? parsed.avatarStyle : 'doorway',
           textSize: parsed.textSize === 'large' ? 'large' : 'normal',
           onboardingCompleted: Boolean(parsed.onboardingCompleted),
           timeZone: sanitizeTimeZone(parsed.timeZone),
-          homeLocation: typeof parsed.homeLocation === 'string' ? parsed.homeLocation.trim().slice(0, 120) : '',
+          homeLocation:
+            typeof parsed.homeLocation === 'string'
+              ? parsed.homeLocation.replace(/[\r\n]+/g, ' ').trim().slice(0, 120)
+              : '',
           currentLocation: sanitizeUserLocation(parsed.currentLocation),
           proactiveEnabled: true,
           morningBriefEnabled: true,
@@ -121,10 +132,10 @@ export class LocalProfileStore {
 
   update(patch: Partial<UserProfile>): UserProfile {
     if (typeof patch.userName === 'string') {
-      this.profile.userName = patch.userName.trim().slice(0, 40);
+      this.profile.userName = patch.userName.replace(/[\r\n]+/g, ' ').trim().slice(0, 40);
     }
-    if (typeof patch.assistantName === 'string' && patch.assistantName.trim()) {
-      this.profile.assistantName = patch.assistantName.trim().slice(0, 32);
+    if (typeof patch.assistantName === 'string' && patch.assistantName.replace(/[\r\n]+/g, ' ').trim()) {
+      this.profile.assistantName = patch.assistantName.replace(/[\r\n]+/g, ' ').trim().slice(0, 32);
     }
     if (patch.avatarStyle && VALID_STYLES.has(patch.avatarStyle)) {
       this.profile.avatarStyle = patch.avatarStyle;
@@ -139,7 +150,7 @@ export class LocalProfileStore {
       this.profile.timeZone = sanitizeTimeZone(patch.timeZone);
     }
     if (typeof patch.homeLocation === 'string') {
-      this.profile.homeLocation = patch.homeLocation.trim().slice(0, 120);
+      this.profile.homeLocation = patch.homeLocation.replace(/[\r\n]+/g, ' ').trim().slice(0, 120);
     }
     if (patch.currentLocation === null) {
       this.profile.currentLocation = null;

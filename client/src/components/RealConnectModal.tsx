@@ -24,6 +24,7 @@ import type {
   VaultEntryMeta,
 } from '../types';
 import { apiFetch, apiUrl, withPinParam } from '../lib/api';
+import type { AuthedJsonFetch } from './WorkspaceViews';
 
 export type RealConnectMode = 'google' | 'calendar' | 'gmail' | 'plaid' | 'apple';
 
@@ -63,6 +64,7 @@ interface RealConnectModalProps {
   vault: VaultEntryMeta[];
   connectors: ConnectorDefinition[];
   returnStep?: number;
+  authedFetch?: AuthedJsonFetch;
   onClose: () => void;
   onConnectorsUpdated: (snap: ConnectorsSnapshot) => void;
   onVaultUpdated: (entries: VaultEntryMeta[]) => void;
@@ -191,6 +193,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
   vault,
   connectors,
   returnStep,
+  authedFetch,
   onClose,
   onConnectorsUpdated,
   onVaultUpdated,
@@ -217,6 +220,8 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
   const [bankUsername, setBankUsername] = useState('');
   const [bankPassword, setBankPassword] = useState('');
   const [showBankPass, setShowBankPass] = useState(false);
+  const [confirmRemoveBankId, setConfirmRemoveBankId] = useState<string | null>(null);
+  const [confirmDisconnectKey, setConfirmDisconnectKey] = useState<'google' | 'plaid' | 'apple' | null>(null);
 
   // Apple Calendar (.ics / iCloud share link)
   const [icsUrl, setIcsUrl] = useState('');
@@ -228,6 +233,10 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const googlePopupPollRef = useRef<number | null>(null);
+  const modalSeqRef = useRef<number>(0);
+  const isMountedRef = useRef<boolean>(true);
+  const onConnectedSuccessRef = useRef(onConnectedSuccess);
+  onConnectedSuccessRef.current = onConnectedSuccess;
   const clearGooglePopupPoll = () => {
     if (googlePopupPollRef.current !== null) {
       window.clearInterval(googlePopupPollRef.current);
@@ -235,13 +244,23 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
     }
   };
 
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      modalSeqRef.current += 1;
+      clearGooglePopupPoll();
+    };
+  }, []);
+
   const savedBanks = useMemo(() => countSavedBanksInVault(vault), [vault]);
   const calConnector = connectors.find((c) => c.id === 'calendar');
   const gmailConnector = connectors.find((c) => c.id === 'gmail');
   const plaidConnector = connectors.find((c) => c.id === 'plaid');
 
-  // Listen for official Google OAuth popup completion
+  // Listen for official Google OAuth popup completion ONLY while in Google mode
   useEffect(() => {
+    if (normalizedMode !== 'google') return;
     const allowedOrigins = new Set<string>([window.location.origin]);
     try {
       allowedOrigins.add(new URL(apiUrl('/'), window.location.href).origin);
@@ -267,7 +286,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
         setSuccessMsg(
           `Signed in with Google${who}! Synced ${data.events ?? 0} upcoming calendar events and ${data.emails ?? 0} recent emails.`
         );
-        onConnectedSuccess?.('google');
+        onConnectedSuccessRef.current?.('google');
       } else {
         setError(data.error || 'Google sign-in was cancelled.');
       }
@@ -277,20 +296,91 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
       window.removeEventListener('message', onMsg);
       clearGooglePopupPoll();
     };
-  }, [onConnectedSuccess]);
+  }, [normalizedMode]);
 
-  // Reset transient feedback whenever modal mode changes
+  // Reset busy state if user taps Safari Back (iOS bfcache restore) after full-tab OAuth redirect
   useEffect(() => {
+    if (!normalizedMode) return;
+    const onPageShow = (ev: PageTransitionEvent) => {
+      if (ev.persisted) {
+        setBusy(false);
+      }
+    };
+    window.addEventListener('pageshow', onPageShow);
+    return () => window.removeEventListener('pageshow', onPageShow);
+  }, [normalizedMode]);
+
+  // Reset transient feedback, credential drafts, AND in-flight busy state whenever modal mode opens, switches, or closes
+  useEffect(() => {
+    modalSeqRef.current += 1;
     clearGooglePopupPoll();
+    setBusy(false);
     setError(null);
     setSuccessMsg(null);
     setCalPreview(null);
     setSelectedBank(null);
     setShowWebsiteBankFallback(false);
     setShowVaultLoginForm(false);
+    setCustomBankName('');
+    setCustomBankDomain('');
+    setBankUsername('');
+    setBankPassword('');
+    setShowBankPass(false);
+    setConfirmRemoveBankId(null);
+    setConfirmDisconnectKey(null);
+    setIcsUrl('');
+    setShowAppleHelp(false);
   }, [mode]);
 
+  // Escape closes the modal cleanly
+  useEffect(() => {
+    if (!normalizedMode) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [normalizedMode, onClose]);
+
   if (!normalizedMode) return null;
+
+  const fetchJson = async <T extends Record<string, unknown>>(
+    path: string,
+    init?: RequestInit,
+    fallbackError = 'Could not reach Haven right now — please try again.'
+  ): Promise<{ ok: boolean; stale?: boolean; data: T; error?: string }> => {
+    if (authedFetch) {
+      const res = await authedFetch<T>(path, init, fallbackError);
+      return { ok: res.ok, stale: res.stale, data: (res.data || {}) as T, error: res.error };
+    }
+    try {
+      const res = await apiFetch(path, init);
+      const data = (await res.json().catch(() => ({}))) as T & {
+        error?: string;
+        retryAfterSec?: number;
+      };
+      if (res.status === 401) {
+        return { ok: false, data, error: 'Your session expired — please sign in again.' };
+      }
+      if (res.status === 429) {
+        const wait = typeof data.retryAfterSec === 'number' && data.retryAfterSec > 0 ? data.retryAfterSec : 60;
+        return {
+          ok: false,
+          data,
+          error: `Too many requests — please wait ${wait} seconds and try again.`,
+        };
+      }
+      if (!res.ok) {
+        const rawErr = typeof data.error === 'string' ? data.error : '';
+        const friendly =
+          rawErr && rawErr !== 'pin_required' && rawErr !== 'rate_limited' ? rawErr : fallbackError;
+        return { ok: false, data, error: friendly };
+      }
+      return { ok: true, data };
+    } catch {
+      return { ok: false, data: {} as T, error: fallbackError };
+    }
+  };
 
   const isBankSaved = (domain: string) =>
     Boolean(
@@ -301,73 +391,12 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
     );
 
   const launchGoogleOAuthPopup = async () => {
-    setError(null);
-    setSuccessMsg(null);
-    try {
-      await onBeforeExternalRedirect?.();
-    } catch {
-      // non-fatal
-    }
-    const returnTo = `${window.location.origin}${window.location.pathname}${
-      returnStep === 4 ? '?step=4' : ''
-    }`;
-    const isMobileSafari = /iPhone|iPad|iPod/i.test(navigator.userAgent);
-    const fullTabUrl = withPinParam(
-      apiUrl(`/api/oauth/google/start?returnTo=${encodeURIComponent(returnTo)}`)
-    );
-    if (isMobileSafari) {
-      window.location.href = fullTabUrl;
-      return;
-    }
-    const popupUrl = withPinParam(
-      apiUrl(`/api/oauth/google/start?popup=1&returnTo=${encodeURIComponent(returnTo)}`)
-    );
-    const width = 520;
-    const height = 660;
-    const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - width) / 2));
-    const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - height) / 2));
-    const popup = window.open(
-      popupUrl,
-      'haven_google_oauth',
-      `width=${width},height=${height},left=${left},top=${top},noopener=no`
-    );
-    if (!popup) {
-      window.location.href = fullTabUrl;
-    } else {
-      setBusy(true);
-      clearGooglePopupPoll();
-      googlePopupPollRef.current = window.setInterval(async () => {
-        if (popup.closed) {
-          clearGooglePopupPoll();
-          setBusy(false);
-          // COOP-proof sync: even if accounts.google.com severed window.opener, refresh live connectors now!
-          try {
-            const res = await apiFetch('/api/bootstrap');
-            if (res.ok) {
-              const data = await res.json();
-              if (data.connectors) {
-                onConnectorsUpdated(data.connectors);
-                const list = (data.connectors.connectors || []) as ConnectorDefinition[];
-                const gm = list.find((c) => c.id === 'gmail');
-                const ca = list.find((c) => c.id === 'calendar');
-                if (gm?.connected || (ca?.connected && ca.sourceLabel?.includes('Google'))) {
-                  setError(null);
-                  setSuccessMsg(
-                    `Signed in with Google! Synced ${ca?.itemCount ?? 0} upcoming calendar events and ${gm?.itemCount ?? 0} recent emails.`
-                  );
-                  onConnectedSuccess?.('google');
-                }
-              }
-            }
-          } catch {
-            // ignore transient check
-          }
-        }
-      }, 700);
-    }
-  };
-
-  const launchPlaidLink = async () => {
+    if (busy) return;
+    const seq = modalSeqRef.current;
+    const wasGoogleConnected =
+      Boolean(calConnector?.connected && calConnector.sourceLabel?.includes('Google')) ||
+      Boolean(gmailConnector?.connected);
+    const prevGoogleStamp = `${gmailConnector?.connectedAt || ''}|${calConnector?.connectedAt || ''}`;
     setBusy(true);
     setError(null);
     setSuccessMsg(null);
@@ -377,31 +406,121 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
       } catch {
         // non-fatal
       }
+      if (seq !== modalSeqRef.current || !isMountedRef.current) return;
+      const returnTo = `${window.location.origin}${window.location.pathname}${
+        returnStep === 4 ? '?step=4' : ''
+      }`;
+      const isMobileSafari = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+      const fullTabUrl = withPinParam(
+        apiUrl(`/api/oauth/google/start?returnTo=${encodeURIComponent(returnTo)}`)
+      );
+      if (isMobileSafari) {
+        window.location.href = fullTabUrl;
+        return;
+      }
+      const popupUrl = withPinParam(
+        apiUrl(`/api/oauth/google/start?popup=1&returnTo=${encodeURIComponent(returnTo)}`)
+      );
+      const width = 520;
+      const height = 660;
+      const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - width) / 2));
+      const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - height) / 2));
+      const popup = window.open(
+        popupUrl,
+        'haven_google_oauth',
+        `width=${width},height=${height},left=${left},top=${top},noopener=no`
+      );
+      if (!popup) {
+        window.location.href = fullTabUrl;
+      } else {
+        clearGooglePopupPoll();
+        googlePopupPollRef.current = window.setInterval(async () => {
+          if (seq !== modalSeqRef.current || !isMountedRef.current) {
+            clearGooglePopupPoll();
+            return;
+          }
+          if (popup.closed) {
+            clearGooglePopupPoll();
+            setBusy(false);
+            // COOP-proof sync: even if accounts.google.com severed window.opener, refresh live connectors now!
+            const res = await fetchJson<{ connectors?: ConnectorsSnapshot }>('/api/bootstrap');
+            if (seq !== modalSeqRef.current || !isMountedRef.current) return;
+            if (!res.stale && res.ok && res.data.connectors) {
+              onConnectorsUpdated(res.data.connectors);
+              const list = (res.data.connectors.connectors || []) as ConnectorDefinition[];
+              const gm = list.find((c) => c.id === 'gmail');
+              const ca = list.find((c) => c.id === 'calendar');
+              const nowGoogleConnected =
+                Boolean(gm?.connected) || Boolean(ca?.connected && ca.sourceLabel?.includes('Google'));
+              const nextGoogleStamp = `${gm?.connectedAt || ''}|${ca?.connectedAt || ''}`;
+              const actuallyCompleted =
+                nowGoogleConnected && (!wasGoogleConnected || nextGoogleStamp !== prevGoogleStamp);
+              if (actuallyCompleted) {
+                setError(null);
+                setSuccessMsg(
+                  `Signed in with Google! Synced ${ca?.itemCount ?? 0} upcoming calendar events and ${gm?.itemCount ?? 0} recent emails.`
+                );
+                onConnectedSuccessRef.current?.('google');
+              }
+            }
+          }
+        }, 700);
+      }
+    } catch {
+      if (seq === modalSeqRef.current && isMountedRef.current) {
+        setError('Could not start Google Sign-In right now — please try again.');
+        setBusy(false);
+      }
+    }
+  };
+
+  const launchPlaidLink = async () => {
+    if (busy) return;
+    const seq = modalSeqRef.current;
+    setBusy(true);
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      try {
+        await onBeforeExternalRedirect?.();
+      } catch {
+        // non-fatal
+      }
+      if (seq !== modalSeqRef.current || !isMountedRef.current) return;
       const redirectUri =
         window.location.protocol === 'https:'
           ? `${window.location.origin}${window.location.pathname}`
           : undefined;
-      const res = await apiFetch('/api/plaid/link-token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(redirectUri ? { redirectUri } : {}),
-      });
-      const data = await res.json();
-      if (!res.ok || !data.link_token) {
-        setError(data.error || 'Could not start Plaid right now.');
+      const res = await fetchJson<{ link_token?: string }>(
+        '/api/plaid/link-token',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(redirectUri ? { redirectUri } : {}),
+        },
+        'Could not start Plaid right now.'
+      );
+      if (seq !== modalSeqRef.current || !isMountedRef.current) return;
+      if (res.stale) {
         setBusy(false);
         return;
       }
+      if (!res.ok || !res.data.link_token) {
+        setError(res.error || 'Could not start Plaid right now.');
+        setBusy(false);
+        return;
+      }
+      const linkToken = res.data.link_token;
       if (!window.Plaid?.create) {
         setError('Plaid is still loading — please tap again in a second.');
         setBusy(false);
         return;
       }
       try {
-        sessionStorage.setItem('haven_plaid_link_token', data.link_token);
+        sessionStorage.setItem('haven_plaid_link_token', linkToken);
         localStorage.setItem(
           'haven_plaid_link_token',
-          JSON.stringify({ token: data.link_token, ts: Date.now() })
+          JSON.stringify({ token: linkToken, ts: Date.now() })
         );
       } catch {
         // ignore storage restrictions
@@ -415,41 +534,58 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
         }
       };
       const handler = window.Plaid.create({
-        token: data.link_token,
+        token: linkToken,
         onSuccess: async (publicToken: string, metadata?: PlaidLinkMetadata) => {
           try {
             clearStoredPlaidToken();
-            const ex = await apiFetch('/api/plaid/exchange', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                public_token: publicToken,
-                institution: metadata?.institution || undefined,
-              }),
-            });
-            const exData = await ex.json().catch(() => ({}));
+            const ex = await fetchJson<{
+              connectors?: ConnectorsSnapshot;
+              accountsCount?: number;
+              holdingsCount?: number;
+              transactionsCount?: number;
+              count?: number;
+              institutionName?: string;
+            }>(
+              '/api/plaid/exchange',
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  public_token: publicToken,
+                  institution: metadata?.institution || undefined,
+                }),
+              },
+              'Could not finish linking your bank.'
+            );
+            if (ex.stale || !isMountedRef.current) return;
             if (!ex.ok) {
-              setError(exData.error || 'Could not finish linking your bank.');
+              if (seq === modalSeqRef.current) {
+                setError(ex.error || 'Could not finish linking your bank.');
+              }
             } else {
+              const exData = ex.data;
               if (exData.connectors) onConnectorsUpdated(exData.connectors);
-              const accts = exData.accountsCount ?? 0;
-              const holds = exData.holdingsCount ?? 0;
-              const txs = exData.transactionsCount ?? exData.count ?? 0;
-              const bankName = exData.institutionName ? `${exData.institutionName} connected! ` : 'Account connected! ';
-              const parts: string[] = [`${accts} ${accts === 1 ? 'account' : 'accounts'}`];
-              if (holds > 0) parts.push(`${holds} investment ${holds === 1 ? 'holding' : 'holdings'}`);
-              if (txs > 0) parts.push(`${txs} recent ${txs === 1 ? 'transaction' : 'transactions'}`);
-              setSuccessMsg(`${bankName}Loaded ${parts.join(', ')} strictly view-only.`);
-              onConnectedSuccess?.('plaid');
+              if (seq === modalSeqRef.current) {
+                const accts = exData.accountsCount ?? 0;
+                const holds = exData.holdingsCount ?? 0;
+                const txs = exData.transactionsCount ?? exData.count ?? 0;
+                const bankName = exData.institutionName ? `${exData.institutionName} connected! ` : 'Account connected! ';
+                const parts: string[] = [`${accts} ${accts === 1 ? 'account' : 'accounts'}`];
+                if (holds > 0) parts.push(`${holds} investment ${holds === 1 ? 'holding' : 'holdings'}`);
+                if (txs > 0) parts.push(`${txs} recent ${txs === 1 ? 'transaction' : 'transactions'}`);
+                setSuccessMsg(`${bankName}Loaded ${parts.join(', ')} strictly view-only.`);
+              }
+              onConnectedSuccessRef.current?.('plaid');
             }
-          } catch {
-            setError('Could not reach Haven to finish linking your bank — please try again.');
           } finally {
-            setBusy(false);
+            if (seq === modalSeqRef.current && isMountedRef.current) {
+              setBusy(false);
+            }
           }
         },
         onExit: (err) => {
           clearStoredPlaidToken();
+          if (seq !== modalSeqRef.current || !isMountedRef.current) return;
           setBusy(false);
           if (err?.display_message || err?.error_message) {
             setError(err.display_message || err.error_message || null);
@@ -458,32 +594,39 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
       });
       handler.open();
     } catch {
-      setError('Could not reach Plaid right now.');
-      setBusy(false);
+      if (seq === modalSeqRef.current && isMountedRef.current) {
+        setError('Could not reach Plaid right now.');
+        setBusy(false);
+      }
     }
   };
 
   const handleSyncPlaidNow = async () => {
     if (busy) return;
+    const seq = modalSeqRef.current;
     setBusy(true);
     setError(null);
     setSuccessMsg(null);
     try {
-      const res = await apiFetch('/api/plaid/sync', { method: 'POST' });
-      const data = await res.json();
+      const res = await fetchJson<{
+        connectors?: ConnectorsSnapshot;
+        accountsCount?: number;
+        holdingsCount?: number;
+        transactionsCount?: number;
+      }>('/api/plaid/sync', { method: 'POST' }, 'Could not sync Plaid right now — try connecting again.');
+      if (res.stale || seq !== modalSeqRef.current || !isMountedRef.current) return;
       if (!res.ok) {
-        setError(data.error || 'Could not sync Plaid right now — try connecting again.');
+        setError(res.error || 'Could not sync Plaid right now — try connecting again.');
         return;
       }
+      const data = res.data;
       if (data.connectors) onConnectorsUpdated(data.connectors);
       const parts: string[] = [`${data.accountsCount ?? 0} ${(data.accountsCount ?? 0) === 1 ? 'account' : 'accounts'}`];
       if ((data.holdingsCount ?? 0) > 0) parts.push(`${data.holdingsCount} holdings`);
       if ((data.transactionsCount ?? 0) > 0) parts.push(`${data.transactionsCount} recent transactions`);
       setSuccessMsg(`Synced ${parts.join(', ')}.`);
-    } catch {
-      setError('Could not sync Plaid right now.');
     } finally {
-      setBusy(false);
+      if (seq === modalSeqRef.current && isMountedRef.current) setBusy(false);
     }
   };
 
@@ -499,78 +642,96 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
 
   const handleSyncGoogleNow = async () => {
     if (busy) return;
+    const seq = modalSeqRef.current;
     setBusy(true);
     setError(null);
     setSuccessMsg(null);
     try {
-      const res = await apiFetch('/api/oauth/google/sync', { method: 'POST' });
-      const data = await res.json();
+      const res = await fetchJson<{
+        connectors?: ConnectorsSnapshot;
+        email?: string;
+        eventsCount?: number;
+        emailsCount?: number;
+      }>('/api/oauth/google/sync', { method: 'POST' }, 'Could not sync Google right now — try signing in again.');
+      if (res.stale || seq !== modalSeqRef.current || !isMountedRef.current) return;
       if (!res.ok) {
-        setError(data.error || 'Could not sync Google right now — try signing in again.');
+        setError(res.error || 'Could not sync Google right now — try signing in again.');
         return;
       }
+      const data = res.data;
       if (data.connectors) onConnectorsUpdated(data.connectors);
       setSuccessMsg(
         `Synced Google${data.email ? ` (${data.email})` : ''} · ${data.eventsCount ?? 0} upcoming events and ${data.emailsCount ?? 0} recent emails.`
       );
-    } catch {
-      setError('Could not sync Google right now.');
     } finally {
-      setBusy(false);
+      if (seq === modalSeqRef.current && isMountedRef.current) setBusy(false);
     }
   };
 
   const connectIcsUrl = async (rawUrl: string) => {
     if (!rawUrl.trim() || busy) return;
+    const seq = modalSeqRef.current;
     setBusy(true);
     setError(null);
     setSuccessMsg(null);
     setCalPreview(null);
     try {
-      const res = await apiFetch('/api/connect/calendar/ics', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: rawUrl.trim() }),
-      });
-      const data = await res.json();
+      const res = await fetchJson<{
+        connectors?: ConnectorsSnapshot;
+        previewEvents?: Array<{ title: string; start: string }>;
+        sourceLabel?: string;
+        count?: number;
+      }>(
+        '/api/connect/calendar/ics',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: rawUrl.trim() }),
+        },
+        'Could not connect that calendar link.'
+      );
+      if (res.stale || seq !== modalSeqRef.current || !isMountedRef.current) return;
       if (!res.ok) {
-        setError(data.error || 'Could not connect that calendar link.');
+        setError(res.error || 'Could not connect that calendar link.');
         return;
       }
+      const data = res.data;
       if (data.connectors) onConnectorsUpdated(data.connectors);
       setCalPreview(data.previewEvents || []);
       setSuccessMsg(
-        `Connected ${data.sourceLabel || 'Apple Calendar'} · Synced ${data.count} ${
+        `Connected ${data.sourceLabel || 'Apple Calendar'} · Synced ${data.count ?? 0} ${
           data.count === 1 ? 'event' : 'events'
         }.`
       );
       setIcsUrl('');
       onConnectedSuccess?.('apple');
-    } catch {
-      setError('Could not reach that calendar right now. Please try again.');
     } finally {
-      setBusy(false);
+      if (seq === modalSeqRef.current && isMountedRef.current) setBusy(false);
     }
   };
 
   const handleRefreshCalendar = async () => {
     if (busy) return;
+    const seq = modalSeqRef.current;
     setBusy(true);
     setError(null);
     try {
-      const res = await apiFetch('/api/connect/calendar/refresh', { method: 'POST' });
-      const data = await res.json().catch(() => ({}));
+      const res = await fetchJson<{
+        connectors?: ConnectorsSnapshot;
+        previewEvents?: Array<{ title: string; start: string }>;
+        count?: number;
+      }>('/api/connect/calendar/refresh', { method: 'POST' }, 'Could not refresh calendar.');
+      if (res.stale || seq !== modalSeqRef.current || !isMountedRef.current) return;
       if (!res.ok) {
-        setError(data.error || 'Could not refresh calendar.');
+        setError(res.error || 'Could not refresh calendar.');
         return;
       }
+      const data = res.data;
       if (data.connectors) onConnectorsUpdated(data.connectors);
       setCalPreview(data.previewEvents || []);
-      setSuccessMsg(`Refreshed! Loaded ${data.count} upcoming events.`);
-    } catch {
-      setError('Could not reach Haven to refresh your calendar — please try again.');
+      setSuccessMsg(`Refreshed! Loaded ${data.count ?? 0} upcoming events.`);
     } finally {
-      setBusy(false);
+      if (seq === modalSeqRef.current && isMountedRef.current) setBusy(false);
     }
   };
 
@@ -597,6 +758,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
       return;
     }
 
+    const seq = modalSeqRef.current;
     setBusy(true);
     setError(null);
     try {
@@ -606,9 +768,11 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
         loginUrl: finalUrl,
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not open that bank website right now.');
+      if (seq === modalSeqRef.current && isMountedRef.current) {
+        setError(err instanceof Error ? err.message : 'Could not open that bank website right now.');
+      }
     } finally {
-      setBusy(false);
+      if (seq === modalSeqRef.current && isMountedRef.current) setBusy(false);
     }
   };
 
@@ -629,62 +793,72 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
       setError('Please fill in all fields to save this sign-in on your device.');
       return;
     }
+    const seq = modalSeqRef.current;
     setBusy(true);
     setError(null);
     try {
-      const res = await apiFetch('/api/connect/bank', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          siteName: finalName,
-          domain: finalDomain,
-          username: bankUsername.trim(),
-          password: bankPassword,
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
+      const res = await fetchJson<{ entries?: VaultEntryMeta[] }>(
+        '/api/connect/bank',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            siteName: finalName,
+            domain: finalDomain,
+            username: bankUsername.trim(),
+            password: bankPassword,
+          }),
+        },
+        'Could not save site login.'
+      );
+      if (res.stale || seq !== modalSeqRef.current || !isMountedRef.current) return;
       if (!res.ok) {
-        setError(data.error || 'Could not save site login.');
+        setError(res.error || 'Could not save site login.');
         return;
       }
-      if (data.entries) onVaultUpdated(data.entries);
+      if (res.data.entries) onVaultUpdated(res.data.entries);
       setBankUsername('');
       setBankPassword('');
+      setShowBankPass(false);
+      setCustomBankName('');
+      setCustomBankDomain('');
+      setConfirmRemoveBankId(null);
       setSelectedBank(null);
       setShowVaultLoginForm(false);
       setSuccessMsg(
         `${finalName} is locked safely on this device. ${assistantName} always asks Yes or No before signing in.`
       );
       onConnectedSuccess?.('plaid');
-    } catch {
-      setError('Could not reach Haven to save that login — please try again.');
     } finally {
-      setBusy(false);
+      if (seq === modalSeqRef.current && isMountedRef.current) setBusy(false);
     }
   };
 
   const handleDisconnect = async (ids: Array<'calendar' | 'gmail' | 'plaid'>) => {
+    const seq = modalSeqRef.current;
     setBusy(true);
     setError(null);
     setSuccessMsg(null);
     try {
       let latest: ConnectorsSnapshot | null = null;
       for (const id of ids) {
-        const res = await apiFetch(`/api/connectors/${id}/disconnect`, { method: 'POST' });
-        const data = await res.json().catch(() => ({}));
+        const res = await fetchJson<{ connectors?: ConnectorsSnapshot }>(
+          `/api/connectors/${id}/disconnect`,
+          { method: 'POST' },
+          'Could not disconnect that account right now.'
+        );
+        if (res.stale || seq !== modalSeqRef.current || !isMountedRef.current) return;
         if (!res.ok) {
-          setError(data.error || 'Could not disconnect that account right now.');
+          setError(res.error || 'Could not disconnect that account right now.');
           return;
         }
-        if (data.connectors) latest = data.connectors;
+        if (res.data.connectors) latest = res.data.connectors;
       }
       if (latest) onConnectorsUpdated(latest);
       setCalPreview(null);
       setSuccessMsg('Disconnected and cleared from this device.');
-    } catch {
-      setError('Could not reach Haven to disconnect right now — please try again.');
     } finally {
-      setBusy(false);
+      if (seq === modalSeqRef.current && isMountedRef.current) setBusy(false);
     }
   };
 
@@ -713,7 +887,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
             icon: <Calendar className="w-5 h-5" />,
             iconBg: 'bg-[#FFF1EE] text-[#C9483B]',
             title: 'Connect Apple Calendar',
-            sub: 'iCloud .ics link (view-only · use Google Calendar to add or edit events)',
+            sub: 'Apple Calendar share link (view-only · use Google Calendar to add or edit events)',
           };
 
   return (
@@ -805,24 +979,48 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                         .join(' · ') || 'Google Calendar & Gmail ready'}
                     </div>
                   </div>
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
                       disabled={busy}
                       onClick={() => void handleSyncGoogleNow()}
-                      className="flex-1 min-h-[44px] px-3 rounded-full bg-white border border-black/[0.08] hover:bg-[#FAF9F6] text-[#17171A] text-[13.5px] font-semibold inline-flex items-center justify-center gap-1.5 transition"
+                      className="flex-1 min-w-[120px] min-h-[44px] px-3 rounded-full bg-white border border-black/[0.08] hover:bg-[#FAF9F6] text-[#17171A] text-[13.5px] font-semibold inline-flex items-center justify-center gap-1.5 transition"
                     >
                       <RefreshCw className={`w-4 h-4 ${busy ? 'animate-spin' : ''}`} />
                       <span>Sync now</span>
                     </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void handleDisconnect(['calendar', 'gmail'])}
-                      className="min-h-[44px] px-4 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 text-[13.5px] font-semibold shrink-0 transition"
-                    >
-                      Disconnect
-                    </button>
+                    {confirmDisconnectKey === 'google' ? (
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setConfirmDisconnectKey(null)}
+                          className="min-h-[44px] px-3.5 rounded-full bg-white border border-black/[0.08] text-zinc-700 text-[13.5px] font-semibold disabled:opacity-50"
+                        >
+                          Keep
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={async () => {
+                            setConfirmDisconnectKey(null);
+                            await handleDisconnect(['calendar', 'gmail']);
+                          }}
+                          className="min-h-[44px] px-4 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-[13.5px] font-semibold disabled:opacity-50 transition"
+                        >
+                          Disconnect
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => setConfirmDisconnectKey('google')}
+                        className="min-h-[44px] px-4 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 text-[13.5px] font-semibold shrink-0 transition"
+                      >
+                        Disconnect
+                      </button>
+                    )}
                   </div>
                 </div>
               )}
@@ -882,7 +1080,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                         : `${plaidConnector.sourceLabel || 'Bank accounts linked'} · Synced view-only`}
                     </div>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       disabled={busy}
@@ -892,14 +1090,38 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                       <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
                       <span>Sync now</span>
                     </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void handleDisconnect(['plaid'])}
-                      className="min-h-[44px] px-4 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 text-[13.5px] font-semibold transition"
-                    >
-                      Disconnect
-                    </button>
+                    {confirmDisconnectKey === 'plaid' ? (
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setConfirmDisconnectKey(null)}
+                          className="min-h-[44px] px-3.5 rounded-full bg-white border border-black/[0.08] text-zinc-700 text-[13.5px] font-semibold disabled:opacity-50"
+                        >
+                          Keep
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={async () => {
+                            setConfirmDisconnectKey(null);
+                            await handleDisconnect(['plaid']);
+                          }}
+                          className="min-h-[44px] px-4 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-[13.5px] font-semibold disabled:opacity-50 transition"
+                        >
+                          Disconnect
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => setConfirmDisconnectKey('plaid')}
+                        className="min-h-[44px] px-4 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 text-[13.5px] font-semibold transition"
+                      >
+                        Disconnect
+                      </button>
+                    )}
                   </div>
                 </div>
               )}
@@ -966,9 +1188,9 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                     <button
                       type="button"
                       onClick={() => setShowWebsiteBankFallback(false)}
-                      className="min-h-[40px] px-3.5 rounded-full bg-[#F7F5F0] hover:bg-[#EFECE4] text-[13px] font-semibold text-zinc-700 inline-flex items-center gap-1.5"
+                      className="min-h-[44px] px-4 rounded-full bg-[#F7F5F0] hover:bg-[#EFECE4] text-[13.5px] font-semibold text-zinc-700 inline-flex items-center gap-1.5"
                     >
-                      <span>← Back to Plaid Link</span>
+                      <span>← Back to Plaid</span>
                     </button>
                   )}
                   <div className="rounded-[20px] bg-[#F7F5F0] border border-black/[0.06] px-4 py-3 flex items-start gap-2.5 text-[13.5px] text-zinc-700">
@@ -989,6 +1211,12 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                           onClick={() => {
                             setError(null);
                             setShowVaultLoginForm(false);
+                            setBankUsername('');
+                            setBankPassword('');
+                            setShowBankPass(false);
+                            setCustomBankName('');
+                            setCustomBankDomain('');
+                            setConfirmRemoveBankId(null);
                             setSelectedBank(bank);
                           }}
                           className={`min-h-[64px] p-3 rounded-[18px] text-left border-2 transition flex flex-col justify-between active:scale-[0.98] ${
@@ -1034,12 +1262,20 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                     </div>
                     <button
                       type="button"
+                      disabled={busy}
                       onClick={() => {
+                        if (busy) return;
                         setSelectedBank(null);
                         setShowVaultLoginForm(false);
+                        setBankUsername('');
+                        setBankPassword('');
+                        setShowBankPass(false);
+                        setCustomBankName('');
+                        setCustomBankDomain('');
+                        setConfirmRemoveBankId(null);
                         setError(null);
                       }}
-                      className="min-h-[44px] px-3.5 rounded-full bg-white border border-black/[0.08] text-[13.5px] font-semibold text-zinc-700"
+                      className="min-h-[44px] px-3.5 rounded-full bg-white border border-black/[0.08] disabled:opacity-40 text-[13.5px] font-semibold text-zinc-700"
                     >
                       Back
                     </button>
@@ -1054,7 +1290,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                       );
                       if (!savedEntry) return null;
                       return (
-                        <div className="rounded-2xl bg-[#EEF6F1] border border-[#146C4B]/20 px-3.5 py-3 flex items-center justify-between gap-2.5">
+                        <div className="rounded-2xl bg-[#EEF6F1] border border-[#146C4B]/20 px-3.5 py-3 flex flex-wrap items-center justify-between gap-2.5">
                           <div className="min-w-0">
                             <div className="text-[13.5px] font-semibold text-[#0F4D36] flex items-center gap-1.5">
                               <CheckCircle2 className="w-4 h-4 text-[#146C4B] shrink-0" />
@@ -1067,46 +1303,96 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                             </div>
                           </div>
                           {onDeleteVaultEntry && (
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={async () => {
-                                setBusy(true);
-                                try {
-                                  await onDeleteVaultEntry(savedEntry.id);
-                                  setSuccessMsg(`Removed ${selectedBank.siteName} from your workspace.`);
-                                  setSelectedBank(null);
-                                } finally {
-                                  setBusy(false);
-                                }
-                              }}
-                              className="min-h-[44px] px-3.5 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 text-[13px] font-semibold shrink-0 transition"
-                            >
-                              Remove
-                            </button>
+                            confirmRemoveBankId === savedEntry.id ? (
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => setConfirmRemoveBankId(null)}
+                                  className="min-h-[44px] px-3 rounded-full bg-white border border-black/[0.08] text-[13px] font-semibold text-zinc-700 disabled:opacity-50"
+                                >
+                                  Keep
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={async () => {
+                                    const seq = modalSeqRef.current;
+                                    setBusy(true);
+                                    setError(null);
+                                    try {
+                                      await onDeleteVaultEntry(savedEntry.id);
+                                      if (seq !== modalSeqRef.current || !isMountedRef.current) return;
+                                      setConfirmRemoveBankId(null);
+                                      setBankUsername('');
+                                      setBankPassword('');
+                                      setShowBankPass(false);
+                                      setShowVaultLoginForm(false);
+                                      setSuccessMsg(`Removed ${selectedBank.siteName} from your workspace.`);
+                                      setSelectedBank(null);
+                                    } catch (err) {
+                                      if (seq === modalSeqRef.current && isMountedRef.current) {
+                                        setConfirmRemoveBankId(null);
+                                        setError(
+                                          err instanceof Error
+                                            ? err.message
+                                            : 'Could not remove that bank right now — please try again.'
+                                        );
+                                      }
+                                    } finally {
+                                      if (seq === modalSeqRef.current && isMountedRef.current) setBusy(false);
+                                    }
+                                  }}
+                                  className="min-h-[44px] px-3.5 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-[13px] font-semibold disabled:opacity-50 transition"
+                                >
+                                  {busy ? 'Removing…' : 'Remove'}
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => setConfirmRemoveBankId(savedEntry.id)}
+                                className="min-h-[44px] px-3.5 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 text-[13px] font-semibold shrink-0 disabled:opacity-50 transition"
+                              >
+                                Remove
+                              </button>
+                            )
                           )}
                         </div>
                       );
                     })()}
 
                   {selectedBank.id === 'other' && (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      <input
-                        type="text"
-                        required
-                        value={customBankName}
-                        onChange={(e) => setCustomBankName(e.target.value)}
-                        placeholder="Bank name (e.g. Wells Fargo)"
-                        className="px-3.5 py-2.5 rounded-xl bg-white border border-black/[0.12] text-[16px] outline-none"
-                      />
-                      <input
-                        type="text"
-                        required
-                        value={customBankDomain}
-                        onChange={(e) => setCustomBankDomain(e.target.value)}
-                        placeholder="wellsfargo.com"
-                        className="px-3.5 py-2.5 rounded-xl bg-white border border-black/[0.12] text-[16px] outline-none"
-                      />
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div className="space-y-1">
+                        <label htmlFor="connect-custom-bank-name" className="block text-[13px] font-semibold text-zinc-700">
+                          Bank name
+                        </label>
+                        <input
+                          id="connect-custom-bank-name"
+                          type="text"
+                          required
+                          value={customBankName}
+                          onChange={(e) => setCustomBankName(e.target.value)}
+                          placeholder="e.g. Wells Fargo"
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-black/[0.12] text-[16px] outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label htmlFor="connect-custom-bank-domain" className="block text-[13px] font-semibold text-zinc-700">
+                          Website address
+                        </label>
+                        <input
+                          id="connect-custom-bank-domain"
+                          type="text"
+                          required
+                          value={customBankDomain}
+                          onChange={(e) => setCustomBankDomain(e.target.value)}
+                          placeholder="wellsfargo.com"
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-black/[0.12] text-[16px] outline-none"
+                        />
+                      </div>
                     </div>
                   )}
 
@@ -1143,7 +1429,16 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                   <div className="pt-2 border-t border-black/[0.07]">
                     <button
                       type="button"
-                      onClick={() => setShowVaultLoginForm((v) => !v)}
+                      onClick={() =>
+                        setShowVaultLoginForm((v) => {
+                          if (v) {
+                            setBankUsername('');
+                            setBankPassword('');
+                            setShowBankPass(false);
+                          }
+                          return !v;
+                        })
+                      }
                       className="w-full min-h-[44px] flex items-center justify-between text-[13.5px] font-semibold text-zinc-700 hover:text-[#17171A]"
                     >
                       <span>Or lock login in your private workspace</span>
@@ -1155,31 +1450,44 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                         <p className="text-[12.5px] text-zinc-600 leading-snug">
                           Helpful for banks that automatically sign out every 15 minutes — {assistantName} signs back in only when you tap <strong>Yes</strong>.
                         </p>
-                        <input
-                          type="text"
-                          required
-                          value={bankUsername}
-                          onChange={(e) => setBankUsername(e.target.value)}
-                          placeholder="Username or email"
-                          className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-black/[0.14] text-[16px] outline-none"
-                        />
-                        <div className="relative">
+                        <div className="space-y-1">
+                          <label htmlFor="connect-bank-username" className="block text-[13px] font-semibold text-zinc-700">
+                            Username or email
+                          </label>
                           <input
-                            type={showBankPass ? 'text' : 'password'}
+                            id="connect-bank-username"
+                            type="text"
                             required
-                            value={bankPassword}
-                            onChange={(e) => setBankPassword(e.target.value)}
-                            placeholder="Password (encrypted in your workspace)"
-                            className="w-full pl-3.5 pr-12 py-2.5 rounded-xl bg-white border border-black/[0.14] text-[16px] outline-none"
+                            value={bankUsername}
+                            onChange={(e) => setBankUsername(e.target.value)}
+                            placeholder="you@example.com"
+                            className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-black/[0.14] text-[16px] outline-none"
                           />
-                          <button
-                            type="button"
-                            onClick={() => setShowBankPass((v) => !v)}
-                            className="absolute right-1 top-1/2 -translate-y-1/2 h-10 w-10 rounded-lg flex items-center justify-center text-zinc-600"
-                            aria-label={showBankPass ? 'Hide password' : 'Show password'}
-                          >
-                            {showBankPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                          </button>
+                        </div>
+                        <div className="space-y-1">
+                          <label htmlFor="connect-bank-password" className="block text-[13px] font-semibold text-zinc-700">
+                            Password
+                          </label>
+                          <div className="flex items-center gap-1.5 rounded-xl bg-white border border-black/[0.14] focus-within:border-[#146C4B] pr-1">
+                            <input
+                              id="connect-bank-password"
+                              type={showBankPass ? 'text' : 'password'}
+                              required
+                              value={bankPassword}
+                              onChange={(e) => setBankPassword(e.target.value)}
+                              placeholder="Enter password"
+                              className="flex-1 min-w-0 px-3.5 py-2.5 bg-transparent text-[16px] outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowBankPass((v) => !v)}
+                              className="shrink-0 min-h-[44px] px-3 rounded-lg inline-flex items-center justify-center gap-1 text-[13px] font-semibold text-zinc-700 hover:bg-black/[0.05]"
+                              aria-label={showBankPass ? 'Hide password' : 'Show password'}
+                            >
+                              {showBankPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                              <span>{showBankPass ? 'Hide' : 'Show'}</span>
+                            </button>
+                          </div>
                         </div>
                         <button
                           type="submit"
@@ -1199,7 +1507,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
           {/* ==================== MODE 3: APPLE iCLOUD CALENDAR ==================== */}
           {normalizedMode === 'apple' && (
             <div className="space-y-4">
-              {calConnector?.connected && (
+              {calConnector?.connected && !calConnector.sourceLabel?.includes('Google') && (
                 <div className="rounded-2xl bg-[#EEF6F1] border border-[#146C4B]/20 p-4 flex flex-col gap-3">
                   <div>
                     <div className="text-[14.5px] font-semibold text-[#0F4D36] flex items-center gap-1.5">
@@ -1210,25 +1518,50 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                       {calConnector.itemCount} upcoming {calConnector.itemCount === 1 ? 'event' : 'events'} synced view-only
                     </div>
                   </div>
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
                       disabled={busy}
                       onClick={() => void handleRefreshCalendar()}
-                      className="flex-1 min-h-[44px] px-3 rounded-full bg-white border border-black/[0.08] text-[#17171A] text-[13.5px] font-semibold inline-flex items-center justify-center gap-1.5"
+                      className="flex-1 min-w-[120px] min-h-[44px] px-3 rounded-full bg-white border border-black/[0.08] text-[#17171A] text-[13.5px] font-semibold inline-flex items-center justify-center gap-1.5"
                     >
                       <RefreshCw className={`w-4 h-4 ${busy ? 'animate-spin' : ''}`} />
                       <span>Refresh</span>
                     </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void handleDisconnect(['calendar'])}
-                      className="min-h-[44px] px-4 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 text-[13.5px] font-semibold inline-flex items-center justify-center gap-1.5"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                      <span>Disconnect</span>
-                    </button>
+                    {confirmDisconnectKey === 'apple' ? (
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setConfirmDisconnectKey(null)}
+                          className="min-h-[44px] px-3.5 rounded-full bg-white border border-black/[0.08] text-zinc-700 text-[13.5px] font-semibold disabled:opacity-50"
+                        >
+                          Keep
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={async () => {
+                            setConfirmDisconnectKey(null);
+                            await handleDisconnect(['calendar']);
+                          }}
+                          className="min-h-[44px] px-4 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-[13.5px] font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50 transition"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                          <span>Disconnect</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => setConfirmDisconnectKey('apple')}
+                        className="min-h-[44px] px-4 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 text-[13.5px] font-semibold inline-flex items-center justify-center gap-1.5"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                        <span>Disconnect</span>
+                      </button>
+                    )}
                   </div>
                 </div>
               )}

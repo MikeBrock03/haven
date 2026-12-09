@@ -116,18 +116,30 @@ export async function discoverLiveEndpoint(): Promise<string | null> {
 
 let cachedPin: string | null = null;
 let cachedToken: string | null = null;
+let pinParamConsumed = false;
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (e) => {
+    if (e.key === TOKEN_STORAGE_KEY || e.key === null) {
+      cachedToken = typeof e.newValue === 'string' ? e.newValue.trim() : '';
+    }
+    if (e.key === PIN_STORAGE_KEY || e.key === null) {
+      cachedPin = typeof e.newValue === 'string' ? e.newValue.trim() : '';
+    }
+  });
+}
 
 export function getSessionToken(): string {
-  if (cachedToken !== null) return cachedToken;
   if (typeof window !== 'undefined') {
     try {
       const stored = (window.localStorage.getItem(TOKEN_STORAGE_KEY) || '').trim();
       cachedToken = stored;
-      return cachedToken;
+      return stored;
     } catch {
-      // ignore
+      // fall back to in-memory cache when storage is restricted
     }
   }
+  if (cachedToken !== null) return cachedToken;
   cachedToken = '';
   return cachedToken;
 }
@@ -147,31 +159,34 @@ export function setSessionToken(token: string): string {
 }
 
 export function getAccessPin(): string {
-  if (cachedPin !== null) return cachedPin;
   if (typeof window !== 'undefined') {
     try {
-      const params = new URLSearchParams(window.location.search);
-      const fromParam = params.get('pin');
-      if (fromParam && fromParam.trim()) {
-        const clean = fromParam.trim();
-        window.localStorage.setItem(PIN_STORAGE_KEY, clean);
-        // Clear any stale tester session token when explicitly opening an owner ?pin= link!
-        window.localStorage.removeItem(TOKEN_STORAGE_KEY);
-        cachedToken = '';
-        params.delete('pin');
-        const nextQuery = params.toString();
-        const nextUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`;
-        window.history.replaceState({}, '', nextUrl);
-        cachedPin = clean;
-        return cachedPin;
+      if (!pinParamConsumed) {
+        pinParamConsumed = true;
+        const params = new URLSearchParams(window.location.search);
+        const fromParam = params.get('pin');
+        if (fromParam && fromParam.trim()) {
+          const clean = fromParam.trim();
+          window.localStorage.setItem(PIN_STORAGE_KEY, clean);
+          // Clear any stale tester session token when explicitly opening an owner ?pin= link!
+          window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+          cachedToken = '';
+          params.delete('pin');
+          const nextQuery = params.toString();
+          const nextUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`;
+          window.history.replaceState({}, '', nextUrl);
+          cachedPin = clean;
+          return cachedPin;
+        }
       }
       const stored = (window.localStorage.getItem(PIN_STORAGE_KEY) || '').trim();
       cachedPin = stored;
-      return cachedPin;
+      return stored;
     } catch {
-      // ignore
+      // fall back to in-memory cache when storage is restricted
     }
   }
+  if (cachedPin !== null) return cachedPin;
   cachedPin = '';
   return cachedPin;
 }
@@ -218,9 +233,32 @@ export function clearPendingInviteCode(): void {
   }
 }
 
+export interface AuthCredentialSnapshot {
+  token: string;
+  pin: string;
+}
+
+export function getAuthCredentialSnapshot(): AuthCredentialSnapshot {
+  return { token: getSessionToken(), pin: getAccessPin() };
+}
+
 export function clearSessionAuth(): void {
   setSessionToken('');
   setAccessPin('');
+}
+
+/**
+ * Only clears stored credentials if they still match the credential snapshot that was rejected,
+ * so an older tab or stale pre-rotation request can NEVER wipe a freshly rotated token/PIN!
+ */
+export function clearSessionAuthIfMatching(rejected: AuthCredentialSnapshot): boolean {
+  const curToken = getSessionToken();
+  const curPin = getAccessPin();
+  if (curToken !== rejected.token || curPin !== rejected.pin) {
+    return false;
+  }
+  clearSessionAuth();
+  return true;
 }
 
 export function withPinParam(url: string): string {

@@ -575,6 +575,7 @@ export class EncryptedBrainStore {
     try {
       if (fs.existsSync(this.brainFile)) {
         const raw = decryptJson<Partial<StoredBrainData>>(fs.readFileSync(this.brainFile, 'utf8'));
+        let strippedUnsafe = false;
         const userNotes: Record<string, { content: string; updatedAt: string }> = {};
         if (raw.userNotes && typeof raw.userNotes === 'object') {
           for (const [k, v] of Object.entries(raw.userNotes)) {
@@ -582,8 +583,13 @@ export class EncryptedBrainStore {
             const safePath = sanitizeBrainNotePath(k);
             if (!safePath || isSystemReadOnlyBrainPath(safePath) || safePath === 'MEMORY.md') continue;
             if (!v || typeof v.content !== 'string') continue;
+            const clipped = v.content.slice(0, MAX_NOTE_CHARS);
+            if (isUnsafeSecretMemory(safePath, clipped)) {
+              strippedUnsafe = true;
+              continue;
+            }
             userNotes[safePath] = {
-              content: v.content.slice(0, MAX_NOTE_CHARS),
+              content: clipped,
               updatedAt: typeof v.updatedAt === 'string' && v.updatedAt ? v.updatedAt : new Date().toISOString(),
             };
           }
@@ -592,17 +598,26 @@ export class EncryptedBrainStore {
         if (raw.memoryOverrides && typeof raw.memoryOverrides === 'object') {
           for (const [id, v] of Object.entries(raw.memoryOverrides)) {
             if (!id || UNSAFE_OBJ_KEYS.has(id) || !v || typeof v.content !== 'string') continue;
+            const clipped = v.content.slice(0, MAX_NOTE_CHARS);
+            if (isUnsafeSecretMemory(id, clipped)) {
+              strippedUnsafe = true;
+              continue;
+            }
             memoryOverrides[id] = {
-              content: v.content.slice(0, MAX_NOTE_CHARS),
+              content: clipped,
               updatedAt: typeof v.updatedAt === 'string' && v.updatedAt ? v.updatedAt : new Date().toISOString(),
               ...(typeof v.syncedFingerprint === 'string' ? { syncedFingerprint: v.syncedFingerprint } : {}),
             };
           }
         }
-        const memoryHubNotes =
+        let memoryHubNotes =
           typeof raw.memoryHubNotes === 'string' && raw.memoryHubNotes.trim()
             ? raw.memoryHubNotes.slice(0, MAX_NOTE_CHARS)
             : undefined;
+        if (memoryHubNotes && isUnsafeSecretMemory('Memory hub', memoryHubNotes)) {
+          memoryHubNotes = undefined;
+          strippedUnsafe = true;
+        }
         const lastBrainSweepAt =
           typeof raw.lastBrainSweepAt === 'string' && !Number.isNaN(Date.parse(raw.lastBrainSweepAt))
             ? raw.lastBrainSweepAt
@@ -629,6 +644,9 @@ export class EncryptedBrainStore {
           userNotes,
           memoryOverrides,
         };
+        if (strippedUnsafe) {
+          this.persist();
+        }
         return;
       }
     } catch {
@@ -1167,11 +1185,15 @@ export class EncryptedBrainStore {
    * Query matches ignite directly relevant notes, then spread activation across outgoing `links` AND incoming `backlinks`
    * (excluding `MEMORY.md` hub and system docs) so connected tasks, people, plans, and preferences surface automatically.
    */
-  retrieveAssociativeContext(queryText?: string, opts?: { maxNotes?: number }): string {
+  retrieveAssociativeContext(
+    queryText?: string,
+    opts?: { maxNotes?: number; redactFn?: (s: string) => string }
+  ): string {
     const snap = this.getSnapshot();
     const memories = this.memory.list();
     const memById = new Map(memories.map((m) => [m.id, m]));
     const maxNotes = opts?.maxNotes ?? 28;
+    const scrub = (s: string): string => (opts?.redactFn ? opts.redactFn(s) : s);
 
     const savedUserMd = this.data.userNotes['USER.md']?.content?.trim();
     const hubScratchpad = this.data.memoryHubNotes?.trim();
@@ -1289,11 +1311,11 @@ export class EncryptedBrainStore {
     const outLines: string[] = [];
 
     if (savedUserMd) {
-      const compactUser = savedUserMd.replace(/\s+/g, ' ').trim().slice(0, 600);
+      const compactUser = scrub(savedUserMd).replace(/\s+/g, ' ').trim().slice(0, 600);
       outLines.push(`- [[USER.md]] [profile]: ${compactUser}`);
     }
     if (hubScratchpad) {
-      const compactHub = hubScratchpad.replace(/\s+/g, ' ').trim().slice(0, 400);
+      const compactHub = scrub(hubScratchpad).replace(/\s+/g, ' ').trim().slice(0, 400);
       outLines.push(`- [[MEMORY.md]] [personal notes]: ${compactHub}`);
     }
 
@@ -1313,20 +1335,22 @@ export class EncryptedBrainStore {
               : ' [ACTIVE]'
             : '';
         const subjBit =
-          m.subject && m.subject.toLowerCase() !== 'self' ? ` (about: ${m.subject})` : '';
+          m.subject && m.subject.toLowerCase() !== 'self' ? ` (about: ${scrub(m.subject)})` : '';
         const dateBit = m.relevantDate ? ` [Date: ${formatRelevantDateHuman(m.relevantDate)}]` : '';
-        const missingBit = m.needsDetail ? ` [Still missing: ${m.needsDetail}]` : '';
+        const missingBit = m.needsDetail ? ` [Still missing: ${scrub(m.needsDetail)}]` : '';
         const rawExtra = extractExtraNotesSection(n.content);
         const extraBit = rawExtra
-          ? ` | Notes: ${humanizeWikilinksForCard(rawExtra).replace(/\s+/g, ' ').trim().slice(0, 240)}`
+          ? ` | Notes: ${humanizeWikilinksForCard(scrub(rawExtra)).replace(/\s+/g, ' ').trim().slice(0, 240)}`
           : '';
+        const safeTitle = scrub(m.title);
+        const safeDetail = m.detail ? scrub(m.detail) : '';
         outLines.push(
-          `- [[${n.path}]] [${m.category}]${statusBit}${graphTag}${subjBit} ${m.title}${m.detail ? `: ${m.detail}` : ''}${extraBit}${dateBit}${missingBit}${linkBit}`
+          `- [[${n.path}]] [${m.category}]${statusBit}${graphTag}${subjBit} ${safeTitle}${safeDetail ? `: ${safeDetail}` : ''}${extraBit}${dateBit}${missingBit}${linkBit}`
         );
       } else {
-        const snippet = extractSummaryFromMarkdown(n.content).slice(0, 320);
+        const snippet = extractSummaryFromMarkdown(scrub(n.content)).slice(0, 320);
         outLines.push(
-          `- [[${n.path}]] [note]${graphTag} ${n.title}${snippet ? `: ${snippet}` : ''}${linkBit}`
+          `- [[${n.path}]] [note]${graphTag} ${scrub(n.title)}${snippet ? `: ${snippet}` : ''}${linkBit}`
         );
       }
     }
