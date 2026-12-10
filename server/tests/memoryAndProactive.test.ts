@@ -1882,6 +1882,8 @@ describe('Active tasks, smart clarifying memory, and high-effort post-turn self-
       assert.equal(memory.getById(bdayId)?.subject, 'Jake (friend)');
       assert.equal(memory.getById(bdayId)?.relevantDate, '12-12');
       assert.equal(memory.getById(bdayId)?.needsDetail, undefined);
+      // Clear the Dec-12 birthday before testing active-task check-ins so the test stays deterministic on Dec 9–12!
+      memory.delete(bdayId);
 
       // 2. Proactive check-in on an active task due for follow-up!
       const task = memory.add({

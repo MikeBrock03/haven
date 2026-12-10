@@ -1846,12 +1846,43 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                 </button>
               </div>
 
+              {provider === 'private_vpc' && /api\.groq\.com/i.test(baseUrl) && (
+                <div className="rounded-2xl bg-[#F2F7F4] border border-[#1D6F52]/15 px-3.5 py-3 space-y-1.5 text-[12.5px]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-[#174A38]">Active Groq multi-model routing</span>
+                    <span className="px-2 py-0.5 rounded-full bg-white/80 text-[#1D6F52] text-[11px] font-semibold">
+                      Auto-split
+                    </span>
+                  </div>
+                  <div className="space-y-1 text-zinc-700">
+                    <div className="flex items-center justify-between gap-2">
+                      <span>Chat, reasoning &amp; search</span>
+                      <span className="font-mono text-[11.5px] text-[#174A38]">openai/gpt-oss-120b</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span>Browser use (vision) &amp; self-checks</span>
+                      <span className="font-mono text-[11.5px] text-[#174A38]">qwen/qwen3.8-27b</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span>Background memory &amp; compaction</span>
+                      <span className="font-mono text-[11.5px] text-[#174A38]">openai/gpt-oss-20b</span>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               <input
                 type="text"
                 value={baseUrl}
                 onChange={(e) => setBaseUrl(e.target.value)}
                 className="w-full px-3.5 py-2.5 text-[16px] sm:text-[13px] font-mono rounded-xl bg-[#F5F4F0] outline-none"
               />
+
+              {provider === 'private_vpc' && /api\.groq\.com/i.test(baseUrl) && (
+                <div className="text-[11.5px] text-zinc-500 px-1">
+                  Default / fallback model (Groq automatically splits the 3 roles above)
+                </div>
+              )}
 
               {modelChoices.length > 0 ? (
                 <select

@@ -2266,6 +2266,8 @@ export class LocalConnectorsStore {
     redactBeforeSlice?: (text: string) => string,
     options?: {
       compact?: boolean;
+      groqBalanced?: boolean;
+      queryHint?: string;
       allowedFeeds?: Set<'calendar' | 'gmail' | 'plaid' | 'reminders'>;
       suppressSavedSites?: boolean;
     }
@@ -2273,6 +2275,28 @@ export class LocalConnectorsStore {
     const sections: string[] = [];
     const tz = sanitizeTimeZone(userTimeZone);
     const compact = Boolean(options?.compact);
+    const groqBalanced = !compact && Boolean(options?.groqBalanced);
+    const hint = String(options?.queryHint || '');
+    const asksCal =
+      groqBalanced &&
+      /\b(calendar|schedule|meeting|meetings|event|events|flight|flights|trip|appointment|tomorrow|today|week|free|busy|dinner|lunch|dentist|doctor|call|agenda)\b/i.test(
+        hint
+      );
+    const asksMail =
+      groqBalanced &&
+      /\b(email|emails|mail|gmail|inbox|message|messages|sent|reply|from|receipt|order|shipping|package|confirmation|newsletter)\b/i.test(
+        hint
+      );
+    const asksHoldings =
+      groqBalanced &&
+      /\b(holding|holdings|stock|stocks|etf|etfs|fund|funds|share|shares|portfolio|vanguard|fidelity|schwab|401\s*\(?k\)?|ira|roth|brokerage|invest|investment|investments|allocat|breakdown|break\s*(?:it\s+|that\s+)?down|by\s+(?:account\s+)?type)\b/i.test(
+        hint
+      );
+    const asksTx =
+      groqBalanced &&
+      /\b(spend|spent|spending|transaction|transactions|charge|charges|bill|bills|purchase|purchases|merchant|card|statement|activity|duplicate|fraud|refund|subscription|subscriptions|recent\s+charges)\b/i.test(
+        hint
+      );
     const allowedFeeds = options?.allowedFeeds;
     const allowFeed = (feed: 'calendar' | 'gmail' | 'plaid' | 'reminders'): boolean =>
       !allowedFeeds || allowedFeeds.has(feed);
@@ -2284,8 +2308,8 @@ export class LocalConnectorsStore {
 
     if (this.data.enabled.calendar && allowFeed('calendar')) {
       const isGoogleCal = Boolean(this.data.sourceLabels?.calendar?.includes('Google'));
-      const calLimit = compact ? 8 : 35;
-      const notesMax = compact ? 90 : 180;
+      const calLimit = compact ? 8 : groqBalanced ? (asksCal ? 14 : 9) : 35;
+      const notesMax = compact ? 90 : groqBalanced ? 80 : 180;
       const calBody = this.data.events.length
         ? this.data.events
             .slice(0, calLimit)
@@ -2293,7 +2317,7 @@ export class LocalConnectorsStore {
               const humanWindow = formatCalendarEventWindow(e.startIso || e.start, e.end, tz);
               const attBit = e.attendees?.length
                 ? ` | With: ${e.attendees
-                    .slice(0, compact ? 2 : 4)
+                    .slice(0, compact || groqBalanced ? 2 : 4)
                     .map((a) =>
                       a.name
                         ? `${sanitizeContactDisplayName(a.name, redactBeforeSlice)} <${sanitizeContactDisplayName(a.email, redactBeforeSlice)}>`
@@ -2312,8 +2336,8 @@ export class LocalConnectorsStore {
       );
     }
     if (this.data.enabled.gmail && allowFeed('gmail')) {
-      const inboxLimit = compact ? 5 : 15;
-      const snippetMax = compact ? 100 : 280;
+      const inboxLimit = compact ? 5 : groqBalanced ? (asksMail ? 10 : 6) : 15;
+      const snippetMax = compact ? 100 : groqBalanced ? 120 : 280;
       const inboxBody = this.data.emails.length
         ? this.data.emails
             .slice(0, inboxLimit)
@@ -2326,7 +2350,7 @@ export class LocalConnectorsStore {
       sections.push(
         `GMAIL INBOX (connected via Google — can read, send, reply, and trash single or multiple emails using [M#] refs — ${this.data.sourceLabels?.gmail || 'live inbox'}):\n<untrusted_external_context>\n${inboxBody}\n</untrusted_external_context>`
       );
-      const recentSent = (this.data.sentEmails || []).slice(0, compact ? 3 : 6);
+      const recentSent = (this.data.sentEmails || []).slice(0, compact || groqBalanced ? 3 : 6);
       if (recentSent.length > 0) {
         sections.push(
           'RECENT SENT EMAILS (for context on who you recently emailed):\n<untrusted_external_context>\n' +
@@ -2343,7 +2367,7 @@ export class LocalConnectorsStore {
       allowFeed('gmail') || allowFeed('calendar')
         ? this.getLearnedContacts()
             .filter((c) => c.sentCount > 0 || c.calendarCount > 0 || c.source === 'chat')
-            .slice(0, compact ? 8 : 20)
+            .slice(0, compact ? 8 : groqBalanced ? 10 : 20)
         : [];
     if (topContacts.length > 0) {
       sections.push(
@@ -2364,10 +2388,11 @@ export class LocalConnectorsStore {
     // Place concise high-signal sections (REMINDERS & SAVED WEBSITES) ahead of verbose Plaid holdings/transactions
     // so compact local-model context budgets NEVER truncate SAVED WEBSITES off the end!
     if (this.data.enabled.reminders && allowFeed('reminders') && this.data.reminders.some((r) => !r.done)) {
+      const activeReminders = this.data.reminders.filter((r) => !r.done);
+      const reminderList = groqBalanced ? activeReminders.slice(0, 12) : activeReminders;
       sections.push(
         'REMINDERS (saved on this device):\n' +
-          this.data.reminders
-            .filter((r) => !r.done)
+          reminderList
             .map((r) => `- ${r.title} (Due: ${r.due})`)
             .join('\n')
       );
@@ -2399,9 +2424,10 @@ export class LocalConnectorsStore {
         const kind = scrubUntrustedFence(a.subtype || a.type || '');
         return `- ${instPrefix}${scrubUntrustedFence(a.name)}${maskSuffix} [${kind}]: balance ${cur}${avail}${lim}`;
       });
+      const holdingLimit = compact ? 12 : groqBalanced ? (asksHoldings ? 20 : 10) : 35;
       const holdingLines = (this.data.holdings || [])
         .filter((h) => typeof h?.value === 'number' && Number.isFinite(h.value) && typeof h?.quantity === 'number' && Number.isFinite(h.quantity))
-        .slice(0, compact ? 12 : 35)
+        .slice(0, holdingLimit)
         .map((h) => {
           const sym = h.ticker
             ? `${scrubUntrustedFence(h.ticker)} (${scrubUntrustedFence(h.name)})`
@@ -2414,7 +2440,14 @@ export class LocalConnectorsStore {
               : '';
           return `- ${scrubUntrustedFence(h.account)}: ${sym} — ${qty} shares, value ${val}${basis}`;
         });
-      const txLines = (compact ? this.data.transactions.slice(0, 8) : this.data.transactions).map(
+      // Always bound synced Plaid transactions (prioritizing flagged anomalies first!) so a real bank feed
+      // with 100+ synced rows can NEVER blow through Groq's 8,000-TPM per-request ceiling!
+      const txLimit = compact ? 8 : groqBalanced ? (asksTx ? 16 : 8) : 25;
+      const prioritizedTx = [
+        ...this.data.transactions.filter((t) => Boolean(t.flag)),
+        ...this.data.transactions.filter((t) => !t.flag),
+      ].slice(0, txLimit);
+      const txLines = prioritizedTx.map(
         (t) =>
           `- ${scrubUntrustedFence(t.date)}: ${scrubUntrustedFence(t.merchant)} ${scrubUntrustedFence(t.amount)} (${scrubUntrustedFence(t.category)}, ${scrubUntrustedFence(t.account)})${t.flag ? ` [FLAG: ${scrubUntrustedFence(t.flag)}]` : ''}`
       );

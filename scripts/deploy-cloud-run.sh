@@ -125,7 +125,7 @@ spec:
             - name: OLLAMA_BASE_URL
               value: "https://api.groq.com/openai/v1"
             - name: OLLAMA_MODEL
-              value: "qwen/qwen3.8-27b"
+              value: "openai/gpt-oss-120b"
             - name: OSM_API_KEY
               value: "${GROQ_KEY}"
             - name: GOOGLE_CLIENT_ID

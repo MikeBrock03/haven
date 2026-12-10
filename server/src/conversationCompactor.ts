@@ -427,11 +427,15 @@ export function messageToCompactionTurn(
  */
 export function formatBudgetedRecentTranscript(
   history: Array<{ role: 'user' | 'assistant'; content: string }>,
-  opts?: { compact?: boolean }
+  opts?: { compact?: boolean; maxTotalChars?: number }
 ): string {
   const isCompact = Boolean(opts?.compact);
   const maxTurns = isCompact ? 6 : 16;
-  const totalBudget = isCompact ? 2100 : 10500;
+  const defaultBudget = isCompact ? 2100 : 10500;
+  const totalBudget =
+    typeof opts?.maxTotalChars === 'number' && Number.isFinite(opts.maxTotalChars) && opts.maxTotalChars > 0
+      ? Math.floor(opts.maxTotalChars)
+      : defaultBudget;
   const slice = history.slice(-maxTurns);
   if (!slice.length) return '';
 

@@ -130,9 +130,11 @@
 ## 6. Live Auto-Synced State
 
 <!-- AUTO-SYNC:START -->
-> Auto-synced from git on `HEAD` (`92d5779`, 2026-12-08) via `scripts/sync-brain.mjs`.
+> Auto-synced from git on `fix/groq-tpm-413-and-models` (`c36bc14`, 2026-12-08) via `scripts/sync-brain.mjs`.
 
 ### Recent Shipped Commits (All Tracks)
+- `c36bc14` (2026-12-08) — Expand Haven build self-awareness, self-question triggers, and Haven Hub menu sync _[docs, server-brain, server, tests]_
+- `67e0749` (2026-12-08) — Harden single-topic focus, multi-turn portal continuity, and pre-slice PII redaction (Rounds 17-19) _[docs, server, tests]_
 - `92d5779` (2026-12-08) — Sync docs/BRAIN.md inventory for Haven Hub redesign _[docs]_
 - `6e3b483` (2026-12-08) — Merge main (54a6b47) into feat/haven-hub-redesign
 - `54a6b47` (2026-12-08) — Add Google AI Overview-style inline source citations for checkable web facts _[client, docs, server, tests]_
@@ -146,8 +148,6 @@
 - `c955b25` (2026-12-04) — Enable native OS-guarded Chrome networking, universal secure 2FA card, and brain consolidation _[browser-worker, client, docs, server-brain]_
 - `19e8313` (2026-12-04) — Enable Qwen3.8-27B vision for browser actions and route saved bank logins to desktop VM _[docs, server, tests]_
 - `d9c87f7` (2026-12-04) — Overhaul Haven proactivity: high-signal filtering, pacing, and clickable action options _[client, docs, server-brain, server]_
-- `9ef740d` (2026-12-03) — Pierce Shadow DOM in waitForLoginPageReady and inspectAuthState for faster bank logins _[docs, server]_
-- `33908ab` (2026-12-02) — Add linked-Markdown brain (SOUL/PROACTIVE/REFLECTION/MEMORY), associative recall, and buried editor _[client, docs, server-brain, server]_
 
 ### Live Codebase Inventory (Tracked / Staged)
 - **Server (`server/src/`, 23):** `activityStore.ts`, `agentOrchestrator.ts`, `brainStore.ts`, `browserDriver.ts`, `citations.ts`, `connectors.ts`, `conversationCompactor.ts`, `cryptoHelper.ts`, `feedbackStore.ts`, `ideasEngine.ts`, `index.ts`, `linkSafety.ts`, `llmProviders.ts`, `locationService.ts`, `memoryStore.ts`, `profileStore.ts`, `pushService.ts`, `realIntegrations.ts`, `timeUtils.ts`, `types.ts`, `vault.ts`, `vmManager.ts`, `workspaceManager.ts`

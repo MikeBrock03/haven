@@ -10786,6 +10786,7 @@ export class AgentOrchestrator {
         redactFn: shouldRedactPrompt ? redactIfExternalSilent : undefined,
       })}${liveTravelContext}`;
       const isCompactModel = config.provider === 'local_ollama';
+      const isGroqCloud = !isCompactModel && /api\.groq\.com/i.test(config.baseUrl);
       const rawConnectorsContext = this.connectors.toPromptContext(
         this.getSavedBankNames(),
         userTimeZone,
@@ -10793,6 +10794,8 @@ export class AgentOrchestrator {
         shouldRedactPrompt ? redactIfExternal : undefined,
         {
           compact: isCompactModel,
+          groqBalanced: isGroqCloud,
+          queryHint: memQueryText,
           ...(scopeStrictlyToProactive
             ? { allowedFeeds: proactiveAllowedFeeds, suppressSavedSites: true }
             : {}),
@@ -10808,7 +10811,7 @@ export class AgentOrchestrator {
         ((lastAssistantIsProactive && !isChatReplyToProactive) ||
           (lastAssistantMsg?.proactiveSource === 'correction' && !isChatReplyToCorrection));
       const rawRecentSiteContext = this.buildRecentSitePromptContext({
-        maxBodyChars: isCompactModel ? 900 : 2200,
+        maxBodyChars: isCompactModel ? 900 : isGroqCloud ? 1500 : 2200,
         userText: text,
         history: rawHistory,
         fromProactiveAction: isProactiveButtonTurn,

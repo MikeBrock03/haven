@@ -104,7 +104,9 @@ function isAllowedCorsOrigin(origin?: string): boolean {
 let engineConfig: EngineConfig = {
   provider: process.env.OSM_PROVIDER === 'private_vpc' ? 'private_vpc' : 'local_ollama',
   baseUrl: process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434/v1',
-  model: process.env.OLLAMA_MODEL || 'qwen2.5:7b',
+  model:
+    process.env.OLLAMA_MODEL ||
+    (process.env.OSM_PROVIDER === 'private_vpc' ? 'openai/gpt-oss-120b' : 'qwen2.5:7b'),
   apiKey: process.env.OSM_API_KEY || '',
   requireApprovalForPayments: true,
   redactPiiBeforeModel: true,

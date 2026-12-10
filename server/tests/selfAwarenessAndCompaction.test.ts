@@ -28,12 +28,14 @@ import {
 } from '../src/conversationCompactor.js';
 import { flushAllPendingFileWritesAsync } from '../src/cryptoHelper.js';
 import {
+  assessAndSynthesizeLookup,
   auditTurnForCorrection,
   buildFallbackChatMessages,
   compactConversationSegment,
   planBrowserStep,
   routeUserTurn,
   syncMemoriesFromTurn,
+  testEngineConnection,
 } from '../src/llmProviders.js';
 import { EncryptedMemoryStore } from '../src/memoryStore.js';
 import { LocalProfileStore } from '../src/profileStore.js';
@@ -3685,6 +3687,250 @@ describe('Modern Encrypted Rolling Conversation Compaction — persistence, pre-
     } finally {
       globalThis.fetch = origFetch;
       agent.shutdown({ discardPendingWrites: true });
+    }
+  });
+
+  it('Groq 8,000-TPM prompt budgeting, HTTP 413 ultra-compact self-healing, and multi-model routing (gpt-oss-120b + qwen3.8-27b + gpt-oss-20b)', async () => {
+    const dir = makeTmpDir();
+    const connectors = new LocalConnectorsStore(dir);
+    // Populate realistic heavy production workspace: 30 calendar events, 20 emails, 30 holdings, 120 transactions (including a flagged one at index 95)
+    const connData = (connectors as unknown as {
+      data: {
+        enabled: { calendar: boolean; gmail: boolean; plaid: boolean; reminders: boolean };
+        events: Array<{ id: string; title: string; start: string; end?: string; notes?: string }>;
+        emails: Array<{ id: string; from: string; fromEmail?: string; subject: string; snippet: string; receivedAt: string }>;
+        accounts: Array<{ id: string; name: string; institution: string; type: string; subtype: string; currentBalance: number }>;
+        holdings: Array<{ account: string; name: string; ticker: string; quantity: number; value: number }>;
+        transactions: Array<{ id: string; date: string; merchant: string; amount: string; category: string; account: string; flag?: string }>;
+      };
+    }).data;
+    connData.enabled = { calendar: true, gmail: true, plaid: true, reminders: false };
+    connData.events = Array.from({ length: 30 }, (_, i) => ({
+      id: `ev-${i}`,
+      title: `Team sync meeting #${i + 1}`,
+      start: `2026-12-${String((i % 20) + 10).padStart(2, '0')}T18:00:00Z`,
+      notes: 'Quarterly roadmap discussion notes '.repeat(8),
+    }));
+    connData.emails = Array.from({ length: 20 }, (_, i) => ({
+      id: `em-${i}`,
+      from: `Sender ${i + 1}`,
+      fromEmail: `sender${i + 1}@example.com`,
+      subject: `Weekly update #${i + 1}`,
+      snippet: 'Detailed email snippet body with lots of status text '.repeat(8),
+      receivedAt: '2026-12-09',
+    }));
+    connData.accounts = [
+      { id: 'acc-1', name: 'Personal Advisor', institution: 'Vanguard', type: 'investment', subtype: 'brokerage', currentBalance: 63974.63 },
+      { id: 'acc-2', name: 'Sapphire Reserve', institution: 'Chase', type: 'credit', subtype: 'credit card', currentBalance: 1420.15 },
+    ];
+    connData.holdings = Array.from({ length: 30 }, (_, i) => ({
+      account: 'Vanguard Personal Advisor',
+      name: `Vanguard Index Fund ${i + 1}`,
+      ticker: `VTI${i + 1}`,
+      quantity: 10 + i,
+      value: 1500 + i * 100,
+    }));
+    connData.transactions = Array.from({ length: 120 }, (_, i) => ({
+      id: `tx-${i}`,
+      date: '2026-12-08',
+      merchant: i === 95 ? 'Suspicious Double Charge LLC' : `Coffee Shop #${i + 1}`,
+      amount: i === 95 ? '$499.99' : '$6.50',
+      category: 'Dining',
+      account: 'Sapphire Reserve',
+      ...(i === 95 ? { flag: 'Possible duplicate charge' } : {}),
+    }));
+
+    // 1. connectors.toPromptContext({ groqBalanced: true }) caps unbounded transactions, prioritizes flagged tx, keeps ALL accounts & saved sites, and stays balanced!
+    const groqGeneralCtx = connectors.toPromptContext(['Vanguard'], 'America/Los_Angeles', ['United Airlines'], undefined, {
+      groqBalanced: true,
+      queryHint: 'Hey how is it going?',
+    });
+    assert.ok(groqGeneralCtx.length < 7500, `groqBalanced connectors context (${groqGeneralCtx.length} chars) must stay compact`);
+    assert.match(groqGeneralCtx, /Vanguard · Personal Advisor/);
+    assert.match(groqGeneralCtx, /SAVED WEBSITES & ACCOUNTS ON THIS DEVICE/);
+    assert.match(groqGeneralCtx, /Suspicious Double Charge LLC/);
+    assert.match(groqGeneralCtx, /\[FLAG: Possible duplicate charge\]/);
+    const openCount = (groqGeneralCtx.match(/<untrusted_external_context>/g) || []).length;
+    const closeCount = (groqGeneralCtx.match(/<\/untrusted_external_context>/g) || []).length;
+    assert.equal(openCount, closeCount, 'groqBalanced context must keep untrusted_external_context tags balanced');
+
+    // Query-aware boost: asking about holdings/transactions surfaces more of that feed cleanly
+    const groqHoldingsCtx = connectors.toPromptContext(['Vanguard'], 'America/Los_Angeles', [], undefined, {
+      groqBalanced: true,
+      queryHint: 'Break down my Vanguard holdings and 401k allocation',
+    });
+    assert.ok(groqHoldingsCtx.includes('VTI18'), 'Holdings query hint should expand Groq holdings window beyond 10');
+    assert.equal(groqGeneralCtx.includes('VTI18'), false, 'General query should keep Groq holdings window tight');
+
+    const origFetch = globalThis.fetch;
+    const groqCfg = makeGroqConfig({ model: 'qwen/qwen3.8-27b' });
+    try {
+      // 2. routeUserTurn on Groq enforces <= 18,000 combined chars even with massive 32k connectors + 7k memory + long history
+      const seenPayloads: Array<{ model: string; sys: string; user: string; maxTokens: number }> = [];
+      globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+        const b = JSON.parse(String(init?.body || '{}')) as {
+          model: string;
+          max_tokens: number;
+          messages: Array<{ role: string; content: string }>;
+        };
+        seenPayloads.push({
+          model: b.model,
+          sys: b.messages[0]?.content || '',
+          user: b.messages[1]?.content || '',
+          maxTokens: b.max_tokens,
+        });
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: JSON.stringify({ mode: 'chat', reply: 'All set!' }) } }] }),
+          { status: 200 }
+        );
+      }) as typeof fetch;
+
+      const giantConnectors =
+        'CALENDAR:\n<untrusted_external_context>\n' +
+        'Event detail row with long notes\n'.repeat(500) +
+        '\n</untrusted_external_context>\n\nSAVED WEBSITES:\n- Vanguard\n\nPLAID:\n<untrusted_external_context>\n' +
+        '2026-12-08: Merchant $12.34\n'.repeat(500) +
+        '\n</untrusted_external_context>';
+      const giantMemory = 'Personal memory entry about goals and plans. '.repeat(200);
+      const longHistory = Array.from({ length: 14 }, (_, i) => ({
+        role: i % 2 === 0 ? ('user' as const) : ('assistant' as const),
+        content: `Turn ${i + 1} with lots of context `.repeat(35),
+      }));
+
+      const budgetedRes = await routeUserTurn(groqCfg, {
+        userMessage: 'Hey, what do I have going on?',
+        history: longHistory,
+        currentBrowserUrl: null,
+        selfAwarenessContext: 'Assistant name: Haven\n'.repeat(50),
+        memoryContext: giantMemory,
+        connectorsContext: giantConnectors,
+        compactedSummary: 'Earlier discussion recap. '.repeat(120),
+      });
+      assert.equal(budgetedRes.reply, 'All set!');
+      const firstCall = seenPayloads[seenPayloads.length - 1];
+      assert.equal(firstCall.model, 'openai/gpt-oss-120b', 'Chat turn on Groq must route to openai/gpt-oss-120b');
+      const totalChars = firstCall.sys.length + firstCall.user.length;
+      assert.ok(
+        totalChars <= 18000,
+        `Groq non-self routeUserTurn total (${totalChars} chars) must stay <= 18,000 to fit 8,000 TPM`
+      );
+      const uOpen = (firstCall.user.match(/<untrusted_external_context>/g) || []).length;
+      const uClose = (firstCall.user.match(/<\/untrusted_external_context>/g) || []).length;
+      assert.equal(uOpen, uClose, 'Budgeted routeUserTurn user prompt must keep untrusted_external_context tags balanced');
+
+      // 3. HTTP 413 self-healing: if Groq still returns 413 TPM exceeded on attempt 0, routeUserTurn auto-compacts to ultra_compact and succeeds!
+      let callCount413 = 0;
+      const payloads413: Array<{ sysLen: number; userLen: number; maxTokens: number }> = [];
+      globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+        callCount413 += 1;
+        const b = JSON.parse(String(init?.body || '{}')) as {
+          max_tokens: number;
+          messages: Array<{ role: string; content: string }>;
+        };
+        payloads413.push({
+          sysLen: (b.messages[0]?.content || '').length,
+          userLen: (b.messages[1]?.content || '').length,
+          maxTokens: b.max_tokens,
+        });
+        if (callCount413 === 1) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                message:
+                  'Request too large for model `openai/gpt-oss-120b` in organization org_test service tier `on_demand` on tokens per minute (TPM): Limit 8000, Requested 8942',
+              },
+            }),
+            { status: 413 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify({ mode: 'chat', reply: 'Recovered cleanly after compacting!' }) } }],
+          }),
+          { status: 200 }
+        );
+      }) as typeof fetch;
+
+      const recovered = await routeUserTurn(groqCfg, {
+        userMessage: 'Can you summarize my week?',
+        history: longHistory,
+        currentBrowserUrl: null,
+        memoryContext: giantMemory,
+        connectorsContext: giantConnectors,
+      });
+      assert.equal(callCount413, 2, 'HTTP 413 must trigger exactly one ultra-compact retry');
+      assert.equal(recovered.reply, 'Recovered cleanly after compacting!');
+      assert.ok(
+        payloads413[1].sysLen + payloads413[1].userLen < payloads413[0].sysLen + payloads413[0].userLen,
+        'Ultra-compact retry must shrink combined prompt size'
+      );
+      assert.equal(payloads413[1].maxTokens, 900, 'Ultra-compact retry must cap max_tokens to 900');
+
+      // 4. Multi-model architecture checks: assessAndSynthesizeLookup -> gpt-oss-120b, planBrowserStep -> qwen3.8-27b, testEngineConnection reports all 3!
+      const routedModels: string[] = [];
+      globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+        if (String(url).endsWith('/models')) {
+          return new Response(
+            JSON.stringify({
+              data: [
+                { id: 'openai/gpt-oss-120b' },
+                { id: 'qwen/qwen3.8-27b' },
+                { id: 'openai/gpt-oss-20b' },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        const b = JSON.parse(String(init?.body || '{}')) as { model: string };
+        routedModels.push(b.model);
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify({ answered: false, missing: 'score', nextAction: null }) } }],
+          }),
+          { status: 200 }
+        );
+      }) as typeof fetch;
+
+      await assessAndSynthesizeLookup(groqCfg, {
+        goal: 'Lakers score tonight',
+        pages: [{ url: 'https://example.com', title: 'News', text: 'Preview article' }],
+        availableResults: [],
+        visitedUrls: [],
+        isFinalAttempt: false,
+      });
+      assert.equal(
+        routedModels[routedModels.length - 1],
+        'openai/gpt-oss-120b',
+        'assessAndSynthesizeLookup on Groq must use openai/gpt-oss-120b even when config.model is qwen3.8-27b'
+      );
+
+      await planBrowserStep(makeGroqConfig({ model: 'openai/gpt-oss-120b' }), {
+        goal: 'Open account holdings',
+        taskKind: 'action',
+        url: 'https://investor.vanguard.com',
+        title: 'Vanguard',
+        visibleText: 'Balances & Holdings',
+        elements: [],
+        stepNumber: 1,
+        maxSteps: 6,
+        stepsHistory: [],
+        vaultManifest: '',
+        memoryContext: '(none)',
+        connectorsContext: '(none)',
+      });
+      assert.equal(
+        routedModels[routedModels.length - 1],
+        'qwen/qwen3.8-27b',
+        'planBrowserStep on Groq must use qwen/qwen3.8-27b even when config.model is openai/gpt-oss-120b'
+      );
+
+      const connCheck = await testEngineConnection(groqCfg);
+      assert.equal(connCheck.ok, true);
+      assert.match(connCheck.message, /openai\/gpt-oss-120b/);
+      assert.match(connCheck.message, /qwen\/qwen3\.8-27b/);
+      assert.match(connCheck.message, /openai\/gpt-oss-20b/);
+    } finally {
+      globalThis.fetch = origFetch;
     }
   });
 });
