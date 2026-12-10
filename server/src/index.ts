@@ -36,9 +36,21 @@ import {
   syncAllPlaidItems,
   syncGoogleCalendarAndGmail,
 } from './realIntegrations.js';
+import {
+  buildPasswordResetLink,
+  hasGlobalResetEmailProvider,
+  sendPasswordResetEmail,
+} from './passwordResetEmail.js';
 import type { EngineConfig } from './types.js';
 import { isSharedMultiTenantDomain, normalizeBaseDomain } from './vault.js';
-import { WorkspaceManager, type WorkspaceRuntime } from './workspaceManager.js';
+import {
+  MAX_PASSCODE_LEN,
+  MIN_PASSCODE_LEN,
+  performDummyResetScrypt,
+  RESET_CODE_TTL_MS,
+  WorkspaceManager,
+  type WorkspaceRuntime,
+} from './workspaceManager.js';
 
 const PORT = Number(process.env.PORT || 4310);
 const DATA_ROOT = path.resolve(process.env.HAVEN_DATA_DIR || process.cwd());
@@ -223,6 +235,10 @@ app.use(express.json({ limit: '2mb' }));
 const authFailures = new Map<string, { count: number; lockedUntil: number }>();
 // Per-IP hourly registration throttle (protects open self-signup from bot spam while effortless for real visitors!)
 const registerTimestamps = new Map<string, number[]>();
+// Per-IP password-reset request throttle (prevents email bombing while keeping legitimate retries easy)
+const passwordResetRequestTimestamps = new Map<string, number[]>();
+const PASSWORD_RESET_REQ_WINDOW_MS = 15 * 60 * 1000;
+const PASSWORD_RESET_REQ_MAX_PER_IP = 5;
 
 function pruneRateLimitMaps(now: number): void {
   if (authFailures.size > 500) {
@@ -236,6 +252,13 @@ function pruneRateLimitMaps(now: number): void {
       const fresh = list.filter((ts) => now - ts < 60 * 60 * 1000);
       if (fresh.length === 0) registerTimestamps.delete(k);
       else registerTimestamps.set(k, fresh);
+    }
+  }
+  if (passwordResetRequestTimestamps.size > 500) {
+    for (const [k, list] of passwordResetRequestTimestamps.entries()) {
+      const fresh = list.filter((ts) => now - ts < PASSWORD_RESET_REQ_WINDOW_MS);
+      if (fresh.length === 0) passwordResetRequestTimestamps.delete(k);
+      else passwordResetRequestTimestamps.set(k, fresh);
     }
   }
   if (feedbackTimestamps.size > 500) {
@@ -267,6 +290,76 @@ function isRegisterThrottled(ip: string): boolean {
   const recent = (registerTimestamps.get(ip) || []).filter((ts) => now - ts < 60 * 60 * 1000);
   registerTimestamps.set(ip, recent);
   return recent.length >= 6;
+}
+
+function isPasswordResetRequestThrottled(ip: string): boolean {
+  const now = Date.now();
+  pruneRateLimitMaps(now);
+  const recent = (passwordResetRequestTimestamps.get(ip) || []).filter(
+    (ts) => now - ts < PASSWORD_RESET_REQ_WINDOW_MS
+  );
+  passwordResetRequestTimestamps.set(ip, recent);
+  return recent.length >= PASSWORD_RESET_REQ_MAX_PER_IP;
+}
+
+function recordPasswordResetRequest(ip: string): void {
+  const now = Date.now();
+  const recent = (passwordResetRequestTimestamps.get(ip) || []).filter(
+    (ts) => now - ts < PASSWORD_RESET_REQ_WINDOW_MS
+  );
+  recent.push(now);
+  passwordResetRequestTimestamps.set(ip, recent);
+}
+
+/**
+ * Strictly resolves the trusted Haven frontend base URL for password-reset links.
+ * NEVER accepts wildcard tunnel/cloud suffixes, arbitrary LAN IPs, or untrusted Host/X-Forwarded-Host headers!
+ */
+function resolveResetAppUrl(req: express.Request, rawAppUrl: unknown): string {
+  const configuredFrontend = (process.env.HAVEN_FRONTEND_URL || '').trim().replace(/[?#].*$/, '');
+  const configuredPublicOrigin = getConfiguredPublicOrigin();
+  const isDirectLocal = isDirectLocalRequest(req);
+
+  if (typeof rawAppUrl === 'string' && rawAppUrl.trim()) {
+    try {
+      const u = new URL(rawAppUrl.trim());
+      const origin = u.origin.toLowerCase();
+      const pathname = u.pathname || '/';
+      const isExactGitHubHaven =
+        u.protocol === 'https:' &&
+        u.hostname.toLowerCase() === 'mikebrock03.github.io' &&
+        (pathname === '/haven' || pathname === '/haven/');
+      const isExactConfiguredFrontend = Boolean(
+        configuredFrontend &&
+          (() => {
+            try {
+              const fu = new URL(configuredFrontend);
+              return u.origin.toLowerCase() === fu.origin.toLowerCase() && pathname === (fu.pathname || '/');
+            } catch {
+              return false;
+            }
+          })()
+      );
+      const isExactConfiguredPublic = Boolean(
+        configuredPublicOrigin && origin === configuredPublicOrigin && u.protocol === 'https:'
+      );
+      const isDirectLocalhost =
+        isDirectLocal &&
+        u.protocol === 'http:' &&
+        (u.hostname.toLowerCase() === 'localhost' || u.hostname === '127.0.0.1');
+
+      if (isExactConfiguredFrontend || isExactGitHubHaven || isExactConfiguredPublic || isDirectLocalhost) {
+        return `${u.origin}${pathname}`;
+      }
+    } catch {
+      // ignore invalid URL
+    }
+  }
+
+  if (configuredFrontend) return configuredFrontend;
+  if (IS_CLOUD_RUN) return 'https://mikebrock03.github.io/haven/';
+  if (configuredPublicOrigin) return `${configuredPublicOrigin}/`;
+  return `http://localhost:${PORT}/`;
 }
 
 function recordRegistration(ip: string): void {
@@ -544,6 +637,165 @@ app.post('/api/auth/register', async (req, res) => {
   });
 });
 
+// Self-service password reset: Step 1 — request a 15-minute single-use code by email (zero account enumeration!)
+app.post('/api/auth/password-reset/request', async (req, res) => {
+  const ip = getClientIp(req);
+  const waitSec = getLockoutRemainingSec(ip);
+  if (waitSec > 0) {
+    res.status(429).json({
+      ok: false,
+      error: `Too many attempts — please wait ${waitSec} seconds and try again.`,
+    });
+    return;
+  }
+  if (!isDirectLocalRequest(req) && isPasswordResetRequestThrottled(ip)) {
+    res.status(429).json({
+      ok: false,
+      error: 'Too many reset requests from this network — please wait a few minutes and try again.',
+    });
+    return;
+  }
+
+  const body = asBodyObject(req.body);
+  const email = asString(body.email || body.handle).trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+    res.status(400).json({ ok: false, error: 'Please enter a valid email address.' });
+    return;
+  }
+
+  if (!isDirectLocalRequest(req)) {
+    recordPasswordResetRequest(ip);
+  }
+
+  const reqStart = Date.now();
+  const ownerDataDir = workspaces.getOwnerDataDir();
+  const globalEmailReady = hasGlobalResetEmailProvider(ownerDataDir);
+  const appUrl = resolveResetAppUrl(req, body.appUrl);
+
+  let attemptedSend = false;
+  const account = workspaces.findAccountByHandleOrEmail(email);
+  if (account) {
+    const targetEmail = workspaces.getAccountResetEmail(account);
+    if (targetEmail) {
+      const issued = workspaces.createPasswordResetChallenge(account.id, 'email');
+      if (issued.ok) {
+        attemptedSend = true;
+        const resetUrl = buildPasswordResetLink(appUrl, targetEmail, issued.code);
+        const targetDataDir = workspaces.getDataDirForWorkspace(account.id);
+        await flushAllPendingFileWritesAsync();
+        const delivered = await sendPasswordResetEmail({
+          toEmail: targetEmail,
+          displayName: account.displayName,
+          code: issued.code,
+          expiresInMinutes: Math.round(RESET_CODE_TTL_MS / 60000),
+          resetUrl,
+          targetDataDir,
+          ownerDataDir,
+          isOwnerAccount: account.id === 'owner',
+          allowOwnerGmailFallback: false,
+        });
+        if (!delivered.sent) {
+          issued.rollback();
+          await flushAllPendingFileWritesAsync();
+          console.warn(
+            `[Auth] Password reset email delivery unavailable for workspace ${account.id}: ${delivered.error || 'no provider'}`
+          );
+        }
+      }
+    }
+  }
+
+  // Equalize response timing across existing, missing, and cooldown paths to prevent timing-based account enumeration
+  if (!attemptedSend) {
+    performDummyResetScrypt(email);
+  }
+  const minFloorMs = 450 + crypto.randomInt(0, 150);
+  const remainingMs = minFloorMs - (Date.now() - reqStart);
+  if (remainingMs > 0) {
+    await new Promise<void>((r) => setTimeout(r, remainingMs));
+  }
+
+  // Uniform response regardless of whether the email exists (zero account enumeration!)
+  res.json({
+    ok: true,
+    emailAvailable: globalEmailReady,
+    message: globalEmailReady
+      ? 'If an account exists for that email, we’ve sent a one-time reset code. Check your inbox (and spam) — it expires in 15 minutes.'
+      : 'If automatic email is active for your account, check your inbox in a moment. You can also enter a one-time reset code from your Haven host below.',
+  });
+});
+
+// Self-service password reset: Step 2 — verify single-use code, set new passcode, revoke old sessions, and sign in!
+app.post('/api/auth/password-reset/confirm', async (req, res) => {
+  const ip = getClientIp(req);
+  const waitSec = getLockoutRemainingSec(ip);
+  if (waitSec > 0) {
+    res.status(429).json({
+      ok: false,
+      error: `Too many wrong attempts — please wait ${waitSec} seconds and try again.`,
+    });
+    return;
+  }
+
+  const body = asBodyObject(req.body);
+  const handle = asString(body.email || body.handle).trim();
+  const code = asString(body.code).trim();
+  const newPasscode = asString(body.newPasscode || body.passcode || body.newPin).trim();
+
+  if (!handle) {
+    res.status(400).json({ ok: false, error: 'Please enter the email address for your account.' });
+    return;
+  }
+  if (!code) {
+    res.status(400).json({ ok: false, error: 'Please enter your one-time reset code.' });
+    return;
+  }
+
+  const result = workspaces.consumePasswordResetCode({
+    handle,
+    code,
+    newPasscode,
+  });
+
+  if (!result.ok) {
+    if (result.countsAsAuthFailure) {
+      const locked = recordAuthFailure(ip);
+      await flushAllPendingFileWritesAsync();
+      res.status(locked ? 429 : result.status).json({
+        ok: false,
+        error: locked
+          ? 'Too many wrong attempts — please wait 60 seconds and try again.'
+          : result.error,
+      });
+      return;
+    }
+    res.status(result.status).json({ ok: false, error: result.error });
+    return;
+  }
+
+  authFailures.delete(ip);
+  await flushAllPendingFileWritesAsync();
+  res.json({
+    ok: true,
+    unlocked: true,
+    token: result.token,
+    account: workspaces.getAccountSummary(result.account.id),
+  });
+
+  // Disconnect any pre-reset WebSockets immediately so old sessions lock out across devices
+  if (result.priorSockets.length > 0) {
+    setTimeout(() => {
+      for (const sock of result.priorSockets) {
+        try {
+          sock.close(4001, 'Passcode reset');
+        } catch {
+          // ignore
+        }
+      }
+    }, 150);
+  }
+});
+
 // Require authenticated workspace on ALL /api/* endpoints below (unified rate-limit protection!)
 app.use('/api', (req, res, next) => {
   if (
@@ -552,6 +804,8 @@ app.use('/api', (req, res, next) => {
     req.path === '/auth/verify' ||
     req.path === '/auth/login' ||
     req.path === '/auth/register' ||
+    req.path === '/auth/password-reset/request' ||
+    req.path === '/auth/password-reset/confirm' ||
     req.path === '/oauth/google/callback'
   ) {
     next();
@@ -605,8 +859,8 @@ app.post('/api/auth/pin', async (req, res) => {
   }
   const body = asBodyObject(req.body);
   const clean = asString(body.newPin).trim();
-  if (clean.length < 6 || clean.length > 32) {
-    res.status(400).json({ error: 'Passcode must be 6–32 characters long.' });
+  if (clean.length < MIN_PASSCODE_LEN || clean.length > MAX_PASSCODE_LEN) {
+    res.status(400).json({ error: `Passcode must be ${MIN_PASSCODE_LEN}–${MAX_PASSCODE_LEN} characters long.` });
     return;
   }
   recent.push(now);
@@ -664,6 +918,64 @@ app.post('/api/admin/invite-code', async (req, res) => {
   const updated = workspaces.setInviteCode(clean);
   await flushAllPendingFileWritesAsync();
   res.json({ ok: true, inviteCode: updated });
+});
+
+app.post('/api/admin/testers/:id/reset-code', async (req, res) => {
+  const ws = getReqWorkspace(res);
+  if (ws.role !== 'owner') {
+    res.status(403).json({ error: 'Owner access required.' });
+    return;
+  }
+  const targetId = String(req.params.id || '').trim();
+  if (!targetId || targetId === 'owner') {
+    res.status(400).json({ error: 'Choose a tester workspace to generate a reset code.' });
+    return;
+  }
+  const issued = workspaces.createPasswordResetChallenge(targetId, 'owner');
+  if (!issued.ok) {
+    res.status(404).json({ error: 'Tester workspace not found.' });
+    return;
+  }
+  await flushAllPendingFileWritesAsync();
+
+  const body = asBodyObject(req.body);
+  const appUrl = resolveResetAppUrl(req, body.appUrl);
+  const emailOrHandle = issued.email || issued.account.handle;
+  const resetUrl = buildPasswordResetLink(appUrl, emailOrHandle, issued.code);
+  const expiresInMinutes = Math.round(RESET_CODE_TTL_MS / 60000);
+
+  let emailSent = false;
+  let emailProvider: string | undefined;
+  let emailError: string | undefined;
+  if (body.sendEmail === true && issued.email) {
+    const delivered = await sendPasswordResetEmail({
+      toEmail: issued.email,
+      displayName: issued.account.displayName,
+      code: issued.code,
+      expiresInMinutes,
+      resetUrl,
+      targetDataDir: workspaces.getDataDirForWorkspace(targetId),
+      ownerDataDir: workspaces.getOwnerDataDir(),
+      isOwnerAccount: false,
+      allowOwnerGmailFallback: true,
+    });
+    emailSent = delivered.sent;
+    emailProvider = delivered.provider;
+    emailError = delivered.error;
+  }
+
+  res.json({
+    ok: true,
+    workspaceId: targetId,
+    handle: emailOrHandle,
+    code: issued.code,
+    expiresAt: issued.expiresAt,
+    expiresInMinutes,
+    resetUrl,
+    emailSent,
+    ...(emailProvider ? { emailProvider } : {}),
+    ...(emailError && !emailSent ? { emailError } : {}),
+  });
 });
 
 app.delete('/api/admin/testers/:id', async (req, res) => {

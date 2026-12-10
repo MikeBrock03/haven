@@ -47,6 +47,8 @@ interface OnboardingFlowProps {
   needsAuth?: boolean;
   openSignInInitially?: boolean;
   authNotice?: string | null;
+  initialPasswordReset?: { email: string; code: string } | null;
+  onClearInitialPasswordReset?: () => void;
   authedFetch?: AuthedJsonFetch;
   onRegisterWorkspace?: (params: {
     name: string;
@@ -57,6 +59,14 @@ interface OnboardingFlowProps {
   onSignInWorkspace?: (params: {
     handle?: string;
     passcode: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  onRequestPasswordReset?: (
+    email: string
+  ) => Promise<{ ok: boolean; message?: string; emailAvailable?: boolean; error?: string }>;
+  onConfirmPasswordReset?: (params: {
+    email: string;
+    code: string;
+    newPasscode: string;
   }) => Promise<{ ok: boolean; error?: string }>;
   onSaveProfile: (patch: Partial<UserProfile>) => Promise<void>;
   onConnectorsUpdated: (snap: ConnectorsSnapshot) => void;
@@ -189,9 +199,13 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   needsAuth = false,
   openSignInInitially = false,
   authNotice = null,
+  initialPasswordReset = null,
+  onClearInitialPasswordReset,
   authedFetch,
   onRegisterWorkspace,
   onSignInWorkspace,
+  onRequestPasswordReset,
+  onConfirmPasswordReset,
   onSaveProfile,
   onConnectorsUpdated,
   onVaultUpdated,
@@ -256,13 +270,29 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   const [regBusy, setRegBusy] = useState(false);
   const [regError, setRegError] = useState<string | null>(null);
 
-  // Returning-user Sign In modal (opens right over the warm editorial Step 1 backdrop!)
-  const [signInOpen, setSignInOpen] = useState<boolean>(openSignInInitially);
+  // Returning-user Sign In & Password Reset modal (opens right over the warm editorial Step 1 backdrop!)
+  const [signInOpen, setSignInOpen] = useState<boolean>(
+    openSignInInitially || Boolean(initialPasswordReset)
+  );
+  const [authModalView, setAuthModalView] = useState<'signin' | 'reset_request' | 'reset_confirm'>(
+    initialPasswordReset ? 'reset_confirm' : 'signin'
+  );
   const [loginHandle, setLoginHandle] = useState('');
   const [loginPasscode, setLoginPasscode] = useState('');
   const [showLoginPasscode, setShowLoginPasscode] = useState(false);
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(authNotice);
+  const [resetEmail, setResetEmail] = useState(initialPasswordReset?.email || '');
+  const [resetCode, setResetCode] = useState(initialPasswordReset?.code || '');
+  const [resetNewPasscode, setResetNewPasscode] = useState('');
+  const [showResetPasscode, setShowResetPasscode] = useState(false);
+  const [resetNotice, setResetNotice] = useState<string | null>(
+    initialPasswordReset
+      ? 'Your reset code is ready below — pick a new passcode to unlock your Haven.'
+      : null
+  );
+  const [resetError, setResetError] = useState<string | null>(null);
+  const [resetBusy, setResetBusy] = useState(false);
 
   const [assistantName, setAssistantName] = useState(profile.assistantName || 'Haven');
   const [avatarStyle, setAvatarStyle] = useState<AvatarStyle>(profile.avatarStyle || 'doorway');
@@ -275,8 +305,23 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   }, [openSignInInitially, needsAuth]);
 
   useEffect(() => {
+    if (initialPasswordReset && needsAuth) {
+      setResetEmail(initialPasswordReset.email || '');
+      setResetCode(initialPasswordReset.code || '');
+      setResetNewPasscode('');
+      setResetError(null);
+      setResetNotice('Your reset code is ready below — pick a new passcode to unlock your Haven.');
+      setAuthModalView('reset_confirm');
+      setSignInOpen(true);
+    }
+  }, [initialPasswordReset, needsAuth]);
+
+  useEffect(() => {
     if (authNotice) {
       setLoginBusy(false);
+      setResetBusy(false);
+      setResetError(null);
+      setAuthModalView('signin');
       setLoginError(authNotice);
       if (needsAuth) setSignInOpen(true);
     }
@@ -287,6 +332,14 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
     if (!needsAuth) {
       setSignInOpen(false);
       setLoginBusy(false);
+      setResetBusy(false);
+      setResetEmail('');
+      setResetCode('');
+      setResetNewPasscode('');
+      setShowResetPasscode(false);
+      setResetError(null);
+      setResetNotice(null);
+      setAuthModalView('signin');
     }
   }, [needsAuth]);
 
@@ -330,6 +383,16 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
     setRegPasscode('');
     setLoginHandle('');
     setLoginPasscode('');
+    if (!initialPasswordReset) {
+      setResetEmail('');
+      setResetCode('');
+      setResetNewPasscode('');
+      setShowResetPasscode(false);
+      setResetError(null);
+      setResetNotice(null);
+      setResetBusy(false);
+      setAuthModalView('signin');
+    }
     setAssistantName('Haven');
     setAvatarStyle('doorway');
     userEditedProfileRef.current = false;
@@ -345,8 +408,16 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
       setLoginPasscode('');
       setShowLoginPasscode(false);
       setLoginError(null);
+      setResetEmail('');
+      setResetCode('');
+      setResetNewPasscode('');
+      setShowResetPasscode(false);
+      setResetError(null);
+      setResetNotice(null);
+      setAuthModalView('signin');
+      onClearInitialPasswordReset?.();
     }
-  }, [signInOpen]);
+  }, [signInOpen, onClearInitialPasswordReset]);
   useEffect(() => {
     if (!restoreModalOpen) {
       setRestorePhrase('');
@@ -368,13 +439,13 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
     if (!signInOpen && !restoreModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (signInOpen && !loginBusy) setSignInOpen(false);
+        if (signInOpen && !loginBusy && !resetBusy) setSignInOpen(false);
         if (restoreModalOpen && !restoreBusy) setRestoreModalOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [signInOpen, restoreModalOpen, loginBusy, restoreBusy]);
+  }, [signInOpen, restoreModalOpen, loginBusy, resetBusy, restoreBusy]);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const stageTimersRef = useRef<number[]>([]);
@@ -526,6 +597,74 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
       // Keep modal open in "Opening your Haven…" state until bootstrap flips needsAuth -> false (zero flash!)
     } finally {
       if (!succeeded) setLoginBusy(false);
+    }
+  };
+
+  const handleResetRequestSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onRequestPasswordReset || resetBusy) return;
+    const cleanEmail = resetEmail.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+      setResetError('Please enter the email address you use for Haven.');
+      return;
+    }
+    setResetBusy(true);
+    setResetError(null);
+    setResetNotice(null);
+    try {
+      const result = await onRequestPasswordReset(cleanEmail);
+      if (!result.ok) {
+        setResetError(result.error || 'Could not send a reset code right now. Please try again.');
+        return;
+      }
+      setResetEmail(cleanEmail);
+      setResetNotice(
+        result.message ||
+          'If an account exists for that email, we’ve sent a one-time reset code. Check your inbox (and spam).'
+      );
+      setAuthModalView('reset_confirm');
+    } finally {
+      setResetBusy(false);
+    }
+  };
+
+  const handleResetConfirmSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onConfirmPasswordReset || resetBusy) return;
+    const cleanEmail = resetEmail.trim();
+    const cleanCode = resetCode.trim();
+    const cleanPass = resetNewPasscode.trim();
+    if (!cleanEmail) {
+      setResetError('Please enter your email address.');
+      return;
+    }
+    if (!cleanCode) {
+      setResetError('Please enter the reset code from your email or host.');
+      return;
+    }
+    if (cleanPass.length < 6 || cleanPass.length > 64) {
+      setResetError('Please choose a new passcode that is 6–64 characters long.');
+      return;
+    }
+    setResetBusy(true);
+    setResetError(null);
+    let succeeded = false;
+    try {
+      const result = await onConfirmPasswordReset({
+        email: cleanEmail,
+        code: cleanCode,
+        newPasscode: cleanPass,
+      });
+      if (!result.ok) {
+        setResetError(result.error || 'That reset code didn’t work. Double-check or request a new code.');
+        return;
+      }
+      succeeded = true;
+      setResetCode('');
+      setResetNewPasscode('');
+      // Keep modal open until bootstrap flips needsAuth -> false (zero flash!)
+    } finally {
+      if (!succeeded) setResetBusy(false);
     }
   };
 
@@ -1133,7 +1272,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                             type={showRegPasscode ? 'text' : 'password'}
                             required
                             minLength={6}
-                            maxLength={32}
+                            maxLength={64}
                             autoComplete="new-password"
                             value={regPasscode}
                             onChange={(e) => {
@@ -1549,16 +1688,16 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
         </footer>
       )}
 
-      {/* Returning-User Sign In Modal (Clean Glass Dialog Over Editorial Backdrop!) */}
+      {/* Returning-User Sign In & Password Reset Modal (Clean Glass Dialog Over Editorial Backdrop!) */}
       {signInOpen && needsAuth && (
         <div
           className="fixed inset-0 z-[75] flex items-end sm:items-center justify-center bg-[#141416]/45 backdrop-blur-[5px] p-0 sm:p-4"
           onClick={(e) => {
-            if (e.target === e.currentTarget && !loginBusy) setSignInOpen(false);
+            if (e.target === e.currentTarget && !loginBusy && !resetBusy) setSignInOpen(false);
           }}
           role="dialog"
           aria-modal="true"
-          aria-label="Sign in to Haven"
+          aria-label={authModalView === 'signin' ? 'Sign in to Haven' : 'Reset your Haven passcode'}
         >
           <div className="animate-modal w-full sm:max-w-[430px] max-h-[90dvh] flex flex-col overflow-hidden rounded-t-[30px] sm:rounded-[30px] bg-white shadow-[0_32px_90px_-16px_rgba(0,0,0,0.34)] border border-black/[0.07]">
             <div className="flex items-start justify-between gap-3 px-6 pt-6 pb-3 sm:px-7 sm:pt-7 shrink-0">
@@ -1566,18 +1705,22 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                 <HavenAvatar size="md" styleVariant={avatarStyle} mood="idle" />
                 <div>
                   <h2 className="font-display font-bold text-[22px] text-[#1C1917] leading-tight">
-                    Sign in to Haven
+                    {authModalView === 'signin' ? 'Sign in to Haven' : 'Reset your passcode'}
                   </h2>
                   <p className="text-[14px] text-[#57534E] mt-0.5">
-                    Welcome back — unlock your private workspace.
+                    {authModalView === 'signin'
+                      ? 'Welcome back — unlock your private workspace.'
+                      : authModalView === 'reset_request'
+                        ? 'We’ll send a one-time reset code to your email.'
+                        : 'Enter your one-time code and pick a new passcode.'}
                   </p>
                 </div>
               </div>
               <button
                 type="button"
-                disabled={loginBusy}
+                disabled={loginBusy || resetBusy}
                 onClick={() => setSignInOpen(false)}
-                className="h-11 w-11 rounded-full bg-black/[0.06] hover:bg-black/[0.11] text-[#1C1917] flex items-center justify-center shrink-0"
+                className="h-11 w-11 rounded-full bg-black/[0.06] hover:bg-black/[0.11] text-[#1C1917] flex items-center justify-center shrink-0 disabled:opacity-40"
                 aria-label="Close sign in"
               >
                 <X className="w-5 h-5" />
@@ -1585,83 +1728,308 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
             </div>
 
             <div className="flex-1 min-h-0 overflow-y-auto px-6 sm:px-7 pt-1 space-y-4 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
-            {loginError && (
-              <div className="rounded-2xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-[14px] text-rose-700 flex items-center gap-2">
-                <AlertCircle className="w-4 h-4 shrink-0" />
-                <span>{loginError}</span>
-              </div>
-            )}
+            {authModalView === 'signin' ? (
+              <>
+                {loginError && (
+                  <div className="rounded-2xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-[14px] text-rose-700 flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{loginError}</span>
+                  </div>
+                )}
 
-            <form noValidate onSubmit={(e) => void handleSignInSubmit(e)} className="space-y-3">
-              <div>
-                <label htmlFor="signin-email" className={`block font-semibold text-[#57534E] mb-1 pl-1 ${isLarge ? 'text-[14.5px]' : 'text-[12.5px]'}`}>
-                  Email address
-                </label>
-                <input
-                  id="signin-email"
-                  name="email"
-                  type="email"
-                  inputMode="email"
-                  autoFocus
-                  autoComplete="email"
-                  value={loginHandle}
-                  onChange={(e) => {
-                    setLoginHandle(e.target.value);
-                    if (loginError) setLoginError(null);
+                <form noValidate onSubmit={(e) => void handleSignInSubmit(e)} className="space-y-3">
+                  <div>
+                    <label htmlFor="signin-email" className={`block font-semibold text-[#57534E] mb-1 pl-1 ${isLarge ? 'text-[14.5px]' : 'text-[12.5px]'}`}>
+                      Email address
+                    </label>
+                    <input
+                      id="signin-email"
+                      name="email"
+                      type="email"
+                      inputMode="email"
+                      autoFocus
+                      autoComplete="email"
+                      value={loginHandle}
+                      onChange={(e) => {
+                        setLoginHandle(e.target.value);
+                        if (loginError) setLoginError(null);
+                      }}
+                      placeholder="you@gmail.com"
+                      className="w-full px-4 py-3.5 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none transition"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-1 pl-1">
+                      <label htmlFor="signin-passcode" className={`font-semibold text-[#57534E] ${isLarge ? 'text-[14.5px]' : 'text-[12.5px]'}`}>
+                        Passcode
+                      </label>
+                      {onRequestPasswordReset && (
+                        <button
+                          type="button"
+                          disabled={loginBusy}
+                          onClick={() => {
+                            setLoginError(null);
+                            setResetError(null);
+                            setResetNotice(null);
+                            setResetEmail(loginHandle.trim());
+                            setAuthModalView('reset_request');
+                          }}
+                          className="min-h-[44px] px-2 -my-2.5 text-[13px] font-semibold text-[#146C4B] hover:underline disabled:opacity-40"
+                        >
+                          Forgot passcode?
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center rounded-2xl bg-[#F6F4EE] focus-within:bg-white border-2 border-black/[0.1] focus-within:border-[#146C4B] pr-1.5 transition">
+                      <input
+                        id="signin-passcode"
+                        name="password"
+                        type={showLoginPasscode ? 'text' : 'password'}
+                        autoComplete="current-password"
+                        required
+                        value={loginPasscode}
+                        onChange={(e) => {
+                          setLoginPasscode(e.target.value);
+                          if (loginError) setLoginError(null);
+                        }}
+                        placeholder="Your Haven passcode"
+                        className="flex-1 min-w-0 px-4 py-3.5 bg-transparent text-[16px] text-[#1C1917] outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowLoginPasscode((v) => !v)}
+                        className="shrink-0 min-h-[44px] px-3 rounded-xl text-[13.5px] font-semibold text-[#57534E] hover:bg-black/[0.05] transition"
+                        aria-label={showLoginPasscode ? 'Hide passcode' : 'Show passcode'}
+                      >
+                        {showLoginPasscode ? 'Hide' : 'Show'}
+                      </button>
+                    </div>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={loginBusy || !loginPasscode.trim()}
+                    className="w-full min-h-[52px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[16px] font-semibold shadow-sm transition"
+                  >
+                    {loginBusy ? 'Opening your Haven…' : 'Unlock Haven'}
+                  </button>
+                </form>
+
+                <button
+                  type="button"
+                  disabled={loginBusy}
+                  onClick={() => {
+                    setSignInOpen(false);
+                    setStep(2);
                   }}
-                  placeholder="you@gmail.com"
-                  className="w-full px-4 py-3.5 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none transition"
-                />
-              </div>
-              <div>
-                <label htmlFor="signin-passcode" className={`block font-semibold text-[#57534E] mb-1 pl-1 ${isLarge ? 'text-[14.5px]' : 'text-[12.5px]'}`}>
-                  Passcode
-                </label>
-                <div className="flex items-center rounded-2xl bg-[#F6F4EE] focus-within:bg-white border-2 border-black/[0.1] focus-within:border-[#146C4B] pr-1.5 transition">
-                  <input
-                    id="signin-passcode"
-                    name="password"
-                    type={showLoginPasscode ? 'text' : 'password'}
-                    autoComplete="current-password"
-                    required
-                    value={loginPasscode}
-                    onChange={(e) => {
-                      setLoginPasscode(e.target.value);
-                      if (loginError) setLoginError(null);
-                    }}
-                    placeholder="Your Haven passcode"
-                    className="flex-1 min-w-0 px-4 py-3.5 bg-transparent text-[16px] text-[#1C1917] outline-none"
-                  />
+                  className="w-full min-h-[44px] rounded-full text-[14px] font-semibold text-[#57534E] hover:text-[#146C4B] disabled:opacity-40 transition"
+                >
+                  New to Haven? Create a private account &rarr;
+                </button>
+              </>
+            ) : authModalView === 'reset_request' ? (
+              <>
+                {resetError && (
+                  <div className="rounded-2xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-[14px] text-rose-700 flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{resetError}</span>
+                  </div>
+                )}
+
+                <form noValidate onSubmit={(e) => void handleResetRequestSubmit(e)} className="space-y-3">
+                  <div>
+                    <label htmlFor="reset-req-email" className={`block font-semibold text-[#57534E] mb-1 pl-1 ${isLarge ? 'text-[14.5px]' : 'text-[12.5px]'}`}>
+                      Account email address
+                    </label>
+                    <input
+                      id="reset-req-email"
+                      name="email"
+                      type="email"
+                      inputMode="email"
+                      autoFocus
+                      autoComplete="email"
+                      required
+                      value={resetEmail}
+                      onChange={(e) => {
+                        setResetEmail(e.target.value);
+                        if (resetError) setResetError(null);
+                      }}
+                      placeholder="you@gmail.com"
+                      className="w-full px-4 py-3.5 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none transition"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={resetBusy || !resetEmail.trim()}
+                    className="w-full min-h-[52px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[16px] font-semibold shadow-sm transition"
+                  >
+                    {resetBusy ? 'Sending reset code…' : 'Send reset code'}
+                  </button>
+                </form>
+
+                <div className="space-y-1">
                   <button
                     type="button"
-                    onClick={() => setShowLoginPasscode((v) => !v)}
-                    className="shrink-0 min-h-[44px] px-3 rounded-xl text-[13.5px] font-semibold text-[#57534E] hover:bg-black/[0.05] transition"
-                    aria-label={showLoginPasscode ? 'Hide passcode' : 'Show passcode'}
+                    disabled={resetBusy}
+                    onClick={() => {
+                      setResetError(null);
+                      setAuthModalView('reset_confirm');
+                    }}
+                    className="w-full min-h-[44px] rounded-full text-[14px] font-semibold text-[#146C4B] hover:bg-[#EEF6F1] disabled:opacity-40 transition"
                   >
-                    {showLoginPasscode ? 'Hide' : 'Show'}
+                    Already have a reset code? Enter it &rarr;
+                  </button>
+                  <button
+                    type="button"
+                    disabled={resetBusy}
+                    onClick={() => {
+                      setResetError(null);
+                      setResetNotice(null);
+                      setResetCode('');
+                      setResetNewPasscode('');
+                      setShowResetPasscode(false);
+                      onClearInitialPasswordReset?.();
+                      setAuthModalView('signin');
+                    }}
+                    className="w-full min-h-[44px] rounded-full text-[14px] font-semibold text-[#57534E] hover:text-[#1C1917] disabled:opacity-40 transition"
+                  >
+                    &larr; Back to sign in
                   </button>
                 </div>
-              </div>
-              <button
-                type="submit"
-                disabled={loginBusy || !loginPasscode.trim()}
-                className="w-full min-h-[52px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[16px] font-semibold shadow-sm transition"
-              >
-                {loginBusy ? 'Opening your Haven…' : 'Unlock Haven'}
-              </button>
-            </form>
+              </>
+            ) : (
+              <>
+                {resetNotice && (
+                  <div className="rounded-2xl bg-[#EEF6F1] border border-[#146C4B]/20 px-3.5 py-2.5 text-[13.5px] text-[#0F4D36] flex items-start gap-2 leading-snug">
+                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-[#146C4B]" />
+                    <span>{resetNotice}</span>
+                  </div>
+                )}
+                {resetError && (
+                  <div className="rounded-2xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-[14px] text-rose-700 flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{resetError}</span>
+                  </div>
+                )}
 
-            <button
-              type="button"
-              disabled={loginBusy}
-              onClick={() => {
-                setSignInOpen(false);
-                setStep(2);
-              }}
-              className="w-full min-h-[44px] rounded-full text-[14px] font-semibold text-[#57534E] hover:text-[#146C4B] disabled:opacity-40 transition"
-            >
-              New to Haven? Create a private account &rarr;
-            </button>
+                <form noValidate onSubmit={(e) => void handleResetConfirmSubmit(e)} className="space-y-3">
+                  <div>
+                    <label htmlFor="reset-confirm-email" className={`block font-semibold text-[#57534E] mb-1 pl-1 ${isLarge ? 'text-[14.5px]' : 'text-[12.5px]'}`}>
+                      Account email address
+                    </label>
+                    <input
+                      id="reset-confirm-email"
+                      name="email"
+                      type="email"
+                      inputMode="email"
+                      autoComplete="email"
+                      required
+                      value={resetEmail}
+                      onChange={(e) => {
+                        setResetEmail(e.target.value);
+                        if (resetError) setResetError(null);
+                      }}
+                      placeholder="you@gmail.com"
+                      className="w-full px-4 py-3.5 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none transition"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="reset-confirm-code" className={`block font-semibold text-[#57534E] mb-1 pl-1 ${isLarge ? 'text-[14.5px]' : 'text-[12.5px]'}`}>
+                      One-time reset code
+                    </label>
+                    <input
+                      id="reset-confirm-code"
+                      name="one-time-code"
+                      type="text"
+                      autoComplete="one-time-code"
+                      autoCapitalize="characters"
+                      spellCheck={false}
+                      required
+                      value={resetCode}
+                      onChange={(e) => {
+                        setResetCode(e.target.value.toUpperCase());
+                        if (resetError) setResetError(null);
+                      }}
+                      placeholder="XXXX-XXXX"
+                      className="w-full px-4 py-3.5 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] font-mono tracking-[0.12em] text-[16px] text-[#1C1917] outline-none transition"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="reset-new-passcode" className={`block font-semibold text-[#57534E] mb-1 pl-1 ${isLarge ? 'text-[14.5px]' : 'text-[12.5px]'}`}>
+                      New passcode
+                    </label>
+                    <div className="flex items-center rounded-2xl bg-[#F6F4EE] focus-within:bg-white border-2 border-black/[0.1] focus-within:border-[#146C4B] pr-1.5 transition">
+                      <input
+                        id="reset-new-passcode"
+                        name="new-password"
+                        type={showResetPasscode ? 'text' : 'password'}
+                        autoComplete="new-password"
+                        minLength={6}
+                        maxLength={64}
+                        required
+                        value={resetNewPasscode}
+                        onChange={(e) => {
+                          setResetNewPasscode(e.target.value);
+                          if (resetError) setResetError(null);
+                        }}
+                        placeholder="At least 6 characters"
+                        className="flex-1 min-w-0 px-4 py-3.5 bg-transparent text-[16px] text-[#1C1917] outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowResetPasscode((v) => !v)}
+                        className="shrink-0 min-h-[44px] px-3 rounded-xl text-[13.5px] font-semibold text-[#57534E] hover:bg-black/[0.05] transition"
+                        aria-label={showResetPasscode ? 'Hide new passcode' : 'Show new passcode'}
+                      >
+                        {showResetPasscode ? 'Hide' : 'Show'}
+                      </button>
+                    </div>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={
+                      resetBusy ||
+                      !resetEmail.trim() ||
+                      !resetCode.trim() ||
+                      resetNewPasscode.trim().length < 6
+                    }
+                    className="w-full min-h-[52px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[16px] font-semibold shadow-sm transition"
+                  >
+                    {resetBusy ? 'Saving & signing in…' : 'Save new passcode & sign in'}
+                  </button>
+                </form>
+
+                <div className="space-y-1">
+                  <button
+                    type="button"
+                    disabled={resetBusy}
+                    onClick={() => {
+                      setResetError(null);
+                      setResetNotice(null);
+                      setAuthModalView('reset_request');
+                    }}
+                    className="w-full min-h-[44px] rounded-full text-[14px] font-semibold text-[#146C4B] hover:bg-[#EEF6F1] disabled:opacity-40 transition"
+                  >
+                    Need a new code? Send again
+                  </button>
+                  <button
+                    type="button"
+                    disabled={resetBusy}
+                    onClick={() => {
+                      setResetError(null);
+                      setResetNotice(null);
+                      setResetCode('');
+                      setResetNewPasscode('');
+                      setShowResetPasscode(false);
+                      onClearInitialPasswordReset?.();
+                      setAuthModalView('signin');
+                    }}
+                    className="w-full min-h-[44px] rounded-full text-[14px] font-semibold text-[#57534E] hover:text-[#1C1917] disabled:opacity-40 transition"
+                  >
+                    &larr; Back to sign in
+                  </button>
+                </div>
+              </>
+            )}
             </div>
           </div>
         </div>

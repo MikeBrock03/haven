@@ -4,6 +4,7 @@ const ENV_SEEN_KEY = 'haven_api_env_seen';
 const PIN_STORAGE_KEY = 'haven_access_pin';
 const TOKEN_STORAGE_KEY = 'haven_session_token';
 const INVITE_SESSION_KEY = 'haven_pending_invite_code';
+const RESET_SESSION_KEY = 'haven_pending_password_reset';
 
 function normalizeBase(raw: string | null | undefined): string {
   const s = (raw || '').trim().replace(/\/+$/, '');
@@ -228,6 +229,66 @@ export function clearPendingInviteCode(): void {
   if (typeof window === 'undefined') return;
   try {
     window.sessionStorage.removeItem(INVITE_SESSION_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export interface PendingPasswordReset {
+  email: string;
+  code: string;
+}
+
+export function consumePendingPasswordReset(): PendingPasswordReset | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    // Prefer hash fragment (#reset_code=...&reset_email=...) so codes never leak in server/CDN logs or Referer headers
+    const rawHash = (window.location.hash || '').replace(/^#/, '');
+    const hashParams = new URLSearchParams(rawHash);
+    const queryParams = new URLSearchParams(window.location.search);
+
+    const hashCode = (hashParams.get('reset_code') || '').trim();
+    const hashEmail = (hashParams.get('reset_email') || '').trim();
+    const queryCode = (queryParams.get('reset_code') || '').trim();
+    const queryEmail = (queryParams.get('reset_email') || '').trim();
+
+    const code = hashCode || queryCode;
+    const email = hashEmail || queryEmail;
+
+    if (code) {
+      const payload: PendingPasswordReset = { email, code };
+      window.sessionStorage.setItem(RESET_SESSION_KEY, JSON.stringify(payload));
+      hashParams.delete('reset_code');
+      hashParams.delete('reset_email');
+      queryParams.delete('reset_code');
+      queryParams.delete('reset_email');
+      const nextQ = queryParams.toString();
+      const nextH = hashParams.toString();
+      const nextUrl = `${window.location.pathname}${nextQ ? `?${nextQ}` : ''}${nextH ? `#${nextH}` : ''}`;
+      window.history.replaceState({}, '', nextUrl);
+      return payload;
+    }
+
+    const stored = window.sessionStorage.getItem(RESET_SESSION_KEY);
+    if (stored) {
+      const parsed = JSON.parse(stored) as Partial<PendingPasswordReset>;
+      if (typeof parsed.code === 'string' && parsed.code.trim()) {
+        return {
+          email: typeof parsed.email === 'string' ? parsed.email.trim() : '',
+          code: parsed.code.trim(),
+        };
+      }
+    }
+  } catch {
+    // ignore storage restrictions
+  }
+  return null;
+}
+
+export function clearPendingPasswordReset(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.removeItem(RESET_SESSION_KEY);
   } catch {
     // ignore
   }

@@ -16,7 +16,11 @@ import {
 } from './cryptoHelper.js';
 import { EncryptedMemoryStore } from './memoryStore.js';
 import { LocalProfileStore } from './profileStore.js';
-import { PushNotificationService, removePushEndpointFromDisk } from './pushService.js';
+import {
+  clearAllPushSubscriptionsFromDisk,
+  PushNotificationService,
+  removePushEndpointFromDisk,
+} from './pushService.js';
 import { saveEnvVarsLocally } from './realIntegrations.js';
 import type { ChatMessage, EngineConfig } from './types.js';
 import { clearGoogleOAuthTokens, removeAllPlaidItems } from './realIntegrations.js';
@@ -62,6 +66,46 @@ export interface WorkspaceRuntime {
 }
 
 const REGISTRY_SALT = 'haven-workspaces-registry-salt-v1';
+const PASSWORD_RESET_SALT = 'haven-password-resets-salt-v1';
+export const MIN_PASSCODE_LEN = 6;
+export const MAX_PASSCODE_LEN = 64;
+export const RESET_CODE_TTL_MS = 15 * 60 * 1000;
+const RESET_CODE_MAX_ATTEMPTS = 5;
+const RESET_EMAIL_COOLDOWN_MS = 60 * 1000;
+const RESET_EMAIL_MAX_PER_HOUR = 4;
+const RESET_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+const DUMMY_RESET_SALT = '00112233445566778899aabbccddeeff';
+const DUMMY_RESET_HASH = crypto.scryptSync('HAVEN-DUMMY-CODE', DUMMY_RESET_SALT, 32).toString('hex');
+
+interface PasswordResetChallengeRecord {
+  workspaceId: string;
+  codeSalt: string;
+  codeHash: string;
+  createdAt: number;
+  expiresAt: number;
+  attempts: number;
+  source: 'email' | 'owner';
+}
+
+export function normalizeResetCode(raw: string): string {
+  return String(raw || '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, 16);
+}
+
+export function performDummyResetScrypt(input = 'HAVEN-DUMMY-TIMING'): void {
+  verifyPasscodeHash(input, DUMMY_RESET_SALT, DUMMY_RESET_HASH);
+}
+
+function generateResetCode(): string {
+  let raw = '';
+  for (let i = 0; i < 8; i++) {
+    raw += RESET_CODE_ALPHABET[crypto.randomInt(0, RESET_CODE_ALPHABET.length)];
+  }
+  return `${raw.slice(0, 4)}-${raw.slice(4)}`;
+}
+
 function getMaxConcurrentBrowsers(): number {
   return getRemoteWorkerConfigFromEnv() ? 8 : 3;
 }
@@ -72,6 +116,14 @@ function encryptJson(data: unknown): string {
 
 function decryptJson<T>(raw: string): T {
   return decryptAesGcmJson<T>(raw, REGISTRY_SALT);
+}
+
+function encryptResetStore(data: unknown): string {
+  return encryptAesGcmJson(data, PASSWORD_RESET_SALT);
+}
+
+function decryptResetStore<T>(raw: string): T {
+  return decryptAesGcmJson<T>(raw, PASSWORD_RESET_SALT);
 }
 
 function hashPasscode(passcode: string, saltHex?: string): { salt: string; hash: string } {
@@ -104,6 +156,7 @@ export class WorkspaceManager {
   private readonly rootDir: string;
   private readonly workspacesDir: string;
   private readonly registryFile: string;
+  private readonly resetChallengesFile: string;
   private readonly getConfig: () => EngineConfig;
   private sessionSecret: string;
   private inviteCode: string;
@@ -111,11 +164,14 @@ export class WorkspaceManager {
   private ownerPinEnvBaseline: string;
   private accounts = new Map<string, WorkspaceAccountRecord>();
   private runtimes = new Map<string, WorkspaceRuntime>();
+  private resetChallenges = new Map<string, PasswordResetChallengeRecord>();
+  private resetEmailHistory = new Map<string, number[]>();
 
   constructor(params: { rootDir: string; getConfig: () => EngineConfig; ownerPin: string }) {
     this.rootDir = path.resolve(params.rootDir);
     this.workspacesDir = path.join(this.rootDir, 'workspaces');
     this.registryFile = path.join(this.rootDir, '.haven-workspaces.enc');
+    this.resetChallengesFile = path.join(this.rootDir, '.haven-password-resets.enc');
     this.getConfig = params.getConfig;
     this.ownerPin = params.ownerPin;
 
@@ -195,6 +251,56 @@ export class WorkspaceManager {
 
     this.loadRegistry();
     this.ensureOwnerAccount();
+    this.loadResetChallenges();
+  }
+
+  getOwnerDataDir(): string {
+    return this.rootDir;
+  }
+
+  private loadResetChallenges() {
+    try {
+      if (!fs.existsSync(this.resetChallengesFile)) return;
+      const list = decryptResetStore<PasswordResetChallengeRecord[]>(
+        fs.readFileSync(this.resetChallengesFile, 'utf8')
+      );
+      const now = Date.now();
+      let pruned = false;
+      for (const rec of list) {
+        if (
+          rec?.workspaceId &&
+          rec.codeSalt &&
+          rec.codeHash &&
+          typeof rec.expiresAt === 'number' &&
+          rec.expiresAt > now &&
+          this.accounts.has(rec.workspaceId)
+        ) {
+          this.resetChallenges.set(rec.workspaceId, rec);
+        } else {
+          pruned = true;
+        }
+      }
+      if (pruned) {
+        this.persistResetChallenges();
+      }
+    } catch (err) {
+      console.error('[Workspaces] Failed to read password reset store:', err);
+    }
+  }
+
+  private persistResetChallenges() {
+    try {
+      const now = Date.now();
+      for (const [wid, rec] of this.resetChallenges.entries()) {
+        if (rec.expiresAt <= now) this.resetChallenges.delete(wid);
+      }
+      writeFileSafe(
+        this.resetChallengesFile,
+        encryptResetStore(Array.from(this.resetChallenges.values()))
+      );
+    } catch (err) {
+      console.error('[Workspaces] Failed to persist password reset store:', err);
+    }
   }
 
   private persistRuntimeSecrets() {
@@ -477,8 +583,12 @@ export class WorkspaceManager {
       return { ok: false, error: 'Please enter a valid email address.', status: 400 };
     }
     const cleanPass = params.passcode.trim();
-    if (cleanPass.length < 6 || cleanPass.length > 32) {
-      return { ok: false, error: 'Please choose a passcode that is 6–32 characters long.', status: 400 };
+    if (cleanPass.length < MIN_PASSCODE_LEN || cleanPass.length > MAX_PASSCODE_LEN) {
+      return {
+        ok: false,
+        error: `Please choose a passcode that is ${MIN_PASSCODE_LEN}–${MAX_PASSCODE_LEN} characters long.`,
+        status: 400,
+      };
     }
     const ownerEmail = getOwnerEmailAlias();
     const reservedOwnerHandles = new Set(['michael', 'owner', ...(ownerEmail ? [ownerEmail] : [])]);
@@ -522,9 +632,21 @@ export class WorkspaceManager {
     return { ok: true, account: record, token: this.signSessionToken(id, 'tester') };
   }
 
+  clearWorkspacePushSubscriptions(workspaceId: string): boolean {
+    const rt = this.runtimes.get(workspaceId);
+    if (rt) {
+      return rt.push.clearAllSubscriptions() > 0;
+    }
+    if (!this.accounts.has(workspaceId)) return false;
+    return clearAllPushSubscriptionsFromDisk(this.getDataDirForWorkspace(workspaceId));
+  }
+
   updateWorkspacePasscode(workspaceId: string, newPasscode: string): boolean {
     const clean = newPasscode.trim();
-    if (clean.length < 6 || clean.length > 32) return false;
+    if (clean.length < MIN_PASSCODE_LEN || clean.length > MAX_PASSCODE_LEN) return false;
+    if (this.resetChallenges.delete(workspaceId)) {
+      this.persistResetChallenges();
+    }
     if (workspaceId === 'owner') {
       if (!process.env.K_SERVICE && !process.env.HAVEN_DATA_DIR) {
         try {
@@ -535,6 +657,7 @@ export class WorkspaceManager {
       }
       this.setOwnerPin(clean);
       this.persistRuntimeSecrets();
+      this.clearWorkspacePushSubscriptions(workspaceId);
       return true;
     }
     const rec = this.accounts.get(workspaceId);
@@ -543,7 +666,181 @@ export class WorkspaceManager {
     rec.pinSalt = hashed.salt;
     rec.pinHash = hashed.hash;
     this.persistRegistry();
+    this.clearWorkspacePushSubscriptions(workspaceId);
     return true;
+  }
+
+  findAccountByHandleOrEmail(rawHandle: string): WorkspaceAccountRecord | null {
+    const cleanHandle = normalizeHandle(rawHandle || '');
+    if (!cleanHandle) return null;
+    const ownerEmail = getOwnerEmailAlias();
+    for (const rec of this.accounts.values()) {
+      const isOwnerEmailAlias = rec.id === 'owner' && Boolean(ownerEmail) && cleanHandle === ownerEmail;
+      if (rec.handle === cleanHandle || isOwnerEmailAlias) {
+        return rec;
+      }
+    }
+    return null;
+  }
+
+  getAccountResetEmail(rec: WorkspaceAccountRecord): string | null {
+    const candidate =
+      rec.id === 'owner'
+        ? rec.handle.includes('@')
+          ? rec.handle
+          : getOwnerEmailAlias()
+        : rec.handle;
+    const clean = (candidate || '').trim().toLowerCase();
+    return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(clean) ? clean : null;
+  }
+
+  createPasswordResetChallenge(
+    workspaceId: string,
+    source: 'email' | 'owner'
+  ):
+    | {
+        ok: true;
+        code: string;
+        expiresAt: number;
+        account: WorkspaceAccountRecord;
+        email: string | null;
+        rollback: () => void;
+      }
+    | { ok: false; reason: 'not_found' | 'cooldown' | 'rate_limited' } {
+    const account = this.accounts.get(workspaceId);
+    if (!account) return { ok: false, reason: 'not_found' };
+
+    const now = Date.now();
+    // Prune expired challenges
+    for (const [wid, rec] of this.resetChallenges.entries()) {
+      if (rec.expiresAt <= now) this.resetChallenges.delete(wid);
+    }
+
+    if (source === 'email') {
+      const history = (this.resetEmailHistory.get(workspaceId) || []).filter((ts) => now - ts < 60 * 60 * 1000);
+      const lastTs = history[history.length - 1] || 0;
+      if (lastTs && now - lastTs < RESET_EMAIL_COOLDOWN_MS) {
+        this.resetEmailHistory.set(workspaceId, history);
+        return { ok: false, reason: 'cooldown' };
+      }
+      if (history.length >= RESET_EMAIL_MAX_PER_HOUR) {
+        this.resetEmailHistory.set(workspaceId, history);
+        return { ok: false, reason: 'rate_limited' };
+      }
+      history.push(now);
+      this.resetEmailHistory.set(workspaceId, history);
+    }
+
+    const previousChallenge = this.resetChallenges.get(workspaceId) || null;
+    const code = generateResetCode();
+    const normalized = normalizeResetCode(code);
+    const hashed = hashPasscode(normalized);
+    const expiresAt = now + RESET_CODE_TTL_MS;
+    const challenge: PasswordResetChallengeRecord = {
+      workspaceId,
+      codeSalt: hashed.salt,
+      codeHash: hashed.hash,
+      createdAt: now,
+      expiresAt,
+      attempts: 0,
+      source,
+    };
+    this.resetChallenges.set(workspaceId, challenge);
+    this.persistResetChallenges();
+
+    const rollback = () => {
+      if (this.resetChallenges.get(workspaceId) === challenge) {
+        if (previousChallenge && previousChallenge.expiresAt > Date.now()) {
+          this.resetChallenges.set(workspaceId, previousChallenge);
+        } else {
+          this.resetChallenges.delete(workspaceId);
+        }
+        this.persistResetChallenges();
+      }
+      if (source === 'email') {
+        const cur = this.resetEmailHistory.get(workspaceId) || [];
+        const idx = cur.lastIndexOf(now);
+        if (idx !== -1) {
+          cur.splice(idx, 1);
+          if (cur.length === 0) this.resetEmailHistory.delete(workspaceId);
+          else this.resetEmailHistory.set(workspaceId, cur);
+        }
+      }
+    };
+
+    return {
+      ok: true,
+      code,
+      expiresAt,
+      account,
+      email: this.getAccountResetEmail(account),
+      rollback,
+    };
+  }
+
+  consumePasswordResetCode(params: {
+    handle: string;
+    code: string;
+    newPasscode: string;
+  }):
+    | { ok: true; account: WorkspaceAccountRecord; token: string; priorSockets: WebSocket[] }
+    | { ok: false; error: string; status: number; countsAsAuthFailure: boolean } {
+    const cleanPasscode = (params.newPasscode || '').trim();
+    if (cleanPasscode.length < MIN_PASSCODE_LEN || cleanPasscode.length > MAX_PASSCODE_LEN) {
+      return {
+        ok: false,
+        error: `Passcode must be ${MIN_PASSCODE_LEN}–${MAX_PASSCODE_LEN} characters long.`,
+        status: 400,
+        countsAsAuthFailure: false,
+      };
+    }
+
+    const normalizedCode = normalizeResetCode(params.code);
+    const account = this.findAccountByHandleOrEmail(params.handle);
+    const genericErr = 'That reset code is invalid or expired. Request a new code and try again.';
+
+    if (!normalizedCode || normalizedCode.length < 6 || !account) {
+      // Constant-time dummy scrypt work so missing accounts/short codes don't leak via timing
+      verifyPasscodeHash(normalizedCode || 'INVALID', DUMMY_RESET_SALT, DUMMY_RESET_HASH);
+      return { ok: false, error: genericErr, status: 400, countsAsAuthFailure: true };
+    }
+
+    const challenge = this.resetChallenges.get(account.id);
+    const now = Date.now();
+    if (!challenge || challenge.expiresAt <= now) {
+      if (challenge) {
+        this.resetChallenges.delete(account.id);
+        this.persistResetChallenges();
+      }
+      verifyPasscodeHash(normalizedCode, DUMMY_RESET_SALT, DUMMY_RESET_HASH);
+      return { ok: false, error: genericErr, status: 400, countsAsAuthFailure: true };
+    }
+
+    const matched = verifyPasscodeHash(normalizedCode, challenge.codeSalt, challenge.codeHash);
+    if (!matched) {
+      challenge.attempts += 1;
+      if (challenge.attempts >= RESET_CODE_MAX_ATTEMPTS) {
+        this.resetChallenges.delete(account.id);
+      }
+      this.persistResetChallenges();
+      return { ok: false, error: genericErr, status: 400, countsAsAuthFailure: true };
+    }
+
+    // Consume single-use code atomically before updating passcode
+    this.resetChallenges.delete(account.id);
+    this.persistResetChallenges();
+
+    const updated = this.updateWorkspacePasscode(account.id, cleanPasscode);
+    if (!updated) {
+      return { ok: false, error: 'Could not update passcode right now.', status: 500, countsAsAuthFailure: false };
+    }
+
+    account.lastActiveAt = new Date().toISOString();
+    this.persistRegistry();
+    const rt = this.runtimes.get(account.id);
+    const priorSockets = rt ? Array.from(rt.sockets) : [];
+    const token = this.signSessionToken(account.id, account.role);
+    return { ok: true, account, token, priorSockets };
   }
 
   getDataDirForWorkspace(workspaceId: string): string {
@@ -714,6 +1011,10 @@ export class WorkspaceManager {
     }
     const existed = this.accounts.delete(workspaceId);
     if (existed) {
+      if (this.resetChallenges.delete(workspaceId)) {
+        this.persistResetChallenges();
+      }
+      this.resetEmailHistory.delete(workspaceId);
       this.persistRegistry();
       const dir = this.getDataDirForWorkspace(workspaceId);
       cancelPendingWritesUnder(dir);

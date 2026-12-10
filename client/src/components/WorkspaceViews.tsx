@@ -788,6 +788,17 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
   const [feedbackErr, setFeedbackErr] = useState<string | null>(null);
   const [confirmRemoveTesterId, setConfirmRemoveTesterId] = useState<string | null>(null);
   const [removingTesterIds, setRemovingTesterIds] = useState<Set<string>>(() => new Set());
+  const [testerResetBusyId, setTesterResetBusyId] = useState<string | null>(null);
+  const [testerResetInfo, setTesterResetInfo] = useState<{
+    workspaceId: string;
+    handle: string;
+    code: string;
+    resetUrl: string;
+    expiresInMinutes: number;
+    emailSent: boolean;
+    emailError?: string;
+  } | null>(null);
+  const [copiedResetId, setCopiedResetId] = useState<string | null>(null);
   const [testerError, setTesterError] = useState<string | null>(null);
   const [signingOut, setSigningOut] = useState(false);
   const [showOwnerPin, setShowOwnerPin] = useState(false);
@@ -1009,6 +1020,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
       );
       if (res.stale) return;
       if (res.ok && Array.isArray(res.data.testers)) {
+        if (testerResetInfo?.workspaceId === id) setTesterResetInfo(null);
         onTestersUpdated?.(res.data.testers);
       } else {
         setTesterError(res.error || 'Could not remove that workspace right now.');
@@ -1020,6 +1032,63 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
         next.delete(id);
         return next;
       });
+    }
+  };
+
+  const handleGenerateTesterReset = async (id: string, sendEmail: boolean) => {
+    if (testerResetBusyId) return;
+    setTesterResetBusyId(id);
+    setTesterError(null);
+    setCopiedResetId(null);
+    try {
+      const res = await authedFetch<{
+        workspaceId?: string;
+        handle?: string;
+        code?: string;
+        resetUrl?: string;
+        expiresInMinutes?: number;
+        emailSent?: boolean;
+        emailError?: string;
+      }>(
+        `/api/admin/testers/${encodeURIComponent(id)}/reset-code`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            appUrl: friendInviteUrl || undefined,
+            sendEmail,
+          }),
+        },
+        'Could not create a reset code right now.'
+      );
+      if (res.stale) return;
+      if (res.ok && res.data.code && res.data.resetUrl) {
+        setTesterResetInfo({
+          workspaceId: res.data.workspaceId || id,
+          handle: res.data.handle || '',
+          code: res.data.code,
+          resetUrl: res.data.resetUrl,
+          expiresInMinutes: res.data.expiresInMinutes || 15,
+          emailSent: Boolean(res.data.emailSent),
+          emailError: res.data.emailError,
+        });
+      } else {
+        setTesterError(res.error || 'Could not create a reset code right now.');
+      }
+    } finally {
+      setTesterResetBusyId(null);
+    }
+  };
+
+  const copyTesterResetLink = async (workspaceId: string, resetUrl: string) => {
+    try {
+      await navigator.clipboard.writeText(resetUrl);
+      setCopiedResetId(workspaceId);
+      window.setTimeout(() => {
+        setCopiedResetId((cur) => (cur === workspaceId ? null : cur));
+      }, 2000);
+    } catch {
+      setTesterError('Could not copy automatically — select the reset code to copy.');
     }
   };
 
@@ -1319,7 +1388,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                       type={showNewPin ? 'text' : 'password'}
                       autoComplete="new-password"
                       minLength={6}
-                      maxLength={32}
+                      maxLength={64}
                       value={newPinInput}
                       onChange={(e) => setNewPinInput(e.target.value)}
                       placeholder="At least 6 characters"
@@ -1732,45 +1801,113 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                   </div>
                   {testers
                     .filter((t) => t.role === 'tester')
-                    .map((t) => (
-                      <div
-                        key={t.id}
-                        className="flex items-center justify-between gap-2 rounded-xl bg-white px-3 py-1.5 border border-black/[0.05] text-[13px]"
-                      >
-                        <span className="truncate text-[#18181B]">
-                          <strong>{t.displayName}</strong> <span className="text-zinc-600">· {t.handle}</span>
-                        </span>
-                        {confirmRemoveTesterId === t.id ? (
-                          <div className="flex items-center gap-1 shrink-0">
-                            <button
-                              type="button"
-                              disabled={removingTesterIds.has(t.id)}
-                              onClick={() => setConfirmRemoveTesterId(null)}
-                              className="min-h-[44px] px-2.5 text-[12.5px] font-semibold text-zinc-600 hover:bg-zinc-100 rounded-lg disabled:opacity-50"
-                            >
-                              Keep
-                            </button>
-                            <button
-                              type="button"
-                              disabled={removingTesterIds.has(t.id)}
-                              onClick={() => void handleRemoveTester(t.id)}
-                              className="min-h-[44px] px-2.5 text-[12.5px] font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-lg disabled:opacity-50"
-                            >
-                              Remove
-                            </button>
+                    .map((t) => {
+                      const activeReset = testerResetInfo?.workspaceId === t.id ? testerResetInfo : null;
+                      const resetBusy = testerResetBusyId === t.id;
+                      const canEmail = t.handle.includes('@');
+                      return (
+                        <div
+                          key={t.id}
+                          className="rounded-xl bg-white px-3 py-1.5 border border-black/[0.05] text-[13px] space-y-2"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate text-[#18181B]">
+                              <strong>{t.displayName}</strong> <span className="text-zinc-600">· {t.handle}</span>
+                            </span>
+                            {confirmRemoveTesterId === t.id ? (
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={removingTesterIds.has(t.id)}
+                                  onClick={() => setConfirmRemoveTesterId(null)}
+                                  className="min-h-[44px] px-2.5 text-[12.5px] font-semibold text-zinc-600 hover:bg-zinc-100 rounded-lg disabled:opacity-50"
+                                >
+                                  Keep
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={removingTesterIds.has(t.id)}
+                                  onClick={() => void handleRemoveTester(t.id)}
+                                  className="min-h-[44px] px-2.5 text-[12.5px] font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-lg disabled:opacity-50"
+                                >
+                                  Remove
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={resetBusy || removingTesterIds.has(t.id)}
+                                  onClick={() => void handleGenerateTesterReset(t.id, false)}
+                                  className="min-h-[44px] px-2.5 text-[12.5px] font-semibold text-[#146C4B] hover:bg-[#EEF6F1] rounded-lg disabled:opacity-50"
+                                >
+                                  {resetBusy ? 'Creating…' : 'Reset'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={removingTesterIds.has(t.id)}
+                                  onClick={() => setConfirmRemoveTesterId(t.id)}
+                                  className="min-h-[44px] px-2.5 text-[12.5px] font-semibold text-rose-600 hover:bg-rose-50 rounded-lg disabled:opacity-50"
+                                >
+                                  Remove
+                                </button>
+                              </div>
+                            )}
                           </div>
-                        ) : (
-                          <button
-                            type="button"
-                            disabled={removingTesterIds.has(t.id)}
-                            onClick={() => setConfirmRemoveTesterId(t.id)}
-                            className="min-h-[44px] px-2.5 text-[12.5px] font-semibold text-rose-600 hover:bg-rose-50 rounded-lg shrink-0 disabled:opacity-50"
-                          >
-                            Remove
-                          </button>
-                        )}
-                      </div>
-                    ))}
+                          {activeReset && (
+                            <div className="rounded-xl bg-[#FAF9F6] border border-[#146C4B]/20 p-2.5 space-y-2">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div>
+                                  <div className="text-[11.5px] font-semibold text-zinc-600">
+                                    One-time reset code (valid {activeReset.expiresInMinutes} min)
+                                  </div>
+                                  <div className="font-mono text-[15px] font-bold tracking-[0.14em] text-[#146C4B]">
+                                    {activeReset.code}
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <button
+                                    type="button"
+                                    onClick={() => void copyTesterResetLink(t.id, activeReset.resetUrl)}
+                                    className="min-h-[44px] px-3 rounded-lg bg-[#146C4B] hover:bg-[#0F553B] text-white text-[12.5px] font-semibold inline-flex items-center gap-1 transition"
+                                  >
+                                    <Copy className="w-3.5 h-3.5" />
+                                    <span>{copiedResetId === t.id ? 'Copied!' : 'Copy link'}</span>
+                                  </button>
+                                  {canEmail && (
+                                    <button
+                                      type="button"
+                                      disabled={resetBusy}
+                                      onClick={() => void handleGenerateTesterReset(t.id, true)}
+                                      className="min-h-[44px] px-3 rounded-lg bg-white hover:bg-[#EEF6F1] border border-black/[0.1] text-[#18181B] text-[12.5px] font-semibold disabled:opacity-50 transition"
+                                    >
+                                      {activeReset.emailSent ? 'Resend email' : 'Email link'}
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => setTesterResetInfo(null)}
+                                    className="min-h-[44px] px-2 text-[12.5px] font-semibold text-zinc-600 hover:text-zinc-900 rounded-lg"
+                                  >
+                                    Done
+                                  </button>
+                                </div>
+                              </div>
+                              {activeReset.emailSent && (
+                                <div className="text-[12px] text-[#0F4D36] font-medium">
+                                  Reset email sent to {activeReset.handle}.
+                                </div>
+                              )}
+                              {!activeReset.emailSent && activeReset.emailError && (
+                                <div className="text-[12px] text-amber-800">
+                                  Email couldn’t be sent automatically — share the copied link or code directly.
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                 </div>
               )}
             </div>

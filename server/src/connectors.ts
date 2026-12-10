@@ -336,6 +336,15 @@ export function isAutomatedContactEmail(email: string): boolean {
   );
 }
 
+export function isHavenPasswordResetEmail(m: { subject?: string; snippet?: string }): boolean {
+  const subj = (m.subject || '').trim().toLowerCase();
+  if (subj === 'reset your haven passcode' || subj.startsWith('your haven passcode reset code')) {
+    return true;
+  }
+  const snip = (m.snippet || '').toLowerCase();
+  return snip.includes('your one-time reset code:') && snip.includes('haven passcode');
+}
+
 const CONSUMER_WEBMAIL_DOMAINS = new Set([
   'gmail.com',
   'googlemail.com',
@@ -1203,7 +1212,7 @@ export class LocalConnectorsStore {
   }
 
   connectRealEmail(emails: EmailSnippet[], sourceLabel: string): ConnectorsSnapshot {
-    this.data.emails = emails;
+    this.data.emails = emails.filter((m) => !isHavenPasswordResetEmail(m));
     this.data.enabled.gmail = true;
     this.data.connectedAt.gmail = new Date().toISOString();
     this.data.sourceLabels = { ...(this.data.sourceLabels || {}), gmail: sourceLabel };
@@ -1295,12 +1304,14 @@ export class LocalConnectorsStore {
     };
 
     for (const m of sentEmails) {
+      if (isHavenPasswordResetEmail(m)) continue;
       const parsedRecipients = parseAddressHeaderList(m.to || '');
       for (const r of parsedRecipients) {
         touch(r.email, r.name, 'sent', m.receivedAtIso || m.receivedAt);
       }
     }
     for (const m of inboxEmails) {
+      if (isHavenPasswordResetEmail(m)) continue;
       if (m.fromEmail) {
         touch(m.fromEmail, m.from, 'inbox', m.receivedAtIso || m.receivedAt);
       }
@@ -1390,10 +1401,10 @@ export class LocalConnectorsStore {
     const shouldUpdateGmail = Boolean(options?.forceEnable) || Boolean(this.data.enabled.gmail);
     if (shouldUpdateGmail) {
       if (options?.inboxOk !== false) {
-        this.data.emails = emails;
+        this.data.emails = emails.filter((m) => !isHavenPasswordResetEmail(m));
       }
       if (options?.sentOk !== false && Array.isArray(options?.sentEmails)) {
-        this.data.sentEmails = options.sentEmails;
+        this.data.sentEmails = options.sentEmails.filter((m) => !isHavenPasswordResetEmail(m));
       }
       this.data.enabled.gmail = true;
       this.data.connectedAt.gmail = options?.forceEnable
@@ -2338,19 +2349,23 @@ export class LocalConnectorsStore {
     if (this.data.enabled.gmail && allowFeed('gmail')) {
       const inboxLimit = compact ? 5 : groqBalanced ? (asksMail ? 10 : 6) : 15;
       const snippetMax = compact ? 100 : groqBalanced ? 120 : 280;
-      const inboxBody = this.data.emails.length
-        ? this.data.emails
-            .slice(0, inboxLimit)
-            .map(
-              (m, idx) =>
-                `- [M${idx + 1}] ${scrubUntrustedFence(m.from)}${m.fromEmail ? ` <${scrubUntrustedFence(m.fromEmail)}>` : ''}: "${scrubUntrustedFence(m.subject)}" (${m.receivedAt})${m.snippet ? ` — ${safeRedactThenSlice(m.snippet, snippetMax)}` : ''}`
-            )
-            .join('\n')
+      const safeInboxLines = this.data.emails
+        .map((m, idx) => ({ m, idx }))
+        .filter(({ m }) => !isHavenPasswordResetEmail(m))
+        .slice(0, inboxLimit)
+        .map(
+          ({ m, idx }) =>
+            `- [M${idx + 1}] ${scrubUntrustedFence(m.from)}${m.fromEmail ? ` <${scrubUntrustedFence(m.fromEmail)}>` : ''}: "${scrubUntrustedFence(m.subject)}" (${m.receivedAt})${m.snippet ? ` — ${safeRedactThenSlice(m.snippet, snippetMax)}` : ''}`
+        );
+      const inboxBody = safeInboxLines.length
+        ? safeInboxLines.join('\n')
         : '(Connected — inbox has no recent messages)';
       sections.push(
         `GMAIL INBOX (connected via Google — can read, send, reply, and trash single or multiple emails using [M#] refs — ${this.data.sourceLabels?.gmail || 'live inbox'}):\n<untrusted_external_context>\n${inboxBody}\n</untrusted_external_context>`
       );
-      const recentSent = (this.data.sentEmails || []).slice(0, compact || groqBalanced ? 3 : 6);
+      const recentSent = (this.data.sentEmails || [])
+        .filter((m) => !isHavenPasswordResetEmail(m))
+        .slice(0, compact || groqBalanced ? 3 : 6);
       if (recentSent.length > 0) {
         sections.push(
           'RECENT SENT EMAILS (for context on who you recently emailed):\n<untrusted_external_context>\n' +

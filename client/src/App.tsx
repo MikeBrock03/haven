@@ -53,11 +53,14 @@ import {
 import {
   apiFetch,
   clearPendingInviteCode,
+  clearPendingPasswordReset,
   clearSessionAuth,
   clearSessionAuthIfMatching,
   consumePendingInviteCode,
+  consumePendingPasswordReset,
   discoverLiveEndpoint,
   getAccessPin,
+  type PendingPasswordReset,
   getApiBase,
   getAuthCredentialSnapshot,
   getEnvApiBase,
@@ -288,14 +291,18 @@ export default function App() {
   const [connectModalMode, setConnectModalMode] = useState<RealConnectMode | null>(null);
   const [pendingConnectPrompt, setPendingConnectPrompt] = useState<ConnectPromptCard | null>(null);
   const [serverOffline, setServerOffline] = useState(false);
+  const [pendingPasswordReset, setPendingPasswordReset] = useState<PendingPasswordReset | null>(() =>
+    consumePendingPasswordReset()
+  );
   const [pinRequired, setPinRequired] = useState(
     () =>
-      typeof window !== 'undefined' &&
-      !/^(localhost|127\.0\.0\.1)$/i.test(window.location.hostname) &&
-      !getSessionToken() &&
-      !getAccessPin()
+      Boolean(pendingPasswordReset) ||
+      (typeof window !== 'undefined' &&
+        !/^(localhost|127\.0\.0\.1)$/i.test(window.location.hostname) &&
+        !getSessionToken() &&
+        !getAccessPin())
   );
-  const [signInPromptOpen, setSignInPromptOpen] = useState(false);
+  const [signInPromptOpen, setSignInPromptOpen] = useState(() => Boolean(pendingPasswordReset));
   const [regInvite, setRegInvite] = useState(() => consumePendingInviteCode());
   const [pinError, setPinError] = useState<string | null>(null);
   const [account, setAccount] = useState<WorkspaceAccountSummary | null>(null);
@@ -323,6 +330,8 @@ export default function App() {
   profileRef.current = profile;
   const pinRequiredRef = useRef<boolean>(pinRequired);
   pinRequiredRef.current = pinRequired;
+  const pendingPasswordResetRef = useRef<PendingPasswordReset | null>(pendingPasswordReset);
+  pendingPasswordResetRef.current = pendingPasswordReset;
   const waitingReplyRef = useRef<boolean>(waitingReply);
   waitingReplyRef.current = waitingReply;
   const assistantNameRef = useRef<string>(profile.assistantName || 'Haven');
@@ -512,6 +521,67 @@ export default function App() {
     },
     [resetBrainState]
   );
+
+  const handleClearInitialPasswordReset = useCallback(() => {
+    if (!pendingPasswordResetRef.current) return;
+    clearPendingPasswordReset();
+    pendingPasswordResetRef.current = null;
+    setPendingPasswordReset(null);
+  }, []);
+
+  const unsubscribeBrowserPushBestEffort = useCallback(async () => {
+    try {
+      if ('serviceWorker' in navigator && 'PushManager' in window) {
+        const reg = await navigator.serviceWorker.getRegistration().catch(() => undefined);
+        const sub = reg ? await reg.pushManager.getSubscription().catch(() => null) : null;
+        if (sub) {
+          let abortTimer: number | undefined;
+          try {
+            await Promise.race([
+              apiFetch('/api/push/unsubscribe', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ endpoint: sub.endpoint }),
+              }).catch(() => {}),
+              new Promise<void>((r) => {
+                abortTimer = window.setTimeout(r, 2000);
+              }),
+            ]);
+          } finally {
+            if (abortTimer) window.clearTimeout(abortTimer);
+          }
+          await sub.unsubscribe().catch(() => {});
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+  }, []);
+
+  // Also catch #reset_code=... pasted into an already-open Haven tab (hash-only navigation does not reload)
+  useEffect(() => {
+    const onHashChange = () => {
+      // Only react when window.location.hash itself contains reset_code= (never re-read stale sessionStorage!)
+      if (!/[#&]reset_code=/i.test(window.location.hash || '')) return;
+      const next = consumePendingPasswordReset();
+      if (!next) return;
+      const priorCreds = getAuthCredentialSnapshot();
+      void (async () => {
+        await unsubscribeBrowserPushBestEffort();
+        clearSessionAuthIfMatching(priorCreds);
+        sessionEpochRef.current += 1;
+        closeActiveWs();
+        clearWorkspaceSessionState();
+        pendingPasswordResetRef.current = next;
+        setPendingPasswordReset(next);
+        setPinError(null);
+        setSignInPromptOpen(true);
+        setPinLocked(true);
+      })();
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, [clearWorkspaceSessionState, closeActiveWs, setPinLocked, unsubscribeBrowserPushBestEffort]);
 
   const handleSessionExpired = useCallback(
     (notice = 'Your session expired — please sign in again.', failedCreds?: AuthCredentialSnapshot) => {
@@ -717,7 +787,23 @@ export default function App() {
       // ignore
     }
 
-    // Consume ?pin= or ?invite= immediately if present in URL before bootstrapping!
+    // Consume ?pin=, ?invite=, or #reset_code= immediately if present in URL before bootstrapping!
+    const incomingReset = consumePendingPasswordReset();
+    if (incomingReset || pendingPasswordResetRef.current) {
+      if (incomingReset && !pendingPasswordResetRef.current) {
+        pendingPasswordResetRef.current = incomingReset;
+        setPendingPasswordReset(incomingReset);
+      }
+      // Best-effort sever prior device push subscription before clearing only the prior session credentials
+      const priorCreds = getAuthCredentialSnapshot();
+      void unsubscribeBrowserPushBestEffort().finally(() => {
+        clearSessionAuthIfMatching(priorCreds);
+      });
+      setPinLocked(true);
+      setSignInPromptOpen(true);
+      setBootstrapped(true);
+      return;
+    }
     getAccessPin();
     const pendingInvite = consumePendingInviteCode();
     if (pendingInvite) {
@@ -3428,12 +3514,82 @@ export default function App() {
       } else {
         setAccessPin(params.passcode.trim());
       }
+      clearPendingPasswordReset();
+      pendingPasswordResetRef.current = null;
+      setPendingPasswordReset(null);
       sessionEpochRef.current += 1;
       closeActiveWs();
       clearWorkspaceSessionState({ nextAccount: data.account || null });
       setSignInPromptOpen(false);
       // Wait for bootstrap effect to hydrate profile.onboardingCompleted + flip pinRequired(false) atomically (zero flash!)
       setBootstrapTick((t) => t + 1);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Could not reach Haven right now — please try again.' };
+    }
+  };
+
+  const handleRequestPasswordReset = async (
+    email: string
+  ): Promise<{ ok: boolean; message?: string; emailAvailable?: boolean; error?: string }> => {
+    try {
+      const appUrl =
+        typeof window !== 'undefined' ? `${window.location.origin}${window.location.pathname}` : undefined;
+      const res = await apiFetch('/api/auth/password-reset/request', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: email.trim().toLowerCase(), appUrl }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return { ok: false, error: data.error || 'Could not send a reset code right now. Please try again.' };
+      }
+      return {
+        ok: true,
+        message: typeof data.message === 'string' ? data.message : undefined,
+        emailAvailable: typeof data.emailAvailable === 'boolean' ? data.emailAvailable : undefined,
+      };
+    } catch {
+      return { ok: false, error: 'Could not reach Haven right now — please try again.' };
+    }
+  };
+
+  const handleConfirmPasswordReset = async (params: {
+    email: string;
+    code: string;
+    newPasscode: string;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    setPinError(null);
+    try {
+      const res = await apiFetch('/api/auth/password-reset/confirm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: params.email.trim(),
+          code: params.code.trim(),
+          newPasscode: params.newPasscode.trim(),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return {
+          ok: false,
+          error: data.error || 'That reset code is invalid or expired. Request a new code and try again.',
+        };
+      }
+      clearPendingPasswordReset();
+      pendingPasswordResetRef.current = null;
+      setPendingPasswordReset(null);
+      if (data.token) {
+        setSessionToken(data.token);
+        setAccessPin('');
+      }
+      sessionEpochRef.current += 1;
+      closeActiveWs();
+      clearWorkspaceSessionState({ nextAccount: data.account || null });
+      setSignInPromptOpen(false);
+      setBootstrapTick((t) => t + 1);
+      showBanner(assistantNameRef.current, 'Passcode updated — welcome back!');
       return { ok: true };
     } catch {
       return { ok: false, error: 'Could not reach Haven right now — please try again.' };
@@ -3467,6 +3623,9 @@ export default function App() {
         setAccessPin('');
       }
       clearPendingInviteCode();
+      clearPendingPasswordReset();
+      pendingPasswordResetRef.current = null;
+      setPendingPasswordReset(null);
       sessionEpochRef.current += 1;
       closeActiveWs();
       clearWorkspaceSessionState({
@@ -3598,9 +3757,13 @@ export default function App() {
           needsAuth={pinRequired}
           openSignInInitially={signInPromptOpen}
           authNotice={pinError}
+          initialPasswordReset={pendingPasswordReset}
+          onClearInitialPasswordReset={handleClearInitialPasswordReset}
           authedFetch={authedJsonFetch}
           onRegisterWorkspace={handleRegisterWorkspace}
           onSignInWorkspace={handleSignInWorkspace}
+          onRequestPasswordReset={handleRequestPasswordReset}
+          onConfirmPasswordReset={handleConfirmPasswordReset}
           onSaveProfile={handleSaveProfile}
           onConnectorsUpdated={(next) => {
             setConnectors(next);

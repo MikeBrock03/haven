@@ -109,6 +109,37 @@ export function removePushEndpointFromDisk(dataDir: string, endpoint: string): b
   }
 }
 
+export function clearAllPushSubscriptionsFromDisk(dataDir: string): boolean {
+  const subsFile = path.resolve(dataDir, '.haven-push-subs.enc');
+  const legacyFile = path.resolve(dataDir, '.haven-push-subs.json');
+  let changed = false;
+  if (fs.existsSync(subsFile)) {
+    try {
+      const rawList = decryptAesGcmJson<PushSubscription[]>(fs.readFileSync(subsFile, 'utf8'), PUSH_SUBS_SALT);
+      if (Array.isArray(rawList) && rawList.length > 0) {
+        writeFileSafe(subsFile, encryptAesGcmJson([], PUSH_SUBS_SALT));
+        changed = true;
+      }
+    } catch {
+      try {
+        writeFileSafe(subsFile, encryptAesGcmJson([], PUSH_SUBS_SALT));
+        changed = true;
+      } catch {
+        // non-fatal
+      }
+    }
+  }
+  if (fs.existsSync(legacyFile)) {
+    try {
+      fs.unlinkSync(legacyFile);
+      changed = true;
+    } catch {
+      // non-fatal
+    }
+  }
+  return changed;
+}
+
 export class PushNotificationService {
   private readonly subsFile: string;
   private readonly legacyPlainSubsFile: string;
@@ -273,6 +304,14 @@ export class PushNotificationService {
     if (this.subscriptions.length === before) return false;
     this.persistSubscriptions();
     return true;
+  }
+
+  clearAllSubscriptions(): number {
+    const count = this.subscriptions.length;
+    if (count === 0) return 0;
+    this.subscriptions = [];
+    this.persistSubscriptions();
+    return count;
   }
 
   async sendAll(payload: { title: string; body: string; tag?: string; url?: string }): Promise<number> {
