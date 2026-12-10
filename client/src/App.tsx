@@ -20,6 +20,7 @@ import type {
   EngineConfigClient,
   FeedbackItem,
   GoalArea,
+  GuideSection,
   HavenIdea,
   IntegrationReadiness,
   MemoryCategory,
@@ -1046,6 +1047,8 @@ export default function App() {
 
     const refreshBootstrap = (attempt = 0) => {
       const reqEpoch = sessionEpochRef.current;
+      const brainEpochAtStart = brainEpochRef.current;
+      const brainSeqAtStart = brainFetchSeqRef.current;
       const profileSeqAtStart = profileSaveSeqRef.current;
       const profileSavesInFlightAtStart = profileSavesInFlightRef.current;
       const authAtStart = getAuthCredentialSnapshot();
@@ -1124,6 +1127,13 @@ export default function App() {
           setAudit(data.audit || []);
           setActivity(Array.isArray(data.activity) ? data.activity : []);
           setMemory(data.memory || []);
+          if (
+            data.brain &&
+            brainEpochAtStart === brainEpochRef.current &&
+            brainSeqAtStart === brainFetchSeqRef.current
+          ) {
+            setBrainSnapshot(data.brain);
+          }
           if (ideasSeqAtStart === ideasFetchSeqRef.current) {
             setIdeas(Array.isArray(data.ideas) ? data.ideas : []);
           }
@@ -3361,6 +3371,48 @@ export default function App() {
     if (data.deleted) clearIdeasUiState();
   };
 
+  const handleDeleteCustomRule = async (id: string) => {
+    const epoch = brainEpochRef.current;
+    const res = await authedJsonFetch<{ brain?: BrainSnapshot }>(
+      `/api/brain/rules/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+      'Could not remove that preference right now.'
+    );
+    if (res.stale || epoch !== brainEpochRef.current || pinRequiredRef.current) return;
+    if (!res.ok) {
+      throw new Error(res.error || 'Could not remove that preference right now.');
+    }
+    if (res.data.brain) {
+      brainFetchSeqRef.current += 1;
+      setBrainLoading(false);
+      setBrainSnapshot(res.data.brain);
+    }
+    clearIdeasUiState();
+  };
+
+  const handleResetCustomRules = async (section: GuideSection | 'all') => {
+    const epoch = brainEpochRef.current;
+    const res = await authedJsonFetch<{ brain?: BrainSnapshot }>(
+      '/api/brain/rules/reset',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ section }),
+      },
+      'Could not reset those preferences right now.'
+    );
+    if (res.stale || epoch !== brainEpochRef.current || pinRequiredRef.current) return;
+    if (!res.ok) {
+      throw new Error(res.error || 'Could not reset those preferences right now.');
+    }
+    if (res.data.brain) {
+      brainFetchSeqRef.current += 1;
+      setBrainLoading(false);
+      setBrainSnapshot(res.data.brain);
+    }
+    clearIdeasUiState();
+  };
+
   useEffect(() => {
     return () => {
       if (msgJumpScrollTimerRef.current) window.clearTimeout(msgJumpScrollTimerRef.current);
@@ -3373,14 +3425,14 @@ export default function App() {
     setHavenTab(tab);
     if (opts?.memoryId) setFocusMemoryId(opts.memoryId);
     setActiveView('haven');
-    if ((tab === 'memory' || tab === 'history') && !brainSnapshot && !brainLoading) {
+    if (tab === 'mind' && !brainSnapshot && !brainLoading) {
       void fetchBrainSnapshot();
     }
   };
 
   const handleSelectHavenTab = (tab: HavenHubTab) => {
     setHavenTab(tab);
-    if ((tab === 'memory' || tab === 'history') && !brainSnapshot && !brainLoading) {
+    if (tab === 'mind' && !brainSnapshot && !brainLoading) {
       void fetchBrainSnapshot();
     }
   };
@@ -3411,8 +3463,8 @@ export default function App() {
       setActiveView('chat');
     } else if (dest === 'haven_settings') {
       openHavenHub('settings');
-    } else if (dest === 'haven_memory') {
-      openHavenHub('memory');
+    } else if (dest === 'haven_goals') {
+      openHavenHub('goals');
     } else if (dest === 'apps') {
       setActiveView('apps');
     } else if (dest === 'logins') {
@@ -3477,10 +3529,18 @@ export default function App() {
 
   const currentNavDestination: NavDestination =
     activeView === 'haven'
-      ? havenTab === 'memory'
-        ? 'haven_memory'
+      ? havenTab === 'goals'
+        ? 'haven_goals'
         : 'haven_settings'
       : activeView;
+
+  const memoryCategoryById = new Map<string, MemoryCategory>();
+  for (const m of memory) {
+    memoryCategoryById.set(m.id, m.category);
+  }
+  const activeGoalsCount = memory.filter(
+    (m) => (m.category === 'goal' || m.category === 'task') && m.status !== 'done'
+  ).length;
 
   if (!bootstrapped) {
     return (
@@ -3845,8 +3905,8 @@ export default function App() {
                 type="button"
                 onClick={() => openHavenHub('settings')}
                 className="flex flex-col items-center justify-center min-w-0 max-w-[178px] sm:max-w-[260px] group py-0.5 rounded-2xl hover:bg-[#F7F6F1] active:scale-[0.98] transition px-2"
-                title={`Open ${assistantName} settings, history and memory`}
-                aria-label={`${assistantName} — tap for settings, history and memory`}
+                title={`Open ${assistantName} settings, history, goals and how I think`}
+                aria-label={`${assistantName} — tap for settings, history, goals and how I think`}
               >
                 <HavenAvatar
                   size="md"
@@ -3952,6 +4012,14 @@ export default function App() {
                   const isFirstInGroup = !prev || prev.sender !== msg.sender || Boolean(msg.isProactive);
                   const isLastInGroup = !next || next.sender !== msg.sender || Boolean(next?.isProactive);
                   const isJumpHighlighted = highlightedMsgId === msg.id;
+                  const visibleMemoryUpdates = msg.memoryUpdates?.filter((upd) => {
+                    const cat = upd.category ?? memoryCategoryById.get(upd.id);
+                    return cat === 'goal' || cat === 'task';
+                  });
+                  const displayMsg =
+                    msg.memoryUpdates && msg.memoryUpdates.length > 0
+                      ? { ...msg, memoryUpdates: visibleMemoryUpdates }
+                      : msg;
                   return (
                     <div
                       key={msg.id}
@@ -3966,7 +4034,7 @@ export default function App() {
                       }
                     >
                       <MessageBubble
-                        message={msg}
+                        message={displayMsg}
                         isFirstInGroup={isFirstInGroup}
                         isLastInGroup={isLastInGroup}
                         avatarStyle={profile.avatarStyle}
@@ -3997,7 +4065,7 @@ export default function App() {
                         onProactiveAction={handleProactiveAction}
                         onOpenMemory={(memoryId) => {
                           if (memoryId) setFocusMemoryId(memoryId);
-                          openHavenHub('memory');
+                          openHavenHub('goals');
                         }}
                       />
                     </div>
@@ -4136,6 +4204,8 @@ export default function App() {
                 void sendMessage(promptText);
               }
             }}
+            onDeleteCustomRule={handleDeleteCustomRule}
+            onResetCustomRules={handleResetCustomRules}
             onSweepBrain={handleSweepBrain}
             onOpenBrainInspector={handleOpenBrainInspector}
           />
@@ -4204,7 +4274,7 @@ export default function App() {
         activeDestination={currentNavDestination}
         onNavigate={handleMenuNavigate}
         profile={profile}
-        memoryCount={memory.length}
+        memoryCount={activeGoalsCount}
         connectedAppsCount={connectedCount}
         savedVaultCount={vault.length}
         unreadChat={unreadProactive}

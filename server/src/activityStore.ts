@@ -26,7 +26,7 @@ export interface RecordActivityInput {
   timestamp?: string;
 }
 
-const VALID_CATEGORIES = new Set<ActivityCategory>(['task', 'alert', 'memory']);
+const VALID_CATEGORIES = new Set<ActivityCategory>(['task', 'approval', 'alert', 'memory']);
 const VALID_ICONS = new Set<ActivityIcon>([
   'calendar',
   'email',
@@ -662,7 +662,7 @@ export function recordActivityFromChatMessage(
     const isBank = msg.approval.riskLevel === 'payment' || /trade|buy|sell|transfer|pay/i.test(msg.approval.title);
     store.record({
       dedupeKey: `approval:${msg.approval.id}`,
-      category: 'task',
+      category: 'approval',
       icon: isEmail ? 'email' : isCal ? 'calendar' : isBank ? 'bank' : 'approval',
       title: `${approved ? 'Approved' : 'Cancelled'}: ${msg.approval.title}`,
       detail: msg.approval.merchantOrSite || msg.approval.description,

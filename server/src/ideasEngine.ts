@@ -283,6 +283,7 @@ export function computeIdeasContextFingerprint(input: {
   localDate: string;
   userMdUpdatedAt?: string;
   brainNotesSig?: string;
+  customRulesSig?: string;
   locationLabel?: string | null;
 }): string {
   const memSig = input.memories
@@ -290,11 +291,13 @@ export function computeIdeasContextFingerprint(input: {
     .map((m) => `${m.id}:${m.updatedAt}:${m.status || ''}:${m.goalArea || ''}`)
     .join('|');
   const raw = [
+    'ideas-v2',
     input.localDate,
     [...input.connectedIds].sort().join(','),
     [...input.savedSiteNames].sort().join(','),
     input.userMdUpdatedAt || '',
     input.brainNotesSig || '',
+    input.customRulesSig || '',
     input.locationLabel || '',
     String(input.memories.length),
     memSig,

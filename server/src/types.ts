@@ -1,4 +1,5 @@
 import type { ConnectorId } from './connectors.js';
+import type { MemoryCategory } from './memoryStore.js';
 
 export type OpenSourceProvider = 'local_ollama' | 'private_vpc';
 
@@ -96,7 +97,7 @@ export interface PrivacyAuditEntry {
   vmExecuted?: string;
 }
 
-export type ActivityCategory = 'task' | 'alert' | 'memory';
+export type ActivityCategory = 'task' | 'approval' | 'alert' | 'memory';
 
 export type ActivityIcon =
   | 'calendar'
@@ -282,7 +283,12 @@ export interface ChatMessage {
   proactiveMeta?: ProactiveMeta;
   /** Persisted flag set when the user moves past an unsolicited proactive alert without engaging (or after an in-place action), so it stays excluded from history/compaction/memory-sync/reflection across restarts while remaining clickable in the UI. */
   proactiveSuperseded?: boolean;
-  memoryUpdates?: Array<{ op: 'added' | 'updated' | 'deleted'; id: string; title: string }>;
+  memoryUpdates?: Array<{
+    op: 'added' | 'updated' | 'deleted';
+    id: string;
+    title: string;
+    category?: MemoryCategory;
+  }>;
   browserSteps?: Array<{
     id: string;
     label: string;

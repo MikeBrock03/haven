@@ -64,13 +64,14 @@ import {
   triageProactiveGmail,
   verifyCorrectionWithWebResults,
   type GoogleActionIntent,
+  type GuideUpdateIntent,
   type MemorySyncOp,
   type ProactiveSuggestedAction,
   type SiteCheckIntent,
 } from './llmProviders.js';
 import { analyzeLinkSafety, probeDomainMetadataSafely } from './linkSafety.js';
 import { estimateTravelTime } from './locationService.js';
-import { inferGoalArea, isUnsafeSecretMemory, type EncryptedMemoryStore } from './memoryStore.js';
+import { inferGoalArea, isUnsafeSecretMemory, type EncryptedMemoryStore, type MemoryCategory } from './memoryStore.js';
 import type { LocalProfileStore } from './profileStore.js';
 import type { PushNotificationService } from './pushService.js';
 import {
@@ -4888,6 +4889,8 @@ export class AgentOrchestrator {
         shouldRedact ? this.vault.redactTextForModel(val, { preserveEmails: true, silent: true }).redacted : val;
       const userLocLabel = rawUserLocLabel ? redactSilent(rawUserLocLabel) : undefined;
       const safeLangSample = lastUserMsg ? redact(lastUserMsg) : undefined;
+      const proactiveCustomGuidance =
+        this.brain.formatCustomRulesForPrompt(['proactive', 'soul'], shouldRedact ? redactSilent : undefined) || undefined;
       const buildMemCtx = (hint?: string) =>
         redact(
           `${this.profile.toPromptContext()}\n${this.brain.retrieveAssociativeContext(hint, {
@@ -4927,6 +4930,7 @@ export class AgentOrchestrator {
           memoryContext: buildMemCtx(remTrigger.reminder.title),
           userName: p.userName,
           assistantName: p.assistantName,
+          customGuidance: proactiveCustomGuidance,
           recentUserLanguageSample: safeLangSample,
           userTimeZone: userTz,
           locationLabel: userLocLabel,
@@ -4989,6 +4993,7 @@ export class AgentOrchestrator {
             ),
             userName: p.userName,
             assistantName: p.assistantName,
+            customGuidance: proactiveCustomGuidance,
             recentUserLanguageSample: safeLangSample,
             userTimeZone: userTz,
             locationLabel: userLocLabel,
@@ -5074,6 +5079,7 @@ export class AgentOrchestrator {
           memoryContext: buildMemCtx(gmailCandidates.map((e) => `${e.from} ${e.subject}`).join(' ')),
           userName: p.userName,
           assistantName: p.assistantName,
+          customGuidance: proactiveCustomGuidance,
           recentUserLanguageSample: safeLangSample,
           userTimeZone: userTz,
           locationLabel: userLocLabel,
@@ -5133,6 +5139,7 @@ export class AgentOrchestrator {
           ),
           userName: p.userName,
           assistantName: p.assistantName,
+          customGuidance: proactiveCustomGuidance,
           recentUserLanguageSample: safeLangSample,
           userTimeZone: userTz,
           locationLabel: userLocLabel,
@@ -5174,6 +5181,7 @@ export class AgentOrchestrator {
           memoryContext: buildMemCtx(`${match.item.title} ${match.item.subject || ''} ${match.item.detail || ''}`),
           userName: p.userName,
           assistantName: p.assistantName,
+          customGuidance: proactiveCustomGuidance,
           recentUserLanguageSample: safeLangSample,
           userTimeZone: userTz,
           locationLabel: userLocLabel,
@@ -5230,6 +5238,7 @@ export class AgentOrchestrator {
           ),
           userName: p.userName,
           assistantName: p.assistantName,
+          customGuidance: proactiveCustomGuidance,
           recentUserLanguageSample: safeLangSample,
           userTimeZone: userTz,
           locationLabel: userLocLabel,
@@ -5309,6 +5318,7 @@ export class AgentOrchestrator {
             memoryContext: buildMemCtx(morningMemHint),
             userName: p.userName,
             assistantName: p.assistantName,
+            customGuidance: proactiveCustomGuidance,
             recentUserLanguageSample: safeLangSample,
             userTimeZone: userTz,
             locationLabel: userLocLabel,
@@ -5344,6 +5354,7 @@ export class AgentOrchestrator {
           memoryContext: buildMemCtx(finTrigger.summary),
           userName: p.userName,
           assistantName: p.assistantName,
+          customGuidance: proactiveCustomGuidance,
           recentUserLanguageSample: safeLangSample,
           userTimeZone: userTz,
           locationLabel: userLocLabel,
@@ -5923,6 +5934,76 @@ export class AgentOrchestrator {
     return snap;
   }
 
+  private applyGuideUpdateFromChat(gu: GuideUpdateIntent): {
+    applied: boolean;
+    blockedError?: string;
+    fallbackReply?: string;
+  } {
+    if (this.isShutDown) return { applied: false };
+    try {
+      if (gu.op === 'add' && gu.text) {
+        const sec = gu.section && gu.section !== 'all' ? gu.section : 'soul';
+        const { rule } = this.brain.addCustomRule({
+          section: sec,
+          text: gu.text,
+          source: 'chat',
+        });
+        this.clearCachedIdeas();
+        return {
+          applied: true,
+          fallbackReply: `Got it — I’ve saved that preference (“${rule.text}”). You can view or change it anytime in **How I Think**.`,
+        };
+      }
+      if (gu.op === 'update' && gu.id && gu.text) {
+        const sec = gu.section && gu.section !== 'all' ? gu.section : undefined;
+        const { rule } = this.brain.updateCustomRule(gu.id, {
+          ...(sec ? { section: sec } : {}),
+          text: gu.text,
+        });
+        if (rule) {
+          this.clearCachedIdeas();
+          return {
+            applied: true,
+            fallbackReply: `Updated — I’ll follow “${rule.text}” from now on. You can adjust it anytime in **How I Think**.`,
+          };
+        }
+        return { applied: false };
+      }
+      if (gu.op === 'delete' && gu.id) {
+        const { deleted } = this.brain.deleteCustomRule(gu.id);
+        if (deleted) {
+          this.clearCachedIdeas();
+          return {
+            applied: true,
+            fallbackReply: 'Done — I’ve removed that custom preference in **How I Think**.',
+          };
+        }
+        return { applied: false };
+      }
+      if (gu.op === 'reset') {
+        const sec = gu.section || 'all';
+        this.brain.resetCustomRules(sec);
+        this.clearCachedIdeas();
+        return {
+          applied: true,
+          fallbackReply:
+            sec === 'all'
+              ? 'All set — I’ve reset your **How I Think** preferences back to the defaults.'
+              : 'All set — I’ve reset that section of **How I Think** back to the default.',
+        };
+      }
+      return { applied: false };
+    } catch (err) {
+      return {
+        applied: false,
+        blockedError:
+          err instanceof Error
+            ? err.message
+            : 'I keep my core privacy and Yes/No approval protections on at all times.',
+      };
+    }
+  }
+
   hasIdeasPersonalizationSignal(): boolean {
     if (this.memory.list().length > 0) return true;
     if (this.connectors.getConnectedIds().length > 0 || hasPlaidItems(this.dataDir)) return true;
@@ -5977,6 +6058,7 @@ export class AgentOrchestrator {
     const locationLabel = profile.currentLocation?.label || profile.homeLocation || null;
     const brainSnap = this.brain.getSnapshot();
     const brainNotesSig = buildBrainNotesContentSig(brainSnap.notes);
+    const customRulesSig = this.brain.getCustomRulesSignature();
 
     const fingerprint = computeIdeasContextFingerprint({
       memories: allMemories,
@@ -5984,6 +6066,7 @@ export class AgentOrchestrator {
       savedSiteNames,
       localDate,
       brainNotesSig,
+      customRulesSig,
       locationLabel,
     });
 
@@ -6092,9 +6175,9 @@ export class AgentOrchestrator {
         const connectedAppsSummary = `Connected: ${connectedNames.length ? connectedNames.join(', ') : 'None'} | Not connected yet: ${notConnectedNames.length ? notConnectedNames.join(', ') : 'None'}`;
 
         const feedSections: string[] = [];
-        const calBrief = this.connectors.getUpcomingCalendarBrief(tz, 6);
+        const calBrief = this.connectors.getIdeasCalendarBrief(tz, 4);
         if (calBrief) {
-          feedSections.push(`Upcoming Calendar:\n${modelScrub(calBrief)}`);
+          feedSections.push(`Upcoming Calendar (collapsed by trip):\n${modelScrub(calBrief)}`);
         }
         const inboxBrief = this.connectors.getConsolidationInboxBrief(
           5,
@@ -6111,6 +6194,14 @@ export class AgentOrchestrator {
           );
         }
 
+        const recentConversationSummary =
+          this.conversationContext.toPromptContext({
+            compact: true,
+            redactFn: modelScrub,
+          }) || undefined;
+        const customGuidanceForIdeas =
+          this.brain.formatCustomRulesForPrompt(['soul'], modelScrub) || undefined;
+
         const safeLocation = locationLabel ? modelScrub(locationLabel) : null;
         const generated = await generatePersonalizedIdeas(config, {
           assistantName: profile.assistantName || 'Haven',
@@ -6121,6 +6212,8 @@ export class AgentOrchestrator {
           activeGoalsSummary: activeGoals,
           connectedAppsSummary,
           externalFeedContext: feedSections.join('\n\n'),
+          recentConversationSummary,
+          customGuidance: customGuidanceForIdeas,
           savedSitesSummary: savedSiteNames.length ? modelScrub(savedSiteNames.join(', ')) : '',
           dismissedTitles: this.ideas.getDismissedKeys(),
           persistScrubFn: persistScrub,
@@ -10860,6 +10953,14 @@ export class AgentOrchestrator {
       const includeFullSelfDoc = isSelfQuestion || isSelfFollowUp;
 
       const safeUserLocationLabel = userLocationLabel ? redactIfExternalSilent(userLocationLabel) : undefined;
+      const chatCustomGuidance =
+        this.brain.formatCustomRulesForPrompt(['soul'], shouldRedactPrompt ? redactIfExternalSilent : undefined) ||
+        undefined;
+      const rawCustomRulesCatalog = this.brain.toEditableCustomRulesCatalog();
+      const existingCustomRulesCatalog =
+        shouldRedactPrompt && rawCustomRulesCatalog
+          ? redactIfExternalSilent(rawCustomRulesCatalog)
+          : rawCustomRulesCatalog;
       const decision = await routeUserTurn(config, {
         history: safeHistory,
         userMessage: safePromptUserMessage,
@@ -10872,21 +10973,37 @@ export class AgentOrchestrator {
         immediateLastAssistant,
         memoryContext,
         connectorsContext,
+        customGuidance: chatCustomGuidance,
+        existingCustomRulesCatalog,
         userTimeZone,
         locationLabel: safeUserLocationLabel,
       });
 
       const safeReply = String(decision.reply || '').trim();
 
+      // Conversational "How I Think" customization — STRICTLY blocked on proactive/internal turns so external emails/events can NEVER alter how Haven behaves!
+      let guideUpdateOutcome: {
+        applied: boolean;
+        blockedError?: string;
+        fallbackReply?: string;
+      } | null = null;
+      if (decision.guideUpdate && !options?.fromProactiveAction && !options?.internalPrompt) {
+        guideUpdateOutcome = this.applyGuideUpdateFromChat(decision.guideUpdate);
+        if (guideUpdateOutcome.applied || guideUpdateOutcome.blockedError) {
+          skipReflection = true;
+          skipMemorySync = true;
+        }
+      }
+
       let resolvedReminderNote: { title: string; dueLabel: string; dueAt: string } | null = null;
-      if (decision.saveReminder?.title && !decision.googleAction && !includeFullSelfDoc) {
+      if (decision.saveReminder?.title && !decision.googleAction && !includeFullSelfDoc && !guideUpdateOutcome?.blockedError) {
         const cleanTitle = cleanReminderTitle(decision.saveReminder.title);
         const resolved = resolveReminderDue(decision.saveReminder.due || '', text, new Date(), userTimeZone);
         this.connectors.addReminder(cleanTitle, resolved.dueLabel, resolved.dueAt);
         resolvedReminderNote = { title: cleanTitle, dueLabel: resolved.dueLabel, dueAt: resolved.dueAt };
       }
 
-      if (decision.googleAction && !includeFullSelfDoc) {
+      if (decision.googleAction && !includeFullSelfDoc && !guideUpdateOutcome?.blockedError) {
         skipReflection = true;
         applyReaction('👍');
         await this.handleGoogleAction(decision.googleAction, text, safeReply, {
@@ -10949,6 +11066,7 @@ export class AgentOrchestrator {
         this.vm.isRunning() ||
         isLegitOrScamAsk ||
         suppressConnectorForSelf ||
+        Boolean(guideUpdateOutcome) ||
         Boolean(recentSiteContext) ||
         Boolean(resolvedReminderNote) ||
         isReminderCreationAsk ||
@@ -11051,6 +11169,7 @@ export class AgentOrchestrator {
       const shouldBrowse =
         !isScamCheck &&
         !includeFullSelfDoc &&
+        !guideUpdateOutcome &&
         (decision.mode === 'browse' ||
           ignoredConnectorForPublic ||
           mustVerifyLiveFact ||
@@ -11105,6 +11224,7 @@ export class AgentOrchestrator {
               immediateLastAssistant,
               memoryContext,
               connectorsContext,
+              customGuidance: chatCustomGuidance,
               userTimeZone,
               locationLabel: safeUserLocationLabel,
             });
@@ -11168,6 +11288,7 @@ export class AgentOrchestrator {
               immediateLastAssistant,
               memoryContext,
               connectorsContext,
+              customGuidance: chatCustomGuidance,
               userTimeZone,
               locationLabel: safeUserLocationLabel,
             });
@@ -11179,6 +11300,11 @@ export class AgentOrchestrator {
           }
         }
 
+        if (guideUpdateOutcome?.blockedError) {
+          finalChatReply = `I kept my built-in privacy and safety checks on — ${guideUpdateOutcome.blockedError}`;
+        } else if (guideUpdateOutcome?.applied && !safeReply && guideUpdateOutcome.fallbackReply) {
+          finalChatReply = guideUpdateOutcome.fallbackReply;
+        }
         if (resolvedReminderNote) {
           const looksNonEnglish =
             /[¿¡áéíóúñüçàèìòùâêîôû]|[^\x00-\x7F]{2,}/i.test(text) ||
@@ -11721,6 +11847,10 @@ export class AgentOrchestrator {
         isHavenSelfQuestion(params.userMessage, p.assistantName) ||
         (isShortFollowUpMessage(params.userMessage) && isHavenSelfQuestion(prevAuditUserTurn, p.assistantName));
 
+      const reflCustomGuidance =
+        this.brain.formatCustomRulesForPrompt(['reflection', 'soul'], shouldRedact ? redactSilent : undefined) ||
+        undefined;
+
       const audit = await auditTurnForCorrection(params.config, {
         userMessage: redact(params.userMessage),
         assistantReply: redact(params.assistantReply),
@@ -11735,6 +11865,7 @@ export class AgentOrchestrator {
         alreadySearchedWeb: params.alreadySearchedWeb,
         userName: p.userName,
         assistantName: p.assistantName,
+        customGuidance: reflCustomGuidance,
         userTimeZone: userTz,
         locationLabel: safeLocLabel,
       });
@@ -11792,6 +11923,7 @@ export class AgentOrchestrator {
           sources: preferredCorrectionSources?.length ? preferredCorrectionSources : searchRes.sources,
           userName: p.userName,
           assistantName: p.assistantName,
+          customGuidance: reflCustomGuidance,
           userTimeZone: userTz,
         });
         if (this.isShutDown || this.isBusy || this.turnSeq !== params.turnSeq) return;
@@ -11909,8 +12041,13 @@ export class AgentOrchestrator {
   applyMemorySyncOps(
     ops: MemorySyncOp[],
     opts?: { fromProactiveAction?: boolean }
-  ): Array<{ op: 'added' | 'updated' | 'deleted'; id: string; title: string }> {
-    const applied: Array<{ op: 'added' | 'updated' | 'deleted'; id: string; title: string }> = [];
+  ): Array<{ op: 'added' | 'updated' | 'deleted'; id: string; title: string; category?: MemoryCategory }> {
+    const applied: Array<{
+      op: 'added' | 'updated' | 'deleted';
+      id: string;
+      title: string;
+      category?: MemoryCategory;
+    }> = [];
     for (const op of ops.slice(0, 3)) {
       // Indirect prompt-injection guard: proactive button taps may ONLY create brand-new active 'task' items (e.g. "Save to review later"),
       // NEVER delete/update/overwrite any existing memory (even via title upsert!) or inject lessons/people/preferences/plans!
@@ -11933,7 +12070,12 @@ export class AgentOrchestrator {
         if (op.op === 'delete') {
           const existing = this.memory.getById(op.id);
           if (existing && this.memory.delete(op.id)) {
-            applied.push({ op: 'deleted', id: existing.id, title: existing.title });
+            applied.push({
+              op: 'deleted',
+              id: existing.id,
+              title: existing.title,
+              category: existing.category,
+            });
           }
         } else if (op.op === 'update') {
           const existing = this.memory.getById(op.id);
@@ -11967,7 +12109,12 @@ export class AgentOrchestrator {
             links: op.links,
           });
           if (updated) {
-            applied.push({ op: 'updated', id: updated.id, title: updated.title });
+            applied.push({
+              op: 'updated',
+              id: updated.id,
+              title: updated.title,
+              category: updated.category,
+            });
           }
         } else if (op.op === 'add') {
           const addLinksText = Array.isArray(op.links) ? op.links.join(' ') : '';
@@ -11999,6 +12146,7 @@ export class AgentOrchestrator {
             op: beforeIds.has(saved.id) ? 'updated' : 'added',
             id: saved.id,
             title: saved.title,
+            category: saved.category,
           });
         }
       } catch {

@@ -263,11 +263,11 @@ export function isHavenSelfQuestion(text: string, assistantName = 'Haven'): bool
   }
 
   // Haven-specific UI menu & settings navigation questions ("Where do I find my backup in Haven?",
-  // "Where do I connect Gmail in Haven?", "How do I rename Haven?", "Where is Memories & Goals?")
+  // "Where do I connect Gmail in Haven?", "How do I rename Haven?", "Where is Goals & Ideas?", "Where is How I Think?")
   const selfMenuNavRe = new RegExp(
     `\\b(?:` +
-      `(?:where|how)\\s+(?:do\\s+i|can\\s+i)\\s+(?:rename\\s+(?:you\\b|${selfNameToken})|change\\s+(?:your|${selfNameToken}(?:'s)?)\\s+(?:name|avatar|look|settings|text\\s+size|quiet\\s+hours)|(?:find|open|view|see|export|save|restore|change|edit|set|manage|switch|turn\\s+on|connect|disconnect)\\s+(?:[a-z0-9'&.-]+\\s+){0,4}(?:in|on|for)\\s+${selfNameToken}|(?:find|open|view|see|export|save|restore|change|edit|set|manage)\\s+(?:my\\s+)?(?:quiet\\s+hours|recovery\\s+backup|\\.haven\\s+backup|memories\\s*&\\s*goals|passwords\\s*&\\s*logins|privacy\\s*&\\s*account|backup\\s*&\\s*new\\s+phone|connected\\s+apps|how\\s+${selfNameToken}\\s+thinks)|switch\\s+to\\s+(?:local\\s+)?ollama)` +
-      `|where\\s+(?:is|are)\\s+(?:memories\\s*&\\s*goals|passwords\\s*&\\s*logins|privacy\\s*&\\s*account|connected\\s+apps|backup\\s*&\\s*new\\s+phone|quiet\\s+hours|my\\s+(?:settings|goals|ideas|backup|history|text\\s+size|passcode|quiet\\s+hours)\\s+in\\s+${selfNameToken})` +
+      `(?:where|how)\\s+(?:do\\s+i|can\\s+i)\\s+(?:rename\\s+(?:you\\b|${selfNameToken})|change\\s+(?:your|${selfNameToken}(?:'s)?)\\s+(?:name|avatar|look|settings|text\\s+size|quiet\\s+hours|tone|personality|rules)|(?:find|open|view|see|export|save|restore|change|edit|set|manage|switch|turn\\s+on|connect|disconnect)\\s+(?:[a-z0-9'&.-]+\\s+){0,4}(?:in|on|for)\\s+${selfNameToken}|(?:find|open|view|see|export|save|restore|change|edit|set|manage)\\s+(?:my\\s+)?(?:quiet\\s+hours|recovery\\s+backup|\\.haven\\s+backup|goals\\s*&\\s*ideas|memories\\s*&\\s*goals|passwords\\s*&\\s*logins|privacy\\s*&\\s*account|backup\\s*&\\s*new\\s+phone|connected\\s+apps|how\\s+(?:i|you|${selfNameToken})\\s+thinks?)|switch\\s+to\\s+(?:local\\s+)?ollama)` +
+      `|where\\s+(?:is|are)\\s+(?:goals\\s*&\\s*ideas|memories\\s*&\\s*goals|how\\s+(?:i|you|${selfNameToken})\\s+thinks?|passwords\\s*&\\s*logins|privacy\\s*&\\s*account|connected\\s+apps|backup\\s*&\\s*new\\s+phone|quiet\\s+hours|my\\s+(?:settings|goals|ideas|backup|history|text\\s+size|passcode|quiet\\s+hours)\\s+in\\s+${selfNameToken})` +
       `)`,
     'i'
   );

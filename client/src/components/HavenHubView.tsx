@@ -6,32 +6,39 @@ import {
   Calendar,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
   Copy,
   Globe,
   HardDriveDownload,
+  Heart,
   Landmark,
   LayoutGrid,
   Loader2,
   Lock,
   Mail,
   MapPin,
+  MessageCircle,
   Pencil,
+  RotateCcw,
+  SearchCheck,
   ShieldCheck,
   Smartphone,
   Sparkles,
+  Trash2,
   Type,
   X,
 } from 'lucide-react';
 import type {
-  ActivityCategory,
   ActivityIcon,
   ActivityItem,
   ActivityStatus,
   AvatarStyle,
   BrainSnapshot,
   ChatMessage,
+  CustomBehaviorRule,
   GoalArea,
+  GuideSection,
   HavenIdea,
   IntegrationReadiness,
   MemoryCategory,
@@ -41,7 +48,7 @@ import type {
 import { AVATAR_OPTIONS, HavenAvatar } from './HavenAvatar';
 import { MemoryView } from './MemoryView';
 
-export type HavenHubTab = 'settings' | 'history' | 'memory';
+export type HavenHubTab = 'settings' | 'history' | 'goals' | 'mind';
 
 interface HavenHubViewProps {
   activeTab: HavenHubTab;
@@ -100,6 +107,8 @@ interface HavenHubViewProps {
   onRunIdea?: (idea: HavenIdea) => Promise<void>;
   onStartChatWithPrompt?: (promptText: string) => void;
   onSendChatPrompt?: (promptText: string) => void;
+  onDeleteCustomRule?: (id: string) => Promise<void>;
+  onResetCustomRules?: (section: GuideSection | 'all') => Promise<void>;
   onSweepBrain?: () => Promise<{ deleted: number; updated: number; linked: number; merged: number }>;
   onOpenBrainInspector?: (initialPath?: string) => void;
 }
@@ -397,21 +406,36 @@ function sanitizeClientHistoryText(raw: string | undefined, maxLen = 140): strin
   return scrubbed.length > maxLen ? `${scrubbed.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…` : scrubbed;
 }
 
+function normalizeHistoryCategory(item: ActivityItem): 'task' | 'approval' | 'alert' | null {
+  if (item.category === 'memory') return null;
+  if (
+    item.category === 'approval' ||
+    item.icon === 'approval' ||
+    item.status === 'approved' ||
+    item.status === 'declined'
+  ) {
+    return 'approval';
+  }
+  if (item.category === 'alert') return 'alert';
+  return 'task';
+}
+
 /**
- * Synthesizes clean, scrubbed fallback history entries from existing chat messages & brain sweep state
- * so existing accounts immediately see useful recent history alongside persisted ActivityItems.
+ * Synthesizes clean, scrubbed fallback history entries from existing chat messages
+ * (strictly Tasks, Approvals, and Alerts — never cluttering History with Memory entries!).
  */
 function buildMergedHistory(
   persisted: ActivityItem[],
-  messages: ChatMessage[],
-  brain: BrainSnapshot | null
+  messages: ChatMessage[]
 ): ActivityItem[] {
-  const out: ActivityItem[] = [...persisted];
+  const out: ActivityItem[] = [];
+  for (const item of persisted) {
+    const normalizedCat = normalizeHistoryCategory(item);
+    if (!normalizedCat) continue;
+    out.push(normalizedCat === item.category ? item : { ...item, category: normalizedCat });
+  }
   const seenMsgIds = new Set<string>(
     persisted.map((x) => x.messageId).filter((id): id is string => Boolean(id))
-  );
-  const seenKeys = new Set<string>(
-    persisted.map((x) => x.dedupeKey).filter((k): k is string => Boolean(k))
   );
   // If the server ring buffer is already full (100 items), never resurrect older evicted messages!
   const oldestPersistedTs =
@@ -451,7 +475,7 @@ function buildMergedHistory(
       out.push({
         id: `fallback-appr-${msg.approval.id}`,
         timestamp: msg.timestamp,
-        category: 'task',
+        category: 'approval',
         icon: isEmail ? 'email' : isCal ? 'calendar' : isBank ? 'bank' : 'approval',
         title: sanitizeClientHistoryTitle(`${approved ? 'Approved' : 'Cancelled'}: ${msg.approval.title}`, 110),
         detail: sanitizeClientHistoryText(msg.approval.merchantOrSite || msg.approval.description),
@@ -555,74 +579,104 @@ function buildMergedHistory(
       seenMsgIds.add(msg.id);
       continue;
     }
-
-    if (Array.isArray(msg.memoryUpdates) && msg.memoryUpdates.length > 0) {
-      const kept = msg.memoryUpdates.filter((u) => u.op !== 'deleted');
-      const deleted = msg.memoryUpdates.filter((u) => u.op === 'deleted');
-      if (kept.length > 0) {
-        out.push({
-          id: `fallback-mem-${msg.id}`,
-          timestamp: msg.timestamp,
-          category: 'memory',
-          icon: 'memory',
-          title:
-            kept.length === 1
-              ? sanitizeClientHistoryTitle(`${kept[0].op === 'updated' ? 'Updated note' : 'Remembered'}: ${kept[0].title}`, 110)
-              : `Remembered ${kept.length} notes`,
-          detail: kept.length > 1 ? sanitizeClientHistoryTitle(kept.map((u) => u.title).join(' · '), 140) : undefined,
-          status: 'done',
-          messageId: msg.id,
-          memoryId: kept[0].id,
-        });
-        seenMsgIds.add(msg.id);
-      } else if (deleted.length > 0) {
-        out.push({
-          id: `fallback-mem-del-${msg.id}`,
-          timestamp: msg.timestamp,
-          category: 'memory',
-          icon: 'memory',
-          title:
-            deleted.length === 1
-              ? sanitizeClientHistoryTitle(`Forgot note: ${deleted[0].title}`, 110)
-              : `Forgot ${deleted.length} notes`,
-          status: 'done',
-          messageId: msg.id,
-        });
-        seenMsgIds.add(msg.id);
-      }
-    }
-  }
-
-  if (brain?.lastSweepSummary && !seenKeys.has(`brain-sweep:${brain.lastSweepSummary.sweptAt}`)) {
-    const s = brain.lastSweepSummary;
-    const sweptTs = Date.parse(s.sweptAt) || 0;
-    const hasRecentSweep = out.some(
-      (item) =>
-        item.icon === 'organize' &&
-        Math.abs((Date.parse(item.timestamp) || 0) - sweptTs) < 120_000
-    );
-    if (!hasRecentSweep && sweptTs > 0) {
-      const parts: string[] = [];
-      const pruned = Math.max(0, s.deleted - s.merged);
-      if (pruned > 0) parts.push(`${pruned} old ${pruned === 1 ? 'note' : 'notes'} cleared`);
-      if (s.merged > 0) parts.push(`${s.merged} combined`);
-      if (s.updated > 0) parts.push(`${s.updated} updated`);
-      if (s.linked > 0) parts.push(`${s.linked} new ${s.linked === 1 ? 'link' : 'links'}`);
-      out.push({
-        id: `fallback-sweep-${s.sweptAt}`,
-        timestamp: s.sweptAt,
-        category: 'memory',
-        icon: 'organize',
-        title: 'Organized your notes',
-        detail: parts.length ? parts.join(' · ') : 'Everything looked neat and connected',
-        status: 'auto',
-      });
-    }
   }
 
   return out
     .sort((a, b) => (Date.parse(b.timestamp) || 0) - (Date.parse(a.timestamp) || 0))
     .slice(0, 100);
+}
+
+interface MindGuideMeta {
+  id: 'soul' | 'proactive' | 'reflection' | 'self';
+  section?: GuideSection;
+  path: string;
+  title: string;
+  summary: string;
+  customizePrompt?: string;
+  defaultBullets: string[];
+  icon: React.ReactNode;
+}
+
+function getMindGuides(assistantName: string): MindGuideMeta[] {
+  return [
+    {
+      id: 'soul',
+      section: 'soul',
+      path: 'SOUL.md',
+      title: 'Voice & Style',
+      summary: 'How I talk, length, tone, language, and everyday style.',
+      customizePrompt: 'Change how you talk to me: ',
+      defaultBullets: [
+        'Uses clear, everyday words in the exact language you write in.',
+        'Focuses on one topic at a time so messages stay calm and easy to read.',
+        'Always asks Yes or No before spending money, sending emails, or deleting multiple items.',
+        'Keeps passwords and card numbers locked away — never saved in plain notes.',
+      ],
+      icon: <Heart className="w-4 h-4" />,
+    },
+    {
+      id: 'proactive',
+      section: 'proactive',
+      path: 'PROACTIVE.md',
+      title: 'When I Alert You',
+      summary: 'Stays quiet by default and only reaches out when something truly matters.',
+      customizePrompt: 'Change when you alert me: ',
+      defaultBullets: [
+        'Sends reminders on time and gives heads-up when you need to leave for an appointment.',
+        'Skips spam, sales promos, newsletters, and routine card receipts.',
+        'Respects your Quiet Hours so it never wakes you up overnight.',
+        'Always gives easy 1-tap buttons to act, snooze, or ignore.',
+      ],
+      icon: <Bell className="w-4 h-4" />,
+    },
+    {
+      id: 'reflection',
+      section: 'reflection',
+      path: 'REFLECTION.md',
+      title: 'Double-Checking',
+      summary: 'Quietly checks facts and your calendar after replying so mistakes get caught fast.',
+      customizePrompt: 'Change how you double-check things: ',
+      defaultBullets: [
+        'Stays quiet most of the time so it never bothers you with extra chatter.',
+        'Checks your calendar, notes, and public facts when something important might be wrong.',
+        `If ${assistantName} catches a mistake, it sends a short, clear follow-up right away.`,
+      ],
+      icon: <SearchCheck className="w-4 h-4" />,
+    },
+    {
+      id: 'self',
+      path: 'SELF.md',
+      title: 'How Haven Works',
+      summary: 'Private, encrypted workspace with zero AI training on your personal info.',
+      defaultBullets: [
+        'Runs on open-source AI models with zero training on your messages or personal data.',
+        'Everything personal — chats, notes, logins, and app info — stays encrypted in your private space.',
+        'Opens a fresh temporary private browser when checking websites, then wipes it clean.',
+        'You can save an encrypted backup file anytime if you get a new phone.',
+      ],
+      icon: <ShieldCheck className="w-4 h-4" />,
+    },
+  ];
+}
+
+const MIND_CHAT_STARTERS = [
+  { label: 'Shorter replies', text: 'From now on, keep your replies ' },
+  { label: 'Language', text: 'From now on, always talk to me in ' },
+  { label: 'Alerts', text: 'Change when you alert me: ' },
+  { label: 'Double-checking', text: 'Change how you double-check things: ' },
+];
+
+const MIND_STARTER_SET = new Set(MIND_CHAT_STARTERS.map((s) => s.text.trim().toLowerCase()));
+
+function formatLastOrganized(iso?: string): string | null {
+  if (!iso) return null;
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return null;
+  const diffMs = Math.max(0, Date.now() - ts);
+  if (diffMs < 60_000) return 'just now';
+  if (diffMs < 3_600_000) return `${Math.floor(diffMs / 60_000)}m ago`;
+  if (diffMs < 86_400_000) return `${Math.floor(diffMs / 3_600_000)}h ago`;
+  return new Date(ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 
 function getDayBucketLabel(iso: string): string {
@@ -728,6 +782,8 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
   onRunIdea,
   onStartChatWithPrompt,
   onSendChatPrompt,
+  onDeleteCustomRule,
+  onResetCustomRules,
   onSweepBrain,
   onOpenBrainInspector,
 }) => {
@@ -755,9 +811,44 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
   const [draftAvatarStyle, setDraftAvatarStyle] = useState<AvatarStyle>(profile.avatarStyle || 'doorway');
   const [savingIdentity, setSavingIdentity] = useState(false);
 
-  // History filter + memory focus
-  const [historyFilter, setHistoryFilter] = useState<'all' | ActivityCategory>('all');
+  // History filter + Goals focus
+  const [historyFilter, setHistoryFilter] = useState<'all' | 'task' | 'approval' | 'alert'>('all');
   const [internalFocusMemoryId, setInternalFocusMemoryId] = useState<string | null>(null);
+
+  // How I Think tab state
+  const [mindDraft, setMindDraft] = useState('');
+  const [mindError, setMindError] = useState<string | null>(null);
+  const [openGuideIds, setOpenGuideIds] = useState<Set<string>>(() => new Set(['soul']));
+  const [confirmDeleteRuleId, setConfirmDeleteRuleId] = useState<string | null>(null);
+  const [deletingRuleIds, setDeletingRuleIds] = useState<Set<string>>(() => new Set());
+  const [confirmResetSection, setConfirmResetSection] = useState<GuideSection | null>(null);
+  const [resettingSection, setResettingSection] = useState<GuideSection | null>(null);
+  const [organizing, setOrganizing] = useState(false);
+  const [organizeNotice, setOrganizeNotice] = useState<string | null>(null);
+  const [organizeError, setOrganizeError] = useState<string | null>(null);
+  const mindInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const autoOpenedGuideSectionsRef = useRef<Set<string>>(new Set(['soul']));
+  const organizeTimerRef = useRef<number | null>(null);
+  const organizeSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    const rules = brain?.customRules || [];
+    if (!rules.length) return;
+    const toOpen: string[] = [];
+    for (const r of rules) {
+      if (!autoOpenedGuideSectionsRef.current.has(r.section)) {
+        autoOpenedGuideSectionsRef.current.add(r.section);
+        toOpen.push(r.section);
+      }
+    }
+    if (toOpen.length) {
+      setOpenGuideIds((prev) => {
+        const next = new Set(prev);
+        for (const id of toOpen) next.add(id);
+        return next;
+      });
+    }
+  }, [brain?.customRules]);
 
   const contentScrollRef = useRef<HTMLDivElement>(null);
   const prevProfileRef = useRef<UserProfile>(profile);
@@ -774,8 +865,10 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      organizeSeqRef.current += 1;
       if (savedTimerRef.current) window.clearTimeout(savedTimerRef.current);
       if (copiedUrlTimerRef.current) window.clearTimeout(copiedUrlTimerRef.current);
+      if (organizeTimerRef.current) window.clearTimeout(organizeTimerRef.current);
     };
   }, []);
 
@@ -809,7 +902,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
       window.clearTimeout(savedTimerRef.current);
       savedTimerRef.current = null;
     }
-    if (!(activeTab === 'memory' && hasPendingMemoryFocusRef.current)) {
+    if (!(activeTab === 'goals' && hasPendingMemoryFocusRef.current)) {
       contentScrollRef.current?.scrollTo({ top: 0 });
     }
   }, [activeTab]);
@@ -942,12 +1035,149 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
   };
 
   const liveMessageIds = useMemo(() => new Set(messages.map((m) => m.id)), [messages]);
-  const liveMemoryIds = useMemo(() => new Set(memory.map((m) => m.id)), [memory]);
 
   const mergedHistory = useMemo(
-    () => buildMergedHistory(activity, messages, brain),
-    [activity, messages, brain]
+    () => buildMergedHistory(activity, messages),
+    [activity, messages]
   );
+
+  const guides = useMemo(() => getMindGuides(displayAssistant), [displayAssistant]);
+  const customRulesBySection = useMemo(() => {
+    const map: Record<GuideSection, CustomBehaviorRule[]> = {
+      soul: [],
+      proactive: [],
+      reflection: [],
+    };
+    for (const r of brain?.customRules || []) {
+      if (r.section === 'soul' || r.section === 'proactive' || r.section === 'reflection') {
+        map[r.section].push(r);
+      }
+    }
+    return map;
+  }, [brain?.customRules]);
+  const brainNotePaths = useMemo(
+    () => new Set((brain?.notes || []).map((n) => n.path.toUpperCase())),
+    [brain?.notes]
+  );
+  const lastOrganizedLabel = formatLastOrganized(brain?.lastSweepAt);
+
+  const toggleGuideOpen = (id: string) => {
+    setOpenGuideIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleMindStarterClick = (starterText: string) => {
+    setMindError(null);
+    const trimmed = mindDraft.trim().toLowerCase();
+    const shouldInsert = !trimmed || MIND_STARTER_SET.has(trimmed);
+    const nextText = shouldInsert ? starterText : mindDraft;
+    if (shouldInsert) setMindDraft(nextText);
+    window.requestAnimationFrame(() => {
+      const el = mindInputRef.current;
+      if (!el) return;
+      el.focus();
+      try {
+        el.setSelectionRange(nextText.length, nextText.length);
+      } catch {
+        // ignore
+      }
+    });
+  };
+
+  const handleSubmitMindPrompt = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const clean = mindDraft.replace(/\s+/g, ' ').trim();
+    if (!clean) return;
+    if (MIND_STARTER_SET.has(clean.toLowerCase())) {
+      setMindError('Finish your sentence so Haven knows what to change.');
+      mindInputRef.current?.focus();
+      return;
+    }
+    setMindError(null);
+    setMindDraft('');
+    if (onSendChatPrompt) {
+      onSendChatPrompt(clean);
+    } else if (onStartChatWithPrompt) {
+      onStartChatWithPrompt(clean);
+    }
+  };
+
+  const handleDeleteRule = async (id: string) => {
+    if (!onDeleteCustomRule || deletingRuleIds.has(id)) return;
+    setConfirmDeleteRuleId(null);
+    setMindError(null);
+    setDeletingRuleIds((prev) => {
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+    try {
+      await onDeleteCustomRule(id);
+      if (isMountedRef.current) flashSaved('Removed');
+    } catch (err) {
+      if (isMountedRef.current) {
+        setMindError(err instanceof Error ? err.message : 'Could not remove that preference right now.');
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setDeletingRuleIds((prev) => {
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        });
+      }
+    }
+  };
+
+  const handleResetSection = async (section: GuideSection) => {
+    if (!onResetCustomRules || resettingSection) return;
+    setConfirmResetSection(null);
+    setResettingSection(section);
+    setMindError(null);
+    try {
+      await onResetCustomRules(section);
+      if (isMountedRef.current) flashSaved('Reset to default');
+    } catch (err) {
+      if (isMountedRef.current) {
+        setMindError(err instanceof Error ? err.message : 'Could not reset right now.');
+      }
+    } finally {
+      if (isMountedRef.current) setResettingSection(null);
+    }
+  };
+
+  const handleOrganizeNow = async () => {
+    if (!onSweepBrain || organizing) return;
+    const seq = ++organizeSeqRef.current;
+    setOrganizing(true);
+    setOrganizeError(null);
+    setOrganizeNotice(null);
+    try {
+      const r = await onSweepBrain();
+      if (seq !== organizeSeqRef.current) return;
+      const parts: string[] = [];
+      const pruned = Math.max(0, r.deleted - r.merged);
+      if (pruned > 0) parts.push(`${pruned} old ${pruned === 1 ? 'note' : 'notes'} cleared`);
+      if (r.merged > 0) parts.push(`${r.merged} combined`);
+      if (r.updated > 0) parts.push(`${r.updated} updated`);
+      if (r.linked > 0) parts.push(`${r.linked} new ${r.linked === 1 ? 'link' : 'links'}`);
+      setOrganizeNotice(parts.length ? `Done: ${parts.join(' · ')}.` : 'Everything already looks neat and up to date.');
+      if (organizeTimerRef.current) window.clearTimeout(organizeTimerRef.current);
+      organizeTimerRef.current = window.setTimeout(() => {
+        setOrganizeNotice(null);
+        organizeTimerRef.current = null;
+      }, 5000);
+    } catch (err) {
+      if (seq !== organizeSeqRef.current) return;
+      setOrganizeError(err instanceof Error ? err.message : 'Could not organize memory right now.');
+    } finally {
+      if (seq === organizeSeqRef.current) setOrganizing(false);
+    }
+  };
 
   const filteredHistory = useMemo(
     () =>
@@ -991,7 +1221,8 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
   const tabs: Array<{ id: HavenHubTab; label: string }> = [
     { id: 'settings', label: 'Settings' },
     { id: 'history', label: 'History' },
-    { id: 'memory', label: 'Memory' },
+    { id: 'goals', label: 'Goals' },
+    { id: 'mind', label: 'How I Think' },
   ];
 
   const effectiveFocusMemoryId = focusMemoryId || internalFocusMemoryId;
@@ -1062,11 +1293,11 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
           </button>
         </div>
 
-        {/* 3 Short 1-Word Tabs (guaranteed 1-line at 375px even in AA Large!) */}
+        {/* 4 Clean Proportional Tabs (fits cleanly on 1 line at 375px + AA Large!) */}
         <div
           role="tablist"
           aria-label={`${displayAssistant} sections`}
-          className="grid grid-cols-3 p-1 rounded-full bg-[#F2F1EC] border border-black/[0.04]"
+          className="flex items-center gap-0.5 p-1 rounded-full bg-[#F2F1EC] border border-black/[0.04]"
         >
           {tabs.map((t) => {
             const active = activeTab === t.id;
@@ -1077,11 +1308,11 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                 aria-selected={active}
                 type="button"
                 onClick={() => handleTabSwitch(t.id)}
-                className={`min-h-[44px] px-2 rounded-full font-semibold transition truncate ${
+                className={`flex-auto min-w-0 min-h-[44px] px-1.5 sm:px-2 rounded-full font-semibold transition whitespace-nowrap ${
                   active
                     ? 'bg-white text-[#18181B] shadow-[0_2px_8px_rgba(24,24,27,0.08)]'
                     : 'text-zinc-600 hover:text-zinc-900'
-                } ${isLarge ? 'text-[15.5px]' : 'text-[14px]'}`}
+                } ${isLarge ? 'text-[14px]' : 'text-[13.5px]'}`}
               >
                 {t.label}
               </button>
@@ -1487,17 +1718,17 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
           </div>
         )}
 
-        {/* TAB 2: HISTORY (Recent things Haven has done) */}
+        {/* TAB 2: HISTORY (Tasks, Approvals, Alerts — zero Memory clutter!) */}
         {activeTab === 'history' && (
           <div className="space-y-4">
-            {/* 4 Crisp 1-Word Proportional Filters (1 clean row at 375px + AA Large + Dynamic Type!) */}
+            {/* 4 Crisp Proportional Filters: All | Tasks | Approvals | Alerts */}
             <div className="flex items-center gap-1.5">
               {(
                 [
                   { id: 'all', label: 'All' },
                   { id: 'task', label: 'Tasks' },
+                  { id: 'approval', label: 'Approvals' },
                   { id: 'alert', label: 'Alerts' },
-                  { id: 'memory', label: 'Memory' },
                 ] as const
               ).map((f) => {
                 const active = historyFilter === f.id;
@@ -1506,11 +1737,11 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                     key={f.id}
                     type="button"
                     onClick={() => setHistoryFilter(f.id)}
-                    className={`flex-auto min-h-[44px] px-2.5 rounded-full font-semibold transition whitespace-nowrap ${
+                    className={`flex-auto min-w-0 min-h-[44px] px-1.5 sm:px-2 rounded-full font-semibold transition whitespace-nowrap ${
                       active
                         ? 'bg-[#18181B] text-white'
                         : 'bg-[#F5F4F0] text-zinc-700 hover:bg-[#EAE8E0]'
-                    } ${isLarge ? 'text-[14.5px]' : 'text-[13.5px]'}`}
+                    } ${isLarge ? 'text-[14px]' : 'text-[13.5px]'}`}
                   >
                     {f.label}
                   </button>
@@ -1527,7 +1758,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                   No recent history yet
                 </h3>
                 <p className={`text-zinc-600 leading-relaxed max-w-[340px] mx-auto ${isLarge ? 'text-[15.5px]' : 'text-[14px]'}`}>
-                  Things {displayAssistant} helps you with — reminders, calendar updates, website checks, and saved notes — will appear here.
+                  Tasks, approvals, and alerts from {displayAssistant} will appear here.
                 </p>
               </div>
             ) : (
@@ -1539,18 +1770,13 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                     </div>
                     <div className="space-y-2">
                       {group.items.map((item) => {
-                        const canJumpToMemory = Boolean(item.memoryId && liveMemoryIds.has(item.memoryId));
                         const canJumpToChat = Boolean(
                           onJumpToMessage && item.messageId && liveMessageIds.has(item.messageId)
                         );
-                        const isClickable = canJumpToMemory || canJumpToChat;
                         const statusInfo = item.status ? STATUS_BADGE[item.status] : null;
 
                         const handleClick = () => {
-                          if (canJumpToMemory && item.memoryId) {
-                            setInternalFocusMemoryId(item.memoryId);
-                            onSelectTab('memory');
-                          } else if (canJumpToChat && item.messageId) {
+                          if (canJumpToChat && item.messageId) {
                             onJumpToMessage?.(item.messageId);
                           }
                         };
@@ -1590,13 +1816,13 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                                 </div>
                               )}
                             </div>
-                            {isClickable && (
+                            {canJumpToChat && (
                               <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0 mt-2.5" />
                             )}
                           </div>
                         );
 
-                        if (isClickable) {
+                        if (canJumpToChat) {
                           return (
                             <button
                               key={item.id}
@@ -1626,8 +1852,8 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
           </div>
         )}
 
-        {/* TAB 3: MEMORY (How Haven thinks + Notes/Visual Orbit + Goals + Ideas) */}
-        {activeTab === 'memory' && (
+        {/* TAB 3: GOALS & IDEAS (Plain-text Goals + Relevant Ideas) */}
+        {activeTab === 'goals' && (
           <MemoryView
             items={memory}
             ideas={ideas}
@@ -1636,8 +1862,6 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
             ideasInvalidationSeq={ideasInvalidationSeq}
             assistantName={displayAssistant}
             largeText={isLarge}
-            brain={brain}
-            onSweepBrain={onSweepBrain}
             focusMemoryId={effectiveFocusMemoryId}
             onClearFocusMemory={() => {
               setInternalFocusMemoryId(null);
@@ -1652,8 +1876,325 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
             onRunIdea={onRunIdea}
             onStartChatWithPrompt={onStartChatWithPrompt}
             onSendChatPrompt={onSendChatPrompt}
-            onOpenBrainInspector={onOpenBrainInspector}
           />
+        )}
+
+        {/* TAB 4: HOW I THINK (Dedicated, 100% Customizable by Talking to Haven!) */}
+        {activeTab === 'mind' && (
+          <div className="space-y-4">
+            {/* Plain-Text Conversational Customization Box */}
+            <form
+              onSubmit={handleSubmitMindPrompt}
+              className="rounded-[24px] bg-[#FAF9F6] border border-black/[0.07] p-4 space-y-3"
+            >
+              <div className="space-y-1">
+                <label
+                  htmlFor="hub-mind-input"
+                  className={`block font-semibold text-[#18181B] ${isLarge ? 'text-[18px]' : 'text-[16px]'}`}
+                >
+                  How {displayAssistant} thinks
+                </label>
+                <p className={`text-zinc-600 leading-relaxed ${isLarge ? 'text-[15px]' : 'text-[13.5px]'}`}>
+                  Everything here is customizable — just tell {displayAssistant} how you want it to talk, alert you, or double-check things.
+                </p>
+              </div>
+
+              <textarea
+                id="hub-mind-input"
+                ref={mindInputRef}
+                rows={2}
+                value={mindDraft}
+                onChange={(e) => {
+                  setMindDraft(e.target.value);
+                  if (mindError) setMindError(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    handleSubmitMindPrompt();
+                  }
+                }}
+                placeholder={`e.g. Keep answers under 3 sentences, don’t use emojis, or always talk to me in Spanish…`}
+                className={`w-full min-h-[74px] px-4 py-3 rounded-2xl bg-white border border-black/[0.13] focus:border-[#1D6F52] text-[#18181B] placeholder:text-zinc-500 outline-none resize-none transition ${
+                  isLarge ? 'text-[17px]' : 'text-[15.5px]'
+                }`}
+              />
+
+              <div className="flex flex-wrap gap-1.5">
+                {MIND_CHAT_STARTERS.map((st) => {
+                  const activeStart = mindDraft.trim().toLowerCase().startsWith(st.text.trim().toLowerCase());
+                  return (
+                    <button
+                      key={st.label}
+                      type="button"
+                      onClick={() => handleMindStarterClick(st.text)}
+                      className={`min-h-[44px] px-3.5 py-2 rounded-full text-[13.5px] font-semibold border transition ${
+                        activeStart
+                          ? 'bg-[#18181B] text-white border-[#18181B]'
+                          : 'bg-white text-[#18181B] border-black/[0.09] hover:border-[#1D6F52]/50 hover:bg-[#EEF6F1]/60'
+                      }`}
+                    >
+                      {st.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  disabled={!mindDraft.trim()}
+                  className="min-h-[44px] px-5 rounded-full bg-[#18181B] hover:bg-[#1D6F52] disabled:opacity-45 text-white text-[14.5px] font-semibold inline-flex items-center gap-1.5 transition"
+                >
+                  <MessageCircle className="w-4 h-4" />
+                  <span>Tell {displayAssistant}</span>
+                </button>
+              </div>
+
+              {mindError && <p className="text-[13.5px] font-medium text-rose-700">{mindError}</p>}
+            </form>
+
+            {/* Live Customizable Guide Cards */}
+            <div className="space-y-2.5">
+              {guides.map((g) => {
+                const sectionRules = g.section ? customRulesBySection[g.section] : [];
+                const isOpen = openGuideIds.has(g.id);
+                const hasLiveDoc = brainNotePaths.has(g.path.toUpperCase());
+                const isConfirmingReset = g.section ? confirmResetSection === g.section : false;
+
+                return (
+                  <section
+                    key={g.id}
+                    className="rounded-[22px] bg-[#FAF9F6] border border-black/[0.07] overflow-hidden"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleGuideOpen(g.id)}
+                      aria-expanded={isOpen}
+                      className="w-full min-h-[60px] p-4 text-left flex items-start gap-3 hover:bg-[#F3F1EA]/70 transition"
+                    >
+                      <span className="h-9 w-9 rounded-2xl bg-[#EEF6F1] text-[#146C4B] flex items-center justify-center shrink-0 mt-0.5">
+                        {g.icon}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 flex-wrap min-w-0">
+                            <span className={`font-semibold text-[#18181B] ${isLarge ? 'text-[17px]' : 'text-[15.5px]'}`}>
+                              {g.title}
+                            </span>
+                            {sectionRules.length > 0 && (
+                              <span className="px-2 py-0.5 rounded-full bg-[#EEF6F1] text-[#174A38] text-[12px] font-semibold">
+                                {sectionRules.length} custom
+                              </span>
+                            )}
+                          </div>
+                          <ChevronDown
+                            className={`w-4 h-4 text-zinc-500 shrink-0 transition-transform ${
+                              isOpen ? 'rotate-180' : ''
+                            }`}
+                          />
+                        </div>
+                        <p className={`text-zinc-600 leading-snug mt-0.5 ${isLarge ? 'text-[14.5px]' : 'text-[13.5px]'}`}>
+                          {g.summary}
+                        </p>
+                      </div>
+                    </button>
+
+                    {isOpen && (
+                      <div className="px-4 pb-4 pt-3 border-t border-black/[0.06] space-y-3 bg-white/60">
+                        {/* User's Active Custom Preferences for this section */}
+                        {g.section && sectionRules.length > 0 && (
+                          <div className="space-y-2">
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <span className="text-[12.5px] font-semibold text-[#174A38]">
+                                Your custom preferences
+                              </span>
+                              {onResetCustomRules && (
+                                isConfirmingReset ? (
+                                  <div className="flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      disabled={resettingSection === g.section}
+                                      onClick={() => setConfirmResetSection(null)}
+                                      className="min-h-[44px] px-3 rounded-full bg-[#F4F3EE] text-zinc-700 text-[13px] font-medium"
+                                    >
+                                      Keep
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={resettingSection === g.section}
+                                      onClick={() => void handleResetSection(g.section!)}
+                                      className="min-h-[44px] px-3.5 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-[13px] font-semibold"
+                                    >
+                                      {resettingSection === g.section ? 'Resetting…' : 'Reset'}
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmResetSection(g.section!)}
+                                    className="min-h-[44px] px-2.5 rounded-full text-[13px] font-medium text-zinc-600 hover:text-zinc-900 hover:bg-[#F4F3EE] inline-flex items-center gap-1 transition"
+                                  >
+                                    <RotateCcw className="w-3.5 h-3.5" />
+                                    <span>Reset</span>
+                                  </button>
+                                )
+                              )}
+                            </div>
+
+                            <div className="space-y-1.5">
+                              {sectionRules.map((rule) => {
+                                const isConfirming = confirmDeleteRuleId === rule.id;
+                                const isDeleting = deletingRuleIds.has(rule.id);
+                                return (
+                                  <div
+                                    key={rule.id}
+                                    className="rounded-2xl bg-[#EEF6F1] border border-[#146C4B]/20 px-3.5 py-2.5 flex items-center justify-between gap-2 flex-wrap"
+                                  >
+                                    <p className={`text-[#174A38] font-medium leading-snug break-words min-w-0 flex-1 ${isLarge ? 'text-[15.5px]' : 'text-[14px]'}`}>
+                                      {rule.text}
+                                    </p>
+                                    {onDeleteCustomRule && (
+                                      isConfirming ? (
+                                        <div className="flex items-center gap-1.5 shrink-0">
+                                          <button
+                                            type="button"
+                                            disabled={isDeleting}
+                                            onClick={() => setConfirmDeleteRuleId(null)}
+                                            className="min-h-[44px] px-3 rounded-full bg-white text-zinc-700 text-[13px] font-medium"
+                                          >
+                                            Keep
+                                          </button>
+                                          <button
+                                            type="button"
+                                            disabled={isDeleting}
+                                            onClick={() => void handleDeleteRule(rule.id)}
+                                            className="min-h-[44px] px-3 rounded-full bg-rose-600 text-white text-[13px] font-semibold"
+                                          >
+                                            Remove
+                                          </button>
+                                        </div>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          disabled={isDeleting}
+                                          onClick={() => setConfirmDeleteRuleId(rule.id)}
+                                          className="h-11 w-11 -mr-1.5 rounded-full text-[#174A38]/70 hover:text-rose-700 hover:bg-white/80 flex items-center justify-center transition shrink-0"
+                                          aria-label={`Remove preference: ${rule.text}`}
+                                          title="Remove preference"
+                                        >
+                                          <Trash2 className="w-4 h-4" />
+                                        </button>
+                                      )
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Plain-English Built-in Defaults */}
+                        <div className="space-y-1.5">
+                          {g.section && (
+                            <span className="text-[12px] font-semibold text-zinc-500">
+                              Built-in defaults
+                            </span>
+                          )}
+                          <ul className="space-y-1.5 pl-4 list-disc marker:text-[#1D6F52]">
+                            {g.defaultBullets.map((line, i) => (
+                              <li
+                                key={`${g.id}-b-${i}`}
+                                className={`text-zinc-700 leading-relaxed ${isLarge ? 'text-[15.5px]' : 'text-[13.5px]'}`}
+                              >
+                                {line}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+
+                        {/* Actions: Customize in Chat + Read full guide */}
+                        <div className="flex items-center justify-between gap-2 flex-wrap pt-1">
+                          {g.customizePrompt && onStartChatWithPrompt ? (
+                            <button
+                              type="button"
+                              onClick={() => onStartChatWithPrompt(g.customizePrompt!)}
+                              className="min-h-[44px] px-4 rounded-full bg-[#EEF6F1] hover:bg-[#DDEEE4] text-[#174A38] text-[13.5px] font-semibold inline-flex items-center gap-1.5 transition"
+                            >
+                              <MessageCircle className="w-4 h-4" />
+                              <span>Customize in chat</span>
+                            </button>
+                          ) : (
+                            <span />
+                          )}
+
+                          {onOpenBrainInspector && hasLiveDoc && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenBrainInspector(g.path)}
+                              className="min-h-[44px] px-3 rounded-full text-zinc-600 hover:text-[#146C4B] hover:bg-[#F4F3EE] text-[13px] font-medium inline-flex items-center gap-1.5 transition"
+                            >
+                              <BookOpen className="w-3.5 h-3.5" />
+                              <span>Read full guide</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </section>
+                );
+              })}
+            </div>
+
+            {organizeNotice && (
+              <div className="rounded-xl bg-[#EEF6F1] border border-[#146C4B]/25 px-3.5 py-2.5 text-[13.5px] font-medium text-[#174A38]">
+                {organizeNotice}
+              </div>
+            )}
+            {organizeError && (
+              <div className="rounded-xl bg-rose-50 border border-rose-200/70 px-3.5 py-2.5 text-[13.5px] font-medium text-rose-800">
+                {organizeError}
+              </div>
+            )}
+
+            {/* Quiet Maintenance / Raw Text Files Footer */}
+            {(onSweepBrain || onOpenBrainInspector) && (
+              <div className="pt-2 border-t border-black/[0.06] flex flex-wrap items-center justify-between gap-2">
+                {onSweepBrain && (
+                  <button
+                    type="button"
+                    disabled={organizing}
+                    onClick={() => void handleOrganizeNow()}
+                    className="min-h-[44px] px-3.5 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] text-[#18181B] text-[13.5px] font-semibold inline-flex items-center gap-1.5 transition disabled:opacity-50"
+                  >
+                    {organizing ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#146C4B]" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5 text-[#146C4B]" />
+                    )}
+                    <span>
+                      {organizing
+                        ? 'Organizing…'
+                        : lastOrganizedLabel
+                          ? `Organize memory · ${lastOrganizedLabel}`
+                          : 'Organize memory'}
+                    </span>
+                  </button>
+                )}
+
+                {onOpenBrainInspector && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenBrainInspector('MEMORY.md')}
+                    className="min-h-[44px] px-3 rounded-full text-zinc-600 hover:text-[#18181B] hover:bg-[#F4F3EE] text-[13px] font-medium inline-flex items-center gap-1.5 transition"
+                  >
+                    <BookOpen className="w-3.5 h-3.5" />
+                    <span>View text files</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
         )}
       </div>
 

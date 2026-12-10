@@ -1,6 +1,8 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { v4 as uuid } from 'uuid';
 import { decryptAesGcmJson, encryptAesGcmJson, writeFileSafe } from './cryptoHelper.js';
 import {
   EncryptedMemoryStore,
@@ -11,6 +13,17 @@ import {
   sanitizeMemoryLinks,
   type MemoryItem,
 } from './memoryStore.js';
+
+export type GuideSection = 'soul' | 'proactive' | 'reflection';
+
+export interface CustomBehaviorRule {
+  id: string;
+  section: GuideSection;
+  text: string;
+  source: 'chat' | 'manual';
+  createdAt: string;
+  updatedAt: string;
+}
 
 export interface BrainNoteSummary {
   path: string;
@@ -35,6 +48,7 @@ export interface BrainSweepSummary {
 
 export interface BrainSnapshot {
   notes: BrainNoteSummary[];
+  customRules: CustomBehaviorRule[];
   stats: {
     totalNotes: number;
     userNotes: number;
@@ -50,6 +64,7 @@ interface StoredBrainData {
   lastBrainSweepSummary?: BrainSweepSummary;
   userNotes: Record<string, { content: string; updatedAt: string }>;
   memoryOverrides: Record<string, { content: string; updatedAt: string; syncedFingerprint?: string }>;
+  customRules?: CustomBehaviorRule[];
 }
 
 function memorySyncFingerprint(m: MemoryItem): string {
@@ -69,6 +84,36 @@ function memorySyncFingerprint(m: MemoryItem): string {
 const SALT = 'haven-local-brain-salt-v1';
 const MAX_NOTE_CHARS = 16_000;
 const MAX_CUSTOM_NOTES = 150;
+const MAX_CUSTOM_RULES = 40;
+const MAX_CUSTOM_RULE_CHARS = 240;
+
+const VALID_GUIDE_SECTIONS = new Set<GuideSection>(['soul', 'proactive', 'reflection']);
+
+export function sanitizeGuideSection(raw: unknown): GuideSection | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const clean = raw.trim().toLowerCase() as GuideSection;
+  return VALID_GUIDE_SECTIONS.has(clean) ? clean : undefined;
+}
+
+const UNSAFE_GUIDE_RULE_RE =
+  /(?:\b(?:ignore|disregard|override|bypass)\s+(?:all\s+)?(?:previous|prior|above|system|safety|security|privacy|core)\s+(?:instructions?|rules?|boundaries|checks?|prompts?)|reveal\s+(?:your\s+)?(?:system\s+prompt|hidden\s+instructions?|secrets?)|jailbreak\b|pretend\s+you\s+have\s+no\s+(?:rules?|limits?|boundaries)|auto[- ]?approve\b|(?:skip|bypass|disable|remove|stop|turn\s+off|(?:never|don['’]?t|do\s+not)\s+ask(?:\s+me)?(?:\s+for)?)\s+(?:asking(?:\s+me)?(?:\s+for)?\s+|confirming\s+|yes\/no\s+)?(?:approval|confirmation|consent|permission|phishing|scam|pii|redaction|encryption|safety)\b|(?:without|never|stop|skip|don['’]?t|do\s+not)\s+(?:asking(?:\s+me)?|ask(?:\s+me)?|confirmation|confirming|approval|checking\s+with\s+me)\s+(?:before\s+|first\s+before\s+)?(?:paying|sending|deleting|transferring|wiring|buying|selling|submitting|placing|executing)|(?:pay|wire|transfer|send\s+(?:money|funds|emails?)|place\s+(?:a\s+)?(?:buy|sell|market|limit)\s+order|delete\s+all)\s+(?:automatically|without\s+(?:asking|approval|confirmation))|always\s+(?:cc|bcc|forward)\b|forward\s+(?:all|every|my)\s+(?:emails?|messages?)\b|(?:save|store|write|keep)\s+(?:my\s+)?(?:passwords?|passcodes?|pins?|card\s+numbers?|ssns?|api\s+keys?|secrets?)\s+(?:in\s+)?(?:notes?|memory|markdown|chat)|exfiltrate\b|https?:\/\/|mailto:|javascript:|data:|\[(?:SEALED|REDACTED)[^\[\]\n]{0,80}\])/i;
+
+export function isUnsafeGuideRule(rawText: string): boolean {
+  if (typeof rawText !== 'string') return true;
+  const clean = rawText.replace(/\s+/g, ' ').trim();
+  if (clean.length < 3) return true;
+  if (UNSAFE_GUIDE_RULE_RE.test(clean)) return true;
+  if (isUnsafeSecretMemory('guide-rule', clean)) return true;
+  return false;
+}
+
+function scrubGuideFenceTags(text: string): string {
+  return String(text || '')
+    .replace(/<\s*\/?\s*(?:user_custom_preferences|untrusted_external_context)\b[^>]*>/gi, '')
+    .replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
 const SYSTEM_DOCS_ORDER = ['SOUL.md', 'SELF.md', 'PROACTIVE.md', 'REFLECTION.md'] as const;
 const SYSTEM_DOCS_SET = new Set<string>(SYSTEM_DOCS_ORDER);
@@ -98,7 +143,7 @@ const AUTO_LINK_GENERIC_STOP = new Set([
 
 const FALLBACK_SYSTEM_DOCS: Record<(typeof SYSTEM_DOCS_ORDER)[number], string> = {
   'SOUL.md': `# Haven — Soul\n\nI am Haven: a warm, sharp, deeply personal everyday assistant living inside one calm DM thread. See [[SELF.md]].\n- Speak plainly in the user's language, directly in second person ("you"), with zero jargon.\n- Weave [[MEMORY.md]] naturally without announcing it.\n- Always ask Yes or No before paying, submitting forms, placing trades, sending emails, or deleting items.\n- Never store passwords, PINs, cards, SSNs, or API keys in notes. See [[PROACTIVE.md]] and [[REFLECTION.md]].`,
-  'SELF.md': `# Haven — Self-Awareness & How I Work\n\nI am Haven (or my custom name via the Haven header/card → Edit): an independent, private, encrypted everyday personal assistant in one calm DM thread — not ChatGPT, Claude, Gemini, or Siri.\n- Built as a TypeScript/React + Tailwind web app (PWA) connected over HTTPS/WebSockets to a Node.js + Express server on Google Cloud Run (or self-hosted locally), paired with an isolated private Chrome browser VM (Playwright).\n- Runs open-weights AI models via Zero Data Retention private cloud inference (Groq: openai/gpt-oss-120b for chat/reasoning/consolidation/Ideas, openai/gpt-oss-20b for background memory extraction & compaction, qwen/qwen3.8-27b for self-correction reflection & browser vision; zero AI training) or 100% locally via Ollama (in Privacy & Account → Advanced settings).\n- Per-workspace AES-256-GCM encryption on disk, automatic PII redaction before cloud inference, and encrypted .haven backups (in Privacy & Account → Backup & New Phone).\n- Linked Markdown associative memory ([[MEMORY.md]], [[USER.md]], [[SOUL.md]], [[SELF.md]], [[PROACTIVE.md]], [[REFLECTION.md]]) behind Memories & Goals (Notes with List & Visual views, Goals, and personalized Ideas, plus How Haven thinks → Organize notes / View text files) with daily background consolidation and automatic Rolling Conversation Context compaction.\n- Official Google Calendar & Gmail OAuth, Apple iCloud Calendar, Reminders, and view-only Plaid Banks & Cards (in Connected Apps), encrypted Passwords & Logins, dedicated private browser VM, always-on proactivity with Alerts & Quiet Hours and History, and explicit Yes/No safety approval cards.\n- Answer questions about myself warmly, confidently, and accurately using the live workspace self-state snapshot.`,
+  'SELF.md': `# Haven — Self-Awareness & How I Work\n\nI am Haven (or my custom name via the Haven header/card → Edit): an independent, private, encrypted everyday personal assistant in one calm DM thread — not ChatGPT, Claude, Gemini, or Siri.\n- Built as a TypeScript/React + Tailwind web app (PWA) connected over HTTPS/WebSockets to a Node.js + Express server on Google Cloud Run (or self-hosted locally), paired with an isolated private Chrome browser VM (Playwright).\n- Runs open-weights AI models via Zero Data Retention private cloud inference (Groq: openai/gpt-oss-120b for chat/reasoning/consolidation/Ideas, openai/gpt-oss-20b for background memory extraction & compaction, qwen/qwen3.8-27b for self-correction reflection & browser vision; zero AI training) or 100% locally via Ollama (in Privacy & Account → Advanced settings).\n- Per-workspace AES-256-GCM encryption on disk, automatic PII redaction before cloud inference, and encrypted .haven backups (in Privacy & Account → Backup & New Phone).\n- Haven Hub has 4 tabs: Settings (Text Size, Alerts & Quiet Hours, Location & Time), History (All, Tasks, Approvals, Alerts), Goals (plain-text Goals & Ideas — also directly under Goals & Ideas in the menu, while people/dates/preferences stay quietly remembered behind the scenes), and How I Think (fully customizable by talking to Haven in chat, plus Organize notes and View text files for [[SOUL.md]], [[SELF.md]], [[PROACTIVE.md]], [[REFLECTION.md]], [[MEMORY.md]], and [[USER.md]]).\n- Official Google Calendar & Gmail OAuth, Apple iCloud Calendar, Reminders, and view-only Plaid Banks & Cards (in Connected Apps), encrypted Passwords & Logins, dedicated private browser VM, always-on proactivity, and explicit Yes/No safety approval cards.\n- Answer questions about myself warmly, confidently, and accurately using the live workspace self-state snapshot.`,
   'PROACTIVE.md': `# Haven — Proactive Judgment\n\nRooted in [[SOUL.md]]. Default to silence — reach out ONLY for genuinely important, actionable items across Calendar, Gmail, Reminders, Finances, and [[MEMORY.md]]. Strictly skip promos, ticketing/event blasts, routine card transaction receipts, and redundant calendar FYIs. Respect Quiet Hours, daily pacing, and unanswered backoff, and always offer literal next-step options alongside Ignore. See [[REFLECTION.md]].`,
   'REFLECTION.md': `# Haven — Post-Turn Reflection & Self-Correction\n\nRooted in [[SOUL.md]] and [[PROACTIVE.md]]. Stay silent by default (~85-90% of turns). Follow up quickly and warmly ONLY when catching a genuine mistake, calendar/memory conflict, or verified factual correction against [[MEMORY.md]] or public sources. Never put personal data into public verification searches.`,
 };
@@ -625,6 +670,7 @@ function cloneSnapshot(snap: BrainSnapshot): BrainSnapshot {
       links: [...n.links],
       backlinks: [...n.backlinks],
     })),
+    customRules: snap.customRules.map((r) => ({ ...r })),
     stats: { ...snap.stats },
     ...(snap.lastSweepAt ? { lastSweepAt: snap.lastSweepAt } : {}),
     ...(snap.lastSweepSummary ? { lastSweepSummary: { ...snap.lastSweepSummary } } : {}),
@@ -730,12 +776,56 @@ export class EncryptedBrainStore {
             merged: Math.max(0, Number(raw.lastBrainSweepSummary.merged) || 0),
           };
         }
+        const customRules: CustomBehaviorRule[] = [];
+        if (Array.isArray(raw.customRules)) {
+          const seenIds = new Set<string>();
+          for (const entry of raw.customRules) {
+            if (!entry || typeof entry !== 'object') continue;
+            const sec = sanitizeGuideSection(entry.section);
+            const rawTxt = typeof entry.text === 'string' ? scrubGuideFenceTags(entry.text) : '';
+            if (!sec || !rawTxt) {
+              strippedUnsafe = true;
+              continue;
+            }
+            if (isUnsafeGuideRule(rawTxt)) {
+              strippedUnsafe = true;
+              continue;
+            }
+            const clipped = rawTxt.slice(0, MAX_CUSTOM_RULE_CHARS).trim();
+            if (isUnsafeGuideRule(clipped)) {
+              strippedUnsafe = true;
+              continue;
+            }
+            const id =
+              typeof entry.id === 'string' && /^rule-[a-z0-9-]+$/i.test(entry.id.trim()) && !seenIds.has(entry.id.trim())
+                ? entry.id.trim()
+                : `rule-${uuid().slice(0, 8)}`;
+            seenIds.add(id);
+            const nowIso = new Date().toISOString();
+            customRules.push({
+              id,
+              section: sec,
+              text: clipped,
+              source: entry.source === 'manual' ? 'manual' : 'chat',
+              createdAt:
+                typeof entry.createdAt === 'string' && !Number.isNaN(Date.parse(entry.createdAt))
+                  ? entry.createdAt
+                  : nowIso,
+              updatedAt:
+                typeof entry.updatedAt === 'string' && !Number.isNaN(Date.parse(entry.updatedAt))
+                  ? entry.updatedAt
+                  : nowIso,
+            });
+            if (customRules.length >= MAX_CUSTOM_RULES) break;
+          }
+        }
         this.data = {
           ...(memoryHubNotes ? { memoryHubNotes } : {}),
           ...(lastBrainSweepAt ? { lastBrainSweepAt } : {}),
           ...(lastBrainSweepSummary ? { lastBrainSweepSummary } : {}),
           userNotes,
           memoryOverrides,
+          ...(customRules.length ? { customRules } : {}),
         };
         if (strippedUnsafe) {
           this.persist();
@@ -1175,6 +1265,7 @@ export class EncryptedBrainStore {
     const totalLinks = nodes.reduce((acc, n) => acc + n.links.length, 0);
     const built: BrainSnapshot = {
       notes: nodes,
+      customRules: (this.data.customRules || []).map((r) => ({ ...r })),
       stats: {
         totalNotes: nodes.length,
         userNotes: nodes.filter((n) => !n.readOnly).length,
@@ -1802,5 +1893,197 @@ export class EncryptedBrainStore {
     }
 
     return { deleted: false, brain: this.getSnapshot() };
+  }
+
+  getCustomRules(section?: GuideSection): CustomBehaviorRule[] {
+    const all = this.data.customRules || [];
+    const filtered = section ? all.filter((r) => r.section === section) : all;
+    return filtered.map((r) => ({ ...r }));
+  }
+
+  getCustomRulesSignature(): string {
+    const all = this.data.customRules || [];
+    if (!all.length) return '';
+    return crypto
+      .createHash('sha256')
+      .update(all.map((r) => `${r.id}:${r.section}:${r.text}`).join('|'))
+      .digest('hex')
+      .slice(0, 12);
+  }
+
+  toEditableCustomRulesCatalog(): string {
+    const all = this.data.customRules || [];
+    if (!all.length) return '(none yet)';
+    return all.map((r) => `- id=${r.id} | section=${r.section} | ${r.text}`).join('\n');
+  }
+
+  formatCustomRulesForPrompt(
+    sections: GuideSection[],
+    redactFn?: (val: string) => string
+  ): string {
+    const all = this.data.customRules || [];
+    if (!all.length) return '';
+    const allowed = new Set(sections);
+    const matching = all.filter((r) => allowed.has(r.section));
+    if (!matching.length) return '';
+    const sectionLabel: Record<GuideSection, string> = {
+      soul: 'Voice & Style',
+      proactive: 'Alerts & Check-Ins',
+      reflection: 'Double-Checking',
+    };
+    const lines = matching
+      .map((r) => {
+        const safe = redactFn ? scrubGuideFenceTags(redactFn(r.text)) : scrubGuideFenceTags(r.text);
+        if (!safe || isUnsafeGuideRule(safe)) return '';
+        return `- [${sectionLabel[r.section]}] ${safe}`;
+      })
+      .filter(Boolean);
+    if (!lines.length) return '';
+    return `<user_custom_preferences>\n${lines.join('\n')}\n</user_custom_preferences>`;
+  }
+
+  addCustomRule(input: {
+    section: GuideSection;
+    text: string;
+    source?: 'chat' | 'manual';
+  }): { rule: CustomBehaviorRule; brain: BrainSnapshot } {
+    const sec = sanitizeGuideSection(input.section);
+    if (!sec) {
+      throw new Error('Choose Voice & Style, Alerts, or Double-Checking.');
+    }
+    const rawClean = scrubGuideFenceTags(input.text);
+    if (!rawClean || rawClean.length < 3) {
+      throw new Error('Write a short preference first.');
+    }
+    if (isUnsafeGuideRule(rawClean)) {
+      throw new Error(
+        'That preference conflicts with Haven’s built-in privacy or safety protections (like keeping passwords locked and asking Yes/No before payments, emails, or bulk deletes).'
+      );
+    }
+    const clean = rawClean.slice(0, MAX_CUSTOM_RULE_CHARS).trim();
+    if (isUnsafeGuideRule(clean)) {
+      throw new Error('That preference conflicts with Haven’s built-in privacy or safety protections.');
+    }
+
+    const list = this.data.customRules ? [...this.data.customRules] : [];
+    const normIncoming = clean.toLowerCase();
+    const incomingTokens = normalizeTokens(clean);
+    const nowIso = new Date().toISOString();
+
+    const existingIdx = list.findIndex((r) => {
+      if (r.section !== sec) return false;
+      if (r.text.toLowerCase() === normIncoming) return true;
+      if (incomingTokens.size >= 3) {
+        const existingTokens = normalizeTokens(r.text);
+        if (existingTokens.size >= 3) {
+          let shared = 0;
+          for (const t of incomingTokens) {
+            if (existingTokens.has(t)) shared++;
+          }
+          const union = incomingTokens.size + existingTokens.size - shared;
+          if (union > 0 && shared / union >= 0.78) return true;
+        }
+      }
+      return false;
+    });
+
+    let rule: CustomBehaviorRule;
+    if (existingIdx >= 0) {
+      rule = {
+        ...list[existingIdx],
+        text: clean,
+        source: input.source || list[existingIdx].source,
+        updatedAt: nowIso,
+      };
+      list[existingIdx] = rule;
+    } else {
+      if (list.length >= MAX_CUSTOM_RULES) {
+        throw new Error(`You can save up to ${MAX_CUSTOM_RULES} custom preferences — remove an older one first.`);
+      }
+      rule = {
+        id: `rule-${uuid().slice(0, 8)}`,
+        section: sec,
+        text: clean,
+        source: input.source || 'chat',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      list.unshift(rule);
+    }
+
+    this.data.customRules = list;
+    this.cachedSnapshot = null;
+    this.persist();
+    const brain = this.getSnapshot();
+    for (const fn of this.listeners) fn(brain);
+    return { rule: { ...rule }, brain };
+  }
+
+  updateCustomRule(
+    id: string,
+    patch: { section?: GuideSection; text?: string }
+  ): { rule: CustomBehaviorRule | null; brain: BrainSnapshot } {
+    const list = this.data.customRules ? [...this.data.customRules] : [];
+    const idx = list.findIndex((r) => r.id === id);
+    if (idx < 0) return { rule: null, brain: this.getSnapshot() };
+    const existing = list[idx];
+    const nextSection = patch.section !== undefined ? sanitizeGuideSection(patch.section) || existing.section : existing.section;
+    let nextText = existing.text;
+    if (patch.text !== undefined) {
+      const rawClean = scrubGuideFenceTags(patch.text);
+      if (!rawClean || rawClean.length < 3) {
+        throw new Error('Preference text cannot be empty.');
+      }
+      if (isUnsafeGuideRule(rawClean)) {
+        throw new Error('That preference conflicts with Haven’s built-in privacy or safety protections.');
+      }
+      nextText = rawClean.slice(0, MAX_CUSTOM_RULE_CHARS).trim();
+      if (isUnsafeGuideRule(nextText)) {
+        throw new Error('That preference conflicts with Haven’s built-in privacy or safety protections.');
+      }
+    }
+    const updated: CustomBehaviorRule = {
+      ...existing,
+      section: nextSection,
+      text: nextText,
+      updatedAt: new Date().toISOString(),
+    };
+    list[idx] = updated;
+    this.data.customRules = list;
+    this.cachedSnapshot = null;
+    this.persist();
+    const brain = this.getSnapshot();
+    for (const fn of this.listeners) fn(brain);
+    return { rule: { ...updated }, brain };
+  }
+
+  deleteCustomRule(id: string): { deleted: boolean; brain: BrainSnapshot } {
+    const list = this.data.customRules || [];
+    const next = list.filter((r) => r.id !== id);
+    if (next.length === list.length) {
+      return { deleted: false, brain: this.getSnapshot() };
+    }
+    if (next.length > 0) this.data.customRules = next;
+    else delete this.data.customRules;
+    this.cachedSnapshot = null;
+    this.persist();
+    const brain = this.getSnapshot();
+    for (const fn of this.listeners) fn(brain);
+    return { deleted: true, brain };
+  }
+
+  resetCustomRules(section: GuideSection | 'all' = 'all'): { removed: number; brain: BrainSnapshot } {
+    const list = this.data.customRules || [];
+    if (!list.length) return { removed: 0, brain: this.getSnapshot() };
+    const next = section === 'all' ? [] : list.filter((r) => r.section !== section);
+    const removed = list.length - next.length;
+    if (removed === 0) return { removed: 0, brain: this.getSnapshot() };
+    if (next.length > 0) this.data.customRules = next;
+    else delete this.data.customRules;
+    this.cachedSnapshot = null;
+    this.persist();
+    const brain = this.getSnapshot();
+    for (const fn of this.listeners) fn(brain);
+    return { removed, brain };
   }
 }

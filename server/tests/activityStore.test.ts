@@ -240,7 +240,9 @@ test('recordActivityFromChatMessage dedupes no-ops, updates proactive/approval/b
         status: 'approved',
       },
     });
-    assert.equal(store.list().find((x) => x.messageId === 'm-appr-1')?.status, 'approved');
+    const apprItem = store.list().find((x) => x.messageId === 'm-appr-1');
+    assert.equal(apprItem?.status, 'approved');
+    assert.equal(apprItem?.category, 'approval');
 
     recordActivityFromChatMessage(store, {
       id: 'm-mem-1',

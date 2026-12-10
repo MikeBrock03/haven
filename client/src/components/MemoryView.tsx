@@ -2,8 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowUpRight,
-  Bell,
-  BookOpen,
   Briefcase,
   Calendar,
   Check,
@@ -16,28 +14,20 @@ import {
   HelpCircle,
   Home,
   Lightbulb,
-  Link2,
-  List,
-  Loader2,
   Lock,
   MessageCircle,
-  Orbit,
   Pencil,
   Plane,
   Plus,
   RefreshCw,
-  SearchCheck,
-  ShieldCheck,
   Sparkles,
   Target,
   Trash2,
-  User,
   Users,
   Wallet,
   X,
 } from 'lucide-react';
-import type { BrainSnapshot, GoalArea, HavenIdea, MemoryCategory, MemoryItem } from '../types';
-import { MemoryOrbitView } from './MemoryOrbitView';
+import type { GoalArea, HavenIdea, MemoryCategory, MemoryItem } from '../types';
 
 interface MemoryViewProps {
   items: MemoryItem[];
@@ -47,8 +37,6 @@ interface MemoryViewProps {
   ideasInvalidationSeq?: number;
   assistantName?: string;
   largeText?: boolean;
-  brain?: BrainSnapshot | null;
-  onSweepBrain?: () => Promise<{ deleted: number; updated: number; linked: number; merged: number }>;
   focusMemoryId?: string | null;
   onClearFocusMemory?: () => void;
   onAdd: (input: {
@@ -80,210 +68,81 @@ interface MemoryViewProps {
   onBackToChat?: () => void;
   onStartChatWithPrompt?: (promptText: string) => void;
   onSendChatPrompt?: (promptText: string) => void;
-  onOpenBrainInspector?: (initialPath?: string) => void;
-}
-
-const SHORT_CATEGORIES: Array<{ id: 'all' | MemoryCategory; label: string }> = [
-  { id: 'all', label: 'All' },
-  { id: 'task', label: 'Tasks' },
-  { id: 'person', label: 'People' },
-  { id: 'plan', label: 'Dates' },
-  { id: 'preference', label: 'Likes' },
-  { id: 'goal', label: 'Goals' },
-  { id: 'idea', label: 'Notes' },
-  { id: 'lesson', label: 'Rules' },
-];
-
-const CATEGORY_LABEL: Record<MemoryCategory, string> = {
-  task: 'Task',
-  goal: 'Goal',
-  person: 'Person / Pet',
-  preference: 'Like',
-  plan: 'Date / Plan',
-  idea: 'Note',
-  lesson: 'Rule',
-};
-
-const ALL_CATEGORIES: MemoryCategory[] = ['task', 'person', 'plan', 'preference', 'goal', 'idea', 'lesson'];
-
-interface MindGuideMeta {
-  id: 'soul' | 'self' | 'proactive' | 'reflection';
-  path: string;
-  title: string;
-  summary: string;
-  fallbackBullets: string[];
-  icon: React.ReactNode;
-}
-
-function getMindGuides(assistantName: string): MindGuideMeta[] {
-  return [
-    {
-      id: 'soul',
-      path: 'SOUL.md',
-      title: 'Voice & Care',
-      summary: 'Speaks plainly like a helpful friend — never cold or technical.',
-      fallbackBullets: [
-        'Uses clear, everyday words in the exact language you write in.',
-        'Focuses on one topic at a time so messages stay calm and easy to read.',
-        'Always asks Yes or No before spending money, sending emails, or deleting multiple items.',
-        'Keeps passwords and card numbers locked away — never saved in plain notes.',
-      ],
-      icon: <Heart className="w-4 h-4" />,
-    },
-    {
-      id: 'self',
-      path: 'SELF.md',
-      title: 'How I Work',
-      summary: 'Private, locked to your workspace, with zero AI training on your info.',
-      fallbackBullets: [
-        'Runs on open-source AI models with zero training on your messages or personal data.',
-        'Everything personal — chats, notes, logins, and app info — stays encrypted in your private space.',
-        'Opens a fresh temporary private browser when checking websites, then wipes it clean.',
-        'You can save an encrypted backup file anytime if you get a new phone.',
-      ],
-      icon: <ShieldCheck className="w-4 h-4" />,
-    },
-    {
-      id: 'proactive',
-      path: 'PROACTIVE.md',
-      title: 'When I Alert You',
-      summary: 'Stays quiet by default and only reaches out when something truly matters.',
-      fallbackBullets: [
-        'Sends your reminders on time and gives heads-up when you need to leave for an appointment.',
-        'Skips spam, sales promos, newsletters, and routine card receipts.',
-        'Respects your Quiet Hours so it never wakes you up overnight.',
-        'Always gives easy 1-tap buttons to act, snooze, or ignore.',
-      ],
-      icon: <Bell className="w-4 h-4" />,
-    },
-    {
-      id: 'reflection',
-      path: 'REFLECTION.md',
-      title: 'Double-Checking',
-      summary: 'Quietly checks facts and your calendar after replying so mistakes get caught fast.',
-      fallbackBullets: [
-        'Stays quiet most of the time so it never bothers you with extra chatter.',
-        'Checks your calendar, notes, and public facts when something important might be wrong.',
-        `If ${assistantName} catches a mistake, it sends a short, clear follow-up right away.`,
-      ],
-      icon: <SearchCheck className="w-4 h-4" />,
-    },
-  ];
 }
 
 interface GoalAreaConfig {
   id: GoalArea;
   label: string;
   shortLabel: string;
-  placeholderNoun: string;
+  sentenceStart: string;
   icon: React.FC<{ className?: string }>;
   pillClass: string;
-  starters: Array<{ title: string; detail: string }>;
 }
 
 const GOAL_AREAS: GoalAreaConfig[] = [
   {
     id: 'health',
-    label: 'Health & Wellness',
+    label: 'Health',
     shortLabel: 'Health',
-    placeholderNoun: 'health',
+    sentenceStart: 'I want to improve my health by ',
     icon: Heart,
     pillClass: 'bg-emerald-50 text-emerald-800 border-emerald-200/70',
-    starters: [
-      { title: 'Work out 3× a week', detail: 'Keep a steady, realistic movement routine that fits my schedule.' },
-      { title: 'Schedule annual checkups', detail: 'Book primary care, dental, and eye appointments.' },
-      { title: 'Build a better sleep routine', detail: 'Wind down consistently and protect 7–8 hours of sleep.' },
-    ],
   },
   {
     id: 'finance',
-    label: 'Finance',
-    shortLabel: 'Finance',
-    placeholderNoun: 'financial',
+    label: 'Money',
+    shortLabel: 'Money',
+    sentenceStart: 'I want to save money for ',
     icon: Wallet,
     pillClass: 'bg-amber-50 text-amber-900 border-amber-200/70',
-    starters: [
-      { title: 'Build an emergency fund', detail: 'Set a clear monthly savings target and track progress.' },
-      { title: 'Trim unused subscriptions & bills', detail: 'Audit recurring monthly charges and lower unnecessary costs.' },
-      { title: 'Review investments & retirement mix', detail: 'Check allocations, fees, and contribution targets.' },
-    ],
-  },
-  {
-    id: 'career',
-    label: 'Career',
-    shortLabel: 'Career',
-    placeholderNoun: 'career',
-    icon: Briefcase,
-    pillClass: 'bg-sky-50 text-sky-900 border-sky-200/70',
-    starters: [
-      { title: 'Prepare for my next role or promotion', detail: 'Track key wins, impact milestones, and prep steps.' },
-      { title: 'Refresh resume & portfolio', detail: 'Update recent accomplishments and polish my story.' },
-      { title: 'Build a high-leverage work skill', detail: 'Dedicate focused weekly time to leveling up.' },
-    ],
-  },
-  {
-    id: 'home',
-    label: 'Home & Life',
-    shortLabel: 'Home',
-    placeholderNoun: 'home',
-    icon: Home,
-    pillClass: 'bg-stone-100 text-stone-800 border-stone-200/80',
-    starters: [
-      { title: 'Declutter & organize my space', detail: 'Tackle one room or drawer at a time without overwhelm.' },
-      { title: 'Stay ahead of errands & renewals', detail: 'Keep car, home maintenance, and renewals on track.' },
-      { title: 'Plan a home upgrade or project', detail: 'Gather ideas, quotes, and step-by-step tasks.' },
-    ],
   },
   {
     id: 'travel',
-    label: 'Travel & Trips',
+    label: 'Travel',
     shortLabel: 'Travel',
-    placeholderNoun: 'travel',
+    sentenceStart: 'I want to plan a trip to ',
     icon: Plane,
     pillClass: 'bg-indigo-50 text-indigo-900 border-indigo-200/70',
-    starters: [
-      { title: 'Plan my next big trip', detail: 'Compare dates, flights, neighborhoods, and must-dos.' },
-      { title: 'Renew passport & travel prep', detail: 'Check expiration dates and booking deadlines early.' },
-      { title: 'Take more weekend getaways', detail: 'Keep a shortlist of easy nearby escapes.' },
-    ],
+  },
+  {
+    id: 'home',
+    label: 'Home',
+    shortLabel: 'Home',
+    sentenceStart: 'Around the house, I want to ',
+    icon: Home,
+    pillClass: 'bg-stone-100 text-stone-800 border-stone-200/80',
   },
   {
     id: 'relationships',
-    label: 'Relationships',
+    label: 'Family',
     shortLabel: 'Family',
-    placeholderNoun: 'family or friend',
+    sentenceStart: 'With family, I want to ',
     icon: Users,
     pillClass: 'bg-rose-50 text-rose-900 border-rose-200/70',
-    starters: [
-      { title: 'Stay closer in touch with family', detail: 'Set a gentle rhythm for calls, texts, and visits.' },
-      { title: 'Plan upcoming birthdays & gifts early', detail: 'Never scramble last minute for people I care about.' },
-      { title: 'Host or plan dinners with friends', detail: 'Put fun catch-ups on the calendar regularly.' },
-    ],
+  },
+  {
+    id: 'career',
+    label: 'Work',
+    shortLabel: 'Work',
+    sentenceStart: 'At work, I want to ',
+    icon: Briefcase,
+    pillClass: 'bg-sky-50 text-sky-900 border-sky-200/70',
   },
   {
     id: 'interests',
-    label: 'Interests & Learning',
-    shortLabel: 'Hobbies',
-    placeholderNoun: 'learning or hobby',
+    label: 'Hobby',
+    shortLabel: 'Hobby',
+    sentenceStart: 'I want to learn ',
     icon: Compass,
     pillClass: 'bg-violet-50 text-violet-900 border-violet-200/70',
-    starters: [
-      { title: 'Read 12 books this year', detail: 'Keep a great reading list and carve out weekly reading time.' },
-      { title: 'Learn a new language or craft', detail: 'Practice a few times a week with small fun milestones.' },
-      { title: 'Try new local spots & hobbies', detail: 'Explore great restaurants, classes, or weekend experiences.' },
-    ],
   },
   {
     id: 'everyday',
     label: 'Everyday',
     shortLabel: 'Everyday',
-    placeholderNoun: 'everyday',
+    sentenceStart: 'I want to ',
     icon: Target,
     pillClass: 'bg-[#EEF6F1] text-[#174A38] border-[#1D6F52]/20',
-    starters: [
-      { title: 'Knock out my top errand this week', detail: 'Break one nagging item into an easy first step.' },
-      { title: 'Build a calmer weekly reset', detail: 'Review the upcoming week every Sunday evening.' },
-    ],
   },
 ];
 
@@ -295,29 +154,58 @@ const AREA_BY_ID: Record<GoalArea, GoalAreaConfig> = GOAL_AREAS.reduce(
   {} as Record<GoalArea, GoalAreaConfig>
 );
 
-const PICKER_AREAS: GoalAreaConfig[] = GOAL_AREAS.filter((a) => a.id !== 'everyday');
+const STARTER_AREAS: GoalAreaConfig[] = GOAL_AREAS.filter((a) => a.id !== 'everyday');
+const STARTER_PREFIXES_NORM = new Set(STARTER_AREAS.map((a) => a.sentenceStart.trim().toLowerCase()));
 
 function inferClientGoalArea(title: string, detail?: string): GoalArea {
   const hay = `${title || ''} ${detail || ''}`.toLowerCase();
-  if (/\b(workout|work\s*out|exercise|gym|run|running|jog|marathon|5k|10k|walk|sleep|diet|nutrition|protein|weight|doctor|dentist|checkup|check-up|therapy|meditat|health|wellness|fitness|stretch|steps|yoga|swim|bike|cycling|hike|hiking)\b/.test(hay)) {
+  if (
+    /\b(workout|work\s*out|exercise|gym|run|running|jog|marathon|5k|10k|walk|sleep|diet|nutrition|protein|weight|doctor|dentist|checkup|check-up|therapy|meditat|health|wellness|fitness|stretch|steps|yoga|swim|bike|cycling|hike|hiking)\b/.test(
+      hay
+    )
+  ) {
     return 'health';
   }
-  if (/\b(save\s+\$|saving|savings|budget|invest|(?:investment|stock|retirement)\s+portfolio|401\s*\(?k\)?|ira|roth|vanguard|fidelity|schwab|tax|taxes|debt|credit\s*(?:card|score)|loan|mortgage|rent|bill|bills|finance|financial|retirement|money|spend|spending|stock|etf|subscription|bank|brokerage)\b/.test(hay)) {
+  if (
+    /\b(save\s+\$|saving|savings|save\s+money|budget|invest|(?:investment|stock|retirement)\s+portfolio|401\s*\(?k\)?|ira|roth|vanguard|fidelity|schwab|tax|taxes|debt|credit\s*(?:card|score)|loan|mortgage|rent|bill|bills|finance|financial|retirement|money|spend|spending|stock|etf|subscription|bank|brokerage)\b/.test(
+      hay
+    )
+  ) {
     return 'finance';
   }
-  if (/\b(job|career|promot|resume|cv|interview|salary|raise|manager|startup|business|client|project|ship|launch|workplace|networking|linkedin|portfolio|coding|programming)\b/.test(hay)) {
+  if (
+    /\b(job|career|promot|resume|cv|interview|salary|raise|manager|startup|business|client|project|ship|launch|workplace|at\s+work|networking|linkedin|portfolio|coding|programming)\b/.test(
+      hay
+    )
+  ) {
     return 'career';
   }
-  if (/\b(flights?|trips?|travel|vacation|hotels?|passport|visa|itinerary|airbnb|airlines?|airport|pack|packing|tokyo|europe|hawaii|paris|japan|mexico|road\s*trip|getaway)\b/.test(hay)) {
+  if (
+    /\b(flights?|trips?|travel|vacation|hotels?|passport|visa|itinerary|airbnb|airlines?|airport|pack|packing|tokyo|europe|hawaii|paris|japan|mexico|road\s*trip|getaway)\b/.test(
+      hay
+    )
+  ) {
     return 'travel';
   }
-  if (/\b(mom|dad|mother|father|sister|brother|wife|husband|partner|boyfriend|girlfriend|friend|family|birthday|anniversary|gift|wedding|dinner with|call\s+(?:mom|dad)|pet|dog|cat|vet)\b/.test(hay)) {
+  if (
+    /\b(mom|dad|mother|father|sister|brother|wife|husband|partner|boyfriend|girlfriend|friend|family|birthday|anniversary|gift|wedding|dinner\s+with|call\s+(?:mom|dad)|pet|dog|cat|vet)\b/.test(
+      hay
+    )
+  ) {
     return 'relationships';
   }
-  if (/\b(read|book|books|guitar|piano|cook|cooking|baking|recipe|language|spanish|french|japanese|italian|mandarin|chess|photo|paint|draw|sketch|golf|tennis|surf|ski|pottery|hobby|hobbies|learn|course|podcast|music|craft|writing|journal)\b/.test(hay)) {
+  if (
+    /\b(read|book|books|guitar|piano|cook|cooking|baking|recipe|language|spanish|french|japanese|italian|mandarin|chess|photo|paint|draw|sketch|golf|tennis|surf|ski|pottery|hobby|hobbies|learn|course|podcast|music|craft|writing|journal)\b/.test(
+      hay
+    )
+  ) {
     return 'interests';
   }
-  if (/\b(house|home|apartment|clean|declutter|organiz|repair|fix|plumber|electrician|garage|closet|yard|garden|furniture|move|moving|lease|grocery|groceries|laundry|dmv|renew|car\s+service|oil\s+change|errand|appliance)\b/.test(hay)) {
+  if (
+    /\b(house|home|around\s+the\s+house|apartment|clean|declutter|organiz|repair|fix|plumber|electrician|garage|closet|yard|garden|furniture|move|moving|lease|grocery|groceries|laundry|dmv|renew|car\s+service|oil\s+change|errand|appliance)\b/.test(
+      hay
+    )
+  ) {
     return 'home';
   }
   return 'everyday';
@@ -338,17 +226,6 @@ function formatRelevantDateLabel(raw?: string): string | null {
   return null;
 }
 
-function formatLastOrganized(iso?: string): string | null {
-  if (!iso) return null;
-  const ts = Date.parse(iso);
-  if (Number.isNaN(ts)) return null;
-  const diffMs = Math.max(0, Date.now() - ts);
-  if (diffMs < 60_000) return 'just now';
-  if (diffMs < 3_600_000) return `${Math.floor(diffMs / 60_000)}m ago`;
-  if (diffMs < 86_400_000) return `${Math.floor(diffMs / 3_600_000)}h ago`;
-  return new Date(ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-}
-
 export const MemoryView: React.FC<MemoryViewProps> = ({
   items,
   ideas = [],
@@ -357,8 +234,6 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
   ideasInvalidationSeq = 0,
   assistantName = 'Haven',
   largeText = false,
-  brain = null,
-  onSweepBrain,
   focusMemoryId = null,
   onClearFocusMemory,
   onAdd,
@@ -371,64 +246,39 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
   onBackToChat,
   onStartChatWithPrompt,
   onSendChatPrompt,
-  onOpenBrainInspector,
 }) => {
-  const [activeSubTab, setActiveSubTab] = useState<'notes' | 'goals' | 'ideas'>('notes');
-  const [viewMode, setViewMode] = useState<'list' | 'visual'>('list');
-  const [filter, setFilter] = useState<'all' | MemoryCategory>('all');
+  const [activeSubTab, setActiveSubTab] = useState<'goals' | 'ideas'>('goals');
   const [showCompleted, setShowCompleted] = useState(false);
 
-  // Obsidian-Emerald "How Haven thinks" panel state
-  const [mindOpen, setMindOpen] = useState(false);
-  const [activeGuideId, setActiveGuideId] = useState<'soul' | 'self' | 'proactive' | 'reflection' | null>(null);
-  const [organizing, setOrganizing] = useState(false);
-  const [organizeNotice, setOrganizeNotice] = useState<string | null>(null);
-  const [organizeError, setOrganizeError] = useState<string | null>(null);
+  // Plain-text goal notepad state (zero form intake!)
+  const [goalDraft, setGoalDraft] = useState('');
+  const [starterHintArea, setStarterHintArea] = useState<GoalArea | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [savingAdd, setSavingAdd] = useState(false);
+  const draftInputRef = useRef<HTMLTextAreaElement | null>(null);
 
-  // Focus & scroll tracking for deep links & linked notes
+  // Focus highlight (when jumping to a goal from chat)
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const scrollTimerRef = useRef<number | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
-  const organizeTimerRef = useRef<number | null>(null);
-  const organizeSeqRef = useRef<number>(0);
 
   useEffect(() => {
     return () => {
-      organizeSeqRef.current += 1;
       if (scrollTimerRef.current) window.clearTimeout(scrollTimerRef.current);
       if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
-      if (organizeTimerRef.current) window.clearTimeout(organizeTimerRef.current);
     };
   }, []);
 
-  // Add Note / Goal form state
-  const [adding, setAdding] = useState(false);
-  const [category, setCategory] = useState<MemoryCategory>('person');
-  const [goalArea, setGoalArea] = useState<GoalArea>('health');
-  const [title, setTitle] = useState('');
-  const [detail, setDetail] = useState('');
-  const [subject, setSubject] = useState('');
-  const [relevantDate, setRelevantDate] = useState('');
-  const [annualDate, setAnnualDate] = useState(false);
-  const [formError, setFormError] = useState<string | null>(null);
-  const [savingAdd, setSavingAdd] = useState(false);
-
-  // Card action states (per-item Sets so independent items never freeze each other)
+  // Card action states (per-item Sets so toggling/removing one item never freezes others)
   const [actionError, setActionError] = useState<string | null>(null);
   const [togglingIds, setTogglingIds] = useState<Set<string>>(() => new Set());
   const [deletingIds, setDeletingIds] = useState<Set<string>>(() => new Set());
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
-  // Inline edit state
+  // Plain-text inline edit state (single text box — no intake form!)
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [editCategory, setEditCategory] = useState<MemoryCategory>('idea');
-  const [editArea, setEditArea] = useState<GoalArea>('everyday');
-  const [editTitle, setEditTitle] = useState('');
-  const [editDetail, setEditDetail] = useState('');
-  const [editSubject, setEditSubject] = useState('');
-  const [editDate, setEditDate] = useState('');
-  const [editAnnual, setEditAnnual] = useState(false);
+  const [editText, setEditText] = useState('');
   const [editError, setEditError] = useState<string | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
 
@@ -437,40 +287,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
   const [dismissingIdeaId, setDismissingIdeaId] = useState<string | null>(null);
   const [runningIdeaId, setRunningIdeaId] = useState<string | null>(null);
 
-  // Only show non-empty category chips (plus 'All') in Notes tab to keep real estate super clean!
-  const visibleCategories = useMemo(() => {
-    const present = new Set<MemoryCategory>(items.map((m) => m.category));
-    return SHORT_CATEGORIES.filter((c) => c.id === 'all' || present.has(c.id));
-  }, [items]);
-
-  // If the user's selected category empties out, snap cleanly back to 'all'
-  useEffect(() => {
-    if (filter !== 'all' && !items.some((m) => m.category === filter)) {
-      setFilter('all');
-    }
-  }, [items, filter]);
-
-  const sortedItems = useMemo(() => {
-    const base = filter === 'all' ? items : items.filter((m) => m.category === filter);
-    return [...base].sort((a, b) => {
-      if (filter === 'all') {
-        const aActiveTask = a.category === 'task' && a.status !== 'done' ? 1 : 0;
-        const bActiveTask = b.category === 'task' && b.status !== 'done' ? 1 : 0;
-        if (bActiveTask !== aActiveTask) return bActiveTask - aActiveTask;
-      }
-      const aDone = (a.category === 'task' || a.category === 'goal') && a.status === 'done' ? 1 : 0;
-      const bDone = (b.category === 'task' || b.category === 'goal') && b.status === 'done' ? 1 : 0;
-      if (aDone !== bDone) return aDone - bDone;
-      return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
-    });
-  }, [items, filter]);
-
-  const needsDetailItems = useMemo(
-    () => items.filter((m) => Boolean(m.needsDetail) && m.status !== 'done'),
-    [items]
-  );
-
-  // Partition Goals (goals + tasks) vs background memories for Goals tab
+  // ONLY surface Goals & Tasks on the frontend — background People/Preferences/Notes stay quietly in the backend!
   const { activeGoals, completedGoals, activeGoalTitleSet } = useMemo(() => {
     const active: MemoryItem[] = [];
     const completed: MemoryItem[] = [];
@@ -492,147 +309,97 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
     };
   }, [items]);
 
-  const relatedCardsById = useMemo(() => {
-    const byPath = new Map<string, MemoryItem>();
-    for (const m of items) {
-      if (m.slug) byPath.set(`${m.slug}.md`.toLowerCase(), m);
-    }
-    const map = new Map<string, MemoryItem[]>();
-    const addEdge = (a: MemoryItem, b: MemoryItem) => {
-      if (a.id === b.id) return;
-      const list = map.get(a.id) || [];
-      if (!list.some((x) => x.id === b.id)) {
-        list.push(b);
-        map.set(a.id, list);
-      }
-    };
-    for (const m of items) {
-      for (const l of m.links || []) {
-        const target = byPath.get(l.toLowerCase());
-        if (target) {
-          addEdge(m, target);
-          addEdge(target, m);
-        }
-      }
-    }
-    return map;
-  }, [items]);
-
-  // Count real note-to-note connections between the user's own memories (not internal system doc links!)
-  const totalLinksCount = useMemo(() => {
-    let edges = 0;
-    for (const list of relatedCardsById.values()) edges += list.length;
-    return Math.floor(edges / 2);
-  }, [relatedCardsById]);
-
-  // Automatically fetch/check freshness when opening the Ideas sub-tab or after external state invalidation
+  // Auto-fetch / refresh Ideas when opening the Ideas tab or after external state invalidation
   useEffect(() => {
     if (activeSubTab === 'ideas' && onLoadIdeas) {
       void onLoadIdeas();
     }
   }, [activeSubTab, ideasInvalidationSeq, onLoadIdeas]);
 
-  const switchSubTab = (next: 'notes' | 'goals' | 'ideas') => {
+  // Focus specific goal if deep-linked from chat
+  useEffect(() => {
+    if (!focusMemoryId) return;
+    const target = items.find(
+      (m) => m.id === focusMemoryId && (m.category === 'goal' || m.category === 'task')
+    );
+    if (target) {
+      setActiveSubTab('goals');
+      if (target.status === 'done') setShowCompleted(true);
+      if (scrollTimerRef.current) window.clearTimeout(scrollTimerRef.current);
+      if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
+      setHighlightedId(target.id);
+      scrollTimerRef.current = window.setTimeout(() => {
+        cardRefs.current.get(target.id)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        scrollTimerRef.current = null;
+      }, 80);
+      highlightTimerRef.current = window.setTimeout(() => {
+        setHighlightedId((cur) => (cur === target.id ? null : cur));
+        highlightTimerRef.current = null;
+      }, 2000);
+    }
+    onClearFocusMemory?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusMemoryId]);
+
+  const switchSubTab = (next: 'goals' | 'ideas') => {
     setActiveSubTab(next);
-    setAdding(false);
     setEditingId(null);
     setConfirmDeleteId(null);
     setFormError(null);
     setActionError(null);
   };
 
-  const jumpToCard = (targetId: string) => {
-    setActiveSubTab('notes');
-    setViewMode('list');
-    if (filter !== 'all') setFilter('all');
-    if (scrollTimerRef.current) window.clearTimeout(scrollTimerRef.current);
-    if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
-    setHighlightedId(targetId);
-    scrollTimerRef.current = window.setTimeout(() => {
-      const el = cardRefs.current.get(targetId);
-      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      scrollTimerRef.current = null;
-    }, 80);
-    highlightTimerRef.current = window.setTimeout(() => {
-      setHighlightedId((cur) => (cur === targetId ? null : cur));
-      highlightTimerRef.current = null;
-    }, 2000);
-  };
-
-  // Focus specific memory item if deep-linked from History tab
-  useEffect(() => {
-    if (!focusMemoryId) return;
-    if (items.some((m) => m.id === focusMemoryId)) {
-      jumpToCard(focusMemoryId);
-    }
-    onClearFocusMemory?.();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focusMemoryId]);
-
-  const formatDateForSave = (dateInput: string, isAnnual: boolean): string | undefined => {
-    const clean = dateInput.trim();
-    if (!clean) return undefined;
-    if (isAnnual) {
-      const m = clean.match(/^\d{4}-(\d{2})-(\d{2})$/);
-      if (m) return `${m[1]}-${m[2]}`;
-    }
-    return clean;
-  };
-
-  const openAreaComposer = (area: GoalArea) => {
-    setActiveSubTab('goals');
-    setGoalArea(area);
-    setAdding(true);
+  // Clicking a starter button starts the sentence in the plain-text box and puts the cursor at the end!
+  const handleStarterClick = (area: GoalAreaConfig) => {
     setFormError(null);
     setEditingId(null);
     setConfirmDeleteId(null);
-  };
-
-  const handleSubmitNote = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!title.trim() || savingAdd) return;
-    setFormError(null);
-    setSavingAdd(true);
-    try {
-      await onAdd({
-        category,
-        ...(category === 'goal' ? { goalArea: inferClientGoalArea(title.trim(), detail.trim()) } : {}),
-        title: title.trim(),
-        detail: detail.trim(),
-        subject: subject.trim() || undefined,
-        relevantDate: formatDateForSave(relevantDate, annualDate),
-      });
-      setTitle('');
-      setDetail('');
-      setSubject('');
-      setRelevantDate('');
-      setAnnualDate(false);
-      setAdding(false);
-    } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Could not save that note.');
-    } finally {
-      setSavingAdd(false);
+    const trimmed = goalDraft.trim().toLowerCase();
+    const shouldInsertStarter = !trimmed || STARTER_PREFIXES_NORM.has(trimmed);
+    const nextText = shouldInsertStarter ? area.sentenceStart : goalDraft;
+    if (shouldInsertStarter) {
+      setGoalDraft(nextText);
+      setStarterHintArea(area.id);
     }
+    window.requestAnimationFrame(() => {
+      const el = draftInputRef.current;
+      if (!el) return;
+      el.focus();
+      const pos = nextText.length;
+      try {
+        el.setSelectionRange(pos, pos);
+      } catch {
+        // ignore selection errors on older browsers
+      }
+    });
   };
 
-  const handleCreateGoal = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!title.trim() || savingAdd) return;
+  const handleSavePlainGoal = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const cleaned = goalDraft.replace(/\s+/g, ' ').trim();
+    if (!cleaned || savingAdd) return;
+    if (STARTER_PREFIXES_NORM.has(cleaned.toLowerCase())) {
+      setFormError('Finish your sentence before saving.');
+      draftInputRef.current?.focus();
+      return;
+    }
     setFormError(null);
     setSavingAdd(true);
     try {
+      const inferred = inferClientGoalArea(cleaned);
+      const area: GoalArea =
+        inferred !== 'everyday' ? inferred : starterHintArea || 'everyday';
+      // Keep full sentence cleanly in title (up to 220 chars); overflow gracefully into detail if very long
+      const titlePart = cleaned.length <= 220 ? cleaned : cleaned.slice(0, 220).trim();
+      const detailPart = cleaned.length > 220 ? cleaned.slice(220, 620).trim() : '';
       await onAdd({
         category: 'goal',
-        goalArea,
-        title: title.trim(),
-        detail: detail.trim(),
-        relevantDate: formatDateForSave(relevantDate, annualDate),
+        goalArea: area,
+        title: titlePart,
+        detail: detailPart,
       });
-      setTitle('');
-      setDetail('');
-      setRelevantDate('');
-      setAnnualDate(false);
-      setAdding(false);
+      setGoalDraft('');
+      setStarterHintArea(null);
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Could not save that goal.');
     } finally {
@@ -640,75 +407,36 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
     }
   };
 
-  const startEditing = (item: MemoryItem, keepInGoalsTab = false) => {
-    if (!keepInGoalsTab) {
-      setActiveSubTab('notes');
-      setViewMode('list');
-      if (filter !== 'all' && filter !== item.category) setFilter('all');
-    }
-    setAdding(false);
-    setFormError(null);
+  const startEditing = (item: MemoryItem) => {
     setConfirmDeleteId(null);
-    setEditingId(item.id);
-    setEditCategory(item.category);
-    setEditArea(item.goalArea || inferClientGoalArea(item.title, item.detail));
-    setEditTitle(item.title);
-    setEditDetail(item.detail || '');
-    setEditSubject(item.subject || '');
     setEditError(null);
-    if (item.relevantDate && /^\d{2}-\d{2}$/.test(item.relevantDate)) {
-      setEditAnnual(true);
-      setEditDate(`2024-${item.relevantDate}`);
-    } else {
-      setEditAnnual(false);
-      setEditDate(item.relevantDate || '');
-    }
-    if (!keepInGoalsTab) {
-      if (scrollTimerRef.current) window.clearTimeout(scrollTimerRef.current);
-      scrollTimerRef.current = window.setTimeout(() => {
-        cardRefs.current.get(item.id)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        scrollTimerRef.current = null;
-      }, 80);
-    }
+    setEditingId(item.id);
+    const combined = item.detail?.trim()
+      ? `${item.title.trim()} — ${item.detail.trim()}`
+      : item.title.trim();
+    setEditText(combined);
   };
 
-  const handleSaveEdit = async (e: React.FormEvent, item: MemoryItem, isGoalForm = false) => {
+  const handleSaveEdit = async (e: React.FormEvent, item: MemoryItem) => {
     e.preventDefault();
-    if (!editTitle.trim() || savingEdit) return;
+    const cleaned = editText.replace(/\s+/g, ' ').trim();
+    if (!cleaned || savingEdit) return;
     setEditError(null);
     setSavingEdit(true);
     try {
-      const nextDate = formatDateForSave(editDate, editAnnual);
-      const nextTitle = editTitle.trim();
-      const nextDetail = editDetail.trim();
-      const nextSubject = editSubject.trim() ? editSubject.trim() : null;
-      const suppliedNewInfo =
-        nextTitle !== item.title ||
-        nextDetail !== (item.detail || '') ||
-        (!isGoalForm && (nextSubject || '') !== (item.subject || '')) ||
-        (nextDate || '') !== (item.relevantDate || '');
-      if (isGoalForm) {
-        await onUpdate(item.id, {
-          goalArea: editArea,
-          title: nextTitle,
-          detail: nextDetail,
-          relevantDate: nextDate || null,
-          ...(suppliedNewInfo ? { needsDetail: null } : {}),
-        });
-      } else {
-        await onUpdate(item.id, {
-          category: editCategory,
-          ...(editCategory === 'goal' || editCategory === 'task' ? { goalArea: editArea } : {}),
-          title: nextTitle,
-          detail: nextDetail,
-          subject: nextSubject,
-          relevantDate: nextDate || null,
-          ...(suppliedNewInfo ? { needsDetail: null } : {}),
-        });
-      }
+      const nextTitle = cleaned.length <= 220 ? cleaned : cleaned.slice(0, 220).trim();
+      const nextDetail = cleaned.length > 220 ? cleaned.slice(220, 620).trim() : '';
+      const nextArea = inferClientGoalArea(nextTitle, nextDetail);
+      const changed = nextTitle !== item.title || nextDetail !== (item.detail || '');
+      await onUpdate(item.id, {
+        title: nextTitle,
+        detail: nextDetail,
+        goalArea: nextArea,
+        ...(changed ? { needsDetail: null } : {}),
+      });
       setEditingId(null);
     } catch (err) {
-      setEditError(err instanceof Error ? err.message : 'Could not update that note.');
+      setEditError(err instanceof Error ? err.message : 'Could not update that goal.');
     } finally {
       setSavingEdit(false);
     }
@@ -728,7 +456,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
         setActionError(
           err instanceof Error && err.message
             ? err.message
-            : 'Could not update that item right now — please try again.'
+            : 'Could not update that goal right now — please try again.'
         );
       })
       .finally(() => {
@@ -755,7 +483,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
         setActionError(
           err instanceof Error && err.message
             ? err.message
-            : 'Could not remove that item right now — please try again.'
+            : 'Could not remove that goal right now — please try again.'
         );
       })
       .finally(() => {
@@ -766,35 +494,6 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
           return next;
         });
       });
-  };
-
-  const handleOrganizeNow = async () => {
-    if (!onSweepBrain || organizing) return;
-    const seq = ++organizeSeqRef.current;
-    setOrganizing(true);
-    setOrganizeError(null);
-    setOrganizeNotice(null);
-    try {
-      const r = await onSweepBrain();
-      if (seq !== organizeSeqRef.current) return;
-      const parts: string[] = [];
-      const pruned = Math.max(0, r.deleted - r.merged);
-      if (pruned > 0) parts.push(`${pruned} old ${pruned === 1 ? 'note' : 'notes'} cleared`);
-      if (r.merged > 0) parts.push(`${r.merged} combined`);
-      if (r.updated > 0) parts.push(`${r.updated} updated`);
-      if (r.linked > 0) parts.push(`${r.linked} new ${r.linked === 1 ? 'link' : 'links'}`);
-      setOrganizeNotice(parts.length ? `Done: ${parts.join(' · ')}.` : 'Everything already looks neat and up to date.');
-      if (organizeTimerRef.current) window.clearTimeout(organizeTimerRef.current);
-      organizeTimerRef.current = window.setTimeout(() => {
-        setOrganizeNotice(null);
-        organizeTimerRef.current = null;
-      }, 5000);
-    } catch (err) {
-      if (seq !== organizeSeqRef.current) return;
-      setOrganizeError(err instanceof Error ? err.message : 'Could not organize notes right now.');
-    } finally {
-      if (seq === organizeSeqRef.current) setOrganizing(false);
-    }
   };
 
   const launchGoalChatPrompt = (promptText: string) => {
@@ -856,20 +555,13 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
     }
   };
 
-  const guides = useMemo(() => getMindGuides(assistantName), [assistantName]);
-  const brainNotePaths = useMemo(
-    () => new Set((brain?.notes || []).map((n) => n.path.toUpperCase())),
-    [brain]
-  );
-  const lastOrganizedLabel = formatLastOrganized(brain?.lastSweepAt);
-  const selectedAreaConfig = AREA_BY_ID[goalArea] || AREA_BY_ID.everyday;
-
   const renderGoalCard = (item: MemoryItem) => {
     const isConfirming = confirmDeleteId === item.id;
     const isEditing = editingId === item.id;
     const isDone = item.status === 'done';
     const isDeleting = deletingIds.has(item.id);
     const isToggling = togglingIds.has(item.id);
+    const isHighlighted = highlightedId === item.id;
     const areaId = item.goalArea || inferClientGoalArea(item.title, item.detail);
     const areaCfg = AREA_BY_ID[areaId] || AREA_BY_ID.everyday;
     const AreaIcon = areaCfg.icon;
@@ -879,97 +571,38 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
       return (
         <form
           key={item.id}
-          onSubmit={(e) => void handleSaveEdit(e, item, true)}
-          className="rounded-[22px] bg-[#FAF9F6] border border-[#1D6F52]/30 p-4 space-y-3"
+          ref={(el) => {
+            if (el) cardRefs.current.set(item.id, el as unknown as HTMLDivElement);
+            else cardRefs.current.delete(item.id);
+          }}
+          onSubmit={(e) => void handleSaveEdit(e, item)}
+          className="rounded-[22px] bg-[#FAF9F6] border border-[#1D6F52]/35 p-4 space-y-3"
         >
-          <div className="flex items-center gap-1.5 flex-wrap">
-            {GOAL_AREAS.map((a) => {
-              const Icon = a.icon;
-              return (
-                <button
-                  key={a.id}
-                  type="button"
-                  onClick={() => setEditArea(a.id)}
-                  className={`min-h-[44px] px-3.5 py-2 rounded-full text-[13px] font-semibold inline-flex items-center gap-1.5 transition ${
-                    editArea === a.id
-                      ? 'bg-[#18181B] text-white'
-                      : 'bg-white border border-black/[0.12] text-zinc-700 hover:text-zinc-900'
-                  }`}
-                >
-                  <Icon className="w-3.5 h-3.5" />
-                  <span>{a.shortLabel}</span>
-                </button>
-              );
-            })}
-          </div>
           <div className="space-y-1">
             <label
-              htmlFor={`goal-edit-title-${item.id}`}
+              htmlFor={`goal-plain-edit-${item.id}`}
               className={`block font-semibold text-zinc-700 ${largeText ? 'text-[14.5px]' : 'text-[13px]'}`}
             >
-              Goal
+              Edit goal
             </label>
-            <input
-              id={`goal-edit-title-${item.id}`}
+            <textarea
+              id={`goal-plain-edit-${item.id}`}
               required
               autoFocus
-              value={editTitle}
-              onChange={(e) => setEditTitle(e.target.value)}
-              placeholder="Goal title"
-              className={`w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-white border border-black/[0.14] text-[#18181B] outline-none focus:border-[#1D6F52] ${
+              rows={2}
+              value={editText}
+              onChange={(e) => setEditText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  void handleSaveEdit(e, item);
+                }
+              }}
+              placeholder="Write your goal in plain words…"
+              className={`w-full px-3.5 py-2.5 rounded-xl bg-white border border-black/[0.14] text-[#18181B] outline-none focus:border-[#1D6F52] resize-none ${
                 largeText ? 'text-[17px]' : 'text-[15.5px]'
               }`}
             />
-          </div>
-          <div className="space-y-1">
-            <label
-              htmlFor={`goal-edit-detail-${item.id}`}
-              className={`block font-semibold text-zinc-700 ${largeText ? 'text-[14.5px]' : 'text-[13px]'}`}
-            >
-              Details <span className="font-normal text-zinc-500">(optional)</span>
-            </label>
-            <textarea
-              id={`goal-edit-detail-${item.id}`}
-              rows={2}
-              value={editDetail}
-              onChange={(e) => setEditDetail(e.target.value)}
-              placeholder="Details or target (optional)…"
-              className={`w-full px-3.5 py-2.5 rounded-xl bg-white border border-black/[0.14] text-[#18181B] outline-none focus:border-[#1D6F52] resize-none ${
-                largeText ? 'text-[16.5px]' : 'text-[15px]'
-              }`}
-            />
-          </div>
-          <div className="space-y-1">
-            <label
-              htmlFor={`goal-edit-date-${item.id}`}
-              className={`block font-semibold text-zinc-700 ${largeText ? 'text-[14.5px]' : 'text-[13px]'}`}
-            >
-              Target date <span className="font-normal text-zinc-500">(optional)</span>
-            </label>
-            <div className="flex items-center gap-2 flex-wrap">
-              <input
-                id={`goal-edit-date-${item.id}`}
-                type="date"
-                value={editDate}
-                onChange={(e) => {
-                  const v = e.target.value;
-                  setEditDate(v);
-                  if (!v) setEditAnnual(false);
-                }}
-                className="flex-1 min-w-[170px] min-h-[44px] px-3 py-2.5 rounded-xl bg-white border border-black/[0.14] text-[14px] text-[#18181B] outline-none focus:border-[#1D6F52]"
-              />
-              {editDate && (
-                <label className="min-h-[44px] px-2 inline-flex items-center gap-1.5 text-[13px] font-medium text-zinc-700 whitespace-nowrap cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={editAnnual}
-                    onChange={(e) => setEditAnnual(e.target.checked)}
-                    className="h-4 w-4 accent-[#1D6F52]"
-                  />
-                  <span>Yearly</span>
-                </label>
-              )}
-            </div>
           </div>
           {editError && <p className="text-[13.5px] font-medium text-rose-700">{editError}</p>}
           <div className="flex justify-end gap-2">
@@ -983,7 +616,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
             </button>
             <button
               type="submit"
-              disabled={savingEdit}
+              disabled={savingEdit || !editText.trim()}
               className="min-h-[44px] px-5 rounded-full bg-[#18181B] hover:bg-[#1D6F52] disabled:opacity-60 text-white text-[14px] font-semibold inline-flex items-center gap-1.5"
             >
               <Check className="w-4 h-4" />
@@ -997,10 +630,16 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
     return (
       <div
         key={item.id}
+        ref={(el) => {
+          if (el) cardRefs.current.set(item.id, el);
+          else cardRefs.current.delete(item.id);
+        }}
         className={`rounded-[22px] border p-4 transition ${
-          isDone
-            ? 'bg-[#FAF9F6] border-black/[0.06] opacity-80'
-            : 'bg-white border-black/[0.09] shadow-[0_2px_10px_rgba(24,24,27,0.03)]'
+          isHighlighted
+            ? 'bg-[#EEF6F1] border-[#146C4B]/50 ring-2 ring-[#146C4B]/20'
+            : isDone
+              ? 'bg-[#FAF9F6] border-black/[0.06] opacity-80'
+              : 'bg-white border-black/[0.09] shadow-[0_2px_10px_rgba(24,24,27,0.03)]'
         }`}
       >
         <div className="flex items-start gap-2.5">
@@ -1044,7 +683,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
               )}
             </div>
 
-            {/* Title & Detail */}
+            {/* Goal Text */}
             <div>
               <h3
                 className={`font-semibold text-[#18181B] leading-snug break-words ${
@@ -1129,7 +768,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
                     <button
                       type="button"
                       disabled={isDeleting}
-                      onClick={() => startEditing(item, true)}
+                      onClick={() => startEditing(item)}
                       className="h-11 w-11 rounded-full text-zinc-500 hover:text-[#18181B] hover:bg-[#F4F3EE] flex items-center justify-center transition disabled:opacity-40"
                       aria-label={`Edit "${item.title}"`}
                       title="Edit goal"
@@ -1174,240 +813,29 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
         </div>
       )}
 
-      {/* Compact Obsidian-Emerald Living Header (~84px collapsed — keeps user content immediately above the fold!) */}
-      <section className="relative rounded-[24px] bg-[#141615] text-[#F7F6F1] overflow-hidden shadow-[0_14px_38px_-18px_rgba(20,22,21,0.5)]">
-        <div
-          className="pointer-events-none absolute -top-10 -right-10 h-32 w-32 rounded-full opacity-40 blur-2xl"
-          style={{
-            background:
-              'radial-gradient(circle, rgba(140,210,175,0.7) 0%, rgba(29,111,82,0.12) 60%, transparent 100%)',
-          }}
-        />
-
-        {/* Top Stats + Add Button Row */}
-        <div className="relative px-4 pt-3.5 pb-2.5 flex items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="h-2.5 w-2.5 rounded-full bg-[#8CD2AF] shadow-[0_0_10px_rgba(140,210,175,0.9)] shrink-0" />
-            <span className={`font-semibold text-white truncate ${largeText ? 'text-[16.5px]' : 'text-[15px]'}`}>
-              {items.length} {items.length === 1 ? 'note' : 'notes'}
-              {totalLinksCount > 0 ? ` · ${totalLinksCount} ${totalLinksCount === 1 ? 'link' : 'links'}` : ''}
-            </span>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => {
-              setFormError(null);
-              setEditingId(null);
-              setConfirmDeleteId(null);
-              if (activeSubTab === 'goals') {
-                setAdding((v) => !v);
-                if (!adding) setGoalArea('everyday');
-              } else {
-                if (activeSubTab === 'ideas') setActiveSubTab('notes');
-                setAdding((v) => {
-                  const next = !v;
-                  if (next) {
-                    setViewMode('list');
-                    if (filter !== 'all') setCategory(filter);
-                  }
-                  return next;
-                });
-              }
-            }}
-            className="shrink-0 min-h-[44px] px-4 rounded-full bg-white hover:bg-[#EEF6F1] text-[#141615] text-[14px] font-semibold inline-flex items-center gap-1.5 transition"
-          >
-            <Plus className="w-4 h-4 stroke-[2.4]" />
-            <span>Add</span>
-          </button>
-        </div>
-
-        {/* Expandable "How Haven thinks" Strip */}
-        <button
-          type="button"
-          onClick={() => setMindOpen((v) => !v)}
-          aria-expanded={mindOpen}
-          className="relative w-full min-h-[46px] px-4 py-2 border-t border-white/[0.08] hover:bg-white/[0.04] flex items-center justify-between gap-2 text-left transition"
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            <Sparkles className="w-4 h-4 text-[#8CD2AF] shrink-0" />
-            <span className={`font-medium text-white/90 truncate ${largeText ? 'text-[15.5px]' : 'text-[14px]'}`}>
-              How {assistantName} thinks
-            </span>
-          </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <div className="hidden sm:flex items-center gap-1 text-[#8CD2AF]/80">
-              <Heart className="w-3.5 h-3.5" />
-              <ShieldCheck className="w-3.5 h-3.5" />
-              <Bell className="w-3.5 h-3.5" />
-              <SearchCheck className="w-3.5 h-3.5" />
-            </div>
-            <ChevronDown
-              className={`w-4 h-4 text-white/70 transition-transform ${mindOpen ? 'rotate-180' : ''}`}
-            />
-          </div>
-        </button>
-
-        {/* Smoothly Revealed Plain-English Guide Cards + Organize / Text Files Utilities */}
-        {mindOpen && (
-          <div className="relative px-4 pb-4 pt-2 border-t border-white/[0.08] space-y-3 animate-msg">
-            <div className="space-y-2">
-              {guides.map((g) => {
-                const isOpen = activeGuideId === g.id;
-                const hasLiveDoc = brainNotePaths.has(g.path.toUpperCase());
-                return (
-                  <div
-                    key={g.id}
-                    className={`rounded-2xl border transition ${
-                      isOpen
-                        ? 'bg-white/[0.1] border-[#8CD2AF]/50'
-                        : 'bg-white/[0.05] border-white/[0.09] hover:bg-white/[0.08]'
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => setActiveGuideId(isOpen ? null : g.id)}
-                      aria-expanded={isOpen}
-                      className="w-full min-h-[56px] p-3 text-left flex items-start gap-2.5"
-                    >
-                      <span className="h-8 w-8 rounded-xl bg-[#1D6F52]/40 text-[#8CD2AF] flex items-center justify-center shrink-0 mt-0.5">
-                        {g.icon}
-                      </span>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className={`font-semibold text-white ${largeText ? 'text-[16px]' : 'text-[14.5px]'}`}>
-                            {g.title}
-                          </span>
-                          <ChevronDown
-                            className={`w-4 h-4 text-white/60 shrink-0 transition-transform ${
-                              isOpen ? 'rotate-180' : ''
-                            }`}
-                          />
-                        </div>
-                        <p className={`text-white/75 leading-snug mt-0.5 ${largeText ? 'text-[14.5px]' : 'text-[13px]'}`}>
-                          {g.summary}
-                        </p>
-                      </div>
-                    </button>
-
-                    {isOpen && (
-                      <div className="px-3.5 pb-3.5 pt-2 border-t border-white/[0.08] space-y-2.5">
-                        <ul className="space-y-1.5 pl-4 list-disc marker:text-[#8CD2AF]">
-                          {g.fallbackBullets.map((line, i) => (
-                            <li
-                              key={`${g.id}-b-${i}`}
-                              className={`text-white/90 leading-relaxed ${largeText ? 'text-[15.5px]' : 'text-[13.5px]'}`}
-                            >
-                              {line}
-                            </li>
-                          ))}
-                        </ul>
-                        {onOpenBrainInspector && hasLiveDoc && (
-                          <button
-                            type="button"
-                            onClick={() => onOpenBrainInspector(g.path)}
-                            className="min-h-[44px] px-3 -ml-1 rounded-full text-[#8CD2AF] hover:bg-white/[0.08] text-[13px] font-semibold inline-flex items-center gap-1.5 transition"
-                          >
-                            <BookOpen className="w-3.5 h-3.5" />
-                            <span>Read full guide</span>
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-
-            {organizeNotice && (
-              <div className="rounded-xl bg-[#1D6F52]/40 border border-[#8CD2AF]/35 px-3.5 py-2 text-[13px] font-medium text-[#D9F4E5]">
-                {organizeNotice}
-              </div>
-            )}
-            {organizeError && (
-              <div className="rounded-xl bg-rose-500/20 border border-rose-300/30 px-3.5 py-2 text-[13px] font-medium text-rose-100">
-                {organizeError}
-              </div>
-            )}
-
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-white/[0.08]">
-              {onSweepBrain && (
-                <button
-                  type="button"
-                  disabled={organizing}
-                  onClick={() => void handleOrganizeNow()}
-                  className="min-h-[44px] px-3.5 rounded-full bg-white/10 hover:bg-white/18 text-white text-[13.5px] font-semibold inline-flex items-center gap-1.5 transition disabled:opacity-50"
-                >
-                  {organizing ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[#8CD2AF]" />
-                  ) : (
-                    <Sparkles className="w-3.5 h-3.5 text-[#8CD2AF]" />
-                  )}
-                  <span>
-                    {organizing
-                      ? 'Organizing…'
-                      : lastOrganizedLabel
-                        ? `Organize notes · ${lastOrganizedLabel}`
-                        : 'Organize notes'}
-                  </span>
-                </button>
-              )}
-
-              {onOpenBrainInspector && (
-                <button
-                  type="button"
-                  onClick={() => onOpenBrainInspector('MEMORY.md')}
-                  className="min-h-[44px] px-3 rounded-full text-white/75 hover:text-white hover:bg-white/[0.08] text-[13px] font-medium inline-flex items-center gap-1.5 transition"
-                >
-                  <BookOpen className="w-3.5 h-3.5" />
-                  <span>View text files</span>
-                </button>
-              )}
-            </div>
-          </div>
-        )}
-      </section>
-
-      {/* Clean 3-Segment Switcher: Notes | Goals | Ideas (1 clean row at 375px + AA Large) */}
+      {/* Clean 2-Segment Switcher: Goals | Ideas */}
       <div
         role="tablist"
-        aria-label="Memory sections"
-        className="grid grid-cols-3 gap-1 p-1.5 rounded-[20px] bg-[#F4F3EE] border border-black/[0.05]"
+        aria-label="Goals and Ideas"
+        className="grid grid-cols-2 gap-1.5 p-1.5 rounded-[20px] bg-[#F4F3EE] border border-black/[0.05]"
       >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeSubTab === 'notes'}
-          onClick={() => switchSubTab('notes')}
-          className={`min-h-[44px] px-2 py-2 rounded-[14px] inline-flex items-center justify-center gap-1.5 font-semibold transition whitespace-nowrap ${
-            largeText ? 'text-[14.5px]' : 'text-[13.5px]'
-          } ${
-            activeSubTab === 'notes'
-              ? 'bg-white text-[#18181B] shadow-[0_2px_10px_rgba(24,24,27,0.08)]'
-              : 'text-zinc-600 hover:text-[#18181B]'
-          }`}
-        >
-          <BookOpen className="w-3.5 h-3.5 text-[#1D6F52] shrink-0 hidden min-[390px]:inline-block" />
-          <span>Notes</span>
-        </button>
-
         <button
           type="button"
           role="tab"
           aria-selected={activeSubTab === 'goals'}
           onClick={() => switchSubTab('goals')}
-          className={`min-h-[44px] px-2 py-2 rounded-[14px] inline-flex items-center justify-center gap-1.5 font-semibold transition whitespace-nowrap ${
-            largeText ? 'text-[14.5px]' : 'text-[13.5px]'
+          className={`min-h-[44px] px-3 py-2 rounded-[14px] inline-flex items-center justify-center gap-1.5 font-semibold transition whitespace-nowrap ${
+            largeText ? 'text-[15.5px]' : 'text-[14.5px]'
           } ${
             activeSubTab === 'goals'
               ? 'bg-white text-[#18181B] shadow-[0_2px_10px_rgba(24,24,27,0.08)]'
               : 'text-zinc-600 hover:text-[#18181B]'
           }`}
         >
-          <Target className="w-3.5 h-3.5 text-[#1D6F52] shrink-0 hidden min-[390px]:inline-block" />
+          <Target className="w-4 h-4 text-[#1D6F52] shrink-0" />
           <span>Goals</span>
           {activeGoals.length > 0 && (
-            <span className="px-1.5 py-0.5 rounded-full bg-[#EEF6F1] text-[#174A38] text-[11.5px] font-semibold tabular-nums">
+            <span className="px-2 py-0.5 rounded-full bg-[#EEF6F1] text-[#174A38] text-[12px] font-semibold tabular-nums">
               {activeGoals.length}
             </span>
           )}
@@ -1418,52 +846,23 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
           role="tab"
           aria-selected={activeSubTab === 'ideas'}
           onClick={() => switchSubTab('ideas')}
-          className={`min-h-[44px] px-2 py-2 rounded-[14px] inline-flex items-center justify-center gap-1.5 font-semibold transition whitespace-nowrap ${
-            largeText ? 'text-[14.5px]' : 'text-[13.5px]'
+          className={`min-h-[44px] px-3 py-2 rounded-[14px] inline-flex items-center justify-center gap-1.5 font-semibold transition whitespace-nowrap ${
+            largeText ? 'text-[15.5px]' : 'text-[14.5px]'
           } ${
             activeSubTab === 'ideas'
               ? 'bg-white text-[#18181B] shadow-[0_2px_10px_rgba(24,24,27,0.08)]'
               : 'text-zinc-600 hover:text-[#18181B]'
           }`}
         >
-          <Lightbulb className="w-3.5 h-3.5 text-[#1D6F52] shrink-0 hidden min-[390px]:inline-block" />
+          <Lightbulb className="w-4 h-4 text-[#1D6F52] shrink-0" />
           <span>Ideas</span>
           {ideas.length > 0 && (
-            <span className="px-1.5 py-0.5 rounded-full bg-[#EEF6F1] text-[#174A38] text-[11.5px] font-semibold tabular-nums">
+            <span className="px-2 py-0.5 rounded-full bg-[#EEF6F1] text-[#174A38] text-[12px] font-semibold tabular-nums">
               {ideas.length}
             </span>
           )}
         </button>
       </div>
-
-      {/* Priority Quick Questions (needsDetail) surfaced right above the fold on Notes */}
-      {activeSubTab === 'notes' && needsDetailItems.length > 0 && !adding && (
-        <div className="space-y-2">
-          {needsDetailItems.slice(0, 2).map((item) => (
-            <button
-              key={`need-${item.id}`}
-              type="button"
-              onClick={() => startEditing(item)}
-              className="w-full min-h-[54px] rounded-[20px] bg-amber-50 hover:bg-amber-100/80 border border-amber-200/80 px-4 py-3 flex items-center justify-between gap-3 text-left transition"
-            >
-              <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                <HelpCircle className="w-4 h-4 text-amber-700 shrink-0 mt-1" />
-                <div className="min-w-0 flex-1">
-                  <div className={`font-semibold text-amber-950 break-words ${largeText ? 'text-[16px]' : 'text-[14.5px]'}`}>
-                    {item.title}
-                  </div>
-                  <div className={`text-amber-900/90 mt-0.5 break-words ${largeText ? 'text-[14.5px]' : 'text-[13px]'}`}>
-                    {item.needsDetail}
-                  </div>
-                </div>
-              </div>
-              <span className="shrink-0 px-3 py-1.5 rounded-full bg-white text-amber-900 text-[13px] font-semibold border border-amber-200">
-                Answer
-              </span>
-            </button>
-          ))}
-        </div>
-      )}
 
       {actionError && (
         <p className="text-[13.5px] font-medium text-rose-800 bg-rose-50 border border-rose-200/70 rounded-xl px-3.5 py-2.5">
@@ -1471,744 +870,110 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
         </p>
       )}
 
-      {/* SUB-TAB 1: NOTES (List + Interactive Visual Focus Orbit) */}
-      {activeSubTab === 'notes' && (
-        <div className="space-y-4">
-          {/* Add Memory Form */}
-          {adding && (
-            <form
-              onSubmit={(e) => void handleSubmitNote(e)}
-              className="animate-msg rounded-[22px] bg-[#FAF9F6] border border-black/[0.1] p-4 space-y-3"
-            >
-              <div className="flex items-center gap-1.5 flex-wrap">
-                {ALL_CATEGORIES.map((c) => (
-                  <button
-                    key={c}
-                    type="button"
-                    onClick={() => setCategory(c)}
-                    className={`min-h-[44px] px-3.5 py-1.5 rounded-full text-[13.5px] font-semibold transition ${
-                      category === c
-                        ? 'bg-[#18181B] text-white'
-                        : 'bg-white border border-black/[0.12] text-zinc-700 hover:text-zinc-900'
-                    }`}
-                  >
-                    {CATEGORY_LABEL[c]}
-                  </button>
-                ))}
-              </div>
-              <div className="space-y-1">
-                <label
-                  htmlFor="mem-add-title"
-                  className={`block font-semibold text-zinc-700 ${largeText ? 'text-[14.5px]' : 'text-[13px]'}`}
-                >
-                  Title
-                </label>
-                <input
-                  id="mem-add-title"
-                  required
-                  autoFocus
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                  placeholder="e.g. Mom’s birthday or aisle seat"
-                  className={`w-full px-4 py-3 rounded-xl bg-white border border-black/[0.14] text-[#18181B] placeholder:text-zinc-500 outline-none focus:border-[#1D6F52] ${
-                    largeText ? 'text-[17.5px]' : 'text-[16px]'
-                  }`}
-                />
-              </div>
-              <div className="space-y-1">
-                <label
-                  htmlFor="mem-add-detail"
-                  className={`block font-semibold text-zinc-700 ${largeText ? 'text-[14.5px]' : 'text-[13px]'}`}
-                >
-                  Details <span className="font-normal text-zinc-500">(optional)</span>
-                </label>
-                <textarea
-                  id="mem-add-detail"
-                  rows={2}
-                  value={detail}
-                  onChange={(e) => setDetail(e.target.value)}
-                  placeholder="Helpful details to remember…"
-                  className={`w-full px-4 py-3 rounded-xl bg-white border border-black/[0.14] text-[#18181B] placeholder:text-zinc-500 outline-none focus:border-[#1D6F52] resize-none ${
-                    largeText ? 'text-[17.5px]' : 'text-[16px]'
-                  }`}
-                />
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <div className="space-y-1">
-                  <label
-                    htmlFor="mem-add-subject"
-                    className={`block font-semibold text-zinc-700 ${largeText ? 'text-[14.5px]' : 'text-[13px]'}`}
-                  >
-                    Who is this about? <span className="font-normal text-zinc-500">(optional)</span>
-                  </label>
-                  <input
-                    id="mem-add-subject"
-                    type="text"
-                    value={subject}
-                    onChange={(e) => setSubject(e.target.value)}
-                    placeholder="e.g. Mom, Milo"
-                    maxLength={60}
-                    className={`w-full px-3.5 py-2.5 rounded-xl bg-white border border-black/[0.14] text-[#18181B] placeholder:text-zinc-500 outline-none focus:border-[#1D6F52] ${
-                      largeText ? 'text-[16.5px]' : 'text-[15px]'
-                    }`}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label
-                    htmlFor="mem-add-date"
-                    className={`block font-semibold text-zinc-700 ${largeText ? 'text-[14.5px]' : 'text-[13px]'}`}
-                  >
-                    Important date <span className="font-normal text-zinc-500">(optional)</span>
-                  </label>
-                  <div className="flex items-center gap-2">
-                    <input
-                      id="mem-add-date"
-                      type="date"
-                      value={relevantDate}
-                      onChange={(e) => {
-                        const v = e.target.value;
-                        setRelevantDate(v);
-                        if (!v) setAnnualDate(false);
-                      }}
-                      className={`flex-1 min-w-0 px-3 py-2.5 rounded-xl bg-white border border-black/[0.14] text-[#18181B] outline-none focus:border-[#1D6F52] ${
-                        largeText ? 'text-[16.5px]' : 'text-[15px]'
-                      }`}
-                    />
-                    {relevantDate && (
-                      <label className="min-h-[44px] px-1 inline-flex items-center gap-1.5 text-[13px] font-medium text-zinc-700 whitespace-nowrap cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={annualDate}
-                          onChange={(e) => setAnnualDate(e.target.checked)}
-                          className="h-4 w-4 accent-[#1D6F52]"
-                        />
-                        <span>Yearly</span>
-                      </label>
-                    )}
-                  </div>
-                </div>
-              </div>
-              {formError && <p className="text-[13.5px] font-medium text-rose-700">{formError}</p>}
-              <div className="flex justify-end gap-2">
-                <button
-                  type="button"
-                  disabled={savingAdd}
-                  onClick={() => setAdding(false)}
-                  className="min-h-[44px] px-4 rounded-full bg-[#ECEAE3] text-[14px] font-medium text-zinc-700 hover:text-zinc-900 disabled:opacity-60"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={savingAdd}
-                  className="min-h-[44px] px-5 rounded-full bg-[#18181B] hover:bg-[#1D6F52] disabled:opacity-60 text-white text-[14.5px] font-semibold"
-                >
-                  {savingAdd ? 'Saving…' : 'Save'}
-                </button>
-              </div>
-            </form>
-          )}
-
-          {/* View Switcher (List | Visual) + Compact Non-Empty Filter Chips (all >=44px!) */}
-          <div className="flex items-center justify-between gap-2 flex-wrap">
-            <div className="inline-flex p-1 rounded-full bg-[#F4F3EE] border border-black/[0.05] shrink-0">
-              <button
-                type="button"
-                onClick={() => setViewMode('list')}
-                className={`min-h-[44px] px-3.5 rounded-full font-semibold inline-flex items-center gap-1.5 transition ${
-                  viewMode === 'list' ? 'bg-white text-[#18181B] shadow-sm' : 'text-zinc-600 hover:text-zinc-900'
-                } ${largeText ? 'text-[15px]' : 'text-[13.5px]'}`}
-              >
-                <List className="w-4 h-4" />
-                <span>List</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setViewMode('visual')}
-                className={`min-h-[44px] px-3.5 rounded-full font-semibold inline-flex items-center gap-1.5 transition ${
-                  viewMode === 'visual' ? 'bg-white text-[#18181B] shadow-sm' : 'text-zinc-600 hover:text-zinc-900'
-                } ${largeText ? 'text-[15px]' : 'text-[13.5px]'}`}
-              >
-                <Orbit className="w-4 h-4" />
-                <span>Visual</span>
-              </button>
-            </div>
-
-            {viewMode === 'list' && visibleCategories.length > 2 && (
-              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5 max-w-full">
-                {visibleCategories.map((c) => (
-                  <button
-                    key={c.id}
-                    type="button"
-                    onClick={() => setFilter(c.id)}
-                    className={`shrink-0 min-h-[44px] px-3.5 rounded-full font-semibold transition whitespace-nowrap ${
-                      filter === c.id
-                        ? 'bg-[#18181B] text-white'
-                        : 'bg-[#F5F4F0] text-zinc-700 hover:bg-[#EAE8E0]'
-                    } ${largeText ? 'text-[15px]' : 'text-[13.5px]'}`}
-                  >
-                    {c.label}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* Visual Focus Orbit OR Crisp List Cards */}
-          {viewMode === 'visual' ? (
-            <MemoryOrbitView
-              items={items}
-              relatedCardsById={relatedCardsById}
-              assistantName={assistantName}
-              largeText={largeText}
-              togglingIds={togglingIds}
-              onEdit={(item) => startEditing(item, false)}
-              onToggleDone={handleToggleDone}
-              onJumpToList={jumpToCard}
-              onStartChatWithPrompt={onStartChatWithPrompt}
-            />
-          ) : (
-            <div className="space-y-2.5">
-              {sortedItems.length === 0 ? (
-                <div className="rounded-[22px] bg-[#FAF9F6] border border-black/[0.06] py-8 px-5 text-center space-y-4">
-                  <div className="space-y-1.5">
-                    <p className={`font-semibold text-[#18181B] ${largeText ? 'text-[18px]' : 'text-[16px]'}`}>
-                      {items.length === 0 ? 'No notes saved yet' : 'Nothing in this group yet'}
-                    </p>
-                    <p className={`text-zinc-600 leading-relaxed max-w-[380px] mx-auto ${largeText ? 'text-[15.5px]' : 'text-[14px]'}`}>
-                      Just chat naturally — {assistantName} remembers your tasks, family birthdays, plans, and likes automatically.
-                    </p>
-                  </div>
-                  {items.length === 0 && onStartChatWithPrompt && (
-                    <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                      {[
-                        { label: 'Track a task', prompt: 'I need to ' },
-                        { label: 'Share a birthday', prompt: 'Remember that my mom’s birthday is ' },
-                        { label: 'Add a like', prompt: 'Remember that I prefer ' },
-                      ].map((ex) => (
-                        <button
-                          key={ex.label}
-                          type="button"
-                          onClick={() => onStartChatWithPrompt(ex.prompt)}
-                          className="min-h-[44px] px-4 py-2 rounded-full bg-white hover:bg-[#EEF6F1] border border-black/[0.1] text-[#174A38] text-[13.5px] font-semibold transition"
-                        >
-                          {ex.label}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              ) : (
-                sortedItems.map((item) => {
-                  const isConfirming = confirmDeleteId === item.id;
-                  const isEditing = editingId === item.id;
-                  const dateBadge = formatRelevantDateLabel(item.relevantDate);
-
-                  if (isEditing) {
-                    return (
-                      <form
-                        key={item.id}
-                        ref={(el) => {
-                          if (el) cardRefs.current.set(item.id, el as unknown as HTMLDivElement);
-                          else cardRefs.current.delete(item.id);
-                        }}
-                        onSubmit={(e) => void handleSaveEdit(e, item, false)}
-                        className="animate-msg rounded-[20px] bg-[#FAF9F6] border border-[#146C4B]/40 p-4 space-y-3"
-                      >
-                        {item.needsDetail && (
-                          <div className="flex items-start gap-2 rounded-xl bg-amber-50 border border-amber-200/80 px-3.5 py-2.5 text-[13.5px] font-medium text-amber-950">
-                            <HelpCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-                            <span className="break-words min-w-0">{item.needsDetail}</span>
-                          </div>
-                        )}
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          {ALL_CATEGORIES.map((c) => (
-                            <button
-                              key={c}
-                              type="button"
-                              onClick={() => setEditCategory(c)}
-                              className={`min-h-[44px] px-3.5 py-1.5 rounded-full text-[13px] font-semibold transition ${
-                                editCategory === c
-                                  ? 'bg-[#18181B] text-white'
-                                  : 'bg-white border border-black/[0.12] text-zinc-700'
-                              }`}
-                            >
-                              {CATEGORY_LABEL[c]}
-                            </button>
-                          ))}
-                        </div>
-                        <div className="space-y-1">
-                          <label
-                            htmlFor={`mem-edit-title-${item.id}`}
-                            className={`block font-semibold text-zinc-700 ${largeText ? 'text-[14.5px]' : 'text-[13px]'}`}
-                          >
-                            Title
-                          </label>
-                          <input
-                            id={`mem-edit-title-${item.id}`}
-                            required
-                            value={editTitle}
-                            onChange={(e) => setEditTitle(e.target.value)}
-                            className={`w-full px-3.5 py-2.5 rounded-xl bg-white border border-black/[0.14] font-medium text-[#18181B] outline-none focus:border-[#1D6F52] ${
-                              largeText ? 'text-[17.5px]' : 'text-[16px]'
-                            }`}
-                          />
-                        </div>
-                        <div className="space-y-1">
-                          <label
-                            htmlFor={`mem-edit-detail-${item.id}`}
-                            className={`block font-semibold text-zinc-700 ${largeText ? 'text-[14.5px]' : 'text-[13px]'}`}
-                          >
-                            Details
-                          </label>
-                          <textarea
-                            id={`mem-edit-detail-${item.id}`}
-                            rows={2}
-                            value={editDetail}
-                            onChange={(e) => setEditDetail(e.target.value)}
-                            placeholder="Helpful details…"
-                            className={`w-full px-3.5 py-2.5 rounded-xl bg-white border border-black/[0.14] text-[#18181B] outline-none focus:border-[#1D6F52] resize-none ${
-                              largeText ? 'text-[16.5px]' : 'text-[15px]'
-                            }`}
-                          />
-                        </div>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                          <div className="space-y-1">
-                            <label
-                              htmlFor={`mem-edit-subject-${item.id}`}
-                              className={`block font-semibold text-zinc-700 ${largeText ? 'text-[14.5px]' : 'text-[13px]'}`}
-                            >
-                              Who is this about?
-                            </label>
-                            <input
-                              id={`mem-edit-subject-${item.id}`}
-                              type="text"
-                              value={editSubject}
-                              onChange={(e) => setEditSubject(e.target.value)}
-                              placeholder="e.g. Mom, Milo"
-                              maxLength={60}
-                              className={`w-full px-3 py-2.5 rounded-xl bg-white border border-black/[0.14] text-[#18181B] outline-none focus:border-[#1D6F52] ${
-                                largeText ? 'text-[16.5px]' : 'text-[15px]'
-                              }`}
-                            />
-                          </div>
-                          <div className="space-y-1">
-                            <label
-                              htmlFor={`mem-edit-date-${item.id}`}
-                              className={`block font-semibold text-zinc-700 ${largeText ? 'text-[14.5px]' : 'text-[13px]'}`}
-                            >
-                              Important date
-                            </label>
-                            <div className="flex items-center gap-2">
-                              <input
-                                id={`mem-edit-date-${item.id}`}
-                                type="date"
-                                value={editDate}
-                                onChange={(e) => {
-                                  const v = e.target.value;
-                                  setEditDate(v);
-                                  if (!v) setEditAnnual(false);
-                                }}
-                                className={`flex-1 min-w-0 px-3 py-2.5 rounded-xl bg-white border border-black/[0.14] text-[#18181B] outline-none focus:border-[#1D6F52] ${
-                                  largeText ? 'text-[16.5px]' : 'text-[15px]'
-                                }`}
-                              />
-                              {editDate && (
-                                <label className="min-h-[44px] px-1 inline-flex items-center gap-1.5 text-[13px] font-medium text-zinc-700 whitespace-nowrap cursor-pointer">
-                                  <input
-                                    type="checkbox"
-                                    checked={editAnnual}
-                                    onChange={(e) => {
-                                      const nextAnnual = e.target.checked;
-                                      setEditAnnual(nextAnnual);
-                                      if (!nextAnnual && /^2024-\d{2}-\d{2}$/.test(editDate) && editDate !== '2024-02-29') {
-                                        setEditDate(`${new Date().getFullYear()}${editDate.slice(4)}`);
-                                      }
-                                    }}
-                                    className="h-4 w-4 accent-[#1D6F52]"
-                                  />
-                                  <span>Yearly</span>
-                                </label>
-                              )}
-                            </div>
-                          </div>
-                        </div>
-                        {editError && <p className="text-[13px] font-medium text-rose-700">{editError}</p>}
-                        <div className="flex justify-end gap-2">
-                          <button
-                            type="button"
-                            disabled={savingEdit}
-                            onClick={() => setEditingId(null)}
-                            className="min-h-[44px] px-4 rounded-full bg-[#ECEAE3] text-[13.5px] font-medium text-zinc-700 disabled:opacity-60"
-                          >
-                            Cancel
-                          </button>
-                          <button
-                            type="submit"
-                            disabled={savingEdit}
-                            className="min-h-[44px] px-4 rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:opacity-60 text-white text-[13.5px] font-semibold inline-flex items-center gap-1.5"
-                          >
-                            <Check className="w-4 h-4" />
-                            <span>{savingEdit ? 'Saving…' : 'Save'}</span>
-                          </button>
-                        </div>
-                      </form>
-                    );
-                  }
-
-                  const isTaskOrGoal = item.category === 'task' || item.category === 'goal';
-                  const isDone = isTaskOrGoal && item.status === 'done';
-                  const relatedCards = (relatedCardsById.get(item.id) || []).slice(0, 3);
-                  const isHighlighted = highlightedId === item.id;
-
-                  return (
-                    <div
-                      key={item.id}
-                      ref={(el) => {
-                        if (el) cardRefs.current.set(item.id, el);
-                        else cardRefs.current.delete(item.id);
-                      }}
-                      className={`rounded-[20px] border p-4 transition ${
-                        isHighlighted
-                          ? 'bg-[#EEF6F1] border-[#146C4B]/50 ring-2 ring-[#146C4B]/20'
-                          : isDone
-                            ? 'bg-[#F8F8F6] border-black/[0.05] opacity-75'
-                            : 'bg-[#FAF9F6] border-black/[0.07]'
-                      }`}
-                    >
-                      <div className="flex flex-wrap items-start justify-between gap-2.5">
-                        <div className="min-w-0 flex-1 flex items-start gap-2.5">
-                          {isTaskOrGoal && (
-                            <button
-                              type="button"
-                              disabled={togglingIds.has(item.id)}
-                              onClick={() => handleToggleDone(item)}
-                              className="h-11 w-11 -ml-2 -mt-1.5 rounded-full flex items-center justify-center text-[#146C4B] hover:bg-[#EEF6F1] disabled:opacity-50 transition shrink-0"
-                              title={isDone ? 'Mark active again' : 'Mark as done'}
-                              aria-label={isDone ? `Mark ${item.title} active` : `Mark ${item.title} done`}
-                            >
-                              {isDone ? (
-                                <CheckCircle2 className="w-5 h-5 text-[#146C4B]" />
-                              ) : (
-                                <Circle className="w-5 h-5 text-zinc-400" />
-                              )}
-                            </button>
-                          )}
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <span className="text-[12.5px] font-semibold text-[#174A38]">
-                                {isTaskOrGoal && isDone ? 'Completed' : CATEGORY_LABEL[item.category] || 'Note'}
-                              </span>
-                              {item.subject && item.subject.toLowerCase() !== 'self' && (
-                                <span className="inline-flex items-center gap-1 max-w-full px-2 py-0.5 rounded-full bg-white border border-black/[0.07] text-[12px] font-medium text-zinc-700 break-words">
-                                  <User className="w-3 h-3 text-zinc-500 shrink-0" />
-                                  <span className="break-words min-w-0">{item.subject}</span>
-                                </span>
-                              )}
-                              {dateBadge && (
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#EEF6F1] text-[12px] font-semibold text-[#174A38]">
-                                  <Calendar className="w-3 h-3" />
-                                  {dateBadge}
-                                </span>
-                              )}
-                            </div>
-                            <h3
-                              className={`font-semibold tracking-[-0.01em] mt-1 break-words ${
-                                isDone ? 'line-through text-zinc-500' : 'text-[#18181B]'
-                              } ${largeText ? 'text-[18px]' : 'text-[15.5px]'}`}
-                            >
-                              {item.title}
-                            </h3>
-                            {item.detail && (
-                              <p className={`text-zinc-600 mt-1 leading-relaxed break-words ${largeText ? 'text-[16px]' : 'text-[14px]'}`}>
-                                {item.detail}
-                              </p>
-                            )}
-                            {item.needsDetail && !isDone && (
-                              <button
-                                type="button"
-                                onClick={() => startEditing(item, false)}
-                                className="mt-2 min-h-[44px] max-w-full inline-flex items-center gap-2 px-3.5 py-2 rounded-2xl bg-amber-50 hover:bg-amber-100/80 border border-amber-200/80 text-amber-900 text-left text-[13.5px] font-semibold transition"
-                              >
-                                <HelpCircle className="w-4 h-4 shrink-0 text-amber-700" />
-                                <span className="break-words min-w-0">{item.needsDetail}</span>
-                              </button>
-                            )}
-                            {relatedCards.length > 0 && (
-                              <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-                                {relatedCards.map((rel) => (
-                                  <button
-                                    key={rel.id}
-                                    type="button"
-                                    onClick={() => jumpToCard(rel.id)}
-                                    className="min-h-[44px] sm:min-h-[34px] px-3 sm:px-2.5 py-1 rounded-full bg-white hover:bg-[#EEF6F1] border border-black/[0.08] text-[12.5px] font-medium text-[#174A38] inline-flex items-center gap-1 transition"
-                                    title={`Jump to ${rel.title}`}
-                                  >
-                                    <Link2 className="w-3 h-3 text-[#146C4B] shrink-0" />
-                                    <span className="truncate max-w-[180px]">{rel.title}</span>
-                                  </button>
-                                ))}
-                              </div>
-                            )}
-                          </div>
-                        </div>
-
-                        {!isConfirming ? (
-                          <div className="flex items-center gap-0.5 shrink-0">
-                            <button
-                              type="button"
-                              disabled={deletingIds.has(item.id)}
-                              onClick={() => startEditing(item, false)}
-                              className="h-11 w-11 rounded-full text-zinc-600 hover:text-[#146C4B] hover:bg-[#EEF6F1] disabled:opacity-40 flex items-center justify-center transition shrink-0"
-                              title="Edit this note"
-                              aria-label={`Edit ${item.title}`}
-                            >
-                              <Pencil className="w-[16px] h-[16px]" />
-                            </button>
-                            <button
-                              type="button"
-                              disabled={deletingIds.has(item.id)}
-                              onClick={() => setConfirmDeleteId(item.id)}
-                              className="h-11 w-11 rounded-full text-zinc-600 hover:text-rose-700 hover:bg-rose-50 disabled:opacity-40 flex items-center justify-center transition shrink-0"
-                              title="Remove this note"
-                              aria-label={`Remove ${item.title}`}
-                            >
-                              <Trash2 className="w-[17px] h-[17px]" />
-                            </button>
-                          </div>
-                        ) : (
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              disabled={deletingIds.has(item.id)}
-                              onClick={() => setConfirmDeleteId(null)}
-                              className="min-h-[44px] px-3 rounded-full bg-white border border-black/[0.12] text-[13px] font-medium text-zinc-700 disabled:opacity-50"
-                            >
-                              Keep
-                            </button>
-                            <button
-                              type="button"
-                              disabled={deletingIds.has(item.id)}
-                              onClick={() => handleDeleteItem(item.id)}
-                              className="min-h-[44px] px-3.5 rounded-full bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-[13px] font-semibold"
-                            >
-                              Remove
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* SUB-TAB 2: GOALS */}
+      {/* SUB-TAB 1: PLAIN-TEXT GOALS */}
       {activeSubTab === 'goals' && (
         <div className="space-y-4">
-          {/* Quick-Start Life Area Picker */}
-          <div className="rounded-[24px] bg-[#FAF9F6] border border-black/[0.07] p-4 space-y-3">
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <div>
-                <p className={`font-semibold text-[#18181B] ${largeText ? 'text-[16.5px]' : 'text-[15px]'}`}>
-                  Add a goal
-                </p>
-                <p className={`text-zinc-600 ${largeText ? 'text-[14.5px]' : 'text-[13px]'}`}>
-                  Pick a focus area for quick ideas, or just mention it in chat.
-                </p>
+          {/* Plain-Text Goal Composer + Sentence-Starter Buttons (Zero Form Intake!) */}
+          <form
+            onSubmit={(e) => void handleSavePlainGoal(e)}
+            className="rounded-[24px] bg-[#FAF9F6] border border-black/[0.07] p-4 space-y-3"
+          >
+            <div className="space-y-1.5">
+              <label
+                htmlFor="goal-plain-input"
+                className={`block font-semibold text-[#18181B] ${largeText ? 'text-[16.5px]' : 'text-[15px]'}`}
+              >
+                What are you working toward?
+              </label>
+              <textarea
+                id="goal-plain-input"
+                ref={draftInputRef}
+                rows={2}
+                value={goalDraft}
+                onChange={(e) => {
+                  setGoalDraft(e.target.value);
+                  if (formError) setFormError(null);
+                  if (!e.target.value.trim()) setStarterHintArea(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    void handleSavePlainGoal();
+                  }
+                }}
+                placeholder="Write a goal in your own words…"
+                className={`w-full min-h-[76px] px-4 py-3 rounded-2xl bg-white border border-black/[0.13] focus:border-[#1D6F52] text-[#18181B] placeholder:text-zinc-500 outline-none resize-none transition ${
+                  largeText ? 'text-[17.5px]' : 'text-[16px]'
+                }`}
+              />
+            </div>
+
+            {/* Tap any topic to start the sentence and keep typing */}
+            <div className="space-y-2">
+              <div className="flex flex-wrap gap-1.5">
+                {STARTER_AREAS.map((area) => {
+                  const Icon = area.icon;
+                  const activeStart =
+                    goalDraft.trim().toLowerCase().startsWith(area.sentenceStart.trim().toLowerCase());
+                  return (
+                    <button
+                      key={area.id}
+                      type="button"
+                      onClick={() => handleStarterClick(area)}
+                      className={`min-h-[44px] px-3.5 py-2 rounded-full text-[13.5px] font-semibold inline-flex items-center gap-1.5 border transition ${
+                        activeStart
+                          ? 'bg-[#18181B] text-white border-[#18181B]'
+                          : 'bg-white text-[#18181B] border-black/[0.09] hover:border-[#1D6F52]/50 hover:bg-[#EEF6F1]/60'
+                      }`}
+                    >
+                      <Icon className={`w-3.5 h-3.5 ${activeStart ? 'text-white' : 'text-[#1D6F52]'}`} />
+                      <span>{area.shortLabel}</span>
+                    </button>
+                  );
+                })}
               </div>
-              <div className="flex items-center gap-2">
-                {onStartChatWithPrompt && (
+
+              <div className="flex items-center justify-between gap-2 pt-0.5 flex-wrap">
+                {onStartChatWithPrompt ? (
                   <button
                     type="button"
                     onClick={() => onStartChatWithPrompt('I want to set a goal to ')}
-                    className="min-h-[44px] px-4 py-2 rounded-full bg-white hover:bg-[#EEF6F1] border border-black/[0.1] text-[#174A38] text-[13.5px] font-semibold inline-flex items-center gap-1.5 transition"
+                    className="min-h-[44px] px-3.5 rounded-full text-[#174A38] hover:bg-[#EEF6F1] text-[13.5px] font-semibold inline-flex items-center gap-1.5 transition"
                   >
-                    <MessageCircle className="w-3.5 h-3.5" />
-                    <span>Start in chat</span>
+                    <MessageCircle className="w-4 h-4" />
+                    <span>Talk it through in chat</span>
                   </button>
+                ) : (
+                  <span />
                 )}
+
                 <button
-                  type="button"
-                  onClick={() => {
-                    if (adding) {
-                      setAdding(false);
-                    } else {
-                      openAreaComposer('everyday');
-                    }
-                  }}
-                  className="min-h-[44px] px-4 py-2 rounded-full bg-[#18181B] hover:bg-[#1D6F52] text-white text-[13.5px] font-semibold inline-flex items-center gap-1.5 transition"
+                  type="submit"
+                  disabled={savingAdd || !goalDraft.trim()}
+                  className="min-h-[44px] px-5 rounded-full bg-[#18181B] hover:bg-[#1D6F52] disabled:opacity-45 text-white text-[14.5px] font-semibold inline-flex items-center gap-1.5 transition ml-auto"
                 >
-                  <Plus className="w-4 h-4" />
-                  <span>{adding ? 'Close' : 'Custom'}</span>
+                  <Plus className="w-4 h-4 stroke-[2.4]" />
+                  <span>{savingAdd ? 'Saving…' : 'Save goal'}</span>
                 </button>
               </div>
             </div>
 
-            <div className="flex flex-wrap gap-2">
-              {PICKER_AREAS.map((area) => {
-                const Icon = area.icon;
-                const isSelected = adding && goalArea === area.id;
-                return (
-                  <button
-                    key={area.id}
-                    type="button"
-                    onClick={() => openAreaComposer(area.id)}
-                    className={`min-h-[44px] px-3.5 py-2 rounded-full text-[13.5px] font-semibold inline-flex items-center gap-1.5 border transition ${
-                      isSelected
-                        ? 'bg-[#18181B] text-white border-[#18181B]'
-                        : 'bg-white text-[#18181B] border-black/[0.09] hover:border-[#1D6F52]/50 hover:bg-[#EEF6F1]/60'
-                    }`}
-                  >
-                    <Icon className={`w-3.5 h-3.5 ${isSelected ? 'text-white' : 'text-[#1D6F52]'}`} />
-                    <span>{area.shortLabel}</span>
-                  </button>
-                );
-              })}
-            </div>
-
-            {/* Inline New Goal Composer */}
-            {adding && (
-              <form
-                onSubmit={(e) => void handleCreateGoal(e)}
-                className="animate-msg pt-3 mt-1 border-t border-black/[0.07] space-y-3"
-              >
-                {selectedAreaConfig.starters.length > 0 && (
-                  <div className="space-y-1.5">
-                    <p className="text-[12.5px] font-medium text-zinc-600">
-                      Quick {selectedAreaConfig.label.toLowerCase()} starters:
-                    </p>
-                    <div className="flex flex-wrap gap-2">
-                      {selectedAreaConfig.starters.map((st) => (
-                        <button
-                          key={st.title}
-                          type="button"
-                          onClick={() => {
-                            setTitle(st.title);
-                            setDetail(st.detail);
-                          }}
-                          className="min-h-[44px] px-3.5 py-2 rounded-full bg-white hover:bg-[#EEF6F1] border border-black/[0.1] text-[#174A38] text-[13.5px] font-medium transition text-left"
-                        >
-                          + {st.title}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                <div className="space-y-1">
-                  <label
-                    htmlFor="goal-add-title"
-                    className={`block font-semibold text-zinc-700 ${largeText ? 'text-[14.5px]' : 'text-[13px]'}`}
-                  >
-                    Goal
-                  </label>
-                  <input
-                    id="goal-add-title"
-                    required
-                    autoFocus
-                    value={title}
-                    onChange={(e) => setTitle(e.target.value)}
-                    placeholder={`What’s your ${selectedAreaConfig.placeholderNoun} goal?`}
-                    className={`w-full px-4 py-3 rounded-xl bg-white border border-black/[0.14] text-[#18181B] placeholder:text-zinc-500 outline-none focus:border-[#1D6F52] ${
-                      largeText ? 'text-[17px]' : 'text-[15.5px]'
-                    }`}
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <label
-                    htmlFor="goal-add-detail"
-                    className={`block font-semibold text-zinc-700 ${largeText ? 'text-[14.5px]' : 'text-[13px]'}`}
-                  >
-                    Details <span className="font-normal text-zinc-500">(optional)</span>
-                  </label>
-                  <textarea
-                    id="goal-add-detail"
-                    rows={2}
-                    value={detail}
-                    onChange={(e) => setDetail(e.target.value)}
-                    placeholder="Optional details, target, or how you want help…"
-                    className={`w-full px-4 py-2.5 rounded-xl bg-white border border-black/[0.14] text-[#18181B] placeholder:text-zinc-500 outline-none focus:border-[#1D6F52] resize-none ${
-                      largeText ? 'text-[16.5px]' : 'text-[15px]'
-                    }`}
-                  />
-                </div>
-
-                <div className="flex items-end justify-between gap-2 flex-wrap">
-                  <div className="space-y-1">
-                    <label
-                      htmlFor="goal-add-date"
-                      className={`block font-semibold text-zinc-700 ${largeText ? 'text-[14.5px]' : 'text-[13px]'}`}
-                    >
-                      Target date <span className="font-normal text-zinc-500">(optional)</span>
-                    </label>
-                    <div className="flex items-center gap-2">
-                      <input
-                        id="goal-add-date"
-                        type="date"
-                        value={relevantDate}
-                        onChange={(e) => {
-                          const v = e.target.value;
-                          setRelevantDate(v);
-                          if (!v) setAnnualDate(false);
-                        }}
-                        className="min-h-[44px] px-3 py-2 rounded-xl bg-white border border-black/[0.14] text-[14px] text-[#18181B] outline-none focus:border-[#1D6F52]"
-                      />
-                      {relevantDate && (
-                        <label className="min-h-[44px] px-2 inline-flex items-center gap-1.5 text-[13px] font-medium text-zinc-700 whitespace-nowrap cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={annualDate}
-                            onChange={(e) => setAnnualDate(e.target.checked)}
-                            className="h-4 w-4 accent-[#1D6F52]"
-                          />
-                          <span>Yearly</span>
-                        </label>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="flex items-center gap-2 ml-auto">
-                    <button
-                      type="button"
-                      disabled={savingAdd}
-                      onClick={() => setAdding(false)}
-                      className="min-h-[44px] px-4 rounded-full bg-[#ECEAE3] text-[14px] font-medium text-zinc-700 hover:text-zinc-900 disabled:opacity-60"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="submit"
-                      disabled={savingAdd}
-                      className="min-h-[44px] px-5 rounded-full bg-[#18181B] hover:bg-[#1D6F52] disabled:opacity-60 text-white text-[14px] font-semibold"
-                    >
-                      {savingAdd ? 'Saving…' : 'Save goal'}
-                    </button>
-                  </div>
-                </div>
-
-                {formError && <p className="text-[13.5px] font-medium text-rose-700">{formError}</p>}
-              </form>
-            )}
-          </div>
+            {formError && <p className="text-[13.5px] font-medium text-rose-700">{formError}</p>}
+          </form>
 
           {/* Active Goals List */}
           <div className="space-y-3">
             {activeGoals.length === 0 ? (
-              <div className="rounded-[22px] bg-[#FAF9F6] border border-black/[0.06] py-8 px-5 text-center space-y-2.5">
-                <p className={`font-semibold text-[#18181B] ${largeText ? 'text-[17px]' : 'text-[15.5px]'}`}>
+              <div className="rounded-[22px] bg-[#FAF9F6] border border-black/[0.06] py-8 px-5 text-center space-y-2">
+                <p className={`font-semibold text-[#18181B] ${largeText ? 'text-[17.5px]' : 'text-[15.5px]'}`}>
                   No active goals yet
                 </p>
                 <p
-                  className={`text-zinc-600 leading-relaxed max-w-[390px] mx-auto ${
+                  className={`text-zinc-600 leading-relaxed max-w-[380px] mx-auto ${
                     largeText ? 'text-[15px]' : 'text-[14px]'
                   }`}
                 >
-                  Pick a focus area above, or just tell {assistantName} in chat what you want to get done — I’ll keep track of it and follow up when it helps.
+                  Type a goal above, tap a topic to start the sentence, or mention what you’re working on in chat.
                 </p>
               </div>
             ) : (
@@ -2233,12 +998,12 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
         </div>
       )}
 
-      {/* SUB-TAB 3: IDEAS */}
+      {/* SUB-TAB 2: RELEVANT PERSONALIZED IDEAS */}
       {activeSubTab === 'ideas' && (
         <div className="space-y-4">
           <div className="flex items-center justify-between gap-3 flex-wrap">
             <p className={`text-zinc-600 leading-relaxed flex-1 min-w-[200px] ${largeText ? 'text-[15.5px]' : 'text-[14px]'}`}>
-              Concrete ways {assistantName} can help right now, personalized from your goals and notes.
+              Concrete things {assistantName} can check, research, or handle for you right now.
             </p>
             {onRefreshIdeas && (
               <button
@@ -2279,7 +1044,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
                 Fresh ideas are one chat away
               </p>
               <p className={`text-zinc-600 max-w-[380px] mx-auto ${largeText ? 'text-[15px]' : 'text-[14px]'}`}>
-                Tell {assistantName} a bit about your week or add a goal, and I’ll keep this list stocked with genuinely useful things I can handle for you.
+                Write a goal or tell {assistantName} what’s on your plate this week, and useful things I can handle will show up here.
               </p>
               <div className="flex items-center justify-center gap-2 pt-1 flex-wrap">
                 {onStartChatWithPrompt && (
@@ -2326,12 +1091,6 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
                           <AreaIcon className="w-3 h-3" />
                           <span>{areaCfg.shortLabel}</span>
                         </span>
-                        {idea.source === 'personalized' && (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white border border-black/[0.07] text-zinc-600 text-[12px] font-medium">
-                            <Sparkles className="w-3 h-3 text-[#1D6F52]" />
-                            <span>For you</span>
-                          </span>
-                        )}
                       </div>
 
                       {onDismissIdea && (
@@ -2401,10 +1160,10 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
         </div>
       )}
 
-      {/* Discreet Encrypted Privacy Footer */}
+      {/* Discreet Privacy Note */}
       <div className="pt-2 border-t border-black/[0.06] flex items-center gap-2 text-[12.5px] font-medium text-zinc-500">
         <Lock className="w-3.5 h-3.5 text-[#1D6F52] shrink-0" />
-        <span>Encrypted privately in your personal workspace.</span>
+        <span>Encrypted privately — people, dates, and details you mention in chat stay quietly in the background.</span>
       </div>
     </div>
   );

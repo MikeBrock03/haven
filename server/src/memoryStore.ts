@@ -690,13 +690,12 @@ export class EncryptedMemoryStore {
             if (!m || typeof m.title !== 'string' || !m.title.trim() || isLegacyStarterRuleMemory(m)) {
               return false;
             }
-            const cleanTitle = m.title.trim().slice(0, 120);
-            const cleanDetail = typeof m.detail === 'string' ? m.detail.trim().slice(0, 400) : '';
-            const subj = typeof m.subject === 'string' && m.subject.trim() ? m.subject.trim().slice(0, 60) : '';
-            const needs =
-              typeof m.needsDetail === 'string' && m.needsDetail.trim() ? m.needsDetail.trim().slice(0, 160) : '';
+            const rawTitle = m.title.trim();
+            const rawDetail = typeof m.detail === 'string' ? m.detail.trim() : '';
+            const rawSubj = typeof m.subject === 'string' && m.subject.trim() ? m.subject.trim() : '';
+            const rawNeeds = typeof m.needsDetail === 'string' && m.needsDetail.trim() ? m.needsDetail.trim() : '';
             // Never allow legacy or tampered restored backups to re-introduce raw secrets into conversational memory!
-            return !isUnsafeSecretMemory(cleanTitle, cleanDetail, subj, needs);
+            return !isUnsafeSecretMemory(rawTitle, rawDetail, rawSubj, rawNeeds);
           })
           .map((m) => {
             const category = sanitizeMemoryCategory(m.category);
@@ -714,7 +713,7 @@ export class EncryptedMemoryStore {
                 ? 'done'
                 : 'active'
               : undefined;
-            const cleanTitle = m.title.trim().slice(0, 120);
+            const cleanTitle = m.title.trim().slice(0, 220);
             const cleanDetail = typeof m.detail === 'string' ? m.detail.trim().slice(0, 400) : '';
             const goalArea: GoalArea | undefined = isTaskOrGoal
               ? sanitizeGoalArea(m.goalArea) || inferGoalArea(cleanTitle, cleanDetail)
@@ -838,7 +837,7 @@ export class EncryptedMemoryStore {
     subject?: string;
     source?: 'learned' | 'manual';
   }): boolean {
-    const cleanTitle = (input.title || '').trim().slice(0, 120);
+    const cleanTitle = (input.title || '').trim().slice(0, 220);
     if (!cleanTitle) return false;
     const cleanCat = sanitizeMemoryCategory(input.category);
     const cleanSubject =
@@ -875,28 +874,40 @@ export class EncryptedMemoryStore {
     links?: string[];
     source?: 'learned' | 'manual';
   }): MemoryItem {
-    const cleanTitle = input.title.trim().slice(0, 120);
-    const cleanDetail = (input.detail || '').trim().slice(0, 400);
+    const rawTitle = (input.title || '').trim();
+    const rawDetail = (input.detail || '').trim();
+    const rawSubject = typeof input.subject === 'string' ? input.subject.trim() : '';
+    const rawNeedsDetail = typeof input.needsDetail === 'string' ? input.needsDetail.trim() : '';
+    const rawLinksText = Array.isArray(input.links) ? input.links.join(' ') : '';
+
+    // Pre-slice secret check on FULL raw inputs so secrets past the slice boundary can never bypass!
+    if (
+      isUnsafeSecretMemory(
+        rawTitle,
+        `${rawDetail} ${rawLinksText}`.trim(),
+        rawSubject,
+        rawNeedsDetail
+      )
+    ) {
+      throw new Error('Sensitive secrets cannot be saved in personal memory.');
+    }
+
+    const cleanTitle = rawTitle.slice(0, 220);
+    const cleanDetail = rawDetail.slice(0, 400);
     const cleanCat = sanitizeMemoryCategory(input.category);
     const isTaskOrGoal = cleanCat === 'task' || cleanCat === 'goal';
     const cleanGoalArea: GoalArea | undefined = isTaskOrGoal
       ? sanitizeGoalArea(input.goalArea) || inferGoalArea(cleanTitle, cleanDetail)
       : undefined;
-    const cleanSubject = typeof input.subject === 'string' && input.subject.trim()
-      ? input.subject.trim().slice(0, 60)
-      : undefined;
+    const cleanSubject = rawSubject ? rawSubject.slice(0, 60) : undefined;
     const cleanDate = sanitizeRelevantDate(input.relevantDate);
     const cleanFollowUp = isTaskOrGoal ? sanitizeIsoTimestamp(input.followUpAt) : undefined;
-    const cleanNeedsDetail =
-      typeof input.needsDetail === 'string' && input.needsDetail.trim()
-        ? input.needsDetail.trim().slice(0, 160)
-        : undefined;
+    const cleanNeedsDetail = rawNeedsDetail ? rawNeedsDetail.slice(0, 160) : undefined;
     const cleanStatus: MemoryStatus | undefined = isTaskOrGoal
       ? input.status === 'done'
         ? 'done'
         : 'active'
       : undefined;
-    const rawLinksText = Array.isArray(input.links) ? input.links.join(' ') : '';
 
     if (
       isUnsafeSecretMemory(
@@ -1059,23 +1070,38 @@ export class EncryptedMemoryStore {
     const existing = this.items.find((m) => m.id === id);
     if (!existing) return null;
 
-    const nextTitle =
-      typeof patch.title === 'string' && patch.title.trim() ? patch.title.trim().slice(0, 120) : existing.title;
-    const nextDetail =
-      typeof patch.detail === 'string' ? patch.detail.trim().slice(0, 400) : existing.detail;
-    const nextSubject =
+    const rawNextTitle =
+      typeof patch.title === 'string' && patch.title.trim() ? patch.title.trim() : existing.title;
+    const rawNextDetail = typeof patch.detail === 'string' ? patch.detail.trim() : existing.detail;
+    const rawNextSubject =
       patch.subject === null
-        ? undefined
+        ? ''
         : typeof patch.subject === 'string'
-          ? patch.subject.trim().slice(0, 60) || undefined
-          : existing.subject;
-    const nextNeedsDetail =
+          ? patch.subject.trim()
+          : existing.subject || '';
+    const rawNextNeedsDetail =
       patch.needsDetail === null || patch.needsDetail === ''
-        ? undefined
+        ? ''
         : typeof patch.needsDetail === 'string'
-          ? patch.needsDetail.trim().slice(0, 160) || undefined
-          : existing.needsDetail;
+          ? patch.needsDetail.trim()
+          : existing.needsDetail || '';
     const rawLinksText = Array.isArray(patch.links) ? patch.links.join(' ') : '';
+
+    if (
+      isUnsafeSecretMemory(
+        rawNextTitle,
+        `${rawNextDetail} ${rawLinksText}`.trim(),
+        rawNextSubject,
+        rawNextNeedsDetail
+      )
+    ) {
+      throw new Error('Sensitive secrets cannot be saved in personal memory.');
+    }
+
+    const nextTitle = rawNextTitle.slice(0, 220);
+    const nextDetail = rawNextDetail.slice(0, 400);
+    const nextSubject = rawNextSubject ? rawNextSubject.slice(0, 60) : undefined;
+    const nextNeedsDetail = rawNextNeedsDetail ? rawNextNeedsDetail.slice(0, 160) : undefined;
 
     if (
       isUnsafeSecretMemory(

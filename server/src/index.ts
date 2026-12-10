@@ -1167,6 +1167,7 @@ app.get('/api/bootstrap', async (req, res) => {
     audit: ws.vault.getAuditLog(),
     activity: ws.activity.list(),
     memory: ws.memory.list(),
+    brain: ws.brain.getSnapshot(),
     ideas: ws.agent.getIdeasSnapshot().ideas,
     profile: ws.profile.get(),
     connectors: ws.connectors.getSnapshot(),
@@ -2423,6 +2424,91 @@ app.delete('/api/brain/note', async (req, res) => {
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Could not delete brain note.' });
   }
+});
+
+// Customizable "How I Think" behavior rules (Voice & Style, Alerts & Check-Ins, Double-Checking)
+app.post('/api/brain/rules', async (req, res) => {
+  const ws = getReqWorkspace(res);
+  ws.agent.touchActivity();
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+    section?: unknown;
+    text?: unknown;
+  };
+  if (typeof body.text !== 'string' || !body.text.trim()) {
+    res.status(400).json({ error: 'Write a preference first.' });
+    return;
+  }
+  const section =
+    body.section === 'proactive' || body.section === 'reflection' || body.section === 'soul'
+      ? body.section
+      : 'soul';
+  try {
+    const result = ws.brain.addCustomRule({
+      section,
+      text: body.text,
+      source: 'manual',
+    });
+    ws.agent.clearCachedIdeas();
+    await flushAllPendingFileWritesAsync();
+    res.json({ ok: true, rule: result.rule, brain: result.brain });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Could not save that preference.' });
+  }
+});
+
+app.patch('/api/brain/rules/:id', async (req, res) => {
+  const ws = getReqWorkspace(res);
+  ws.agent.touchActivity();
+  const id = String(req.params.id || '').trim();
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+    section?: unknown;
+    text?: unknown;
+  };
+  try {
+    const result = ws.brain.updateCustomRule(id, {
+      ...(body.section === 'soul' || body.section === 'proactive' || body.section === 'reflection'
+        ? { section: body.section }
+        : {}),
+      ...(typeof body.text === 'string' ? { text: body.text } : {}),
+    });
+    if (!result.rule) {
+      res.status(404).json({ error: 'Preference not found.' });
+      return;
+    }
+    ws.agent.clearCachedIdeas();
+    await flushAllPendingFileWritesAsync();
+    res.json({ ok: true, rule: result.rule, brain: result.brain });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Could not update that preference.' });
+  }
+});
+
+app.delete('/api/brain/rules/:id', async (req, res) => {
+  const ws = getReqWorkspace(res);
+  ws.agent.touchActivity();
+  const id = String(req.params.id || '').trim();
+  const result = ws.brain.deleteCustomRule(id);
+  if (result.deleted) {
+    ws.agent.clearCachedIdeas();
+    await flushAllPendingFileWritesAsync();
+  }
+  res.json({ ok: true, deleted: result.deleted, brain: result.brain });
+});
+
+app.post('/api/brain/rules/reset', async (req, res) => {
+  const ws = getReqWorkspace(res);
+  ws.agent.touchActivity();
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { section?: unknown };
+  const section =
+    body.section === 'soul' || body.section === 'proactive' || body.section === 'reflection'
+      ? body.section
+      : 'all';
+  const result = ws.brain.resetCustomRules(section);
+  if (result.removed > 0) {
+    ws.agent.clearCachedIdeas();
+    await flushAllPendingFileWritesAsync();
+  }
+  res.json({ ok: true, removed: result.removed, brain: result.brain });
 });
 
 // Real Calendar (.ics iCal feed), Real Email (strictly read-only TLS IMAP), Real Bank Vault & Disconnect APIs

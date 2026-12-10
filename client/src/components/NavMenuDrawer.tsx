@@ -15,7 +15,7 @@ import { HavenAvatar } from './HavenAvatar';
 export type NavDestination =
   | 'chat'
   | 'haven_settings'
-  | 'haven_memory'
+  | 'haven_goals'
   | 'apps'
   | 'logins'
   | 'privacy';
@@ -78,9 +78,9 @@ export const NavMenuDrawer: React.FC<NavMenuDrawerProps> = ({
       highlightDot: unreadChat && activeDestination !== 'chat',
     },
     {
-      id: 'haven_memory',
-      label: 'Memories & Goals',
-      subtitle: 'Goals, ideas, people & dates',
+      id: 'haven_goals',
+      label: 'Goals & Ideas',
+      subtitle: 'Goals & ways Haven can help',
       icon: <BookOpen className="w-5 h-5" />,
       badge: memoryCount > 0 ? memoryCount : undefined,
     },
@@ -133,7 +133,7 @@ export const NavMenuDrawer: React.FC<NavMenuDrawerProps> = ({
                 ? 'bg-white shadow-[0_4px_16px_rgba(24,24,27,0.08)] border border-black/[0.08]'
                 : 'bg-white/80 hover:bg-white border border-black/[0.06]'
             }`}
-            aria-label={`Open ${name} settings, history and text size`}
+            aria-label={`Open ${name} settings, history and how I think`}
           >
             <HavenAvatar
               size="md"
@@ -148,7 +148,7 @@ export const NavMenuDrawer: React.FC<NavMenuDrawerProps> = ({
                 <span className="h-2 w-2 rounded-full bg-[#1D6F52] shrink-0" />
               </div>
               <div className={`text-zinc-600 leading-snug mt-0.5 ${isLarge ? 'text-[13.5px]' : 'text-[12.5px]'}`}>
-                Settings, history &amp; text size
+                Settings, history &amp; how I think
               </div>
             </div>
             <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />

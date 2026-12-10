@@ -1973,6 +1973,82 @@ export class LocalConnectorsStore {
   }
 
   /**
+   * High-signal, deduplicated upcoming calendar digest for the Ideas engine:
+   * - Excludes past events and public holidays
+   * - Collapses multi-leg flights within 48h into ONE concise trip line so a single travel weekend never crowds out other life areas
+   * - Caps to `limit` distinct upcoming items
+   */
+  getIdeasCalendarBrief(userTimeZone?: string, limit = 4, nowMs = Date.now()): string {
+    if (!this.data.enabled.calendar || !this.data.events.length) return '';
+    const tz = sanitizeTimeZone(userTimeZone);
+    const flightRe =
+      /\b(?:flight|flights?|airline|delta|united|american\s+airlines|southwest|jetblue|alaska\s+air|spirit\s+air|frontier\s+air|[A-Z]{2}\s*\d{2,4}|[A-Z]{3}\s*(?:to|->|→|-)\s*[A-Z]{3})\b/i;
+
+    const upcoming = this.data.events
+      .filter((ev) => {
+        if (isPublicHolidayObservance(ev)) return false;
+        const startMs = Date.parse(ev.startIso || ev.start);
+        const endMs = ev.end ? Date.parse(ev.end) : Number.NaN;
+        if (!Number.isNaN(endMs)) return endMs >= nowMs;
+        if (!Number.isNaN(startMs)) return startMs >= nowMs - 2 * 60 * 60 * 1000;
+        return true;
+      })
+      .sort((a, b) => {
+        const ta = Date.parse(a.startIso || a.start) || 0;
+        const tb = Date.parse(b.startIso || b.start) || 0;
+        return ta - tb;
+      });
+
+    const lines: string[] = [];
+    const seenTitleDay = new Set<string>();
+    let i = 0;
+    while (i < upcoming.length && lines.length < limit) {
+      const ev = upcoming[i];
+      const startMs = Date.parse(ev.startIso || ev.start) || 0;
+      const isFlight = flightRe.test(`${ev.title || ''} ${ev.location || ''}`);
+      if (isFlight && startMs > 0) {
+        let clusterCount = 1;
+        let lastMs = startMs;
+        let j = i + 1;
+        while (j < upcoming.length) {
+          const next = upcoming[j];
+          const nextMs = Date.parse(next.startIso || next.start) || 0;
+          if (
+            flightRe.test(`${next.title || ''} ${next.location || ''}`) &&
+            nextMs > 0 &&
+            nextMs - lastMs <= 48 * 60 * 60 * 1000
+          ) {
+            clusterCount += 1;
+            lastMs = nextMs;
+            j += 1;
+          } else {
+            break;
+          }
+        }
+        const win = formatCalendarEventWindow(ev.startIso || ev.start, ev.end, tz);
+        if (clusterCount > 1) {
+          lines.push(`- Upcoming flight trip (${clusterCount} legs starting ${win})`);
+        } else {
+          lines.push(`- ${ev.title} | ${win}${ev.location ? ` | ${ev.location}` : ''}`);
+        }
+        i = j;
+        continue;
+      }
+
+      const dayKey = `${(ev.title || '').trim().toLowerCase()}::${(ev.startIso || ev.start || '').slice(0, 10)}`;
+      if (!seenTitleDay.has(dayKey)) {
+        seenTitleDay.add(dayKey);
+        lines.push(
+          `- ${ev.title} | ${formatCalendarEventWindow(ev.startIso || ev.start, ev.end, tz)}${ev.location ? ` | ${ev.location}` : ''}`
+        );
+      }
+      i += 1;
+    }
+
+    return lines.join('\n');
+  }
+
+  /**
    * Compact recent inbox summary passed into active task/goal follow-ups so Haven notices
    * when an email already updated or resolved an open task!
    * Redacts full snippet BEFORE slicing when `redactFn` is provided so partial tokens never leak!

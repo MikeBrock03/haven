@@ -99,7 +99,7 @@ export interface PrivacyAuditEntry {
   vmExecuted?: string;
 }
 
-export type ActivityCategory = 'task' | 'alert' | 'memory';
+export type ActivityCategory = 'task' | 'approval' | 'alert' | 'memory';
 
 export type ActivityIcon =
   | 'calendar'
@@ -283,7 +283,12 @@ export interface ChatMessage {
   proactiveActions?: ProactiveAction[];
   proactiveActionState?: ProactiveActionState;
   proactiveMeta?: ProactiveMeta;
-  memoryUpdates?: Array<{ op: 'added' | 'updated' | 'deleted'; id: string; title: string }>;
+  memoryUpdates?: Array<{
+    op: 'added' | 'updated' | 'deleted';
+    id: string;
+    title: string;
+    category?: MemoryCategory;
+  }>;
   browserSteps?: Array<{
     id: string;
     label: string;
@@ -380,8 +385,20 @@ export interface BrainSweepSummary {
   merged: number;
 }
 
+export type GuideSection = 'soul' | 'proactive' | 'reflection';
+
+export interface CustomBehaviorRule {
+  id: string;
+  section: GuideSection;
+  text: string;
+  source: 'chat' | 'manual';
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface BrainSnapshot {
   notes: BrainNoteSummary[];
+  customRules?: CustomBehaviorRule[];
   stats: {
     totalNotes: number;
     userNotes: number;

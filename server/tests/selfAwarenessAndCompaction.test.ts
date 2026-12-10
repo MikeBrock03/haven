@@ -1196,17 +1196,19 @@ describe('Modern Encrypted Rolling Conversation Compaction — persistence, pre-
     assert.equal(isHavenSelfQuestion('How many memories are saved?'), true);
     assert.equal(isHavenSelfQuestion('How many notes are saved in my memory?'), true);
 
-    // 2. P2-1, P2-2, P2-5: SELF.md accurate UI menus (synced with Haven Hub redesign), comma-punctuated yes/no, expanded injection parity
+    // 2. P2-1, P2-2, P2-5: SELF.md accurate UI menus (synced with Haven Hub v2 polish), comma-punctuated yes/no, expanded injection parity
     const selfDoc = getSystemSelfPrompt();
     assert.match(selfDoc, /How Haven Is Built/);
-    assert.match(selfDoc, /Memories & Goals/);
+    assert.match(selfDoc, /Goals & Ideas/);
+    assert.match(selfDoc, /How I Think/);
+    assert.match(selfDoc, /Approvals/);
     assert.match(selfDoc, /Settings/);
     assert.match(selfDoc, /History/);
     assert.match(selfDoc, /Connected Apps/);
     assert.match(selfDoc, /Passwords & Logins/);
     assert.match(selfDoc, /Privacy & Account/);
     assert.match(selfDoc, /Backup & New Phone/);
-    assert.doesNotMatch(selfDoc, /Name, Look & Text Size|Goals & Ideas|Saved Logins & Info|Privacy & How It Works/);
+    assert.doesNotMatch(selfDoc, /Name, Look & Text Size|Memories & Goals|Saved Logins & Info|Privacy & How It Works/);
 
     assert.equal(classifyShortYesNo('yes, please'), 'yes');
     assert.equal(classifyShortYesNo('ok, go ahead'), 'yes');
@@ -3382,18 +3384,18 @@ describe('Modern Encrypted Rolling Conversation Compaction — persistence, pre-
     assert.match(selfDoc, /openai\/gpt-oss-120b.*Ideas/i);
     assert.match(selfDoc, /openai\/gpt-oss-20b.*compaction/i);
     assert.match(selfDoc, /qwen\/qwen3\.8-27b/);
-    assert.match(selfDoc, /Memories & Goals/);
-    assert.match(selfDoc, /\*\*List\*\*.*\*\*Visual\*\*/);
+    assert.match(selfDoc, /Goals & Ideas/);
+    assert.match(selfDoc, /Approvals/);
     assert.match(selfDoc, /Banks & Cards/);
     assert.match(selfDoc, /Apple iCloud Calendar/);
     assert.match(selfDoc, /Reminders/);
     assert.match(selfDoc, /Passwords & Logins/);
     assert.match(selfDoc, /Privacy & Account/);
     assert.match(selfDoc, /Backup & New Phone/);
-    assert.match(selfDoc, /How Haven thinks/);
+    assert.match(selfDoc, /How I Think/);
     assert.match(selfDoc, /Aa Standard/);
     assert.match(selfDoc, /AA Large/);
-    assert.doesNotMatch(selfDoc, /Orbit/);
+    assert.doesNotMatch(selfDoc, /Orbit|Visual|Add a like|Memories & Goals/);
     assert.doesNotMatch(selfDoc, /34\.134\.102\.125|10\.128\.0\.3|links-434007/);
 
     // 2. Genuine build / stack / hosting / founding / CEO / age / LLM / privacy / menu questions MUST match isHavenSelfQuestion
@@ -3459,6 +3461,8 @@ describe('Modern Encrypted Rolling Conversation Compaction — persistence, pre-
       'How do I change your name?',
       'Where do I change text size in Haven?',
       'Where do I switch to Ollama in Haven?',
+      'Where is Goals & Ideas?',
+      'Where is How I Think?',
       'Where is Memories & Goals?',
       'How are my bank accounts protected in Haven?',
     ];
@@ -3620,7 +3624,8 @@ describe('Modern Encrypted Rolling Conversation Compaction — persistence, pre-
       // Standalone menu navigation ("Where do I connect Gmail in Haven?") must NOT hijack into connect_prompt!
       await agent.handleUserMessage('Where do I connect Gmail in Haven?');
       assert.equal(seenSys.includes('## How Haven Is Built'), true);
-      assert.equal(seenSys.includes('Memories & Goals'), true);
+      assert.equal(seenSys.includes('Goals & Ideas'), true);
+      assert.equal(seenSys.includes('How I Think'), true);
       const lastMenuMsg = [...agent.getMessages()].reverse().find((m) => m.sender === 'haven');
       assert.equal(lastMenuMsg?.kind, 'text', 'Menu how-to question must reply as chat text, not a connect_prompt hijack');
       assert.equal(seenBrowserSearch, false);
