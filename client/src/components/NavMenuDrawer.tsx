@@ -2,7 +2,8 @@ import React, { useEffect } from 'react';
 import {
   X,
   MessageCircle,
-  BookOpen,
+  Target,
+  Lightbulb,
   LayoutGrid,
   KeyRound,
   ShieldCheck,
@@ -15,7 +16,8 @@ import { HavenAvatar } from './HavenAvatar';
 export type NavDestination =
   | 'chat'
   | 'haven_settings'
-  | 'haven_goals'
+  | 'goals'
+  | 'ideas'
   | 'apps'
   | 'logins'
   | 'privacy';
@@ -78,11 +80,17 @@ export const NavMenuDrawer: React.FC<NavMenuDrawerProps> = ({
       highlightDot: unreadChat && activeDestination !== 'chat',
     },
     {
-      id: 'haven_goals',
-      label: 'Goals & Ideas',
-      subtitle: 'Goals & ways Haven can help',
-      icon: <BookOpen className="w-5 h-5" />,
+      id: 'goals',
+      label: 'Goals',
+      subtitle: 'Your goals & start a new one',
+      icon: <Target className="w-5 h-5" />,
       badge: memoryCount > 0 ? memoryCount : undefined,
+    },
+    {
+      id: 'ideas',
+      label: 'Ideas',
+      subtitle: `Ways ${name} can help right now`,
+      icon: <Lightbulb className="w-5 h-5" />,
     },
     {
       id: 'apps',

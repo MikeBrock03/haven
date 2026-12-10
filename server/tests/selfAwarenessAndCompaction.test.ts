@@ -1199,7 +1199,8 @@ describe('Modern Encrypted Rolling Conversation Compaction — persistence, pre-
     // 2. P2-1, P2-2, P2-5: SELF.md accurate UI menus (synced with Haven Hub v2 polish), comma-punctuated yes/no, expanded injection parity
     const selfDoc = getSystemSelfPrompt();
     assert.match(selfDoc, /How Haven Is Built/);
-    assert.match(selfDoc, /Goals & Ideas/);
+    assert.match(selfDoc, /\*\*Goals\*\*/);
+    assert.match(selfDoc, /\*\*Ideas\*\*/);
     assert.match(selfDoc, /How I Think/);
     assert.match(selfDoc, /Approvals/);
     assert.match(selfDoc, /Settings/);
@@ -3384,7 +3385,8 @@ describe('Modern Encrypted Rolling Conversation Compaction — persistence, pre-
     assert.match(selfDoc, /openai\/gpt-oss-120b.*Ideas/i);
     assert.match(selfDoc, /openai\/gpt-oss-20b.*compaction/i);
     assert.match(selfDoc, /qwen\/qwen3\.8-27b/);
-    assert.match(selfDoc, /Goals & Ideas/);
+    assert.match(selfDoc, /\*\*Goals\*\*/);
+    assert.match(selfDoc, /\*\*Ideas\*\*/);
     assert.match(selfDoc, /Approvals/);
     assert.match(selfDoc, /Banks & Cards/);
     assert.match(selfDoc, /Apple iCloud Calendar/);
@@ -3624,7 +3626,8 @@ describe('Modern Encrypted Rolling Conversation Compaction — persistence, pre-
       // Standalone menu navigation ("Where do I connect Gmail in Haven?") must NOT hijack into connect_prompt!
       await agent.handleUserMessage('Where do I connect Gmail in Haven?');
       assert.equal(seenSys.includes('## How Haven Is Built'), true);
-      assert.equal(seenSys.includes('Goals & Ideas'), true);
+      assert.equal(seenSys.includes('**Goals**'), true);
+      assert.equal(seenSys.includes('**Ideas**'), true);
       assert.equal(seenSys.includes('How I Think'), true);
       const lastMenuMsg = [...agent.getMessages()].reverse().find((m) => m.sender === 'haven');
       assert.equal(lastMenuMsg?.kind, 'text', 'Menu how-to question must reply as chat text, not a connect_prompt hijack');

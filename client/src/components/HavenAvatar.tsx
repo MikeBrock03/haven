@@ -25,7 +25,7 @@ export const AVATAR_AURA: Record<AvatarStyle, string> = {
 };
 
 interface HavenAvatarProps {
-  size?: 'xs' | 'sm' | 'md' | 'lg' | 'xl';
+  size?: 'xs' | 'sm' | 'md' | 'lg' | 'xl' | '2xl';
   pulse?: boolean;
   styleVariant?: AvatarStyle;
   mood?: 'idle' | 'thinking';
@@ -37,6 +37,7 @@ const SIZE_MAP = {
   md: 'h-10 w-10',
   lg: 'h-12 w-12',
   xl: 'h-16 w-16',
+  '2xl': 'h-20 w-20',
 };
 
 /**

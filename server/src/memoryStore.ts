@@ -208,7 +208,7 @@ export function inferGoalArea(title: string, detail = ''): GoalArea {
     return 'relationships';
   }
   if (
-    /\b(read|book|books|guitar|piano|music|paint|draw|sketch|cook|baking|recipe|language|spanish|french|japanese|italian|mandarin|photography|chess|podcast|hobby|hobbies|learn|course|craft|writing|journal|golf|tennis|ski|surf|pottery)\b/i.test(
+    /\b(read|book|books|guitar|piano|music|paint|draw|sketch|cook|baking|recipe|language|spanish|french|japanese|italian|mandarin|photography|chess|podcast|hobby|hobbies|learn|course|craft|writing|journal|golf|tennis|ski|surf|pottery|party|parties|concert|festival|hangout|event|restaurant|dining)\b/i.test(
       blob
     )
   ) {

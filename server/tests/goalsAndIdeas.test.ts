@@ -1875,8 +1875,12 @@ describe('AgentOrchestrator.getOrGenerateIdeas end-to-end behavior', () => {
     const calBrief = connectors.getIdeasCalendarBrief('America/Chicago', 4, nowMs);
     const briefLines = calBrief.split('\n').filter(Boolean);
     assert.equal(briefLines.length, 4, `Expected 4 deduplicated items, got:\n${calBrief}`);
+    assert.equal(calBrief.includes('Yesterday dentist'), false);
     assert.doesNotMatch(calBrief, /Yesterday dentist|Christmas Day|Should be capped out/);
     assert.match(calBrief, /flight trip \(3 legs starting/i);
+    // Casual parties/concerts must classify as Events & Hobbies ('interests'), never Family ('relationships')
+    assert.equal(inferGoalArea('Plan outfit for the Cool is dead party'), 'interests');
+    assert.equal(inferGoalArea('Find live jazz concert tickets Friday'), 'interests');
 
     // 2. Plain-text 180-char goal persists intact across reload, while secrets beyond char 220 are blocked pre-slice
     const longGoalText =

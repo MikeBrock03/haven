@@ -291,7 +291,7 @@ export function computeIdeasContextFingerprint(input: {
     .map((m) => `${m.id}:${m.updatedAt}:${m.status || ''}:${m.goalArea || ''}`)
     .join('|');
   const raw = [
-    'ideas-v2',
+    'ideas-v3',
     input.localDate,
     [...input.connectedIds].sort().join(','),
     [...input.savedSiteNames].sort().join(','),

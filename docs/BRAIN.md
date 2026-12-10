@@ -130,10 +130,10 @@
 ## 6. Live Auto-Synced State
 
 <!-- AUTO-SYNC:START -->
-> Auto-synced from git on `feat/haven-hub-v2-polish` (`32d632d`, 2026-12-09) via `scripts/sync-brain.mjs`.
+> Auto-synced from git on `feat/haven-ux-v3` (`d538b1f`, 2026-12-09) via `scripts/sync-brain.mjs`.
 
 ### Recent Shipped Commits (All Tracks)
-- `32d632d` (2026-12-09) — Haven Hub v2 polish: plain-text goals, relevant ideas, approvals history, conversational How I Think _[client, docs, server-brain, server]_
+- `d538b1f` (2026-12-09) — Haven Hub v2 polish: plain-text goals, relevant ideas, approvals history, conversational How I Think _[client, docs, server-brain, server]_
 - `570b20e` (2026-12-09) — Add secure self-service password reset, 1-tap reset links, and owner reset codes _[client, server, tests]_
 - `cff93ef` (2026-12-09) — Fix Groq 8,000-TPM 413 errors and surface multi-model routing in Settings _[client, docs, scripts, server]_
 - `c36bc14` (2026-12-08) — Expand Haven build self-awareness, self-question triggers, and Haven Hub menu sync _[docs, server-brain, server, tests]_
@@ -152,7 +152,7 @@
 ### Live Codebase Inventory (Tracked / Staged)
 - **Server (`server/src/`, 24):** `activityStore.ts`, `agentOrchestrator.ts`, `brainStore.ts`, `browserDriver.ts`, `citations.ts`, `connectors.ts`, `conversationCompactor.ts`, `cryptoHelper.ts`, `feedbackStore.ts`, `ideasEngine.ts`, `index.ts`, `linkSafety.ts`, `llmProviders.ts`, `locationService.ts`, `memoryStore.ts`, `passwordResetEmail.ts`, `profileStore.ts`, `pushService.ts`, `realIntegrations.ts`, `timeUtils.ts`, `types.ts`, `vault.ts`, `vmManager.ts`, `workspaceManager.ts`
 - **Server (`server/brain/`, 4):** `PROACTIVE.md`, `REFLECTION.md`, `SELF.md`, `SOUL.md`
-- **Client UI (`client/src/components/`, 13):** `BrainInspectorModal.tsx`, `BrowserModal.tsx`, `EditorialBackdrop.tsx`, `FeedbackModal.tsx`, `HavenAvatar.tsx`, `HavenHubView.tsx`, `MemoryView.tsx`, `MessageCards.tsx`, `NavMenuDrawer.tsx`, `OnboardingFlow.tsx`, `RealConnectModal.tsx`, `RichText.tsx`, `WorkspaceViews.tsx`
+- **Client UI (`client/src/components/`, 14):** `BrainInspectorModal.tsx`, `BrowserModal.tsx`, `EditorialBackdrop.tsx`, `FeedbackModal.tsx`, `GoalsView.tsx`, `HavenAvatar.tsx`, `HavenHubView.tsx`, `IdeasView.tsx`, `MessageCards.tsx`, `NavMenuDrawer.tsx`, `OnboardingFlow.tsx`, `RealConnectModal.tsx`, `RichText.tsx`, `WorkspaceViews.tsx`
 - **Desktop Chrome VM Worker (`browser-worker/`):** `package.json`, `provision-vm.sh`, `server.mjs`
 - **Automated Tests (`server/tests/`):** `activityStore.test.ts`, `browserDriver.test.ts`, `citations.test.ts`, `conversationalResilience.test.ts`, `goalsAndIdeas.test.ts`, `memoryAndProactive.test.ts`, `passwordReset.test.ts`, `selfAwarenessAndCompaction.test.ts`
 - **Scripts (`scripts/`):** `deploy-browser-worker.sh`, `deploy-cloud-run.sh`, `dev.mjs`, `haven-supervisor.mjs`, `setup-permanent-tunnel.sh`, `sync-brain.mjs`

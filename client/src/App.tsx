@@ -35,6 +35,8 @@ import { HavenAvatar } from './components/HavenAvatar';
 import { MessageBubble } from './components/MessageCards';
 import { BrowserModal, type InteractiveConnectSession } from './components/BrowserModal';
 import { HavenHubView, type HavenHubTab } from './components/HavenHubView';
+import { GoalsView } from './components/GoalsView';
+import { IdeasView } from './components/IdeasView';
 import {
   ConnectedAppsView,
   SavedLoginsView,
@@ -96,7 +98,7 @@ const DEFAULT_STARTERS = [
   },
 ];
 
-type MainView = 'chat' | 'haven' | 'apps' | 'logins' | 'privacy';
+type MainView = 'chat' | 'haven' | 'goals' | 'ideas' | 'apps' | 'logins' | 'privacy';
 
 const PENDING_CONNECT_PROMPT_STORAGE_KEY = 'haven_pending_connect_prompt';
 const PENDING_CONNECT_PROMPT_TTL_MS = 15 * 60_000;
@@ -339,6 +341,8 @@ export default function App() {
   assistantNameRef.current = profile.assistantName || 'Haven';
   const bottomRef = useRef<HTMLDivElement>(null);
   const chatScrollRef = useRef<HTMLElement>(null);
+  const chatInputRef = useRef<HTMLInputElement>(null);
+  const chatFocusTimerRef = useRef<number | null>(null);
   const messageRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const msgJumpScrollTimerRef = useRef<number | null>(null);
   const msgJumpGuardTimerRef = useRef<number | null>(null);
@@ -445,6 +449,10 @@ export default function App() {
       if (msgHighlightTimerRef.current) {
         window.clearTimeout(msgHighlightTimerRef.current);
         msgHighlightTimerRef.current = null;
+      }
+      if (chatFocusTimerRef.current) {
+        window.clearTimeout(chatFocusTimerRef.current);
+        chatFocusTimerRef.current = null;
       }
       setFocusMemoryId(null);
       setHighlightedMsgId(null);
@@ -3418,12 +3426,29 @@ export default function App() {
       if (msgJumpScrollTimerRef.current) window.clearTimeout(msgJumpScrollTimerRef.current);
       if (msgJumpGuardTimerRef.current) window.clearTimeout(msgJumpGuardTimerRef.current);
       if (msgHighlightTimerRef.current) window.clearTimeout(msgHighlightTimerRef.current);
+      if (chatFocusTimerRef.current) window.clearTimeout(chatFocusTimerRef.current);
     };
   }, []);
 
-  const openHavenHub = (tab: HavenHubTab = 'settings', opts?: { memoryId?: string }) => {
+  const startChatWithTemplate = (promptText: string) => {
+    setInput(promptText);
+    setActiveView('chat');
+    if (chatFocusTimerRef.current) window.clearTimeout(chatFocusTimerRef.current);
+    chatFocusTimerRef.current = window.setTimeout(() => {
+      chatFocusTimerRef.current = null;
+      const el = chatInputRef.current;
+      if (!el) return;
+      el.focus();
+      try {
+        el.setSelectionRange(promptText.length, promptText.length);
+      } catch {
+        // ignore selection errors on older browsers
+      }
+    }, 60);
+  };
+
+  const openHavenHub = (tab: HavenHubTab = 'settings') => {
     setHavenTab(tab);
-    if (opts?.memoryId) setFocusMemoryId(opts.memoryId);
     setActiveView('haven');
     if (tab === 'mind' && !brainSnapshot && !brainLoading) {
       void fetchBrainSnapshot();
@@ -3463,8 +3488,10 @@ export default function App() {
       setActiveView('chat');
     } else if (dest === 'haven_settings') {
       openHavenHub('settings');
-    } else if (dest === 'haven_goals') {
-      openHavenHub('goals');
+    } else if (dest === 'goals') {
+      setActiveView('goals');
+    } else if (dest === 'ideas') {
+      setActiveView('ideas');
     } else if (dest === 'apps') {
       setActiveView('apps');
     } else if (dest === 'logins') {
@@ -3528,11 +3555,7 @@ export default function App() {
   const statusHasLeadingEmoji = /^[\p{Extended_Pictographic}]/u.test(statusText);
 
   const currentNavDestination: NavDestination =
-    activeView === 'haven'
-      ? havenTab === 'goals'
-        ? 'haven_goals'
-        : 'haven_settings'
-      : activeView;
+    activeView === 'haven' ? 'haven_settings' : activeView;
 
   const memoryCategoryById = new Map<string, MemoryCategory>();
   for (const m of memory) {
@@ -3905,8 +3928,8 @@ export default function App() {
                 type="button"
                 onClick={() => openHavenHub('settings')}
                 className="flex flex-col items-center justify-center min-w-0 max-w-[178px] sm:max-w-[260px] group py-0.5 rounded-2xl hover:bg-[#F7F6F1] active:scale-[0.98] transition px-2"
-                title={`Open ${assistantName} settings, history, goals and how I think`}
-                aria-label={`${assistantName} — tap for settings, history, goals and how I think`}
+                title={`Open ${assistantName} settings, history and how I think`}
+                aria-label={`${assistantName} — tap for settings, history and how I think`}
               >
                 <HavenAvatar
                   size="md"
@@ -4065,7 +4088,7 @@ export default function App() {
                         onProactiveAction={handleProactiveAction}
                         onOpenMemory={(memoryId) => {
                           if (memoryId) setFocusMemoryId(memoryId);
-                          openHavenHub('goals');
+                          setActiveView('goals');
                         }}
                       />
                     </div>
@@ -4114,6 +4137,7 @@ export default function App() {
                 className="flex items-center gap-1.5 bg-[#F4F3EE] focus-within:bg-white rounded-full border border-black/[0.1] focus-within:border-[#1D6F52]/60 pl-4 pr-1.5 py-1.5 transition"
               >
                 <input
+                  ref={chatInputRef}
                   type="text"
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
@@ -4177,37 +4201,50 @@ export default function App() {
             activity={activity}
             messages={messages}
             onJumpToMessage={handleJumpToMessage}
-            memory={memory}
-            ideas={ideas}
-            ideasLoading={ideasLoading}
-            ideasError={ideasError}
-            ideasInvalidationSeq={ideasInvalidationSeq}
             brain={brainSnapshot}
-            focusMemoryId={focusMemoryId}
-            onClearFocusMemory={() => setFocusMemoryId(null)}
-            onAddMemory={handleAddMemory}
-            onUpdateMemory={handleUpdateMemory}
-            onDeleteMemory={handleDeleteMemory}
-            onLoadIdeas={handleLoadIdeas}
-            onRefreshIdeas={handleRefreshIdeas}
-            onDismissIdea={handleDismissIdea}
-            onRunIdea={handleRunIdea}
-            onStartChatWithPrompt={(promptText) => {
-              setActiveView('chat');
-              setInput(promptText);
-            }}
-            onSendChatPrompt={(promptText) => {
-              setActiveView('chat');
-              if (waitingReplyRef.current || inFlightCardIdsRef.current.has('__chat_send__')) {
-                setInput(promptText);
-              } else {
-                void sendMessage(promptText);
-              }
-            }}
+            onStartChatWithPrompt={startChatWithTemplate}
             onDeleteCustomRule={handleDeleteCustomRule}
             onResetCustomRules={handleResetCustomRules}
             onSweepBrain={handleSweepBrain}
             onOpenBrainInspector={handleOpenBrainInspector}
+          />
+        ) : activeView === 'goals' ? (
+          <GoalsView
+            items={memory}
+            assistantName={assistantName}
+            largeText={isLarge}
+            unreadChat={unreadProactive}
+            focusMemoryId={focusMemoryId}
+            onClearFocusMemory={() => setFocusMemoryId(null)}
+            onUpdate={handleUpdateMemory}
+            onDelete={handleDeleteMemory}
+            onBackToChat={() => setActiveView('chat')}
+            onStartChatWithPrompt={startChatWithTemplate}
+            onSendChatPrompt={(promptText) => {
+              setActiveView('chat');
+              if (waitingReplyRef.current || inFlightCardIdsRef.current.has('__chat_send__')) {
+                startChatWithTemplate(promptText);
+              } else {
+                void sendMessage(promptText);
+              }
+            }}
+          />
+        ) : activeView === 'ideas' ? (
+          <IdeasView
+            ideas={ideas}
+            ideasLoading={ideasLoading}
+            ideasError={ideasError}
+            ideasInvalidationSeq={ideasInvalidationSeq}
+            memory={memory}
+            assistantName={assistantName}
+            largeText={isLarge}
+            unreadChat={unreadProactive}
+            onLoadIdeas={handleLoadIdeas}
+            onRefreshIdeas={handleRefreshIdeas}
+            onDismissIdea={handleDismissIdea}
+            onRunIdea={handleRunIdea}
+            onSaveAsGoal={handleAddMemory}
+            onBackToChat={() => setActiveView('chat')}
           />
         ) : activeView === 'apps' ? (
           <ConnectedAppsView

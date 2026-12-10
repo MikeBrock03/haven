@@ -37,18 +37,13 @@ import type {
   BrainSnapshot,
   ChatMessage,
   CustomBehaviorRule,
-  GoalArea,
   GuideSection,
-  HavenIdea,
   IntegrationReadiness,
-  MemoryCategory,
-  MemoryItem,
   UserProfile,
 } from '../types';
 import { AVATAR_OPTIONS, HavenAvatar } from './HavenAvatar';
-import { MemoryView } from './MemoryView';
 
-export type HavenHubTab = 'settings' | 'history' | 'goals' | 'mind';
+export type HavenHubTab = 'settings' | 'history' | 'mind';
 
 interface HavenHubViewProps {
   activeTab: HavenHubTab;
@@ -70,43 +65,9 @@ interface HavenHubViewProps {
   activity: ActivityItem[];
   messages: ChatMessage[];
   onJumpToMessage?: (messageId: string) => void;
-  // Memory, Goals & Ideas props
-  memory: MemoryItem[];
-  ideas?: HavenIdea[];
-  ideasLoading?: boolean;
-  ideasError?: string | null;
-  ideasInvalidationSeq?: number;
+  // How I Think props
   brain: BrainSnapshot | null;
-  focusMemoryId?: string | null;
-  onClearFocusMemory?: () => void;
-  onAddMemory: (input: {
-    category: MemoryCategory;
-    title: string;
-    detail: string;
-    goalArea?: GoalArea;
-    subject?: string;
-    relevantDate?: string;
-  }) => Promise<void>;
-  onUpdateMemory: (
-    id: string,
-    patch: {
-      category?: MemoryCategory;
-      title?: string;
-      detail?: string;
-      goalArea?: GoalArea | null;
-      subject?: string | null;
-      relevantDate?: string | null;
-      status?: 'active' | 'done' | null;
-      needsDetail?: string | null;
-    }
-  ) => Promise<void>;
-  onDeleteMemory: (id: string) => Promise<void>;
-  onLoadIdeas?: () => Promise<void>;
-  onRefreshIdeas?: () => Promise<void>;
-  onDismissIdea?: (id: string) => Promise<void>;
-  onRunIdea?: (idea: HavenIdea) => Promise<void>;
   onStartChatWithPrompt?: (promptText: string) => void;
-  onSendChatPrompt?: (promptText: string) => void;
   onDeleteCustomRule?: (id: string) => Promise<void>;
   onResetCustomRules?: (section: GuideSection | 'all') => Promise<void>;
   onSweepBrain?: () => Promise<{ deleted: number; updated: number; linked: number; merged: number }>;
@@ -659,15 +620,6 @@ function getMindGuides(assistantName: string): MindGuideMeta[] {
   ];
 }
 
-const MIND_CHAT_STARTERS = [
-  { label: 'Shorter replies', text: 'From now on, keep your replies ' },
-  { label: 'Language', text: 'From now on, always talk to me in ' },
-  { label: 'Alerts', text: 'Change when you alert me: ' },
-  { label: 'Double-checking', text: 'Change how you double-check things: ' },
-];
-
-const MIND_STARTER_SET = new Set(MIND_CHAT_STARTERS.map((s) => s.text.trim().toLowerCase()));
-
 function formatLastOrganized(iso?: string): string | null {
   if (!iso) return null;
   const ts = Date.parse(iso);
@@ -765,23 +717,8 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
   activity,
   messages,
   onJumpToMessage,
-  memory,
-  ideas = [],
-  ideasLoading = false,
-  ideasError = null,
-  ideasInvalidationSeq = 0,
   brain,
-  focusMemoryId = null,
-  onClearFocusMemory,
-  onAddMemory,
-  onUpdateMemory,
-  onDeleteMemory,
-  onLoadIdeas,
-  onRefreshIdeas,
-  onDismissIdea,
-  onRunIdea,
   onStartChatWithPrompt,
-  onSendChatPrompt,
   onDeleteCustomRule,
   onResetCustomRules,
   onSweepBrain,
@@ -811,12 +748,10 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
   const [draftAvatarStyle, setDraftAvatarStyle] = useState<AvatarStyle>(profile.avatarStyle || 'doorway');
   const [savingIdentity, setSavingIdentity] = useState(false);
 
-  // History filter + Goals focus
+  // History filter
   const [historyFilter, setHistoryFilter] = useState<'all' | 'task' | 'approval' | 'alert'>('all');
-  const [internalFocusMemoryId, setInternalFocusMemoryId] = useState<string | null>(null);
 
   // How I Think tab state
-  const [mindDraft, setMindDraft] = useState('');
   const [mindError, setMindError] = useState<string | null>(null);
   const [openGuideIds, setOpenGuideIds] = useState<Set<string>>(() => new Set(['soul']));
   const [confirmDeleteRuleId, setConfirmDeleteRuleId] = useState<string | null>(null);
@@ -826,7 +761,6 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
   const [organizing, setOrganizing] = useState(false);
   const [organizeNotice, setOrganizeNotice] = useState<string | null>(null);
   const [organizeError, setOrganizeError] = useState<string | null>(null);
-  const mindInputRef = useRef<HTMLTextAreaElement | null>(null);
   const autoOpenedGuideSectionsRef = useRef<Set<string>>(new Set(['soul']));
   const organizeTimerRef = useRef<number | null>(null);
   const organizeSeqRef = useRef<number>(0);
@@ -892,19 +826,14 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
     }
   }, [profile.userName, profile.assistantName, profile.avatarStyle, editIdentityOpen]);
 
-  const hasPendingMemoryFocusRef = useRef<boolean>(false);
-  hasPendingMemoryFocusRef.current = Boolean(focusMemoryId || internalFocusMemoryId);
-
-  // Reset scroll & clear transient saved pill ONLY when switching tabs (never when focusMemoryId clears!)
+  // Reset scroll & clear transient saved pill when switching tabs
   useEffect(() => {
     setSavedNotice(null);
     if (savedTimerRef.current) {
       window.clearTimeout(savedTimerRef.current);
       savedTimerRef.current = null;
     }
-    if (!(activeTab === 'goals' && hasPendingMemoryFocusRef.current)) {
-      contentScrollRef.current?.scrollTo({ top: 0 });
-    }
+    contentScrollRef.current?.scrollTo({ top: 0 });
   }, [activeTab]);
 
   // Escape closes Name & Look sheet cleanly
@@ -1070,42 +999,6 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
     });
   };
 
-  const handleMindStarterClick = (starterText: string) => {
-    setMindError(null);
-    const trimmed = mindDraft.trim().toLowerCase();
-    const shouldInsert = !trimmed || MIND_STARTER_SET.has(trimmed);
-    const nextText = shouldInsert ? starterText : mindDraft;
-    if (shouldInsert) setMindDraft(nextText);
-    window.requestAnimationFrame(() => {
-      const el = mindInputRef.current;
-      if (!el) return;
-      el.focus();
-      try {
-        el.setSelectionRange(nextText.length, nextText.length);
-      } catch {
-        // ignore
-      }
-    });
-  };
-
-  const handleSubmitMindPrompt = (e?: React.FormEvent) => {
-    e?.preventDefault();
-    const clean = mindDraft.replace(/\s+/g, ' ').trim();
-    if (!clean) return;
-    if (MIND_STARTER_SET.has(clean.toLowerCase())) {
-      setMindError('Finish your sentence so Haven knows what to change.');
-      mindInputRef.current?.focus();
-      return;
-    }
-    setMindError(null);
-    setMindDraft('');
-    if (onSendChatPrompt) {
-      onSendChatPrompt(clean);
-    } else if (onStartChatWithPrompt) {
-      onStartChatWithPrompt(clean);
-    }
-  };
-
   const handleDeleteRule = async (id: string) => {
     if (!onDeleteCustomRule || deletingRuleIds.has(id)) return;
     setConfirmDeleteRuleId(null);
@@ -1221,11 +1114,8 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
   const tabs: Array<{ id: HavenHubTab; label: string }> = [
     { id: 'settings', label: 'Settings' },
     { id: 'history', label: 'History' },
-    { id: 'goals', label: 'Goals' },
     { id: 'mind', label: 'How I Think' },
   ];
-
-  const effectiveFocusMemoryId = focusMemoryId || internalFocusMemoryId;
 
   return (
     <div className="flex-1 flex flex-col min-h-0 bg-white relative">
@@ -1243,13 +1133,13 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
         </div>
       )}
 
-      {/* Unified Single Compact Top Bar (~56px, replaces chat header — zero double headers!) */}
-      <header className="shrink-0 bg-white/95 backdrop-blur-md border-b border-black/[0.06] px-3.5 sm:px-5 pt-2.5 pb-2.5 space-y-2.5 z-20">
-        <div className="flex items-center justify-between gap-2">
+      {/* Native Profile Header: Big Tappable Avatar + Name Below (Single Edit Trigger, 3 Clean Tabs) */}
+      <header className="shrink-0 bg-white/95 backdrop-blur-md border-b border-black/[0.06] px-3.5 sm:px-5 pt-2.5 pb-3 space-y-3 z-20">
+        <div className="relative flex flex-col items-center">
           <button
             type="button"
             onClick={handleLeaveToChat}
-            className="min-h-[44px] px-3.5 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] text-[#18181B] font-semibold text-[14.5px] inline-flex items-center gap-1.5 transition shrink-0"
+            className="absolute top-0 left-0 min-h-[44px] px-3.5 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] text-[#18181B] font-semibold text-[14.5px] inline-flex items-center gap-1.5 transition"
             aria-label={unreadChat ? 'Back to chat — new message waiting' : 'Back to chat'}
           >
             <ArrowLeft className="w-4 h-4 stroke-[2.2]" />
@@ -1262,42 +1152,45 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
             )}
           </button>
 
-          {/* Tappable Center Avatar + Name */}
+          {/* Big Tappable Avatar Icon (ONLY edit trigger for appearance & name) */}
           <button
             type="button"
             onClick={openIdentitySheet}
-            className="min-h-[44px] min-w-0 px-2.5 py-1 rounded-full hover:bg-[#F5F4F0] flex items-center gap-2 transition"
+            className="relative group rounded-full p-1 hover:bg-[#F5F4F0] active:scale-[0.97] transition focus:outline-none focus-visible:ring-2 focus-visible:ring-[#146C4B]"
             title={`Edit ${displayAssistant}’s name and look`}
-            aria-label={`${displayAssistant} — tap to edit name and look`}
+            aria-label={`Edit ${displayAssistant}’s name and look`}
           >
             <HavenAvatar
-              size="sm"
+              size="2xl"
               styleVariant={profile.avatarStyle}
               mood={isWorking ? 'thinking' : 'idle'}
             />
-            <span className={`font-semibold text-[#18181B] truncate ${isLarge ? 'text-[18px]' : 'text-[16px]'}`}>
-              {displayAssistant}
+            <span
+              aria-hidden="true"
+              className="absolute bottom-1 right-1 z-10 h-7 w-7 rounded-full bg-white border border-black/[0.12] shadow-sm text-[#18181B] group-hover:bg-[#EEF6F1] group-hover:text-[#146C4B] flex items-center justify-center transition"
+            >
+              <Pencil className="w-3.5 h-3.5 stroke-[2.2]" />
             </span>
-            <span className="h-2 w-2 rounded-full bg-[#1D6F52] shrink-0" />
           </button>
 
-          {/* Explicit >=44px Edit pill so changing Name & Look is unmistakable */}
-          <button
-            type="button"
-            onClick={openIdentitySheet}
-            className="min-h-[44px] px-3.5 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] text-[#18181B] font-semibold text-[14px] inline-flex items-center gap-1.5 transition shrink-0"
-            aria-label="Edit name and look"
-          >
-            <Pencil className="w-3.5 h-3.5 stroke-[2.2]" />
-            <span>Edit</span>
-          </button>
+          {/* Name Below Big Avatar (plain heading, not a second duplicate button) */}
+          <div className="mt-1.5 flex items-center justify-center gap-1.5 max-w-[240px]">
+            <h1
+              className={`font-semibold tracking-[-0.02em] text-[#18181B] truncate ${
+                isLarge ? 'text-[21px]' : 'text-[19px]'
+              }`}
+            >
+              {displayAssistant}
+            </h1>
+            <span className="h-2 w-2 rounded-full bg-[#1D6F52] shrink-0" aria-hidden="true" />
+          </div>
         </div>
 
-        {/* 4 Clean Proportional Tabs (fits cleanly on 1 line at 375px + AA Large!) */}
+        {/* 3 Clean Equal-Width Tabs: Settings | History | How I Think */}
         <div
           role="tablist"
           aria-label={`${displayAssistant} sections`}
-          className="flex items-center gap-0.5 p-1 rounded-full bg-[#F2F1EC] border border-black/[0.04]"
+          className="grid grid-cols-3 gap-1 p-1 rounded-2xl bg-[#F2F1EC] border border-black/[0.04]"
         >
           {tabs.map((t) => {
             const active = activeTab === t.id;
@@ -1308,11 +1201,11 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                 aria-selected={active}
                 type="button"
                 onClick={() => handleTabSwitch(t.id)}
-                className={`flex-auto min-w-0 min-h-[44px] px-1.5 sm:px-2 rounded-full font-semibold transition whitespace-nowrap ${
+                className={`min-h-[44px] px-2 rounded-xl font-semibold transition whitespace-nowrap ${
                   active
                     ? 'bg-white text-[#18181B] shadow-[0_2px_8px_rgba(24,24,27,0.08)]'
                     : 'text-zinc-600 hover:text-zinc-900'
-                } ${isLarge ? 'text-[14px]' : 'text-[13.5px]'}`}
+                } ${isLarge ? 'text-[15px]' : 'text-[14px]'}`}
               >
                 {t.label}
               </button>
@@ -1721,8 +1614,8 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
         {/* TAB 2: HISTORY (Tasks, Approvals, Alerts — zero Memory clutter!) */}
         {activeTab === 'history' && (
           <div className="space-y-4">
-            {/* 4 Crisp Proportional Filters: All | Tasks | Approvals | Alerts */}
-            <div className="flex items-center gap-1.5">
+            {/* 4 Clean Segmented Filters: All | Tasks | Approvals | Alerts */}
+            <div className="flex items-center gap-1 p-1 rounded-2xl bg-[#F2F1EC] border border-black/[0.04]">
               {(
                 [
                   { id: 'all', label: 'All' },
@@ -1737,10 +1630,10 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                     key={f.id}
                     type="button"
                     onClick={() => setHistoryFilter(f.id)}
-                    className={`flex-auto min-w-0 min-h-[44px] px-1.5 sm:px-2 rounded-full font-semibold transition whitespace-nowrap ${
+                    className={`flex-auto min-w-0 min-h-[44px] px-1.5 sm:px-2 rounded-xl font-semibold transition whitespace-nowrap ${
                       active
-                        ? 'bg-[#18181B] text-white'
-                        : 'bg-[#F5F4F0] text-zinc-700 hover:bg-[#EAE8E0]'
+                        ? 'bg-white text-[#18181B] shadow-[0_2px_8px_rgba(24,24,27,0.08)]'
+                        : 'text-zinc-600 hover:text-zinc-900'
                     } ${isLarge ? 'text-[14px]' : 'text-[13.5px]'}`}
                   >
                     {f.label}
@@ -1852,107 +1745,32 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
           </div>
         )}
 
-        {/* TAB 3: GOALS & IDEAS (Plain-text Goals + Relevant Ideas) */}
-        {activeTab === 'goals' && (
-          <MemoryView
-            items={memory}
-            ideas={ideas}
-            ideasLoading={ideasLoading}
-            ideasError={ideasError}
-            ideasInvalidationSeq={ideasInvalidationSeq}
-            assistantName={displayAssistant}
-            largeText={isLarge}
-            focusMemoryId={effectiveFocusMemoryId}
-            onClearFocusMemory={() => {
-              setInternalFocusMemoryId(null);
-              onClearFocusMemory?.();
-            }}
-            onAdd={onAddMemory}
-            onUpdate={onUpdateMemory}
-            onDelete={onDeleteMemory}
-            onLoadIdeas={onLoadIdeas}
-            onRefreshIdeas={onRefreshIdeas}
-            onDismissIdea={onDismissIdea}
-            onRunIdea={onRunIdea}
-            onStartChatWithPrompt={onStartChatWithPrompt}
-            onSendChatPrompt={onSendChatPrompt}
-          />
-        )}
-
-        {/* TAB 4: HOW I THINK (Dedicated, 100% Customizable by Talking to Haven!) */}
+        {/* TAB 3: HOW I THINK (Customizable by Talking in Main Chat — Zero Extra Text Inputs or Pills!) */}
         {activeTab === 'mind' && (
           <div className="space-y-4">
-            {/* Plain-Text Conversational Customization Box */}
-            <form
-              onSubmit={handleSubmitMindPrompt}
-              className="rounded-[24px] bg-[#FAF9F6] border border-black/[0.07] p-4 space-y-3"
-            >
+            <div className="rounded-[24px] bg-[#FAF9F6] border border-black/[0.07] p-4 space-y-3">
               <div className="space-y-1">
-                <label
-                  htmlFor="hub-mind-input"
-                  className={`block font-semibold text-[#18181B] ${isLarge ? 'text-[18px]' : 'text-[16px]'}`}
-                >
+                <h2 className={`font-semibold text-[#18181B] ${isLarge ? 'text-[18px]' : 'text-[16px]'}`}>
                   How {displayAssistant} thinks
-                </label>
+                </h2>
                 <p className={`text-zinc-600 leading-relaxed ${isLarge ? 'text-[15px]' : 'text-[13.5px]'}`}>
-                  Everything here is customizable — just tell {displayAssistant} how you want it to talk, alert you, or double-check things.
+                  Everything here is customizable — just tell {displayAssistant} in chat how you want it to talk, alert you, or double-check things.
                 </p>
               </div>
 
-              <textarea
-                id="hub-mind-input"
-                ref={mindInputRef}
-                rows={2}
-                value={mindDraft}
-                onChange={(e) => {
-                  setMindDraft(e.target.value);
-                  if (mindError) setMindError(null);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                    e.preventDefault();
-                    handleSubmitMindPrompt();
-                  }
-                }}
-                placeholder={`e.g. Keep answers under 3 sentences, don’t use emojis, or always talk to me in Spanish…`}
-                className={`w-full min-h-[74px] px-4 py-3 rounded-2xl bg-white border border-black/[0.13] focus:border-[#1D6F52] text-[#18181B] placeholder:text-zinc-500 outline-none resize-none transition ${
-                  isLarge ? 'text-[17px]' : 'text-[15.5px]'
-                }`}
-              />
-
-              <div className="flex flex-wrap gap-1.5">
-                {MIND_CHAT_STARTERS.map((st) => {
-                  const activeStart = mindDraft.trim().toLowerCase().startsWith(st.text.trim().toLowerCase());
-                  return (
-                    <button
-                      key={st.label}
-                      type="button"
-                      onClick={() => handleMindStarterClick(st.text)}
-                      className={`min-h-[44px] px-3.5 py-2 rounded-full text-[13.5px] font-semibold border transition ${
-                        activeStart
-                          ? 'bg-[#18181B] text-white border-[#18181B]'
-                          : 'bg-white text-[#18181B] border-black/[0.09] hover:border-[#1D6F52]/50 hover:bg-[#EEF6F1]/60'
-                      }`}
-                    >
-                      {st.label}
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div className="flex justify-end">
+              {onStartChatWithPrompt && (
                 <button
-                  type="submit"
-                  disabled={!mindDraft.trim()}
-                  className="min-h-[44px] px-5 rounded-full bg-[#18181B] hover:bg-[#1D6F52] disabled:opacity-45 text-white text-[14.5px] font-semibold inline-flex items-center gap-1.5 transition"
+                  type="button"
+                  onClick={() => onStartChatWithPrompt('Change how you work for me: ')}
+                  className="w-full min-h-[46px] px-4 rounded-2xl bg-[#146C4B] hover:bg-[#0F553B] text-white text-[14.5px] font-semibold inline-flex items-center justify-center gap-2 transition"
                 >
-                  <MessageCircle className="w-4 h-4" />
-                  <span>Tell {displayAssistant}</span>
+                  <MessageCircle className="w-4 h-4 shrink-0" />
+                  <span>Customize in chat</span>
                 </button>
-              </div>
+              )}
 
               {mindError && <p className="text-[13.5px] font-medium text-rose-700">{mindError}</p>}
-            </form>
+            </div>
 
             {/* Live Customizable Guide Cards */}
             <div className="space-y-2.5">
