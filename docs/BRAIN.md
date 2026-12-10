@@ -130,9 +130,10 @@
 ## 6. Live Auto-Synced State
 
 <!-- AUTO-SYNC:START -->
-> Auto-synced from git on `feat/haven-ux-v3` (`d538b1f`, 2026-12-09) via `scripts/sync-brain.mjs`.
+> Auto-synced from git on `main` (`037dfab`, 2026-12-09) via `scripts/sync-brain.mjs`.
 
 ### Recent Shipped Commits (All Tracks)
+- `037dfab` (2026-12-09) — Refine Goals & Ideas side-menu views, chat-first goal sheet, better groupings, and single big-avatar Haven Hub _[client, docs, server-brain, server]_
 - `d538b1f` (2026-12-09) — Haven Hub v2 polish: plain-text goals, relevant ideas, approvals history, conversational How I Think _[client, docs, server-brain, server]_
 - `570b20e` (2026-12-09) — Add secure self-service password reset, 1-tap reset links, and owner reset codes _[client, server, tests]_
 - `cff93ef` (2026-12-09) — Fix Groq 8,000-TPM 413 errors and surface multi-model routing in Settings _[client, docs, scripts, server]_
@@ -147,7 +148,6 @@
 - `9fdd8e3` (2026-12-06) — Harden conversational context resilience, autonomous site resourcefulness, and domain/VM safety _[client, docs, server-brain, server]_
 - `89ddd7b` (2026-12-04) — Add Track A browser VM, VLM vision routing, and cross-site 2FA lessons to docs/LESSONS_LEARNED.md _[docs]_
 - `41fae33` (2026-12-04) — Add workspace-wide docs/LESSONS_LEARNED.md and wire into AGENTS, BRAIN, hooks, and blind-review skill _[sync-hooks, docs, scripts]_
-- `71c2dad` (2026-12-04) — Format clean human-readable 2FA prompts without raw page nav chrome _[docs, server, tests]_
 
 ### Live Codebase Inventory (Tracked / Staged)
 - **Server (`server/src/`, 24):** `activityStore.ts`, `agentOrchestrator.ts`, `brainStore.ts`, `browserDriver.ts`, `citations.ts`, `connectors.ts`, `conversationCompactor.ts`, `cryptoHelper.ts`, `feedbackStore.ts`, `ideasEngine.ts`, `index.ts`, `linkSafety.ts`, `llmProviders.ts`, `locationService.ts`, `memoryStore.ts`, `passwordResetEmail.ts`, `profileStore.ts`, `pushService.ts`, `realIntegrations.ts`, `timeUtils.ts`, `types.ts`, `vault.ts`, `vmManager.ts`, `workspaceManager.ts`

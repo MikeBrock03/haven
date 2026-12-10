@@ -52,6 +52,7 @@ import {
   generateMorningBriefing,
   generatePersonalizedIdeas,
   generateProactiveMessage,
+  isBroadResearchOrShoppingQuery,
   planBrowserStep,
   routeUserTurn,
   runGroqBrowserSearch,
@@ -1973,11 +1974,60 @@ function rankSearchResults(
     .map((s) => s.r);
 }
 
-function looksBlockedOrEmpty(text: string): boolean {
-  const t = text.trim();
+export function looksBlockedOrEmpty(text: string): boolean {
+  const t = String(text || '').trim();
   if (t.length < 140) return true;
-  return /(access denied|403 forbidden|just a moment|one last step|verifying you'?re not a bot|please verify you are a human|verify you are human|complete the challenge|protected by altcha|switch to traditional captcha|unusual traffic|enable javascript|bots use duckduckgo|bots are using duckduckgo|select all squares|verify you are not a bot|something went wrong|an error occurred|temporarily unavailable|service unavailable|too many requests|rate limit exceeded|bad gateway|gateway timeout|no results found)/i.test(
-    t.slice(0, 750)
+  const head = t.slice(0, 1500);
+  // Hard bot/WAF/Cloudflare/PerimeterX/Akamai interstitial signatures (match regardless of trailing boilerplate length)
+  const hardBlockRe =
+    /(access denied|403 forbidden|just a moment|attention required!?\s*\|\s*cloudflare|cloudflare ray id|checking your browser|performing security verification|enable javascript and cookies to continue|pardon our interruption|press\s*(?:&|and)\s*hold|one last step|verifying you'?re not a bot|please verify you are a human|verify you are human|confirm you are human|verify you are not a bot|complete the (?:security )?challenge|protected by altcha|switch to traditional captcha|our systems have detected unusual traffic|bots (?:use|are using) duckduckgo|select all squares|before you continue to google|reference #18\.|request blocked|are you a robot)/i;
+  if (hardBlockRe.test(head)) return true;
+  // Softer error/block phrases gated by short body length so real articles mentioning Cloudflare/CAPTCHA never false-positive!
+  if (t.length < 1800) {
+    const softBlockRe =
+      /(captcha|unusual traffic|enable javascript|something went wrong|an error occurred|temporarily unavailable|service unavailable|too many requests|rate limit exceeded|bad gateway|gateway timeout|no results found|bot protection|human verification|security check)/i;
+    if (softBlockRe.test(t.slice(0, 1200))) return true;
+  }
+  return false;
+}
+
+function normalizeUrlForDedup(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    return `${u.origin}${u.pathname}`.replace(/\/+$/, '').toLowerCase();
+  } catch {
+    return String(rawUrl || '').replace(/\/+$/, '').toLowerCase();
+  }
+}
+
+export function mergeUniqueSearchResults(
+  existing: SearchResultItem[],
+  incoming: SearchResultItem[],
+  blockedDomains?: Set<string>
+): SearchResultItem[] {
+  const seen = new Set<string>();
+  const merged: SearchResultItem[] = [];
+  const pushIfNew = (item: SearchResultItem) => {
+    if (!item?.url || !/^https?:\/\//i.test(item.url)) return;
+    const host = safeHostFromUrl(item.url);
+    if (blockedDomains?.has(host)) return;
+    const key = normalizeUrlForDedup(item.url);
+    if (seen.has(key)) return;
+    seen.add(key);
+    merged.push({ ...item, index: merged.length + 1 });
+  };
+  for (const r of existing) pushIfNew(r);
+  for (const r of incoming) pushIfNew(r);
+  return merged.slice(0, 24);
+}
+
+function isWeakOrGiveUpReply(text: string): boolean {
+  const t = String(text || '').trim();
+  if (t.length < 35) return true;
+  const hasRichBullets = (t.match(/^\s*[-•*]\s+\*\*/gm) || []).length >= 2 && t.length >= 260;
+  if (hasRichBullets) return false;
+  return /(?:couldn['’]t find|did not find|didn['’]t find|unable to (?:find|access|load|complete)|cannot (?:access|load|verify)|blocked (?:by|access)|cloudflare|bot (?:check|protection)|try (?:checking|searching|visiting)|you can (?:check|search|visit|try)|something went wrong|no (?:listings|results) (?:were )?found|i opened the page|sources provided)/i.test(
+    t
   );
 }
 
@@ -3347,7 +3397,7 @@ function isTimeSensitiveLiveQuery(goal: string): boolean {
   );
 }
 
-function friendlyErrorText(err: unknown, fallback = 'Something went wrong — please try again in a moment.'): string {
+export function friendlyErrorText(err: unknown, fallback = 'Something went wrong — please try again in a moment.'): string {
   const msg = err instanceof Error ? err.message : String(err || '');
   if (/ECONNREFUSED|fetch failed|Couldn’t reach|timed?\s*out|aborted|\(429\)|rate limit|tokens per minute|\(502\)|\(503\)|\(504\)/i.test(msg)) {
     return 'Haven’s assistant is momentarily busy — give it a second and try again.';
@@ -3359,7 +3409,7 @@ function friendlyErrorText(err: unknown, fallback = 'Something went wrong — pl
   ) {
     return 'That website reloaded unexpectedly while I was checking it — try asking again and I’ll take a fresh look.';
   }
-  if (/model did not return valid json|synthesis error|assess error|route error|empty .* reply/i.test(msg)) {
+  if (/model did not return valid json|tool_use_failed|tool choice is none|json_validate_failed|failed to generate json|synthesis error|assess error|route error|empty .* reply/i.test(msg)) {
     return 'Haven hit a temporary hiccup thinking through that — send your message once more and I’ll get it right.';
   }
   return fallback;
@@ -15402,15 +15452,40 @@ export class AgentOrchestrator {
 
       // 3. Native Groq live web search (120B `openai/gpt-oss-120b` -> fallback `openai/gpt-oss-20b` with `browser_search`):
       // Zero Cloud Run datacenter CAPTCHAs, zero Playwright navigation crashes, persists across multiple pages natively!
+      const isBroadResearch = isBroadResearchOrShoppingQuery(goal);
       if (taskKind === 'lookup' && !userRequestedExactSite) {
         triedGroqSearch = true;
         this.setActivity(topStatus);
-        const groqSearch = await runGroqBrowserSearch(config, {
+        let groqSearch = await runGroqBrowserSearch(config, {
           goal: externalSearchGoal,
           userTimeZone: this.profile.getTimeZone(),
           locationLabel: safeLocationSummary,
           redactFn: citationRedactFn,
+          thorough: isBroadResearch,
         });
+        // For broad multi-option shopping/research queries (cars, apartments, products, travel, local services),
+        // if the first sweep came back thin (< 2 sources and < 280 chars), do ONE deeper complementary sweep
+        // across alternative marketplaces/sources before replying!
+        if (
+          groqSearch?.answer &&
+          isBroadResearch &&
+          (groqSearch.sources?.length || 0) < 2 &&
+          groqSearch.answer.length < 280
+        ) {
+          const deeper = await runGroqBrowserSearch(config, {
+            goal: externalSearchGoal,
+            userTimeZone: this.profile.getTimeZone(),
+            locationLabel: safeLocationSummary,
+            redactFn: citationRedactFn,
+            priorContext: groqSearch.answer,
+            thorough: true,
+            focusAngle:
+              'Dig deeper across 3+ additional independent marketplaces, listings, or reputable US sources to give concrete options with real prices and key details.',
+          });
+          if (deeper?.answer && deeper.answer.length > groqSearch.answer.length) {
+            groqSearch = deeper;
+          }
+        }
         if (groqSearch?.answer) {
           this.pushMessage({
             sender: 'haven',
@@ -15539,10 +15614,11 @@ export class AgentOrchestrator {
       }
     }
 
-    // FAST, SMART LOOKUP PIPELINE:
-    // For read-only everyday lookups (scores, weather, hours, prices, news), avoid burning multiple
-    // slow LLM clicks just to navigate search -> read instant card + top authoritative US page(s) -> synthesize cleanly!
+    // FAST, SMART, RELENTLESS LOOKUP PIPELINE:
+    // Reads instant card + top authoritative non-blocked US page(s), auto-pivots past Cloudflare/WAF walls,
+    // merges leads across searches, and persists up to 5 verification rounds before synthesizing cleanly!
     if (taskKind === 'lookup') {
+      const lookupBlockedDomains = new Set<string>();
       let initialCtx = braveApiSearch
         ? {
             url: 'https://search.brave.com',
@@ -15561,8 +15637,65 @@ export class AgentOrchestrator {
       let { redacted: initialSafe } = config.redactPiiBeforeModel
         ? this.vault.redactTextForModel(initialCtx.visibleText)
         : { redacted: initialCtx.visibleText };
-      if (!braveApiSearch && !looksBlockedOrEmpty(initialSafe)) {
+      const initialBlocked = !braveApiSearch && looksBlockedOrEmpty(initialSafe);
+      if (initialBlocked && initialCtx.url && !isSearchEngineUrl(initialCtx.url)) {
+        lookupBlockedDomains.add(safeHostFromUrl(initialCtx.url));
+      } else if (!braveApiSearch && !initialBlocked) {
         gatheredPages.push({ url: initialCtx.url, title: initialCtx.title, text: initialSafe });
+      }
+
+      // If an explicitly requested direct site (e.g. cars.com) hit Cloudflare/anti-bot right away,
+      // IMMEDIATELY rescue via multi-source Groq live search (or pivot to web search on local Ollama)
+      // instead of giving up!
+      if (initialBlocked && !isSearchEngineUrl(initialCtx.url)) {
+        if (!triedGroqSearch) {
+          triedGroqSearch = true;
+          const rescuedExact = await runGroqBrowserSearch(config, {
+            goal: externalSearchGoal,
+            userTimeZone: this.profile.getTimeZone(),
+            locationLabel: safeLocationSummary,
+            redactFn: citationRedactFn,
+            excludeDomains: [...lookupBlockedDomains],
+            thorough: true,
+          });
+          if (rescuedExact?.answer) {
+            this.pushMessage({
+              sender: 'haven',
+              kind: 'text',
+              text: rescuedExact.answer,
+              ...(rescuedExact.citations?.length
+                ? { citations: rescuedExact.citations, citationMarks: rescuedExact.citationMarks }
+                : {}),
+              ...(offerLocationPrompt ? { locationPrompt: true } : {}),
+            });
+            return;
+          }
+        }
+        if (cleanQuery) {
+          const altStepId = 'lookup-alt-search';
+          steps.push({ id: altStepId, label: `Searching alternative sites`, status: 'running' });
+          syncCard();
+          try {
+            const altFrame = await this.vm.searchWeb(cleanQuery);
+            steps[steps.length - 1] = {
+              id: altStepId,
+              label: `Searched alternative sites`,
+              status: 'done',
+              url: altFrame.url,
+            };
+            syncCard(altFrame);
+            initialCtx = await this.vm.extractPageContext();
+            initialSafe = config.redactPiiBeforeModel
+              ? this.vault.redactTextForModel(initialCtx.visibleText).redacted
+              : initialCtx.visibleText;
+            if (!looksBlockedOrEmpty(initialSafe)) {
+              gatheredPages.push({ url: initialCtx.url, title: initialCtx.title, text: initialSafe });
+            }
+          } catch {
+            steps[steps.length - 1].status = 'done';
+            syncCard();
+          }
+        }
       }
 
       // GENERAL SELF-HEALING FOR DIRECT LANDING PAGES:
@@ -15688,6 +15821,7 @@ export class AgentOrchestrator {
               : { redacted: pageCtx.visibleText };
 
             const pageBlocked = looksBlockedOrEmpty(pageSafe);
+            if (pageBlocked) lookupBlockedDomains.add(host);
             steps[steps.length - 1] = {
               id: stepId,
               label: pageBlocked ? `Skipped ${displayLabel}` : `Checked ${displayLabel}`,
@@ -15706,10 +15840,13 @@ export class AgentOrchestrator {
           }
         }
 
-        // If #1 was blocked/paywalled, fall back through the next up to 2 ranked results automatically
-        for (let fbIdx = toVisit.length; !loadedGoodPage && fbIdx < Math.min(ranked.length, toVisit.length + 2); fbIdx++) {
+        // If #1 was blocked/paywalled, fall back through up to 4 ranked results from DIFFERENT non-blocked domains automatically
+        let fallbackTries = 0;
+        for (let fbIdx = toVisit.length; !loadedGoodPage && fbIdx < ranked.length && fallbackTries < 4; fbIdx++) {
           const fallback = ranked[fbIdx];
           const host = safeHostFromUrl(fallback.url);
+          if (lookupBlockedDomains.has(host)) continue;
+          fallbackTries += 1;
           const stepId = `lookup-fallback-${fbIdx}`;
           steps.push({ id: stepId, label: `Checking ${host}`, status: 'running' });
           syncCard();
@@ -15720,6 +15857,7 @@ export class AgentOrchestrator {
               ? this.vault.redactTextForModel(pageCtx.visibleText)
               : { redacted: pageCtx.visibleText };
             const pageBlocked = looksBlockedOrEmpty(pageSafe);
+            if (pageBlocked) lookupBlockedDomains.add(host);
             steps[steps.length - 1] = {
               id: stepId,
               label: pageBlocked ? `Skipped ${host}` : `Checked ${host}`,
@@ -15738,16 +15876,22 @@ export class AgentOrchestrator {
         }
       }
 
-      // GENERAL SELF-VERIFYING LOOKUP LOOP (Assess -> Self-Correct -> Answer, max 2 refinement rounds):
-      // Instead of blindly trusting page #1, Haven verifies whether the gathered pages truly answer
-      // the user's exact question (entity, scope, metric). If not, it opens a better unvisited result
-      // or runs a sharper search — working generally across ANY topic with zero hardcoded hacks!
-      let availableResults: SearchResultItem[] = initialCtx.searchResults || [];
+      // GENERAL SELF-VERIFYING LOOKUP LOOP (Assess -> Self-Correct -> Answer, up to 5 rounds):
+      // Instead of blindly trusting page #1 or giving up after 1 block, Haven verifies whether the gathered
+      // pages truly answer the user's exact question, merges leads across searches, skips blocked domains,
+      // and keeps digging across alternative sources until it delivers real results!
+      let availableResults: SearchResultItem[] = mergeUniqueSearchResults(
+        [],
+        initialCtx.searchResults || [],
+        lookupBlockedDomains
+      );
       const visitedUrls: string[] = gatheredPages.map((p) => p.url);
       let checkedOpenApis = false;
 
       const openAndCollectUrl = async (targetUrl: string, label: string) => {
         visitedUrls.push(targetUrl);
+        const targetHost = safeHostFromUrl(targetUrl);
+        if (lookupBlockedDomains.has(targetHost)) return false;
         const stepId = `lookup-refine-${visitedUrls.length}`;
         steps.push({ id: stepId, label: `Checking ${label}`, status: 'running' });
         syncCard();
@@ -15758,6 +15902,7 @@ export class AgentOrchestrator {
             ? this.vault.redactTextForModel(pageCtx.visibleText)
             : { redacted: pageCtx.visibleText };
           const pageBlocked = looksBlockedOrEmpty(pageSafe);
+          if (pageBlocked) lookupBlockedDomains.add(targetHost);
           steps[steps.length - 1] = {
             id: stepId,
             label: pageBlocked ? `Skipped ${label}` : `Checked ${label}`,
@@ -15780,11 +15925,13 @@ export class AgentOrchestrator {
       let finalCitations: MessageCitation[] | undefined;
       let finalCitationMarks: InlineCitationMark[] | undefined;
       const timeSensitiveQuery = isTimeSensitiveLiveQuery(goal);
-      for (let round = 0; round < 3; round++) {
+      const maxLookupRounds = 5;
+      for (let round = 0; round < maxLookupRounds; round++) {
         let validPages = gatheredPages.filter((p) => !looksBlockedOrEmpty(p.text));
+        const isFinalAttempt = round === maxLookupRounds - 1;
 
         // If Playwright sites were blocked/empty and we haven't tried Groq native browser_search yet,
-        // rescue with live Groq search BEFORE falling back to static Wikipedia!
+        // rescue with thorough multi-source Groq search BEFORE falling back to static Wikipedia!
         if (validPages.length === 0 && !triedGroqSearch) {
           triedGroqSearch = true;
           const rescued = await runGroqBrowserSearch(config, {
@@ -15792,6 +15939,8 @@ export class AgentOrchestrator {
             userTimeZone: this.profile.getTimeZone(),
             locationLabel: safeLocationSummary,
             redactFn: citationRedactFn,
+            excludeDomains: [...lookupBlockedDomains],
+            thorough: true,
           });
           if (rescued?.answer) {
             finalAnswer = rescued.answer;
@@ -15804,7 +15953,7 @@ export class AgentOrchestrator {
         // Only query encyclopedic Wikipedia/DDG fallback for non-time-sensitive reference queries
         // when the user didn't ask for a specific live site!
         if (
-          (validPages.length === 0 || round === 2) &&
+          (validPages.length === 0 || isFinalAttempt) &&
           !checkedOpenApis &&
           !timeSensitiveQuery &&
           !userRequestedExactSite
@@ -15819,7 +15968,7 @@ export class AgentOrchestrator {
           validPages = gatheredPages.filter((p) => !looksBlockedOrEmpty(p.text));
         }
 
-        if (validPages.length === 0 && round === 2) {
+        if (validPages.length === 0 && isFinalAttempt) {
           syncCard(undefined, true);
           this.pushMessage({
             sender: 'haven',
@@ -15829,18 +15978,18 @@ export class AgentOrchestrator {
           return;
         }
 
-        // Persist across up to 3 verification rounds: never short-circuit Round 0 just because a page has >=800 chars!
-        const isFinalAttempt = round === 2;
+        // Persist across verification rounds: never short-circuit Round 0 just because a page has >=800 chars!
         if (isFinalAttempt) {
           this.setActivity('✍️ Writing your reply…');
         } else {
           this.setActivity(topStatus);
         }
 
+        const unblockedAvailable = availableResults.filter((r) => !lookupBlockedDomains.has(safeHostFromUrl(r.url)));
         const assessment = await assessAndSynthesizeLookup(config, {
           goal,
           pages: validPages,
-          availableResults,
+          availableResults: unblockedAvailable,
           visitedUrls,
           isFinalAttempt,
           userTimeZone: this.profile.getTimeZone(),
@@ -15858,7 +16007,7 @@ export class AgentOrchestrator {
         // Self-correct using the model's chosen nextAction!
         const act = assessment.nextAction;
         if (act?.type === 'open_result') {
-          const picked = availableResults.find((r) => r.index === act.index);
+          const picked = unblockedAvailable.find((r) => r.index === act.index);
           if (picked && !visitedUrls.includes(picked.url)) {
             const host = safeHostFromUrl(picked.url);
             await openAndCollectUrl(picked.url, host);
@@ -15877,7 +16026,11 @@ export class AgentOrchestrator {
                 title: `Brave Search: ${refinedQuery}`,
                 text: braveRefined.summaryText,
               });
-              availableResults = braveRefined.results;
+              availableResults = mergeUniqueSearchResults(
+                availableResults,
+                braveRefined.results,
+                lookupBlockedDomains
+              );
             } else {
               try {
                 await this.vm.searchWeb(refinedQuery);
@@ -15889,15 +16042,19 @@ export class AgentOrchestrator {
                   gatheredPages.push({ url: sCtx.url, title: sCtx.title, text: sSafe });
                 }
                 if (sCtx.searchResults.length > 0) {
-                  availableResults = sCtx.searchResults;
+                  availableResults = mergeUniqueSearchResults(
+                    availableResults,
+                    sCtx.searchResults,
+                    lookupBlockedDomains
+                  );
                 }
               } catch {
                 // non-fatal
               }
             }
-            // Open the #1 unvisited ranked result from the refined search immediately
+            // Open the #1 unvisited non-blocked ranked result from the refined search immediately
             const rankedNext = rankSearchResults(availableResults, refinedQuery, goal).filter(
-              (r) => !visitedUrls.includes(r.url)
+              (r) => !visitedUrls.includes(r.url) && !lookupBlockedDomains.has(safeHostFromUrl(r.url))
             );
             if (rankedNext[0]) {
               const host = safeHostFromUrl(rankedNext[0].url);
@@ -15907,9 +16064,9 @@ export class AgentOrchestrator {
           }
         }
 
-        // If no specific action matched, try the next highest-ranked unvisited result automatically
+        // If no specific action matched, try the next highest-ranked unvisited non-blocked result automatically
         const nextUnvisited = rankSearchResults(availableResults, cleanQuery, goal).find(
-          (r) => !visitedUrls.includes(r.url)
+          (r) => !visitedUrls.includes(r.url) && !lookupBlockedDomains.has(safeHostFromUrl(r.url))
         );
         if (nextUnvisited) {
           const host = safeHostFromUrl(nextUnvisited.url);
@@ -15923,7 +16080,7 @@ export class AgentOrchestrator {
           const citedFinal = await synthesizeCitedWebAnswer(config, {
             goal,
             pages: validPages,
-            extraSources: availableResults.slice(0, 6).map((r) => ({
+            extraSources: unblockedAvailable.slice(0, 8).map((r) => ({
               url: r.url,
               title: r.title,
               snippet: r.snippet,
@@ -15966,7 +16123,50 @@ export class AgentOrchestrator {
 
     let prematureDoneNudges = 0;
     let readOnlyAskNudges = 0;
+    let researchNudges = 0;
     let stepUpTwoFactorAttempts = 0;
+    const isPublicActionTask = !siteTarget && !readOnlyNavigation;
+    const actionBlockedDomains = new Set<string>();
+    const visitedActionUrlKeys = new Set<string>();
+    let accumulatedActionResults: SearchResultItem[] = [];
+    let autoPivots = 0;
+    let consecutivePlanErrors = 0;
+
+    const pickNextUnvisitedPublicLead = (): SearchResultItem | undefined => {
+      const ranked = rankSearchResults(accumulatedActionResults, cleanQuery || externalSearchGoal, goal);
+      const candidates = ranked.filter((r) => {
+        const host = safeHostFromUrl(r.url);
+        return !actionBlockedDomains.has(host) && !visitedActionUrlKeys.has(normalizeUrlForDedup(r.url));
+      });
+      // Strongly prefer a domain we haven't already visited yet so Haven explores diverse sites!
+      const visitedHosts = new Set(
+        gatheredPages.filter((p) => !isSearchEngineUrl(p.url)).map((p) => safeHostFromUrl(p.url))
+      );
+      return candidates.find((c) => !visitedHosts.has(safeHostFromUrl(c.url))) || candidates[0];
+    };
+
+    const rescuePublicActionViaGroqSearch = async (
+      validPages: Array<{ url: string; title: string; text: string }>
+    ) => {
+      if (!isPublicActionTask || triedGroqSearch || !externalSearchGoal) return null;
+      triedGroqSearch = true;
+      this.setActivity('🔍 Searching more sources…');
+      const priorSummary = validPages
+        .filter((p) => !isSearchEngineUrl(p.url))
+        .slice(-3)
+        .map((p) => `${p.title || safeHostFromUrl(p.url)}: ${p.text.slice(0, 260)}`)
+        .join('\n')
+        .slice(0, 900);
+      return runGroqBrowserSearch(config, {
+        goal: externalSearchGoal,
+        userTimeZone: this.profile.getTimeZone(),
+        locationLabel: safeLocationSummary,
+        redactFn: citationRedactFn,
+        excludeDomains: [...actionBlockedDomains],
+        priorContext: priorSummary || undefined,
+        thorough: true,
+      }).catch(() => null);
+    };
 
     const deriveSiteTargetFromUrl = (rawUrl: string): SiteLoginTarget => {
       let host = '';
@@ -16265,7 +16465,98 @@ export class AgentOrchestrator {
         const safeTitle = config.redactPiiBeforeModel
           ? this.vault.redactTextForModel(ctx.title || '').redacted
           : ctx.title;
-        if (safeText.trim()) {
+        if (ctx.url) {
+          visitedActionUrlKeys.add(normalizeUrlForDedup(ctx.url));
+        }
+        if (isPublicActionTask && ctx.searchResults.length > 0) {
+          accumulatedActionResults = mergeUniqueSearchResults(
+            accumulatedActionResults,
+            ctx.searchResults,
+            actionBlockedDomains
+          );
+        }
+
+        const currentOnSearchEngine = isSearchEngineUrl(ctx.url);
+        const currentPageBlocked =
+          isPublicActionTask &&
+          ((!currentOnSearchEngine && looksBlockedOrEmpty(safeText)) ||
+            (currentOnSearchEngine && ctx.searchResults.length === 0 && looksBlockedOrEmpty(safeText)));
+
+        if (currentPageBlocked) {
+          const blockedHost = safeHostFromUrl(ctx.url);
+          if (!currentOnSearchEngine && blockedHost && blockedHost !== 'website') {
+            actionBlockedDomains.add(blockedHost);
+            accumulatedActionResults = accumulatedActionResults.filter(
+              (r) => safeHostFromUrl(r.url) !== blockedHost
+            );
+          }
+          if (steps.length > 0 && !currentOnSearchEngine) {
+            steps[steps.length - 1] = {
+              ...steps[steps.length - 1],
+              label: `Skipped ${blockedHost} (blocked)`,
+              status: 'done',
+            };
+          }
+          stepsHistory.push(
+            currentOnSearchEngine
+              ? 'Search page hit a bot check — immediately pivoting to another search provider or source.'
+              : `${blockedHost} blocked automated access (Cloudflare/bot check) — NEVER retry ${blockedHost}; immediately pivot to a different site.`
+          );
+
+          // Fast deterministic auto-pivot past Cloudflare/WAF walls without wasting an LLM turn!
+          if (!fromProactiveAction && autoPivots < 5 && stepNum < maxSteps) {
+            const nextLead = pickNextUnvisitedPublicLead();
+            if (nextLead) {
+              autoPivots += 1;
+              const nextHost = safeHostFromUrl(nextLead.url);
+              const pivotId = `pivot-${stepNum}-${autoPivots}`;
+              steps.push({ id: pivotId, label: `Trying ${nextHost}`, status: 'running' });
+              syncCard();
+              try {
+                const pivotFrame = await this.vm.navigate(nextLead.url, `Opened ${nextHost}`);
+                visitedActionUrlKeys.add(normalizeUrlForDedup(nextLead.url));
+                steps[steps.length - 1] = {
+                  id: pivotId,
+                  label: `Checked ${nextHost}`,
+                  status: 'done',
+                  url: pivotFrame.url,
+                };
+                stepsHistory.push(`Auto-pivoted past ${blockedHost} to ${sanitizeStepUrl(nextLead.url)}`);
+                syncCard(pivotFrame);
+                continue;
+              } catch {
+                actionBlockedDomains.add(nextHost);
+                steps[steps.length - 1] = { id: pivotId, label: `Skipped ${nextHost}`, status: 'done' };
+                syncCard();
+                continue;
+              }
+            } else if (pastQueries.length === 0 && (cleanQuery || externalSearchGoal)) {
+              autoPivots += 1;
+              const fallbackQ = cleanQuery || scrubExternalQuery(externalSearchGoal);
+              if (fallbackQ) {
+                const pivotId = `pivot-search-${stepNum}`;
+                steps.push({ id: pivotId, label: `Searching alternative sites`, status: 'running' });
+                syncCard();
+                try {
+                  const sFrame = await this.vm.searchWeb(fallbackQ);
+                  pastQueries.push(fallbackQ);
+                  steps[steps.length - 1] = {
+                    id: pivotId,
+                    label: `Searched alternative sites`,
+                    status: 'done',
+                    url: sFrame.url,
+                  };
+                  stepsHistory.push(`Auto-pivoted past ${blockedHost} to web search: ${sanitizeStepText(fallbackQ)}`);
+                  syncCard(sFrame);
+                  continue;
+                } catch {
+                  steps[steps.length - 1].status = 'done';
+                  syncCard();
+                }
+              }
+            }
+          }
+        } else if (safeText.trim()) {
           const existingIdx = gatheredPages.findIndex((p) => p.url === ctx.url);
           const entry = { url: ctx.url, title: safeTitle, text: safeText };
           if (existingIdx >= 0) gatheredPages[existingIdx] = entry;
@@ -16301,25 +16592,73 @@ export class AgentOrchestrator {
           config.redactPiiBeforeModel && config.provider !== 'local_ollama' && rawStepLoc
             ? this.vault.redactTextForModel(rawStepLoc).redacted
             : rawStepLoc;
-        const plan = await planBrowserStep(config, {
-          goal,
-          taskKind,
-          readOnlyNavigation,
-          navigationHint,
-          stepsHistory,
-          url: ctx.url,
-          title: safeTitle,
-          visibleText: safeText,
-          elements: safeElements,
-          screenshotDataUrl: frameForModel?.screenshotDataUrl,
-          vaultManifest: readOnlyNavigation ? '' : this.vault.getPromptManifest(),
-          memoryContext,
-          connectorsContext,
-          stepNumber: stepNum,
-          maxSteps,
-          userTimeZone: this.profile.getTimeZone(),
-          locationLabel: safeStepLoc,
-        });
+
+        const unvisitedLeadsForPlanner = isPublicActionTask
+          ? rankSearchResults(accumulatedActionResults, cleanQuery || externalSearchGoal, goal)
+              .filter(
+                (r) =>
+                  !actionBlockedDomains.has(safeHostFromUrl(r.url)) &&
+                  !visitedActionUrlKeys.has(normalizeUrlForDedup(r.url))
+              )
+              .slice(0, 6)
+              .map((r) => ({ title: r.title, url: r.url, snippet: r.snippet }))
+          : undefined;
+
+        let plan;
+        try {
+          plan = await planBrowserStep(config, {
+            goal,
+            taskKind,
+            readOnlyNavigation,
+            navigationHint,
+            blockedDomains: isPublicActionTask ? [...actionBlockedDomains] : undefined,
+            unvisitedLeads: unvisitedLeadsForPlanner,
+            currentPageBlocked,
+            stepsHistory,
+            url: ctx.url,
+            title: safeTitle,
+            visibleText: safeText,
+            elements: safeElements,
+            screenshotDataUrl: frameForModel?.screenshotDataUrl,
+            vaultManifest: readOnlyNavigation ? '' : this.vault.getPromptManifest(),
+            memoryContext,
+            connectorsContext,
+            stepNumber: stepNum,
+            maxSteps,
+            userTimeZone: this.profile.getTimeZone(),
+            locationLabel: safeStepLoc,
+          });
+          consecutivePlanErrors = 0;
+        } catch (planErr) {
+          consecutivePlanErrors += 1;
+          console.warn(
+            `[Orchestrator] planBrowserStep error on step ${stepNum}/${maxSteps}:`,
+            this.sanitizeErrorForLog(planErr)
+          );
+          if (isPublicActionTask && !fromProactiveAction && consecutivePlanErrors < 2 && stepNum < maxSteps) {
+            const nextLead = pickNextUnvisitedPublicLead();
+            if (nextLead) {
+              const nextHost = safeHostFromUrl(nextLead.url);
+              const recId = `recover-${stepNum}`;
+              steps.push({ id: recId, label: `Checking ${nextHost}`, status: 'running' });
+              syncCard();
+              try {
+                const recFrame = await this.vm.navigate(nextLead.url, `Opened ${nextHost}`);
+                visitedActionUrlKeys.add(normalizeUrlForDedup(nextLead.url));
+                steps[steps.length - 1] = { id: recId, label: `Checked ${nextHost}`, status: 'done', url: recFrame.url };
+                stepsHistory.push(`Recovered cleanly and opened ${sanitizeStepUrl(nextLead.url)}`);
+                syncCard(recFrame);
+              } catch {
+                steps[steps.length - 1].status = 'done';
+                syncCard();
+              }
+            }
+            continue;
+          }
+          // Break cleanly into post-loop synthesis + Groq live-search rescue instead of throwing "Something went wrong"!
+          stepsHistory.push('Switching to final synthesis and live web search rescue after a planner hiccup.');
+          break;
+        }
 
         const act = plan.action;
 
@@ -16369,7 +16708,50 @@ export class AgentOrchestrator {
             }
           }
 
-          let pagesForSynthesis = gatheredPages;
+          // Anti-laziness persistence guard for public shopping/research tasks:
+          // Never accept a premature give-up / blocked message while unvisited non-blocked sources or steps remain!
+          const validDirectPublicPages = isPublicActionTask
+            ? gatheredPages.filter((p) => !isSearchEngineUrl(p.url) && !looksBlockedOrEmpty(p.text))
+            : [];
+          if (
+            isPublicActionTask &&
+            !fromProactiveAction &&
+            researchNudges < 2 &&
+            stepNum < maxSteps - 2 &&
+            (isWeakOrGiveUpReply(candidateDoneMsg) ||
+              (isBroadResearchOrShoppingQuery(goal) && validDirectPublicPages.length === 0))
+          ) {
+            researchNudges += 1;
+            const nextLead = pickNextUnvisitedPublicLead();
+            if (nextLead) {
+              const nextHost = safeHostFromUrl(nextLead.url);
+              const nudgeId = `nudge-open-${stepNum}`;
+              steps.push({ id: nudgeId, label: `Checking ${nextHost}`, status: 'running' });
+              syncCard();
+              try {
+                const nFrame = await this.vm.navigate(nextLead.url, `Opened ${nextHost}`);
+                visitedActionUrlKeys.add(normalizeUrlForDedup(nextLead.url));
+                steps[steps.length - 1] = { id: nudgeId, label: `Checked ${nextHost}`, status: 'done', url: nFrame.url };
+                stepsHistory.push(
+                  `Don't give up yet — opened another reputable source (${sanitizeStepUrl(nextLead.url)}). Keep gathering concrete results!`
+                );
+                syncCard(nFrame);
+                continue;
+              } catch {
+                actionBlockedDomains.add(nextHost);
+                steps[steps.length - 1] = { id: nudgeId, label: `Skipped ${nextHost}`, status: 'done' };
+              }
+            }
+            stepsHistory.push(
+              `Don't stop yet — try a DIFFERENT reputable website or a sharper search query (avoiding blocked domains: ${[...actionBlockedDomains].join(', ') || 'none'}) to gather concrete options and details for the user.`
+            );
+            syncCard();
+            continue;
+          }
+
+          let pagesForSynthesis = isPublicActionTask
+            ? gatheredPages.filter((p) => !looksBlockedOrEmpty(p.text))
+            : gatheredPages;
           if (siteTarget) {
             const expectedBase = normalizeBaseDomain(siteTarget.domain);
             const finalOnSite = Boolean(ctx.url && normalizeBaseDomain(ctx.url) === expectedBase);
@@ -16391,34 +16773,84 @@ export class AgentOrchestrator {
             }
           }
 
-          const finalFrame = await this.vm.captureFrame('Done', config.redactPiiBeforeModel);
+          const finalFrame = await this.vm.captureFrame('Done', config.redactPiiBeforeModel).catch(() => undefined);
           syncCard(finalFrame, true);
 
+          if (this.vm.getState().status !== 'takeover') {
+            await this.vm.shred('Task finished — private browser closed').catch(() => {});
+          }
+
           const candidateMsg = String(act.finalMessage || '').trim();
+          // If Playwright hit Cloudflare/blocks or yielded a weak/thin answer on a public task,
+          // rescue automatically with thorough multi-source Groq browser_search!
+          if (
+            isPublicActionTask &&
+            (isWeakOrGiveUpReply(candidateMsg) ||
+              (isBroadResearchOrShoppingQuery(goal) && validDirectPublicPages.length === 0))
+          ) {
+            const rescued = await rescuePublicActionViaGroqSearch(pagesForSynthesis);
+            if (rescued?.answer) {
+              this.pushMessage({
+                sender: 'haven',
+                kind: 'text',
+                text: rescued.answer,
+                ...(rescued.citations?.length
+                  ? { citations: rescued.citations, citationMarks: rescued.citationMarks }
+                  : {}),
+                ...(offerLocationPrompt ? { locationPrompt: true } : {}),
+              });
+              return;
+            }
+          }
+
           const shouldSynthesizeRichAnswer =
             pagesForSynthesis.length > 0 &&
             (readOnlyNavigation ||
               candidateMsg.length < 35 ||
+              isWeakOrGiveUpReply(candidateMsg) ||
               /check the (official )?site|step in yourself|put in|i opened the page|sources provided|let me know how your|if you share/i.test(
                 candidateMsg
               ));
-          const answer = shouldSynthesizeRichAnswer
-            ? await synthesizeWebAnswer(config, {
+          let answer = candidateMsg;
+          let citations: MessageCitation[] | undefined;
+          let citationMarks: InlineCitationMark[] | undefined;
+          if (shouldSynthesizeRichAnswer) {
+            if (isPublicActionTask) {
+              const citedRes = await synthesizeCitedWebAnswer(config, {
+                goal,
+                pages: pagesForSynthesis,
+                extraSources: accumulatedActionResults.slice(0, 8).map((r) => ({
+                  url: r.url,
+                  title: r.title,
+                  snippet: r.snippet,
+                })),
+                conversationContext,
+                userTimeZone: this.profile.getTimeZone(),
+                locationLabel: safeLocationSummary,
+                redactFn: citationRedactFn,
+              }).catch(() => null);
+              if (citedRes?.text) {
+                answer = citedRes.text;
+                citations = citedRes.citations;
+                citationMarks = citedRes.citationMarks;
+              }
+            } else {
+              answer = await synthesizeWebAnswer(config, {
                 goal,
                 pages: pagesForSynthesis,
                 conversationContext,
                 userTimeZone: this.profile.getTimeZone(),
                 locationLabel: safeLocationSummary,
-              })
-            : candidateMsg;
-
-          if (this.vm.getState().status !== 'takeover') {
-            await this.vm.shred('Task finished — private browser closed').catch(() => {});
+              });
+            }
           }
+
           this.pushMessage({
             sender: 'haven',
             kind: 'text',
-            text: answer,
+            text: answer || "I checked online, though I couldn’t pull enough verified details right now — try asking again or tell me a specific preference to focus on.",
+            ...(citations?.length && citationMarks?.length ? { citations, citationMarks } : {}),
+            ...(offerLocationPrompt ? { locationPrompt: true } : {}),
           });
           return;
         }
@@ -16591,6 +17023,7 @@ export class AgentOrchestrator {
         let newFrame;
         try {
           if (act.type === 'navigate' && act.url) {
+            const navHost = safeHostFromUrl(act.url);
             if (readOnlyNavigation && !isAllowedReadOnlyUrl(act.url, siteTarget?.domain || '')) {
               steps[steps.length - 1].privacyTag = 'Blocked';
               stepsHistory.push(
@@ -16601,6 +17034,21 @@ export class AgentOrchestrator {
               stepsHistory.push(
                 `Blocked off-domain navigation to ${sanitizeStepUrl(act.url)} outside ${siteTarget.domain}`
               );
+            } else if (isPublicActionTask && actionBlockedDomains.has(navHost)) {
+              const altLead = !fromProactiveAction ? pickNextUnvisitedPublicLead() : undefined;
+              if (altLead) {
+                const altHost = safeHostFromUrl(altLead.url);
+                steps[steps.length - 1].label = `Checking ${altHost}`;
+                syncCard();
+                newFrame = await this.vm.navigate(altLead.url, `Opened ${altHost}`);
+                visitedActionUrlKeys.add(normalizeUrlForDedup(altLead.url));
+                stepsHistory.push(`Skipped blocked ${navHost} and opened ${sanitizeStepUrl(altLead.url)}`);
+              } else {
+                steps[steps.length - 1].label = `Skipped ${navHost} (blocked)`;
+                stepsHistory.push(
+                  `Refused to retry blocked domain ${navHost} — pick a DIFFERENT site or run a fresh search.`
+                );
+              }
             } else {
               newFrame = await this.vm.navigate(act.url, plan.userUpdate);
               stepsHistory.push(`Navigated to ${sanitizeStepUrl(act.url)}`);
@@ -16619,15 +17067,20 @@ export class AgentOrchestrator {
               const isRedundant =
                 ctx.searchResults.length > 0 && pastQueries.some((prev) => queryOverlap(prev, q) >= 0.6);
               if (isRedundant) {
-                // Avoid wasting a step re-searching the same query — open the best non-soccer/non-spam result directly!
+                // Avoid wasting a step re-searching the same query — open the best unvisited non-blocked result directly!
                 const best =
+                  pickNextUnvisitedPublicLead() ||
                   ctx.searchResults.find(
-                    (r) => !/livescore|flashscore|goal\.com|bet|odds/i.test(r.url)
-                  ) || ctx.searchResults[0];
-                const host = new URL(best.url).hostname.replace(/^www\./, '');
+                    (r) =>
+                      !/livescore|flashscore|goal\.com|bet|odds/i.test(r.url) &&
+                      !actionBlockedDomains.has(safeHostFromUrl(r.url))
+                  ) ||
+                  ctx.searchResults[0];
+                const host = safeHostFromUrl(best.url);
                 steps[steps.length - 1].label = `Checking ${host}`;
                 syncCard();
                 newFrame = await this.vm.navigate(best.url, `Opened ${host}`);
+                visitedActionUrlKeys.add(normalizeUrlForDedup(best.url));
                 stepsHistory.push(`Opened top result: ${sanitizeStepUrl(best.url)}`);
               } else {
                 steps[steps.length - 1].label = `Searching “${q}”`;
@@ -17033,7 +17486,7 @@ export class AgentOrchestrator {
         const finalSafeTitle = config.redactPiiBeforeModel
           ? this.vault.redactTextForModel(finalCtx.title || '').redacted
           : finalCtx.title;
-        if (finalText.trim()) {
+        if (finalText.trim() && (!isPublicActionTask || !looksBlockedOrEmpty(finalText))) {
           const existingIdx = gatheredPages.findIndex((p) => p.url === finalCtx.url);
           const entry = { url: finalCtx.url, title: finalSafeTitle, text: finalText };
           if (existingIdx >= 0) gatheredPages[existingIdx] = entry;
@@ -17073,7 +17526,7 @@ export class AgentOrchestrator {
         ? gatheredPages.filter(
             (p) => Boolean(p.url && normalizeBaseDomain(p.url) === normalizeBaseDomain(siteTarget.domain))
           )
-        : gatheredPages;
+        : gatheredPages.filter((p) => !looksBlockedOrEmpty(p.text));
 
       if (stoppedOnDisallowedUrl && (!readOnlyNavigation || finalSynthesisPages.length === 0)) {
         this.pushMessage({
@@ -17084,15 +17537,80 @@ export class AgentOrchestrator {
         return;
       }
 
+      // If this was a public web task and Playwright ran into blocks, planner errors, or thin coverage,
+      // automatically rescue via thorough multi-source Groq browser_search so the user STILL gets real results!
+      const validFinalDirectPages = finalSynthesisPages.filter((p) => !isSearchEngineUrl(p.url));
+      if (
+        isPublicActionTask &&
+        (validFinalDirectPages.length === 0 ||
+          consecutivePlanErrors >= 2 ||
+          (isBroadResearchOrShoppingQuery(goal) && actionBlockedDomains.size >= 1 && validFinalDirectPages.length < 2))
+      ) {
+        const rescued = await rescuePublicActionViaGroqSearch(finalSynthesisPages);
+        if (rescued?.answer) {
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: rescued.answer,
+            ...(rescued.citations?.length
+              ? { citations: rescued.citations, citationMarks: rescued.citationMarks }
+              : {}),
+            ...(offerLocationPrompt ? { locationPrompt: true } : {}),
+          });
+          return;
+        }
+      }
+
       if (finalSynthesisPages.length === 0) {
         this.pushMessage({
           sender: 'haven',
           kind: 'text',
           text: siteTarget
             ? `I couldn’t read the updated page details from ${siteTarget.siteName} right now — please ask me again in a moment and I’ll check it fresh.`
-            : 'I couldn’t load the page details right now — please ask me again in a moment and I’ll retry.',
+            : 'The websites I tried were blocked or didn’t load cleanly right now — try asking again in a moment or share a specific site or detail you’d like me to focus on.',
         });
         return;
+      }
+
+      if (isPublicActionTask) {
+        const citedFinal = await synthesizeCitedWebAnswer(config, {
+          goal,
+          pages: finalSynthesisPages,
+          extraSources: accumulatedActionResults.slice(0, 8).map((r) => ({
+            url: r.url,
+            title: r.title,
+            snippet: r.snippet,
+          })),
+          conversationContext,
+          userTimeZone: this.profile.getTimeZone(),
+          locationLabel: safeLocationSummary,
+          redactFn: citationRedactFn,
+        }).catch(() => null);
+        if (citedFinal?.text) {
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: citedFinal.text,
+            ...(citedFinal.citations?.length && citedFinal.citationMarks?.length
+              ? { citations: citedFinal.citations, citationMarks: citedFinal.citationMarks }
+              : {}),
+            ...(offerLocationPrompt ? { locationPrompt: true } : {}),
+          });
+          return;
+        }
+        const emergencyRescue = await rescuePublicActionViaGroqSearch(finalSynthesisPages);
+        if (emergencyRescue?.answer) {
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: emergencyRescue.answer,
+            ...(emergencyRescue.citations?.length
+              ? { citations: emergencyRescue.citations, citationMarks: emergencyRescue.citationMarks }
+              : {}),
+            ...(offerLocationPrompt ? { locationPrompt: true } : {}),
+          });
+          return;
+        }
       }
 
       const synthesized = await synthesizeWebAnswer(config, {

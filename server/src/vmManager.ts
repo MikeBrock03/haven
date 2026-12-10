@@ -769,7 +769,7 @@ export class EphemeralVMManager {
     ];
 
     const blockedRe =
-      /(http error 5|isn't working|access denied|403 forbidden|just a moment|one last step|verifying you'?re not a bot|please verify you are a human|verify you are human|complete the challenge|protected by altcha|switch to traditional captcha|captcha|unusual traffic|our systems have detected unusual traffic|enable javascript|before you continue to google|bots use duckduckgo|bots are using duckduckgo|select all squares|verify you are not a bot|something went wrong|an error occurred|temporarily unavailable|service unavailable|too many requests|rate limit exceeded|bad gateway|gateway timeout)/i;
+      /(http error 5|isn't working|access denied|403 forbidden|just a moment|attention required!?\s*\|\s*cloudflare|cloudflare ray id|checking your browser|performing security verification|pardon our interruption|press\s*(?:&|and)\s*hold|reference #18\.|one last step|verifying you'?re not a bot|please verify you are a human|verify you are human|confirm you are human|complete the (?:security )?challenge|protected by altcha|switch to traditional captcha|captcha|unusual traffic|our systems have detected unusual traffic|enable javascript|before you continue to google|bots (?:use|are using) duckduckgo|select all squares|verify you are not a bot|something went wrong|an error occurred|temporarily unavailable|service unavailable|too many requests|rate limit exceeded|bad gateway|gateway timeout)/i;
 
     const simplified = query
       .replace(/\b(today|tonight|right now|latest|current|please|check)\b/gi, ' ')
