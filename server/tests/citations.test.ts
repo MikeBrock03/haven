@@ -11,12 +11,23 @@ import {
   buildDirectNewsCitedMessage,
   buildSourcesFromPages,
   extractSourcesFromGroqExecutedTools,
+  getFriendlyPublisherName,
   isCheckableFactualSentence,
   isVerifiablePublicFactQuery,
   sanitizeCitationUrl,
   sanitizeExternalLocationLabel,
   sanitizeMessageCitations,
 } from '../src/citations.js';
+import {
+  extractDisplayDomainFromUrl,
+  extractFaviconDomain,
+  formatCitationSiteName,
+  getDeduplicatedPillSources,
+  getFaviconUrls,
+  getFriendlySiteName,
+  getSiteMonogram,
+  isSafeExternalCitationUrl,
+} from '../../client/src/utils/citationSite.ts';
 import { LocalConnectorsStore } from '../src/connectors.js';
 import { encryptAesGcmJson, flushAllPendingFileWritesAsync } from '../src/cryptoHelper.js';
 import {
@@ -1013,5 +1024,164 @@ describe('Inline source citations — URL safety, extraction, alignment & guardr
 
     // 3. P2 #1: Explicit memory commands mentioning news outlets must NOT hijack into RSS headlines
     assert.equal(await fetchCleanNewsFeedFastPath('Remember I like reading NPR news'), null);
+  });
+
+  it('formats simple general website titles and privacy-safe cookieless registrable-domain site logos with server/client parity', () => {
+    // 1. Server & client friendly website titles parity: curated brands, subdomains, ccTLDs, US state .gov/.us, 2-letter words, unknown fallback
+    const nameCases: Array<[string, string]> = [
+      ['reddit.com', 'Reddit'],
+      ['old.reddit.com', 'Reddit'],
+      ['www.cargurus.com', 'CarGurus'],
+      ['m.cargurus.com', 'CarGurus'],
+      ['www.kbb.com', 'Kelley Blue Book'],
+      ['www.autotrader.co.uk', 'AutoTrader'],
+      ['www.caranddriver.com', 'Car and Driver'],
+      ['news.ycombinator.com', 'Hacker News'],
+      ['www.irs.gov', 'IRS'],
+      ['dmv.ca.gov', 'California DMV'],
+      ['nyc.gov', 'NYC.gov'],
+      ['www.gov.uk', 'GOV.UK'],
+      ['tax.service.gov.uk', 'GOV.UK'],
+      ['parks.wa.gov', 'WA Parks'],
+      ['dmv.tx.gov', 'TX DMV'],
+      ['austin.tx.us', 'TX Austin'],
+      ['www.garmin.com', 'Garmin'],
+      ['shop.patagonia.com', 'Patagonia'],
+      ['www.auto-express.co.uk', 'Auto Express'],
+      ['www.bmw.com', 'BMW'],
+      ['en.wikivoyage.org', 'Wikivoyage'],
+      // P1 #9 regressions: 2-letter common English words & international multi-part ccTLDs
+      ['my-car-guide.com', 'My Car Guide'],
+      ['on-running.com', 'On Running'],
+      ['do-it-yourself.com', 'Do It Yourself'],
+      ['what-we-do.com', 'What We Do'],
+      ['this-or-that.com', 'This or That'],
+      ['espn.go.com', 'ESPN'],
+      ['sydney.edu.au', 'Sydney'],
+      ['ird.govt.nz', 'Ird'],
+      ['incometax.gov.in', 'Incometax'],
+      ['mofa.go.jp', 'Mofa'],
+      ['u-tokyo.ac.jp', 'U Tokyo'],
+      ['service-public.gouv.fr', 'Service Public'],
+      ['sat.gob.mx', 'Sat'],
+      ['mercadolibre.com.ar', 'Mercadolibre'],
+      ['timesofisrael.co.il', 'Timesofisrael'],
+      ['user.github.io', 'GitHub'],
+      ['www.ebay.co.uk', 'eBay'],
+    ];
+    for (const [domain, expected] of nameCases) {
+      assert.equal(getFriendlyPublisherName(domain), expected, `Server publisher mismatch for ${domain}`);
+      assert.equal(getFriendlySiteName(domain), expected, `Client site name mismatch for ${domain}`);
+    }
+
+    // 2. P0 #4: Client derives site title & displayDomain strictly from verified source.url (unspoofable!)
+    assert.equal(
+      formatCitationSiteName({
+        url: 'https://evil.example/phish',
+        domain: 'irs.gov',
+        publisher: 'IRS',
+      }),
+      'Evil',
+      'Spoofed domain & publisher must NEVER override the real URL hostname'
+    );
+    assert.equal(extractDisplayDomainFromUrl('https://www.www.cargurus.com/Cars/l-Used-Honda-Civic'), 'cargurus.com');
+    assert.equal(
+      formatCitationSiteName({
+        url: 'https://www.cargurus.com/Cars/l-Used-Honda-Civic-d586',
+        domain: 'cargurus.com',
+        publisher: 'cargurus.com',
+      }),
+      'CarGurus'
+    );
+    assert.equal(
+      formatCitationSiteName({
+        url: 'https://old.reddit.com/r/whatcarshouldibuy/comments/abc123/civic',
+        domain: 'old.reddit.com',
+        publisher: 'old.reddit.com',
+      }),
+      'Reddit'
+    );
+    assert.equal(
+      formatCitationSiteName({
+        url: 'https://www.garmin.com/en-US/p/12345',
+        domain: 'garmin.com',
+        publisher: 'Web source',
+      }),
+      'Garmin'
+    );
+
+    // 3. P0 #2 & #3: Privacy-first cookieless registrable-domain favicon extraction (NEVER rewrites brand to third party, NEVER uses cookie-bearing www.google.com, NEVER leaks tenant subdomains/paths)
+    assert.equal(extractFaviconDomain('https://www.irs.gov/newsroom/2026?token=abc#sec'), 'irs.gov');
+    assert.equal(extractFaviconDomain('https://m.cargurus.com/Cars/inventory?zip=94110'), 'cargurus.com');
+    assert.equal(extractFaviconDomain('https://en.m.wikipedia.org/wiki/Honda_Civic'), 'wikipedia.org');
+    assert.equal(extractFaviconDomain('https://company.zendesk.com/hc/articles/42'), 'zendesk.com');
+    assert.equal(extractFaviconDomain('https://myblog.substack.com/p/hello'), 'substack.com');
+    assert.equal(extractFaviconDomain('https://news.ycombinator.com/item?id=1'), 'news.ycombinator.com');
+    // Must NEVER rewrite 3-label brand domains or multi-part ccTLDs to unrelated sites or bare suffixes
+    assert.equal(extractFaviconDomain('https://shop.m.com/item'), 'm.com');
+    assert.equal(extractFaviconDomain('https://docs.m.io/guide'), 'm.io');
+    assert.equal(extractFaviconDomain('https://news.m.co.uk/story'), 'm.co.uk');
+    assert.equal(extractFaviconDomain('https://mobile.co.uk/deals'), 'mobile.co.uk');
+    assert.equal(extractFaviconDomain('https://old.gov.uk/archive'), 'old.gov.uk');
+    assert.equal(extractFaviconDomain('https://amp.com.au/home'), 'amp.com.au');
+    assert.equal(extractFaviconDomain('https://m.co.jp/top'), 'm.co.jp');
+
+    const favUrls = getFaviconUrls('https://old.reddit.com/r/cars/comments/secret123?utm_source=x');
+    assert.equal(favUrls.length, 2);
+    assert.equal(favUrls[0], 'https://icons.duckduckgo.com/ip3/reddit.com.ico');
+    assert.equal(
+      favUrls[1],
+      'https://t2.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=https%3A%2F%2Freddit.com&size=64'
+    );
+    for (const fu of favUrls) {
+      assert.doesNotMatch(fu, /www\.google\.com|secret123|utm_source|comments/i, 'Favicon URL must be cookieless and never leak article paths/params');
+    }
+
+    // 4. P0 #1: Server & client URL safety parity across private portals, subdomains, www.www., high-abuse TLDs, DNS labels & shorteners
+    const blockedEverywhere = [
+      'javascript:alert(1)',
+      'http://localhost:3000/test',
+      'http://127.0.0.1/admin',
+      'https://mail.google.com/mail/u/0/#inbox',
+      'https://m.mail.google.com/mail',
+      'https://www.www.mail.google.com/mail',
+      'https://mobile.icloud.com/mail',
+      'https://secure.chase.com/web/auth',
+      'https://secure01a.chase.com/web/auth',
+      'https://secure05c.chase.com/web/auth',
+      'https://m.secure.chase.com/web/auth',
+      'https://login.fidelity.com/ftgw/Fas/Fidelity/RtlCust/Login',
+      'https://signin.vanguard.com/login',
+      'https://portal.mychart.hospital.org/login',
+      'https://mychart.example.org/login',
+      'https://bit.ly/3abc',
+      'https://claim-reward.xyz/verify',
+      'https://phish.top/login',
+      'https://deal.vip/offer',
+      'https://xn--pple-43d.com/store',
+      'https://-evil.com/page',
+      'https://evil-.com/page',
+      `https://${'a'.repeat(64)}.com/page`,
+    ];
+    for (const bad of blockedEverywhere) {
+      assert.equal(sanitizeCitationUrl(bad), null, `Server must reject unsafe URL: ${bad}`);
+      assert.equal(isSafeExternalCitationUrl(bad), false, `Client must reject unsafe URL: ${bad}`);
+      assert.deepEqual(getFaviconUrls(bad), [], `Client must never generate favicon URLs for unsafe URL: ${bad}`);
+    }
+
+    // 5. Monogram + P1 #10 stacked pill icon deduplication across both host AND name
+    assert.equal(getSiteMonogram('CarGurus'), 'C');
+    assert.equal(getSiteMonogram('Reddit'), 'R');
+    assert.equal(getSiteMonogram('9to5Mac'), '9');
+    assert.equal(getSiteMonogram(''), '');
+
+    const dedupedSameSite = getDeduplicatedPillSources([
+      { id: '1', url: 'https://www.reddit.com/r/cars/1', title: 'Thread 1', domain: 'reddit.com', publisher: 'Reddit' },
+      { id: '2', url: 'https://old.reddit.com/r/cars/2', title: 'Thread 2', domain: 'old.reddit.com', publisher: 'Reddit Custom' },
+      { id: '3', url: 'https://www.cargurus.com/Cars/1', title: 'Civic prices', domain: 'cargurus.com', publisher: 'CarGurus' },
+    ]);
+    assert.equal(dedupedSameSite.length, 2);
+    assert.equal(formatCitationSiteName(dedupedSameSite[0]), 'Reddit');
+    assert.equal(formatCitationSiteName(dedupedSameSite[1]), 'CarGurus');
   });
 });

@@ -67,9 +67,9 @@
   2. Official ESPN public live sports JSON scoreboard fast-path (~0.2s, guarded against non-sports/past-date false positives)
   3. **Groq native `browser_search`** (`openai/gpt-oss-120b` → `openai/gpt-oss-20b`, ~2–4s, zero datacenter CAPTCHAs)
   4. **Hardened Playwright fallback** (`Brave → Google → DuckDuckGo HTML → Mojeek`, simplified-query retry, navigation-safe `extractPageContext()` retries, 3-round self-correcting `assessAndSynthesizeLookup`, immediate VM shred).
-- **Google AI Overview–Style Inline Source Citations (`citations.ts`, `llmProviders.ts`, `agentOrchestrator.ts`, `RichText.tsx`, `MessageCards.tsx`):**
-  - Renders a subtle clickable circular link chip right after sentences/bullets stating concrete checkable public web facts (opening a viewport-clamped compact source popover with publisher/domain, title, snippet, multi-source grouping, and new-tab links) while keeping casual chat, advice, drafting, Gmail/Calendar/Memory, and authenticated portals citation-free.
-  - Wired across Groq `browser_search` (Harmony cursor & `executed_tools` extraction), direct RSS headlines (per-article links), ESPN live scores, Playwright/Brave/Wikipedia synthesis, auto-verified public factual lookups (`isVerifiablePublicFactQuery`), post-turn verified web corrections, and encrypted disk persistence / `.haven` backup reload — backed by strict URL/SSRF/shortener/private-portal/pre-slice-redaction guardrails and **11 automated regression tests** in `server/tests/citations.test.ts`.
+- **Google AI Overview–Style Inline Source Citations (`citations.ts`, `llmProviders.ts`, `agentOrchestrator.ts`, `RichText.tsx`, `citationSite.ts`, `MessageCards.tsx`):**
+  - Renders a subtle clickable inline website pill (`[site logo] Reddit 🔗`, `[site logo] CarGurus 🔗`, or stacked logos + `+N` for multi-source sentences) right after sentences/bullets stating concrete checkable public web facts — opening a viewport-clamped compact source popover with each site's logo, simple general website title + domain, article title, snippet, and new-tab links — while keeping casual chat, advice, drafting, Gmail/Calendar/Memory, and authenticated portals citation-free.
+  - Wired across Groq `browser_search` (Harmony cursor & `executed_tools` extraction), direct RSS headlines (per-article links), ESPN live scores, Playwright/Brave/Wikipedia synthesis, auto-verified public factual lookups (`isVerifiablePublicFactQuery`), post-turn verified web corrections, and encrypted disk persistence / `.haven` backup reload — backed by strict URL/SSRF/shortener/private-portal/pre-slice-redaction guardrails, cookieless registrable-domain favicon cascade (DuckDuckGo IP3 → cookieless `gstatic.com` → monogram), and automated regression tests in `server/tests/citations.test.ts`.
 
 ### F. Website-Native Browser Agent, Trade Staging & Dedicated Desktop Chrome VM (`b0a8b40`, `dacf877`)
 - **Shadow DOM & Brokerage Form Mastery (`vmManager.ts`):**
@@ -130,9 +130,12 @@
 ## 6. Live Auto-Synced State
 
 <!-- AUTO-SYNC:START -->
-> Auto-synced from git on `feat/haven-ux-v4` (`4820fda`, 2026-12-09) via `scripts/sync-brain.mjs`.
+> Auto-synced from git on `feat/citation-site-badges` (`72ef875`, 2026-12-10) via `scripts/sync-brain.mjs`.
 
 ### Recent Shipped Commits (All Tracks)
+- `72ef875` (2026-12-10) — Show website title and site logo on inline citation badges and popover _[client, docs, server, tests]_
+- `741a2c1` (2026-12-10) — Relentless multi-site real-browser research with verified clickable hyperlinks _[client, server, tests]_
+- `8a223b1` (2026-12-10) — Remove duplicate sidebar Haven Hub entry and hide People & Pets from frontend UI _[client, docs, server-brain]_
 - `4820fda` (2026-12-09) — Self-heal Groq 429/413 synthesis bursts via compact gpt-oss-20b and clamp qwen3.8 fallback OTPM _[docs, server]_
 - `739f2d1` (2026-12-09) — Harden multi-source web persistence, Cloudflare auto-pivot, and Groq 400 tool_use_failed recovery _[docs, server-brain, server, tests]_
 - `037dfab` (2026-12-09) — Refine Goals & Ideas side-menu views, chat-first goal sheet, better groupings, and single big-avatar Haven Hub _[client, docs, server-brain, server]_
@@ -145,9 +148,6 @@
 - `6e3b483` (2026-12-08) — Merge main (54a6b47) into feat/haven-hub-redesign
 - `54a6b47` (2026-12-08) — Add Google AI Overview-style inline source citations for checkable web facts _[client, docs, server, tests]_
 - `2301dd4` (2026-12-08) — Redesign Haven Hub, streamlined navigation menu, History, Memory Orbit, and 19 rounds of security & UX hardening _[client, server, tests]_
-- `e68f489` (2026-12-08) — Optimize Groq TPM budget via conditional SELF.md, 3-bucket routing, and redacted error logging _[docs, server, tests]_
-- `4fa4d4a` (2026-12-08) — Add Goals & Ideas experience, Haven self-awareness, encrypted compaction, and single-topic focus _[client, docs, server-brain, server]_
-- `9fdd8e3` (2026-12-06) — Harden conversational context resilience, autonomous site resourcefulness, and domain/VM safety _[client, docs, server-brain, server]_
 
 ### Live Codebase Inventory (Tracked / Staged)
 - **Server (`server/src/`, 24):** `activityStore.ts`, `agentOrchestrator.ts`, `brainStore.ts`, `browserDriver.ts`, `citations.ts`, `connectors.ts`, `conversationCompactor.ts`, `cryptoHelper.ts`, `feedbackStore.ts`, `ideasEngine.ts`, `index.ts`, `linkSafety.ts`, `llmProviders.ts`, `locationService.ts`, `memoryStore.ts`, `passwordResetEmail.ts`, `profileStore.ts`, `pushService.ts`, `realIntegrations.ts`, `timeUtils.ts`, `types.ts`, `vault.ts`, `vmManager.ts`, `workspaceManager.ts`

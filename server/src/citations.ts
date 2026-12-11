@@ -122,13 +122,14 @@ const TRACKING_QUERY_PARAMS = new Set([
 ]);
 
 const FRIENDLY_PUBLISHERS: Record<string, string> = {
+  // Government, tax, public services & reference
   'irs.gov': 'IRS',
   'ssa.gov': 'Social Security',
   'tsa.gov': 'TSA',
   'cdc.gov': 'CDC',
   'fda.gov': 'FDA',
   'nih.gov': 'NIH',
-  'medlineplus.gov': 'MedlinePlus (NIH)',
+  'medlineplus.gov': 'MedlinePlus',
   'ncbi.nlm.nih.gov': 'PubMed / NIH',
   'pubmed.ncbi.nlm.nih.gov': 'PubMed',
   'medicare.gov': 'Medicare',
@@ -136,55 +137,301 @@ const FRIENDLY_PUBLISHERS: Record<string, string> = {
   'federalreserve.gov': 'Federal Reserve',
   'sec.gov': 'SEC',
   'consumerfinance.gov': 'CFPB',
-  'bls.gov': 'U.S. Bureau of Labor Statistics',
-  'census.gov': 'U.S. Census Bureau',
-  'travel.state.gov': 'U.S. Dept. of State',
+  'bls.gov': 'BLS',
+  'census.gov': 'U.S. Census',
+  'travel.state.gov': 'U.S. State Dept.',
+  'state.gov': 'U.S. State Dept.',
   'faa.gov': 'FAA',
+  'fcc.gov': 'FCC',
+  'ftc.gov': 'FTC',
+  'epa.gov': 'EPA',
+  'usda.gov': 'USDA',
+  'va.gov': 'VA',
+  'nhtsa.gov': 'NHTSA',
+  'fueleconomy.gov': 'FuelEconomy.gov',
+  'nps.gov': 'National Park Service',
+  'recreation.gov': 'Recreation.gov',
   'weather.gov': 'National Weather Service',
   'noaa.gov': 'NOAA',
   'nasa.gov': 'NASA',
+  'dmv.ca.gov': 'California DMV',
+  'nyc.gov': 'NYC.gov',
+  'gov.uk': 'GOV.UK',
+  'service.gov.uk': 'GOV.UK',
   'usps.com': 'USPS',
+  'ups.com': 'UPS',
+  'fedex.com': 'FedEx',
+  'dhl.com': 'DHL',
   'who.int': 'WHO',
+
+  // Health & medical
   'mayoclinic.org': 'Mayo Clinic',
   'clevelandclinic.org': 'Cleveland Clinic',
-  'hopkinsmedicine.org': 'Johns Hopkins Medicine',
+  'hopkinsmedicine.org': 'Johns Hopkins',
   'health.harvard.edu': 'Harvard Health',
   'webmd.com': 'WebMD',
+  'healthline.com': 'Healthline',
+  'verywellhealth.com': 'Verywell Health',
+  'verywellmind.com': 'Verywell Mind',
+  'medicalnewstoday.com': 'Medical News Today',
   'drugs.com': 'Drugs.com',
+  'goodrx.com': 'GoodRx',
+
+  // Community, forums & developer sites
+  'reddit.com': 'Reddit',
+  'quora.com': 'Quora',
+  'stackoverflow.com': 'Stack Overflow',
+  'stackexchange.com': 'Stack Exchange',
+  'superuser.com': 'Super User',
+  'serverfault.com': 'Server Fault',
+  'github.com': 'GitHub',
+  'github.io': 'GitHub',
+  'gitlab.com': 'GitLab',
+  'news.ycombinator.com': 'Hacker News',
+  'medium.com': 'Medium',
+  'substack.com': 'Substack',
+  'youtube.com': 'YouTube',
+  'x.com': 'X',
+  'twitter.com': 'X',
+  'linkedin.com': 'LinkedIn',
+  'instagram.com': 'Instagram',
+  'facebook.com': 'Facebook',
+  'tiktok.com': 'TikTok',
+  'pinterest.com': 'Pinterest',
+  'nextdoor.com': 'Nextdoor',
+  'discord.com': 'Discord',
+  'goodreads.com': 'Goodreads',
+
+  // Cars & automotive
+  'cargurus.com': 'CarGurus',
+  'autotrader.com': 'AutoTrader',
+  'autotrader.co.uk': 'AutoTrader',
+  'cars.com': 'Cars.com',
+  'kbb.com': 'Kelley Blue Book',
+  'edmunds.com': 'Edmunds',
+  'carfax.com': 'CARFAX',
+  'carmax.com': 'CarMax',
+  'carvana.com': 'Carvana',
+  'truecar.com': 'TrueCar',
+  'caranddriver.com': 'Car and Driver',
+  'motortrend.com': 'MotorTrend',
+  'motor1.com': 'Motor1',
+  'thedrive.com': 'The Drive',
+  'jalopnik.com': 'Jalopnik',
+  'roadandtrack.com': 'Road & Track',
+  'autoblog.com': 'Autoblog',
+  'jdpower.com': 'J.D. Power',
+  'iihs.org': 'IIHS',
+  'aaa.com': 'AAA',
+  'repairpal.com': 'RepairPal',
+  'bringatrailer.com': 'Bring a Trailer',
+  'carsandbids.com': 'Cars & Bids',
+
+  // Real estate & home
+  'zillow.com': 'Zillow',
+  'redfin.com': 'Redfin',
+  'realtor.com': 'Realtor.com',
+  'trulia.com': 'Trulia',
+  'apartments.com': 'Apartments.com',
+  'homedepot.com': 'Home Depot',
+  'lowes.com': "Lowe's",
+  'ikea.com': 'IKEA',
+  'wayfair.com': 'Wayfair',
+  'thisoldhouse.com': 'This Old House',
+  'bobvila.com': 'Bob Vila',
+
+  // Shopping, reviews & local
+  'amazon.com': 'Amazon',
+  'amazon.co.uk': 'Amazon',
+  'amazon.ca': 'Amazon',
+  'walmart.com': 'Walmart',
+  'target.com': 'Target',
+  'costco.com': 'Costco',
+  'bestbuy.com': 'Best Buy',
+  'ebay.com': 'eBay',
+  'ebay.co.uk': 'eBay',
+  'etsy.com': 'Etsy',
+  'rei.com': 'REI',
+  'nordstrom.com': 'Nordstrom',
+  'macys.com': "Macy's",
+  'sephora.com': 'Sephora',
+  'cvs.com': 'CVS',
+  'walgreens.com': 'Walgreens',
+  'consumerreports.org': 'Consumer Reports',
+  'rtings.com': 'RTINGS',
+  'trustpilot.com': 'Trustpilot',
+  'bbb.org': 'BBB',
+  'yelp.com': 'Yelp',
+
+  // Travel, airlines & weather
+  'tripadvisor.com': 'TripAdvisor',
+  'expedia.com': 'Expedia',
+  'booking.com': 'Booking.com',
+  'airbnb.com': 'Airbnb',
+  'vrbo.com': 'Vrbo',
+  'kayak.com': 'KAYAK',
+  'skyscanner.com': 'Skyscanner',
+  'hotels.com': 'Hotels.com',
+  'lonelyplanet.com': 'Lonely Planet',
+  'thepointsguy.com': 'The Points Guy',
+  'delta.com': 'Delta',
+  'united.com': 'United',
+  'aa.com': 'American Airlines',
+  'southwest.com': 'Southwest',
+  'alaskaair.com': 'Alaska Airlines',
+  'jetblue.com': 'JetBlue',
+  'amtrak.com': 'Amtrak',
+  'accuweather.com': 'AccuWeather',
+  'weather.com': 'The Weather Channel',
+  'wunderground.com': 'Weather Underground',
+  'flysfo.com': 'SFO Airport',
+
+  // News, business & finance
   'npr.org': 'NPR',
   'bbc.com': 'BBC',
   'bbc.co.uk': 'BBC',
-  'nytimes.com': 'The New York Times',
-  'wsj.com': 'The Wall Street Journal',
-  'washingtonpost.com': 'The Washington Post',
+  'nytimes.com': 'New York Times',
+  'wsj.com': 'WSJ',
+  'washingtonpost.com': 'Washington Post',
   'apnews.com': 'AP News',
   'reuters.com': 'Reuters',
   'theguardian.com': 'The Guardian',
   'cbsnews.com': 'CBS News',
   'abcnews.go.com': 'ABC News',
   'nbcnews.com': 'NBC News',
-  'pbs.org': 'PBS NewsHour',
+  'foxnews.com': 'Fox News',
+  'pbs.org': 'PBS',
   'cnn.com': 'CNN',
+  'usatoday.com': 'USA Today',
+  'latimes.com': 'LA Times',
+  'sfchronicle.com': 'SF Chronicle',
+  'theatlantic.com': 'The Atlantic',
+  'economist.com': 'The Economist',
+  'forbes.com': 'Forbes',
+  'bloomberg.com': 'Bloomberg',
+  'cnbc.com': 'CNBC',
+  'ft.com': 'Financial Times',
+  'businessinsider.com': 'Business Insider',
+  'marketwatch.com': 'MarketWatch',
+  'barrons.com': "Barron's",
+  'morningstar.com': 'Morningstar',
+  'finance.yahoo.com': 'Yahoo Finance',
+  'yahoo.com': 'Yahoo',
+  'nerdwallet.com': 'NerdWallet',
+  'investopedia.com': 'Investopedia',
+  'bankrate.com': 'Bankrate',
+  'creditkarma.com': 'Credit Karma',
+  'smartasset.com': 'SmartAsset',
+  'fidelity.com': 'Fidelity',
+  'vanguard.com': 'Vanguard',
+  'schwab.com': 'Charles Schwab',
+
+  // Tech, science, sports, food & entertainment
+  'theverge.com': 'The Verge',
+  'techcrunch.com': 'TechCrunch',
+  'wired.com': 'WIRED',
+  'arstechnica.com': 'Ars Technica',
+  'cnet.com': 'CNET',
+  'pcmag.com': 'PCMag',
+  'tomsguide.com': "Tom's Guide",
+  'tomshardware.com': "Tom's Hardware",
+  'engadget.com': 'Engadget',
+  'macrumors.com': 'MacRumors',
+  '9to5mac.com': '9to5Mac',
+  '9to5google.com': '9to5Google',
+  'apple.com': 'Apple',
+  'microsoft.com': 'Microsoft',
+  'google.com': 'Google',
+  'openai.com': 'OpenAI',
+  'anthropic.com': 'Anthropic',
   'espn.com': 'ESPN',
+  'espn.go.com': 'ESPN',
   'nfl.com': 'NFL',
   'nba.com': 'NBA',
   'mlb.com': 'MLB',
   'nhl.com': 'NHL',
   'ncaa.com': 'NCAA',
   'cbssports.com': 'CBS Sports',
+  'foxsports.com': 'Fox Sports',
+  'theathletic.com': 'The Athletic',
+  'bleacherreport.com': 'Bleacher Report',
   'wikipedia.org': 'Wikipedia',
   'en.wikipedia.org': 'Wikipedia',
   'britannica.com': 'Britannica',
-  'accuweather.com': 'AccuWeather',
-  'weather.com': 'The Weather Channel',
-  'nerdwallet.com': 'NerdWallet',
-  'investopedia.com': 'Investopedia',
-  'bankrate.com': 'Bankrate',
-  'fidelity.com': 'Fidelity',
-  'vanguard.com': 'Vanguard',
-  'schwab.com': 'Charles Schwab',
-  'flysfo.com': 'SFO Airport',
+  'merriam-webster.com': 'Merriam-Webster',
+  'imdb.com': 'IMDb',
+  'rottentomatoes.com': 'Rotten Tomatoes',
+  'metacritic.com': 'Metacritic',
+  'spotify.com': 'Spotify',
+  'allrecipes.com': 'Allrecipes',
+  'seriouseats.com': 'Serious Eats',
+  'bonappetit.com': 'Bon Appétit',
+  'foodnetwork.com': 'Food Network',
+  'epicurious.com': 'Epicurious',
+  'simplyrecipes.com': 'Simply Recipes',
 };
+
+const GENERIC_CC_SLDS = new Set([
+  'com',
+  'co',
+  'org',
+  'or',
+  'net',
+  'ne',
+  'gov',
+  'govt',
+  'go',
+  'gob',
+  'gouv',
+  'edu',
+  'ac',
+  'sch',
+  'mil',
+  'nic',
+  'gc',
+]);
+
+const US_STATE_CODES = new Set([
+  'al', 'ak', 'az', 'ar', 'ca', 'co', 'ct', 'de', 'fl', 'ga',
+  'hi', 'id', 'il', 'in', 'ia', 'ks', 'ky', 'la', 'me', 'md',
+  'ma', 'mi', 'mn', 'ms', 'mo', 'mt', 'ne', 'nv', 'nh', 'nj',
+  'nm', 'ny', 'nc', 'nd', 'oh', 'ok', 'or', 'pa', 'ri', 'sc',
+  'sd', 'tn', 'tx', 'ut', 'vt', 'va', 'wa', 'wv', 'wi', 'wy', 'dc',
+]);
+
+const MINOR_TITLE_WORDS = new Set(['and', 'of', 'the', 'for', 'in', 'on', 'to', 'by', 'at', 'a', 'or']);
+
+const UPPERCASE_BRAND_WORDS = new Set([
+  'hp', 'lg', 'ge', 'bp', 'va', 'ap', 'gq', 'ft', 'uk', 'us', 'eu', 'un', 'ny', 'la', 'sf', 'dc', 'vw',
+  'nyc', 'bmw', 'dmv', 'gmc', 'hhs', 'hud', 'kfc', 'ups', 'dhl', 'ibm', 'amd', 'sap', 'mit', 'uci', 'nyu',
+  'ucla', 'espn', 'cnet', 'noaa', 'nasa', 'usps', 'nhtsa', 'iihs', 'cfpb', 'rtings', 'bbb', 'aaa', 'rei',
+  'cvs', 'irs', 'cdc', 'fda', 'nih', 'tsa', 'faa', 'fcc', 'ftc', 'epa', 'sec', 'bls', 'npr', 'bbc', 'cnn',
+  'cbs', 'nbc', 'abc', 'pbs', 'wsj', 'nfl', 'nba', 'mlb', 'nhl', 'ncaa', 'who', 'usa',
+]);
+
+function isMultiPartPublicSuffix(parts: string[]): boolean {
+  if (parts.length < 3) return false;
+  const tld = parts[parts.length - 1];
+  const secondLevel = parts[parts.length - 2];
+  return tld.length === 2 && GENERIC_CC_SLDS.has(secondLevel);
+}
+
+function formatDomainBrandLabel(rawLabel: string): string {
+  const words = rawLabel
+    .split(/[-_]+/)
+    .map((w) => w.trim().toLowerCase())
+    .filter(Boolean);
+  if (words.length === 0) return '';
+  return words
+    .map((word, idx) => {
+      if (idx > 0 && MINOR_TITLE_WORDS.has(word)) return word;
+      if (UPPERCASE_BRAND_WORDS.has(word) || /^[bcdfghjklmnpqrstvwxz]{3,4}$/.test(word)) {
+        return word.toUpperCase();
+      }
+      return word.charAt(0).toUpperCase() + word.slice(1);
+    })
+    .join(' ');
+}
 
 const STOP_WORDS = new Set([
   'about', 'after', 'again', 'against', 'almost', 'alone', 'along', 'already', 'also', 'although',
@@ -299,8 +546,14 @@ function isBlockedShortenerHost(bareHost: string): boolean {
 
 function isPrivatePortalHost(bareHost: string): boolean {
   if (PRIVATE_PORTAL_HOSTS.has(bareHost)) return true;
+  for (const portal of PRIVATE_PORTAL_HOSTS) {
+    if (bareHost.endsWith(`.${portal}`)) return true;
+  }
   if (/^mychart\./i.test(bareHost) || /\.mychart\./i.test(bareHost)) return true;
-  if (/^(?:onlinebanking|secure|logon|signin|login)\./i.test(bareHost) && /(?:bank|chase|vanguard|fidelity|schwab|capitalone|wellsfargo|citi|amex|paypal)/i.test(bareHost)) {
+  if (
+    /(?:^|\.)(?:onlinebanking|secure|logon|signin|login|myaccounts)\./i.test(bareHost) &&
+    /(?:bank|chase|vanguard|fidelity|schwab|capitalone|wellsfargo|citi|amex|paypal)/i.test(bareHost)
+  ) {
     return true;
   }
   return false;
@@ -398,7 +651,7 @@ export function sanitizeCitationUrl(rawUrl: string): string | null {
     return null;
   }
 
-  const bareHost = host.replace(/^www\./, '');
+  const bareHost = host.replace(/^(?:www\.)+/, '');
   const tld = bareHost.split('.').pop() || '';
   if (!/^[a-z]{2,24}$/.test(tld) || HIGH_ABUSE_TLDS.has(tld)) return null;
   if (isBlockedShortenerHost(bareHost)) return null;
@@ -491,22 +744,41 @@ export function canonicalizeCitationUrl(rawUrl: string): string {
 
 export function extractDisplayDomain(url: string): string {
   try {
-    return new URL(url).hostname.toLowerCase().replace(/^www\./, '');
+    return new URL(url).hostname.toLowerCase().replace(/^(?:www\.)+/, '').replace(/\.+$/, '');
   } catch {
     return '';
   }
 }
 
 export function getFriendlyPublisherName(domain: string): string {
-  const clean = domain.toLowerCase().replace(/^www\./, '').trim();
+  const clean = domain.toLowerCase().replace(/^(?:www\.)+/, '').replace(/\.+$/, '').trim();
   if (!clean) return 'Web source';
   if (FRIENDLY_PUBLISHERS[clean]) return FRIENDLY_PUBLISHERS[clean];
-  const parts = clean.split('.');
+  const parts = clean.split('.').filter(Boolean);
   for (let i = 1; i < parts.length - 1; i++) {
     const suffix = parts.slice(i).join('.');
     if (FRIENDLY_PUBLISHERS[suffix]) return FRIENDLY_PUBLISHERS[suffix];
   }
-  return clean;
+  if (parts.length < 2) return clean;
+
+  const tld = parts[parts.length - 1];
+  const secondLevel = parts[parts.length - 2];
+
+  // US state .gov portals like `parks.wa.gov` -> `WA Parks`, `dmv.tx.gov` -> `TX DMV`
+  if ((tld === 'gov' || tld === 'us') && parts.length >= 3 && US_STATE_CODES.has(secondLevel)) {
+    const rawAgency = parts[parts.length - 3];
+    const agencyLabel = formatDomainBrandLabel(rawAgency);
+    if (agencyLabel) {
+      return `${secondLevel.toUpperCase()} ${agencyLabel}`;
+    }
+  }
+
+  const brandSegment = isMultiPartPublicSuffix(parts)
+    ? parts[parts.length - 3]
+    : secondLevel;
+
+  const formatted = formatDomainBrandLabel(brandSegment);
+  return formatted.length >= 2 ? formatted : clean;
 }
 
 function redactFullTextBeforeSlice(raw: string, redactFn?: (val: string) => string): string {

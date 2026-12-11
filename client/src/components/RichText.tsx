@@ -1,49 +1,15 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowUpRight, Globe, X } from 'lucide-react';
+import { ArrowUpRight, Globe, Link2, X } from 'lucide-react';
 import type { InlineCitationMark, MessageCitation } from '../types';
-
-const INTERNAL_SUFFIXES = [
-  '.localhost',
-  '.local',
-  '.internal',
-  '.home.arpa',
-  '.lan',
-  '.localdomain',
-  '.corp',
-  '.intranet',
-  '.onion',
-  '.nip.io',
-  '.sslip.io',
-  '.xip.io',
-  '.localtest.me',
-];
-
-function isSafeExternalCitationUrl(rawUrl: string): boolean {
-  try {
-    const u = new URL(rawUrl);
-    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
-    if (u.username || u.password) return false;
-    if (u.port && u.port !== '80' && u.port !== '443') return false;
-    const host = u.hostname.toLowerCase().replace(/\.+$/, '');
-    if (
-      !host ||
-      !host.includes('.') ||
-      host === 'localhost' ||
-      INTERNAL_SUFFIXES.some((sfx) => host.endsWith(sfx)) ||
-      host.includes('xn--') ||
-      host.startsWith('[') ||
-      /^\d+(?:\.\d+)+$/.test(host)
-    ) {
-      return false;
-    }
-    const tld = host.split('.').pop() || '';
-    if (!/^[a-z]{2,24}$/.test(tld)) return false;
-    return true;
-  } catch {
-    return false;
-  }
-}
+import {
+  extractDisplayDomainFromUrl,
+  formatCitationSiteName,
+  getDeduplicatedPillSources,
+  getFaviconUrls,
+  getSiteMonogram,
+  isSafeExternalCitationUrl,
+} from '../utils/citationSite';
 
 interface IndexedMark {
   idx: number;
@@ -58,7 +24,84 @@ interface PopoverCoords {
   maxListHeight: number;
 }
 
-const InlineCitationCircle: React.FC<{
+const SiteFavicon: React.FC<{
+  url: string;
+  siteName: string;
+  size?: 'sm' | 'md' | 'lg';
+  cutout?: boolean;
+  inverted?: boolean;
+}> = ({ url, siteName, size = 'sm', cutout = false, inverted = false }) => {
+  const candidates = useMemo(() => getFaviconUrls(url), [url]);
+  const [failState, setFailState] = useState<{ url: string; tier: number }>({ url, tier: 0 });
+  const effectiveTier = failState.url === url ? failState.tier : 0;
+
+  const advanceTier = useCallback(
+    (fromTier: number) => {
+      setFailState((prev) => {
+        if (prev.url !== url) return { url, tier: fromTier + 1 };
+        return prev.tier === fromTier ? { url, tier: fromTier + 1 } : prev;
+      });
+    },
+    [url]
+  );
+
+  const activeSrc = effectiveTier < candidates.length ? candidates[effectiveTier] : null;
+  const monogram = getSiteMonogram(siteName);
+
+  const outerDim =
+    size === 'lg' ? 'w-[18px] h-[18px]' : size === 'md' ? 'w-[16px] h-[16px]' : 'w-[14px] h-[14px]';
+  const imgDim =
+    size === 'lg' ? 'w-[13px] h-[13px]' : size === 'md' ? 'w-[12px] h-[12px]' : 'w-[10.5px] h-[10.5px]';
+  const monoSize =
+    size === 'lg' ? 'text-[9.5px]' : size === 'md' ? 'text-[9px]' : 'text-[8px]';
+  const ringClass = cutout
+    ? inverted
+      ? 'ring-[1.5px] ring-[#146C4B]'
+      : 'ring-[1.5px] ring-[#EAE9E4] group-hover:ring-[#D7E6DF]'
+    : inverted
+      ? 'ring-1 ring-white/30'
+      : activeSrc
+        ? 'ring-1 ring-black/[0.08]'
+        : 'ring-1 ring-[#146C4B]/20';
+
+  return (
+    <span
+      aria-hidden="true"
+      className={`inline-flex items-center justify-center rounded-full overflow-hidden shrink-0 ${outerDim} ${ringClass} ${
+        activeSrc
+          ? 'bg-white'
+          : inverted
+            ? 'bg-[#247D5C] text-white'
+            : 'bg-[#EEF6F1] text-[#146C4B]'
+      }`}
+    >
+      {activeSrc ? (
+        <img
+          key={activeSrc}
+          src={activeSrc}
+          alt=""
+          loading="lazy"
+          decoding="async"
+          referrerPolicy="no-referrer"
+          draggable={false}
+          className={`${imgDim} object-contain`}
+          onError={() => advanceTier(effectiveTier)}
+          onLoad={(e) => {
+            if (e.currentTarget.naturalWidth <= 1 || e.currentTarget.naturalHeight <= 1) {
+              advanceTier(effectiveTier);
+            }
+          }}
+        />
+      ) : monogram ? (
+        <span className={`${monoSize} font-bold leading-none select-none`}>{monogram}</span>
+      ) : (
+        <Globe className={size === 'lg' ? 'w-2.5 h-2.5' : 'w-2 h-2'} />
+      )}
+    </span>
+  );
+};
+
+const InlineCitationBadge: React.FC<{
   sources: MessageCitation[];
   largeText?: boolean;
 }> = ({ sources, largeText = false }) => {
@@ -72,6 +115,11 @@ const InlineCitationCircle: React.FC<{
   const safeSources = useMemo(
     () => sources.filter((s) => Boolean(s?.url && isSafeExternalCitationUrl(s.url))),
     [sources]
+  );
+
+  const pillLogoSources = useMemo(
+    () => getDeduplicatedPillSources(safeSources, 2),
+    [safeSources]
   );
 
   const closeAndRestoreFocus = useCallback(() => {
@@ -152,132 +200,170 @@ const InlineCitationCircle: React.FC<{
 
   if (safeSources.length === 0) return null;
 
-  const primaryLabel = safeSources[0].publisher || safeSources[0].domain || 'Source';
-  const shortChipLabel =
-    primaryLabel.length > 18
-      ? (safeSources[0].domain && safeSources[0].domain.length <= 20
-          ? safeSources[0].domain
-          : `${primaryLabel.slice(0, 16)}…`)
-      : primaryLabel;
-  const chipDisplay =
-    safeSources.length > 1 ? `${shortChipLabel} +${safeSources.length - 1}` : shortChipLabel;
+  const primaryLabel = formatCitationSiteName(safeSources[0]);
+  const extraCount = safeSources.length - 1;
   const ariaLabel =
     safeSources.length === 1
-      ? `Open source: ${primaryLabel}`
-      : `Open ${safeSources.length} sources (${primaryLabel} and more)`;
+      ? `View source: ${primaryLabel}`
+      : pillLogoSources.length === 1
+        ? `View ${safeSources.length} sources from ${primaryLabel}`
+        : `View ${safeSources.length} sources (${primaryLabel} and more)`;
 
   return (
-    <>
-      {'\u2060'}
-      <span className="inline-flex align-middle ml-1.5 -translate-y-[0.06em]">
-        <button
-          ref={triggerRef}
-          type="button"
-          aria-label={ariaLabel}
-          aria-expanded={open}
-          aria-haspopup="dialog"
-          title={ariaLabel}
-          onClick={(e) => {
-            e.stopPropagation();
-            setOpen((prev) => !prev);
-          }}
-          className={`relative inline-flex items-center gap-0.5 rounded-full border font-semibold leading-[1.3] transition-all select-none cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#146C4B]/50 after:content-[''] after:absolute after:-inset-1.5 ${
-            largeText ? 'px-2.5 py-[2px] text-[12px]' : 'px-2 py-[1px] text-[11px]'
-          } ${
-            open
-              ? 'bg-[#146C4B] border-[#146C4B] text-white shadow-[0_2px_6px_rgba(20,108,75,0.28)]'
-              : 'bg-[#EEF6F1] hover:bg-[#DCF0E4] active:bg-[#CBE8D7] border-[#146C4B]/25 hover:border-[#146C4B]/45 text-[#146C4B] shadow-[0_1px_2px_rgba(20,108,75,0.08)]'
+    <span className="inline-flex max-w-full align-middle ml-1.5 -translate-y-[0.05em]">
+      <button
+        ref={triggerRef}
+        type="button"
+        aria-label={ariaLabel}
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        title={ariaLabel}
+        onClick={(e) => {
+          e.stopPropagation();
+          setOpen((prev) => !prev);
+        }}
+        className={`group relative inline-flex items-center gap-1 rounded-full border whitespace-nowrap transition-all select-none cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#146C4B]/50 after:content-[''] after:absolute after:-inset-y-2 after:-inset-x-1 ${
+          largeText ? 'h-[24px] pl-[4px] pr-2 max-w-[205px]' : 'h-[21px] pl-[3.5px] pr-1.5 max-w-[180px]'
+        } ${
+          open
+            ? 'bg-[#146C4B] border-[#146C4B] text-white shadow-[0_2px_8px_rgba(20,108,75,0.28)]'
+            : 'bg-black/[0.055] hover:bg-[#146C4B]/[0.14] active:bg-[#146C4B]/[0.22] border-black/[0.07] hover:border-[#146C4B]/25 text-[#27272A] hover:text-[#146C4B]'
+        }`}
+      >
+        <span className="inline-flex items-center shrink-0">
+          {pillLogoSources.map((src, idx) => (
+            <span
+              key={src.url}
+              className={idx === 0 ? 'relative z-10 inline-flex' : 'relative z-0 -ml-1.5 inline-flex'}
+            >
+              <SiteFavicon
+                key={src.url}
+                url={src.url}
+                siteName={formatCitationSiteName(src)}
+                size={largeText ? 'md' : 'sm'}
+                cutout={pillLogoSources.length > 1 && idx === 0}
+                inverted={open}
+              />
+            </span>
+          ))}
+        </span>
+        <span
+          className={`truncate font-medium leading-none tracking-[-0.01em] ${
+            largeText ? 'max-w-[132px] text-[12px]' : 'max-w-[112px] text-[11px]'
           }`}
         >
-          <span className="max-w-[130px] truncate">{chipDisplay}</span>
-          <ArrowUpRight className={`${largeText ? 'w-[12px] h-[12px]' : 'w-[11px] h-[11px]'} shrink-0 stroke-[2.3]`} />
-        </button>
+          {primaryLabel}
+        </span>
+        {extraCount > 0 && (
+          <span
+            className={`shrink-0 font-semibold leading-none ${
+              largeText ? 'text-[11px]' : 'text-[10px]'
+            } ${open ? 'text-white/90' : 'text-zinc-600 group-hover:text-[#146C4B]'}`}
+          >
+            +{extraCount}
+          </span>
+        )}
+        <Link2
+          aria-hidden="true"
+          className={`shrink-0 -rotate-45 stroke-[2.2] transition-colors ${
+            largeText ? 'w-[11.5px] h-[11.5px]' : 'w-[10px] h-[10px]'
+          } ${open ? 'text-white/90' : 'text-zinc-500 group-hover:text-[#146C4B]'}`}
+        />
+      </button>
 
-        {open &&
-          coords &&
-          typeof document !== 'undefined' &&
-          createPortal(
+      {open &&
+        coords &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={popoverRef}
+            style={{
+              position: 'fixed',
+              top: coords.top,
+              left: coords.left,
+              width: 'min(320px, calc(100vw - 24px))',
+              transform: coords.placeAbove ? 'translateY(-100%)' : undefined,
+              zIndex: 40,
+            }}
+          >
             <div
-              ref={popoverRef}
-              style={{
-                position: 'fixed',
-                top: coords.top,
-                left: coords.left,
-                width: 'min(320px, calc(100vw - 24px))',
-                transform: coords.placeAbove ? 'translateY(-100%)' : undefined,
-                zIndex: 40,
-              }}
+              role="dialog"
+              aria-label={safeSources.length === 1 ? 'Source details' : `${safeSources.length} sources`}
+              className="animate-modal rounded-2xl bg-white/[0.98] backdrop-blur-md border border-black/[0.09] shadow-[0_14px_38px_rgba(24,24,27,0.16)] overflow-hidden text-[#18181B]"
             >
-              <div
-                role="dialog"
-                aria-label={safeSources.length === 1 ? 'Source details' : `${safeSources.length} sources`}
-                className="animate-modal rounded-2xl bg-white/[0.98] backdrop-blur-md border border-black/[0.09] shadow-[0_14px_38px_rgba(24,24,27,0.16)] overflow-hidden text-[#18181B]"
-              >
-                <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-black/[0.06] bg-[#FAFAF8]">
-                  <div className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[#174A38]">
-                    <span className="h-1.5 w-1.5 rounded-full bg-[#146C4B]" />
-                    <span>{safeSources.length === 1 ? 'Source' : `${safeSources.length} sources`}</span>
-                  </div>
-                  <button
-                    ref={closeBtnRef}
-                    type="button"
-                    aria-label="Close source popover"
-                    onClick={closeAndRestoreFocus}
-                    className="relative inline-flex items-center justify-center w-7 h-7 -mr-1 rounded-full text-zinc-500 hover:text-zinc-900 hover:bg-black/[0.06] transition focus:outline-none focus-visible:ring-2 focus-visible:ring-[#146C4B]/50 after:content-[''] after:absolute after:-inset-2"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
+              <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-black/[0.06] bg-[#FAFAF8]">
+                <div className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[#174A38]">
+                  <span className="h-1.5 w-1.5 rounded-full bg-[#146C4B]" />
+                  <span>{safeSources.length === 1 ? 'Source' : `${safeSources.length} sources`}</span>
                 </div>
-
-                <div
-                  style={{ maxHeight: coords.maxListHeight }}
-                  className="overflow-y-auto divide-y divide-black/[0.05] p-1.5"
+                <button
+                  ref={closeBtnRef}
+                  type="button"
+                  aria-label="Close source popover"
+                  onClick={closeAndRestoreFocus}
+                  className="relative inline-flex items-center justify-center w-7 h-7 -mr-1 rounded-full text-zinc-500 hover:text-zinc-900 hover:bg-black/[0.06] transition focus:outline-none focus-visible:ring-2 focus-visible:ring-[#146C4B]/50 after:content-[''] after:absolute after:-inset-2"
                 >
-                  {safeSources.map((src, idx) => {
-                    const pub = src.publisher || src.domain;
-                    const showDomainSub = Boolean(src.domain && pub.toLowerCase() !== src.domain.toLowerCase());
-                    return (
-                      <a
-                        key={src.id}
-                        ref={idx === 0 ? firstLinkRef : undefined}
-                        href={src.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        onClick={() => setOpen(false)}
-                        className="group block rounded-xl px-2.5 py-2 hover:bg-[#F4F3EE] active:bg-[#ECEAE3] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#146C4B]/50 transition"
-                      >
-                        <div className="flex items-center justify-between gap-2 mb-1">
-                          <div className="min-w-0 flex items-center gap-1.5">
-                            <span className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-[#EEF6F1] text-[#146C4B] shrink-0">
-                              <Globe className="w-2.5 h-2.5" />
-                            </span>
-                            <span className="text-[11.5px] font-semibold text-[#174A38] truncate">{pub}</span>
-                            {showDomainSub && (
-                              <span className="text-[11px] text-zinc-400 truncate">· {src.domain}</span>
-                            )}
-                          </div>
-                          <ArrowUpRight className="w-3.5 h-3.5 text-zinc-400 group-hover:text-[#146C4B] group-hover:translate-x-[1px] group-hover:-translate-y-[1px] transition shrink-0" />
-                        </div>
-
-                        <div className="text-[13.5px] font-semibold text-[#18181B] leading-[1.35] group-hover:text-[#146C4B] transition line-clamp-2">
-                          {src.title}
-                        </div>
-
-                        {src.snippet && (
-                          <p className="mt-1 text-[12px] text-zinc-600 leading-[1.42] line-clamp-2">
-                            {src.snippet}
-                          </p>
-                        )}
-                      </a>
-                    );
-                  })}
-                </div>
+                  <X className="w-3.5 h-3.5" />
+                </button>
               </div>
-            </div>,
-            document.body
-          )}
-      </span>
-    </>
+
+              <div
+                style={{ maxHeight: coords.maxListHeight }}
+                className="overflow-y-auto divide-y divide-black/[0.05] p-1.5"
+              >
+                {safeSources.map((src, idx) => {
+                  const pub = formatCitationSiteName(src);
+                  const displayDomain = extractDisplayDomainFromUrl(src.url);
+                  const showDomainSub = Boolean(
+                    displayDomain && pub.toLowerCase() !== displayDomain.toLowerCase()
+                  );
+                  return (
+                    <a
+                      key={src.id}
+                      ref={idx === 0 ? firstLinkRef : undefined}
+                      href={src.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => setOpen(false)}
+                      className="group block rounded-xl px-2.5 py-2 hover:bg-[#F4F3EE] active:bg-[#ECEAE3] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#146C4B]/50 transition"
+                    >
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <div className="min-w-0 flex-1 flex items-center gap-1.5">
+                          <SiteFavicon key={src.url} url={src.url} siteName={pub} size="lg" />
+                          <span
+                            className={`${
+                              showDomainSub ? 'shrink-0 max-w-[65%]' : 'min-w-0 flex-1'
+                            } text-[12px] font-semibold text-[#174A38] truncate`}
+                          >
+                            {pub}
+                          </span>
+                          {showDomainSub && (
+                            <span className="min-w-0 flex-1 text-[11px] text-zinc-500 truncate">
+                              · {displayDomain}
+                            </span>
+                          )}
+                        </div>
+                        <ArrowUpRight className="w-3.5 h-3.5 text-zinc-500 group-hover:text-[#146C4B] group-hover:translate-x-[1px] group-hover:-translate-y-[1px] transition shrink-0" />
+                      </div>
+
+                      <div className="text-[13.5px] font-semibold text-[#18181B] leading-[1.35] group-hover:text-[#146C4B] transition line-clamp-2">
+                        {src.title}
+                      </div>
+
+                      {src.snippet && (
+                        <p className="mt-1 text-[12px] text-zinc-600 leading-[1.42] line-clamp-2">
+                          {src.snippet}
+                        </p>
+                      )}
+                    </a>
+                  );
+                })}
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+    </span>
   );
 };
 
@@ -310,7 +396,7 @@ function renderPlainWithMarks(
       );
     }
     out.push(
-      <InlineCitationCircle key={`${keyPrefix}-c-${m.idx}`} sources={m.sources} largeText={largeText} />
+      <InlineCitationBadge key={`${keyPrefix}-c-${m.idx}`} sources={m.sources} largeText={largeText} />
     );
     localCursor = localPos;
   }
@@ -403,7 +489,7 @@ function renderInline(
         for (const lm of leadingMarks) {
           consumed.add(lm.idx);
           out.push(
-            <InlineCitationCircle key={`ll-${lm.idx}`} sources={lm.sources} largeText={largeText} />
+            <InlineCitationBadge key={`ll-${lm.idx}`} sources={lm.sources} largeText={largeText} />
           );
         }
 
@@ -441,7 +527,7 @@ function renderInline(
         for (const am of afterMarks) {
           consumed.add(am.idx);
           out.push(
-            <InlineCitationCircle key={`la-${am.idx}`} sources={am.sources} largeText={largeText} />
+            <InlineCitationBadge key={`la-${am.idx}`} sources={am.sources} largeText={largeText} />
           );
         }
       }
@@ -473,7 +559,7 @@ function renderInline(
       for (const lm of leadingBoldMarks) {
         consumed.add(lm.idx);
         out.push(
-          <InlineCitationCircle key={`bl-${lm.idx}`} sources={lm.sources} largeText={largeText} />
+          <InlineCitationBadge key={`bl-${lm.idx}`} sources={lm.sources} largeText={largeText} />
         );
       }
 
@@ -488,7 +574,7 @@ function renderInline(
       for (const tm of trailingMarks) {
         consumed.add(tm.idx);
         out.push(
-          <InlineCitationCircle key={`bc-${tm.idx}`} sources={tm.sources} largeText={largeText} />
+          <InlineCitationBadge key={`bc-${tm.idx}`} sources={tm.sources} largeText={largeText} />
         );
       }
     }
@@ -505,7 +591,7 @@ function renderInline(
     if (!consumed.has(rem.idx)) {
       consumed.add(rem.idx);
       out.push(
-        <InlineCitationCircle key={`end-${rem.idx}`} sources={rem.sources} largeText={largeText} />
+        <InlineCitationBadge key={`end-${rem.idx}`} sources={rem.sources} largeText={largeText} />
       );
     }
   }
@@ -533,9 +619,16 @@ export const RichText: React.FC<{
     for (let i = 0; i < citationMarks.length; i++) {
       const mk = citationMarks[i];
       if (!mk || !Number.isInteger(mk.charOffset) || !Array.isArray(mk.citationIds)) continue;
-      const srcs = mk.citationIds
-        .map((id) => byId.get(id))
-        .filter((s): s is MessageCitation => Boolean(s));
+      const seenIds = new Set<string>();
+      const srcs: MessageCitation[] = [];
+      for (const id of mk.citationIds) {
+        if (seenIds.has(id)) continue;
+        const found = byId.get(id);
+        if (found) {
+          seenIds.add(id);
+          srcs.push(found);
+        }
+      }
       if (srcs.length > 0) {
         resolved.push({ idx: i, charOffset: mk.charOffset, sources: srcs });
       }
