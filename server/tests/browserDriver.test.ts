@@ -1391,7 +1391,7 @@ test('AgentOrchestrator rejects punting Groq search, escalates to visible epheme
       const finalReply = textMsgs[textMsgs.length - 1];
       assert.ok(finalReply, 'Expected a final reply');
 
-      assert.equal(groqSearchCalls >= 1, true, 'Initial Groq search should have been tried and rejected for punting');
+      assert.equal(groqSearchCalls, 0, 'Broad shopping lookup should jump straight to real browser without burning 60s on text-only Groq search when real sites deliver 4+ listings across 2+ sites');
       assert.equal(ephemeralCalls.includes(true), true, 'Must enforce forceEphemeral(true) so public shopping never touches bank profile');
       assert.equal(ephemeralCalls[ephemeralCalls.length - 1], false, 'Must reset forceEphemeral(false) in finally');
       assert.equal(visitedUrls.some((u) => u.includes('cars.com')), true, 'Must visit cars.com in real browser');

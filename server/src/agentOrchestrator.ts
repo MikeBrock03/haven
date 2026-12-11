@@ -15503,8 +15503,11 @@ export class AgentOrchestrator {
       }
 
       // 3. Native Groq live web search (120B `openai/gpt-oss-120b` -> fallback `openai/gpt-oss-20b` with `browser_search`):
-      // Zero Cloud Run datacenter CAPTCHAs, zero Playwright navigation crashes, persists across multiple pages natively!
-      if (taskKind === 'lookup' && !userRequestedExactSite) {
+      // Instant zero-CAPTCHA answers for quick factual/news/reference lookups.
+      // For broad multi-option shopping/listing searches (used cars, apartments, rentals, hotels, flights),
+      // skip burning 30-60s on a text-only search first and jump IMMEDIATELY into Section 3B (Visible Real Desktop Chrome)
+      // so the user sees live multi-site browsing within seconds (while Phase 2 still uses Groq search as backup if needed)!
+      if (taskKind === 'lookup' && !userRequestedExactSite && !isBroadResearch) {
         triedGroqSearch = true;
         this.setActivity(topStatus);
         let groqSearch = await runGroqBrowserSearch(config, {
@@ -15738,7 +15741,7 @@ export class AgentOrchestrator {
             if (
               Date.now() > deepDeadline ||
               visitedExactSites >= 4 ||
-              (collectedListingSources.length >= 10 && deepValidDirectPages >= 3)
+              (collectedListingSources.length >= 10 && deepValidDirectPages >= 2)
             ) {
               break;
             }
