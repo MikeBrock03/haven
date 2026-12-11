@@ -190,6 +190,30 @@ fi
 if [[ "$HEADLESS" == "1" ]]; then
   CHROME_ARGS+=("--headless=new")
 fi
+# Optional clean unauthenticated public residential/ISP egress proxy configured by host admin in
+# /etc/haven-browser-proxy.conf (never CLI-injected, NEVER inline credentials — use IP-allowlisted
+# public residential/ISP proxy endpoints! Note: enabling this disables osEgressGuard in server.mjs
+# so Playwright keeps application-layer SSRF/WebSocket/SW filtering active!).
+if [[ -f /etc/haven-browser-proxy.conf && ! -L /etc/haven-browser-proxy.conf && -r /etc/haven-browser-proxy.conf && "$(stat -c '%u' /etc/haven-browser-proxy.conf 2>/dev/null)" == "0" ]]; then
+  PROXY_LINE="$(awk '!/^[[:space:]]*(#|$)/ { gsub(/[[:space:]]/, ""); print; exit }' /etc/haven-browser-proxy.conf 2>/dev/null || true)"
+  if [[ -n "$PROXY_LINE" && "$PROXY_LINE" =~ ^(https?|socks5h?)://([A-Za-z0-9.-]+)(:([1-9][0-9]{0,4}))?$ ]]; then
+    PROXY_HOST="$(printf '%s' "${BASH_REMATCH[2]}" | tr '[:upper:]' '[:lower:]')"
+    PROXY_PORT="${BASH_REMATCH[4]:-}"
+    if [[ "$PROXY_HOST" == *.* \
+       && "$PROXY_HOST" != "localhost" \
+       && "$PROXY_HOST" != *.localhost \
+       && "$PROXY_HOST" != *.local \
+       && "$PROXY_HOST" != *.internal \
+       && "$PROXY_HOST" != *.home.arpa \
+       && "$PROXY_HOST" != "metadata.google.internal" \
+       && ! "$PROXY_HOST" =~ (^|\.)0[0-9] \
+       && ! "$PROXY_HOST" =~ (^|\.)0[xX] \
+       && ! "$PROXY_HOST" =~ ^(0\.|10\.|127\.|169\.254\.|192\.0\.(0|2)\.|192\.168\.|198\.(18|19)\.|198\.51\.100\.|203\.0\.113\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.|172\.(1[6-9]|2[0-9]|3[01])\.|(22[4-9]|2[3-5][0-9])\.) \
+       && ( -z "$PROXY_PORT" || ( $((10#$PROXY_PORT)) -ge 1 && $((10#$PROXY_PORT)) -le 65535 ) ) ]]; then
+      CHROME_ARGS+=("--proxy-server=${PROXY_LINE}")
+    fi
+  fi
+fi
 CHROME_ARGS+=("about:blank")
 
 exec setsid --wait /bin/bash -c 'echo $$ > "$1"; shift; exec "$@"' _ \
@@ -434,7 +458,11 @@ else
   sudo grep -q '^CHROME_RUN_AS_USER=' "$ENV_FILE" || echo "CHROME_RUN_AS_USER=haven-chrome" | sudo tee -a "$ENV_FILE" >/dev/null
   sudo grep -q '^HAVEN_DEFAULT_TZ=' "$ENV_FILE" || echo "HAVEN_DEFAULT_TZ=America/Los_Angeles" | sudo tee -a "$ENV_FILE" >/dev/null
   sudo grep -q '^HAVEN_OS_EGRESS_GUARD=' "$ENV_FILE" || echo "HAVEN_OS_EGRESS_GUARD=1" | sudo tee -a "$ENV_FILE" >/dev/null
-  sudo sed -i "s|^HAVEN_EPHEMERAL_DIR=.*|HAVEN_EPHEMERAL_DIR=${EPHEMERAL_DIR}|" "$ENV_FILE"
+  if sudo grep -q '^HAVEN_EPHEMERAL_DIR=' "$ENV_FILE"; then
+    sudo sed -i "s|^HAVEN_EPHEMERAL_DIR=.*|HAVEN_EPHEMERAL_DIR=${EPHEMERAL_DIR}|" "$ENV_FILE"
+  else
+    echo "HAVEN_EPHEMERAL_DIR=${EPHEMERAL_DIR}" | sudo tee -a "$ENV_FILE" >/dev/null
+  fi
 fi
 sudo chown haven-worker:haven-worker "$ENV_FILE"
 sudo chmod 0600 "$ENV_FILE"

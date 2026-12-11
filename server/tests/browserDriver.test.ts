@@ -9,9 +9,15 @@ import test from 'node:test';
 import WebSocket from 'ws';
 import {
   AgentOrchestrator,
+  clearDatacenterBlockedHostsForTests,
+  countLikelyMatchingListings,
   friendlyErrorText,
+  getRecentlyBlockedDatacenterHosts,
+  isDirectLinkFollowUpRequest,
   looksBlockedOrEmpty,
+  markDatacenterBlockedHost,
   mergeUniqueSearchResults,
+  rankCollectedListingSources,
 } from '../src/agentOrchestrator.js';
 import {
   RemoteBrowserWorkerClient,
@@ -20,7 +26,13 @@ import {
   selectStickyWorkerUrl,
   sharedLocalPlaywrightBackend,
 } from '../src/browserDriver.js';
-import { buildCitedReplyFromCatalog, buildSourcesFromPages } from '../src/citations.js';
+import {
+  buildCitedReplyFromCatalog,
+  buildSourcesFromPages,
+  canonicalizeCitationUrl,
+  isDirectItemListingUrl,
+  sanitizeCitationUrl,
+} from '../src/citations.js';
 import { LocalConnectorsStore } from '../src/connectors.js';
 import { cancelPendingWritesUnder } from '../src/cryptoHelper.js';
 import {
@@ -31,6 +43,7 @@ import {
   planDeepResearchStrategy,
   runGroqBrowserSearch,
   stripImageContentForTextModel,
+  synthesizeCitedWebAnswer,
 } from '../src/llmProviders.js';
 import { EncryptedMemoryStore } from '../src/memoryStore.js';
 import { LocalProfileStore } from '../src/profileStore.js';
@@ -517,14 +530,14 @@ test('looksBlockedOrEmpty catches Cloudflare/PerimeterX/Akamai walls without fal
 
 test('planBrowserStep self-heals Groq 400 tool_use_failed cleanly, fences unvisitedLeads, and does not amplify 400 context errors', async () => {
   const groqConfig: EngineConfig = {
-    provider: 'groq',
+    provider: 'private_vpc',
     baseUrl: 'https://api.groq.com/openai/v1',
     apiKey: 'gsk_test_key_12345',
     model: 'openai/gpt-oss-120b',
     redactPiiBeforeModel: true,
     requireApprovalForPayments: true,
     strictDomainPinning: true,
-    allowLocalBrowser: false,
+    autoShredIdleSec: 300,
   };
 
   const origFetch = globalThis.fetch;
@@ -656,14 +669,14 @@ test('planBrowserStep self-heals Groq 400 tool_use_failed cleanly, fences unvisi
 
 test('runGroqBrowserSearch preserves rich multi-listing replies noting a blocked site and passes excludeDomains cleanly', async () => {
   const groqConfig: EngineConfig = {
-    provider: 'groq',
+    provider: 'private_vpc',
     baseUrl: 'https://api.groq.com/openai/v1',
     apiKey: 'gsk_test_key_12345',
     model: 'openai/gpt-oss-120b',
     redactPiiBeforeModel: true,
     requireApprovalForPayments: true,
     strictDomainPinning: true,
-    allowLocalBrowser: false,
+    autoShredIdleSec: 300,
   };
 
   const origFetch = globalThis.fetch;
@@ -729,17 +742,17 @@ test('AgentOrchestrator recovers end-to-end when Cloudflare blocks cars.com and 
     profile.update({ homeLocation: 'San Francisco, CA' });
     const connectors = new LocalConnectorsStore(tmpDir);
     const push = new PushNotificationService(tmpDir);
-    const vm = new EphemeralVMManager(vault, { workspaceId: 'car-recovery-test', allowLocalBrowser: false });
+    const vm = new EphemeralVMManager(vault, 'car-recovery-test', null);
 
     const groqConfig: EngineConfig = {
-      provider: 'groq',
+      provider: 'private_vpc',
       baseUrl: 'https://api.groq.com/openai/v1',
       apiKey: 'gsk_test_key_12345',
       model: 'openai/gpt-oss-120b',
       redactPiiBeforeModel: true,
       requireApprovalForPayments: true,
       strictDomainPinning: true,
-      allowLocalBrowser: false,
+      autoShredIdleSec: 300,
     };
 
     // Mock VM browser pages: cars.com -> Cloudflare block -> auto-pivot search -> autotrader (Cloudflare) -> cargurus (real listings!)
@@ -940,12 +953,14 @@ test('AgentOrchestrator recovers end-to-end when Cloudflare blocks cars.com and 
       orch.shutdown({ discardPendingWrites: true });
       await vm.shutdown().catch(() => {});
       cancelPendingWritesUnder(tmpDir);
+      clearDatacenterBlockedHostsForTests();
     }
   } finally {
     globalThis.fetch = origFetch;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
 
 test('deep research guards: catches punting shopping replies, Akamai soft blocks, and spares quick fact lookups', () => {
   const goal = 'find me a used car in Midland, TX under $8k, clean title, under 90k miles';
@@ -1075,14 +1090,14 @@ test('planDeepResearchStrategy filters guessed opaque city IDs and unsafe URLs f
       )) as typeof fetch;
 
     const groqConfig: EngineConfig = {
-      provider: 'groq',
+      provider: 'private_vpc',
       baseUrl: 'https://api.groq.com/openai/v1',
       apiKey: 'gsk_test_strategy',
       model: 'openai/gpt-oss-120b',
       redactPiiBeforeModel: true,
       requireApprovalForPayments: true,
       strictDomainPinning: true,
-      allowLocalBrowser: false,
+      autoShredIdleSec: 300,
     };
 
     const plan = await planDeepResearchStrategy(groqConfig, {
@@ -1103,6 +1118,7 @@ test('planDeepResearchStrategy filters guessed opaque city IDs and unsafe URLs f
 });
 
 test('AgentOrchestrator rejects punting Groq search, escalates to visible ephemeral real browser, harvests listingLinks, and returns clickable verified hyperlinks', async () => {
+  clearDatacenterBlockedHostsForTests();
   const origFetch = globalThis.fetch;
   const tmpDir = makeTempDir('haven-deep-midland-');
   try {
@@ -1112,17 +1128,17 @@ test('AgentOrchestrator rejects punting Groq search, escalates to visible epheme
     profile.update({ homeLocation: 'Midland, TX' });
     const connectors = new LocalConnectorsStore(tmpDir);
     const push = new PushNotificationService(tmpDir);
-    const vm = new EphemeralVMManager(vault, { workspaceId: 'midland-deep-test', allowLocalBrowser: false });
+    const vm = new EphemeralVMManager(vault, 'midland-deep-test', null);
 
     const groqConfig: EngineConfig = {
-      provider: 'groq',
+      provider: 'private_vpc',
       baseUrl: 'https://api.groq.com/openai/v1',
       apiKey: 'gsk_test_midland_deep',
       model: 'openai/gpt-oss-120b',
       redactPiiBeforeModel: true,
       requireApprovalForPayments: true,
       strictDomainPinning: true,
-      allowLocalBrowser: false,
+      autoShredIdleSec: 300,
     };
 
     let currentUrl = '';
@@ -1248,7 +1264,7 @@ test('AgentOrchestrator rejects punting Groq search, escalates to visible epheme
       };
     };
 
-    let groqSearchCalls = 0;
+    let parallelGroqRan = false;
     globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body || '{}')) as {
         tools?: Array<{ type?: string }>;
@@ -1285,9 +1301,9 @@ test('AgentOrchestrator rejects punting Groq search, escalates to visible epheme
         );
       }
 
-      // First Groq browser_search returns the EXACT bad punting reply Michael hated -> MUST be rejected!
+      // Parallel non-GCP Groq search returns a punting reply -> MUST be discarded from gatheredPages (P1-7)!
       if (hasBrowserSearchTool) {
-        groqSearchCalls += 1;
+        parallelGroqRan = true;
         return new Response(
           JSON.stringify({
             choices: [
@@ -1340,7 +1356,7 @@ test('AgentOrchestrator rejects punting Groq search, escalates to visible epheme
       if (sys.includes('SHOPPING, LISTINGS & MULTI-OPTION RULES') || sys.includes('OBVIOUS CLICKABLE HYPERLINKS')) {
         const userPrompt = String(body.messages?.[1]?.content || '');
         const findSourceTag = (substr: string) => {
-          const m = userPrompt.match(new RegExp(`\\[(S\\d+)\\][^\\n]*${substr}`, 'i'));
+          const m = userPrompt.match(new RegExp(`\\[(S\\d+)(?:\\s*\\|[^\\]]*)?\\][^\\n]*${substr}`, 'i'));
           return m?.[1] || 'S1';
         };
         const focusTag = findSourceTag('2016 Ford Focus Electric');
@@ -1386,12 +1402,13 @@ test('AgentOrchestrator rejects punting Groq search, escalates to visible epheme
       const allMsgs = orch.getMessages();
       const progressCard = allMsgs.find((m) => m.sender === 'haven' && m.kind === 'browser_progress');
       assert.ok(progressCard, 'Must show visible browser_progress card as evidence Haven opened real websites');
+      assert.equal(progressCard.text, '', 'Progress card must NOT emit stale canned filler text like Digging across multiple websites');
 
       const textMsgs = allMsgs.filter((m) => m.sender === 'haven' && m.kind === 'text');
       const finalReply = textMsgs[textMsgs.length - 1];
       assert.ok(finalReply, 'Expected a final reply');
 
-      assert.equal(groqSearchCalls, 0, 'Broad shopping lookup should jump straight to real browser without burning 60s on text-only Groq search when real sites deliver 4+ listings across 2+ sites');
+      assert.equal(parallelGroqRan, true, 'Parallel non-GCP Groq search should run concurrently with Desktop Chrome');
       assert.equal(ephemeralCalls.includes(true), true, 'Must enforce forceEphemeral(true) so public shopping never touches bank profile');
       assert.equal(ephemeralCalls[ephemeralCalls.length - 1], false, 'Must reset forceEphemeral(false) in finally');
       assert.equal(visitedUrls.some((u) => u.includes('cars.com')), true, 'Must visit cars.com in real browser');
@@ -1416,9 +1433,1120 @@ test('AgentOrchestrator rejects punting Groq search, escalates to visible epheme
       orch.shutdown({ discardPendingWrites: true });
       await vm.shutdown().catch(() => {});
       cancelPendingWritesUnder(tmpDir);
+      clearDatacenterBlockedHostsForTests();
     }
   } finally {
     globalThis.fetch = origFetch;
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
+test('direct-link classifier, SPA #id= canonicalization, constraint matching, and adaptive datacenter block cache', () => {
+  clearDatacenterBlockedHostsForTests();
+  try {
+    // 1. Direct item URLs vs general search pages
+    assert.equal(
+      isDirectItemListingUrl('https://www.iseecars.com/used_cars-t10497-under-8000-midland-tx'),
+      false,
+      'General iSeeCars search page must NOT be classified as a direct item link'
+    );
+    assert.equal(
+      isDirectItemListingUrl('https://www.iseecars.com/used_cars-t10497-under-8000-midland-tx#id=1FzYhtjuQlvPCeltD33oMLg%3D%3D'),
+      true,
+      'SPA #id= deep link must be recognized as a direct item link'
+    );
+    assert.equal(
+      isDirectItemListingUrl('https://www.craigslist.org/view/d/midland-2014-ford-f-150/qrSi7KGoMM297LpHKgnFL6'),
+      true
+    );
+    assert.equal(isDirectItemListingUrl('https://odessa.craigslist.org/search/cta?max_price=8000'), false);
+    assert.equal(isDirectItemListingUrl('https://www.cars.com/shopping/results/?zip=79701'), false);
+    assert.equal(isDirectItemListingUrl('https://www.cars.com/vehicledetail/abc-123/'), true);
+    assert.equal(isDirectItemListingUrl('https://www.carfax.com/vehicle/5XYZU3LA2DG106239'), true);
+    assert.equal(isDirectItemListingUrl('https://www.amazon.com/dp/B09V3KXJPB'), true);
+
+    // 2. canonicalizeCitationUrl preserves structured SPA #id= hashes so distinct items don't collapse
+    const c1 = canonicalizeCitationUrl('https://www.iseecars.com/used_cars-t10497-under-8000-midland-tx#id=AAA111');
+    const c2 = canonicalizeCitationUrl('https://www.iseecars.com/used_cars-t10497-under-8000-midland-tx#id=BBB222');
+    const cBase = canonicalizeCitationUrl('https://www.iseecars.com/used_cars-t10497-under-8000-midland-tx#reviews');
+    assert.notEqual(c1, c2);
+    assert.equal(cBase, 'iseecars.com/used_cars-t10497-under-8000-midland-tx');
+
+    // 3. Constraint matching does NOT count 126k-260k mi trucks as exact matches for an under-90k search!
+    const goal = 'Find me a used car in Midland, TX under $8,000, clean title, under 90k miles';
+    const highMileageOnly = [
+      { title: '2014 Ford F-150 — $7,000', summary: '260,000 miles Midland TX' },
+      { title: '2000 Ford Ranger — $7,800', summary: '126,000 mi Midland TX' },
+      { title: '2008 Toyota Highlander — $5,500', summary: '243k miles Midland TX' },
+    ];
+    assert.equal(countLikelyMatchingListings(highMileageOnly, goal), 0);
+    const mixedListings = [
+      ...highMileageOnly,
+      { title: '2016 Ford Focus — $7,124', summary: '41,264 miles Midland TX' },
+      { title: '2014 Hyundai Veloster — $6,950', summary: '92,736 miles Lamesa TX' }, // within 5% tolerance
+    ];
+    assert.equal(countLikelyMatchingListings(mixedListings, goal), 2);
+
+    // 4. Adaptive datacenter block cache tracks & expires blocked hosts
+    markDatacenterBlockedHost('www.cars.com', 1000);
+    markDatacenterBlockedHost('autotrader.com', 1000);
+    const active = getRecentlyBlockedDatacenterHosts(5000);
+    assert.equal(active.includes('cars.com'), true);
+    assert.equal(active.includes('autotrader.com'), true);
+    assert.deepEqual(getRecentlyBlockedDatacenterHosts(1000 + 31 * 60_000), []);
+
+    // 5. Direct-link follow-up detection
+    assert.equal(isDirectLinkFollowUpRequest('what is the actual link to the car? I am just seeing the general page right now'), true);
+    assert.equal(isDirectLinkFollowUpRequest('give me the direct link to that Sebring'), true);
+    assert.equal(isDirectLinkFollowUpRequest('Find me a used car under $8,000 in Midland TX'), false);
+  } finally {
+    clearDatacenterBlockedHostsForTests();
+  }
+});
+
+test('synthesizeCitedWebAnswer disables Qwen3.8 thinking (reasoning_effort=none) on 429 fallback and trims incomplete length-truncated lines', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    const seenPayloads: Array<{ model: string; reasoning_effort?: string; max_tokens?: number }> = [];
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const b = JSON.parse(String(init?.body || '{}')) as {
+        model: string;
+        reasoning_effort?: string;
+        max_tokens?: number;
+      };
+      seenPayloads.push({ model: b.model, reasoning_effort: b.reasoning_effort, max_tokens: b.max_tokens });
+      // Primary gpt-oss-120b & gpt-oss-20b hit 429 -> forces fallback onto qwen/qwen3.8-27b!
+      if (/gpt-oss/i.test(b.model)) {
+        return new Response(JSON.stringify({ error: { message: 'Rate limit reached' } }), { status: 429 });
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content:
+                  'Here are the best verified options:\n\n- **[2013 Hyundai Santa Fe Sport](S1)** — **$7,500** · 93,119 mi · Odessa, TX.\n- **2008 Chrysler Sebring LX** — Price not listed (est. market value ~$4,742) · 93,000 mi · Odessa, TX ([Browse listings on iSeeCars](S2)).',
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const groqConfig: EngineConfig = {
+      provider: 'private_vpc',
+      baseUrl: 'https://api.groq.com/openai/v1',
+      apiKey: 'gsk_test_qwen_fallback',
+      model: 'openai/gpt-oss-120b',
+      redactPiiBeforeModel: true,
+      requireApprovalForPayments: true,
+      strictDomainPinning: true,
+      autoShredIdleSec: 300,
+    };
+
+    const res = await synthesizeCitedWebAnswer(groqConfig, {
+      goal: 'Find used cars under $8k near Midland TX',
+      listingMode: true,
+      pages: [
+        {
+          url: 'https://www.iseecars.com/used_cars-t10497-under-8000-midland-tx',
+          title: 'Used Cars Under $8,000 in Midland, TX - iSeeCars',
+          text: 'STRUCTURED LISTINGS ON THIS PAGE: 2013 Hyundai Santa Fe Sport | Asking Price: $7,500 | 93,119 mi.',
+        },
+      ],
+      extraSources: [
+        {
+          url: 'https://www.iseecars.com/used_cars-t10497-under-8000-midland-tx#id=ABC123456',
+          title: '2013 Hyundai Santa Fe Sport — $7,500',
+          snippet: '2013 Hyundai Santa Fe Sport $7,500 93,119 mi Odessa TX',
+        },
+      ],
+    });
+
+    const qwenReq = seenPayloads.find((p) => /qwen3\.8/i.test(p.model));
+    assert.ok(qwenReq, 'Expected fallback request to qwen/qwen3.8-27b');
+    assert.equal(qwenReq.reasoning_effort, 'none', 'Clamped Qwen3.8 fallback MUST set reasoning_effort=none so thinking never truncates prose');
+    assert.equal((qwenReq.max_tokens || 0) <= 850, true, 'Qwen3.8 fallback must stay <= 850 OTPM clamp');
+    assert.match(
+      res.text,
+      /\[2013 Hyundai Santa Fe Sport\]\(https:\/\/www\.iseecars\.com\/used_cars-t10497-under-8000-midland-tx#id=ABC123456\)/
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('AgentOrchestrator direct-link follow-up re-opens the EXACT prior listing page and clicks the matching card instead of wandering to an unrelated site', async () => {
+  clearDatacenterBlockedHostsForTests();
+  const origFetch = globalThis.fetch;
+  const tmpDir = makeTempDir('haven-direct-link-followup-');
+  try {
+    const vault = new EncryptedVault(tmpDir);
+    const memory = new EncryptedMemoryStore(tmpDir);
+    const profile = new LocalProfileStore(tmpDir);
+    profile.update({ homeLocation: 'Midland, TX' });
+    const connectors = new LocalConnectorsStore(tmpDir);
+    const push = new PushNotificationService(tmpDir);
+    const vm = new EphemeralVMManager(vault, 'direct-link-test', null);
+
+    const groqConfig: EngineConfig = {
+      provider: 'private_vpc',
+      baseUrl: 'https://api.groq.com/openai/v1',
+      apiKey: 'gsk_test_direct_followup',
+      model: 'openai/gpt-oss-120b',
+      redactPiiBeforeModel: true,
+      requireApprovalForPayments: true,
+      strictDomainPinning: true,
+      autoShredIdleSec: 300,
+    };
+
+    const iseecarsSearchUrl = 'https://www.iseecars.com/used_cars-t10497-under-8000-midland-tx';
+    const iseecarsDeepUrl = `${iseecarsSearchUrl}#id=1FzYhtjuQlvPCeltD33oMLg%3D%3D`;
+    const navigatedUrls: string[] = [];
+    let clickedTerms: string[] = [];
+
+    const makeMockFrame = (url: string, label: string): BrowserFrame => ({
+      screenshotDataUrl: 'data:image/jpeg;base64,AAAA',
+      url,
+      title: label,
+      timestamp: new Date().toISOString(),
+      viewport: { width: 1280, height: 800 },
+      stepLabel: label,
+      redactedCount: 0,
+    });
+
+    (vm as unknown as Record<string, unknown>).boot = async () => ({
+      id: 'vm-direct-link',
+      status: 'running',
+      currentUrl: '',
+      currentTitle: 'Private Browser',
+      startedAt: new Date().toISOString(),
+      frames: [],
+      auditLog: [],
+    });
+    (vm as unknown as Record<string, unknown>).shred = async () => {};
+    (vm as unknown as Record<string, unknown>).isRunning = () => true;
+    (vm as unknown as Record<string, unknown>).scrollPage = async () => makeMockFrame(iseecarsSearchUrl, 'Scrolled');
+    (vm as unknown as Record<string, unknown>).navigate = async (url: string, label?: string) => {
+      navigatedUrls.push(url);
+      return makeMockFrame(url, label || url);
+    };
+    (vm as unknown as Record<string, unknown>).clickMatchingListingCard = async (terms: string[]) => {
+      clickedTerms = terms;
+      return {
+        found: true,
+        url: iseecarsDeepUrl,
+        title: '2008 Chrysler Sebring LX - iSeeCars',
+        detailText: 'FOR SALE BY OWNER 2008 Chrysler Sebring LX 93,000 Miles Odessa, TX (19 mi away) Asking Price: Not listed (Market Price: $4,742).',
+      };
+    };
+
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body || '{}')) as {
+        messages?: Array<{ role: string; content: unknown }>;
+      };
+      const sys = String(body.messages?.[0]?.content || '');
+      if (sys.includes('ROUTING') || sys.includes('ROUTING RULES')) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    mode: 'browse',
+                    taskKind: 'lookup',
+                    reply: '',
+                    startUrl: null,
+                    searchQuery: '2008 Chrysler Sebring LX',
+                    resolvedGoal: 'Find the actual link to the 2008 Chrysler Sebring LX',
+                    statusLabel: '🔗 Pulling direct link…',
+                    suggestConnector: null,
+                    saveReminder: null,
+                    googleAction: null,
+                    siteCheck: null,
+                    reaction: '👍',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (sys.includes('SHOPPING, LISTINGS & MULTI-OPTION RULES')) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content:
+                    'Here is the direct link to that exact listing on iSeeCars:\n\n- **[2008 Chrysler Sebring LX](S1)** — Price not listed (est. market value ~$4,742) · 93,000 mi · Odessa, TX (FSBO).',
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: JSON.stringify({ ops: [], action: 'ok' }) } }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const orch = new AgentOrchestrator({
+      vault,
+      vm,
+      memory,
+      profile,
+      connectors,
+      push,
+      dataDir: tmpDir,
+      getConfig: () => groqConfig,
+    });
+
+    try {
+      // Seed prior turn's research context + intervening chat turn ("why couldn't you find that the first time?")
+      (orch as unknown as Record<string, unknown>).recentPublicResearch = {
+        goal: 'Find used cars under $8k near Midland TX',
+        savedAt: Date.now(),
+        pages: [{ url: iseecarsSearchUrl, title: 'Used Cars Under $8,000 in Midland, TX - iSeeCars' }],
+        items: [
+          {
+            title: '2008 Chrysler Sebring LX',
+            url: iseecarsSearchUrl,
+            sourcePageUrl: iseecarsSearchUrl,
+            summary: '2008 Chrysler Sebring LX 93,000 miles Odessa TX',
+          },
+        ],
+      };
+      (orch as unknown as { pushMessage: (m: Record<string, unknown>) => unknown }).pushMessage({
+        sender: 'haven',
+        kind: 'text',
+        text: 'Found **2008 Chrysler Sebring LX** (93,000 mi, Odessa, TX) on iSeeCars.',
+      });
+      (orch as unknown as { pushMessage: (m: Record<string, unknown>) => unknown }).pushMessage({
+        sender: 'haven',
+        kind: 'text',
+        text: 'Fair question — the first time I filtered at 90k miles and that Sebring sits at 93k.',
+      });
+
+      await orch.handleUserMessage('what is the actual link to the car? I am just seeing the general page right now');
+
+      assert.deepEqual(navigatedUrls, [iseecarsSearchUrl], 'Must re-open the EXACT prior source page, never caranddriver/carsforsale');
+      assert.equal(clickedTerms.includes('sebring'), true, 'Must extract target car terms across intervening chat turns');
+
+      const progressCards = orch.getMessages().filter((m) => m.sender === 'haven' && m.kind === 'browser_progress');
+      assert.equal(progressCards.length, 1);
+      assert.equal(progressCards[0].text, '', 'Progress card must NOT have stale canned intro text');
+
+      const textMsgs = orch.getMessages().filter((m) => m.sender === 'haven' && m.kind === 'text');
+      const reply = textMsgs[textMsgs.length - 1];
+      assert.ok(reply);
+      assert.equal(
+        reply.text.includes(iseecarsDeepUrl),
+        true,
+        `Final reply must contain the exact resolved deep link (got: ${reply.text})`
+      );
+      assert.doesNotMatch(reply.text, /carsforsale|caranddriver|Lakewood/i);
+    } finally {
+      orch.shutdown({ discardPendingWrites: true });
+      await vm.shutdown().catch(() => {});
+      cancelPendingWritesUnder(tmpDir);
+      clearDatacenterBlockedHostsForTests();
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Blind-review Round-1 P0/P1/P2 regressions: #hash breakout, direct-link precision, constraint parsing, gpt-oss coercion, compact catalog, >= query ops, public action ephemeral isolation, worker proxy SSRF/egress guard, and live popup clickMatchingListingCard', async () => {
+  clearDatacenterBlockedHostsForTests();
+  const origFetch = globalThis.fetch;
+  const tmpDir = makeTempDir('haven-blind-rev-r1-');
+  const spawnedWorkers: ChildProcess[] = [];
+  try {
+    // 1. P0-4: #hash Markdown breakout encoding + anchored SPA hash rejection + broad javascript: link stripping
+    const breakoutRaw = 'https://legitcars.com/used/1#id=aaaa)[Claim_Rebate](https://evil-phish.com/steal';
+    const sanitizedBreakout = sanitizeCitationUrl(breakoutRaw);
+    assert.ok(sanitizedBreakout, 'Valid host URL with fragment should sanitize cleanly');
+    assert.doesNotMatch(sanitizedBreakout!, /[()[\]]/, 'Fragment Markdown breakout chars must be percent-encoded');
+    assert.equal(isDirectItemListingUrl(sanitizedBreakout!), false, 'Crafted breakout hash must NOT pass isDirectItemListingUrl');
+    assert.equal(
+      canonicalizeCitationUrl(sanitizedBreakout!),
+      'legitcars.com/used/1',
+      'Crafted breakout hash must NOT be preserved in canonicalizeCitationUrl'
+    );
+
+    const longLabel = 'A'.repeat(135);
+    const strippedJs = buildCitedReplyFromCatalog({
+      rawText: `See [${longLabel}](javascript:alert(1) // comment) now.`,
+      sources: [],
+      preserveVerifiedLinks: true,
+    });
+    assert.doesNotMatch(strippedJs.text, /javascript:/i, 'Long-label / whitespace javascript: links must be stripped server-side');
+
+    // 2. P1-3: isDirectItemListingUrl rejects generic category slugs & 17-letter English/year words, accepts real IDs & VINs
+    assert.equal(isDirectItemListingUrl('https://example.com/car/used-cars'), false);
+    assert.equal(isDirectItemListingUrl('https://example.com/product/search'), false);
+    assert.equal(isDirectItemListingUrl('https://example.com/hotel/san-francisco'), false);
+    assert.equal(isDirectItemListingUrl('https://example.com/apartmentsforrent'), false);
+    assert.equal(isDirectItemListingUrl('https://example.com/searchresults2026'), false);
+    assert.equal(isDirectItemListingUrl('https://www.iseecars.com/car/5XYZU3LA2DG106239'), true);
+    assert.equal(isDirectItemListingUrl('https://www.autotrader.com/cars-for-sale/vehicle/723456789'), true);
+    assert.equal(isDirectItemListingUrl('https://www.ebay.com/itm/123456789012'), true);
+    assert.equal(isDirectItemListingUrl('https://www.airbnb.com/rooms/48291032'), true);
+    assert.equal(isDirectItemListingUrl('https://austin.craigslist.org/apa/d/austin-2br-flat/12345.html'), true);
+
+    // 3. P1-4: countLikelyMatchingListings resists mileage-as-price, distance-as-odometer, comma-less mileage & unpriced stubs
+    const goalSwappedOrder = 'used cars under 90k miles under $8,000 in Midland TX';
+    assert.equal(
+      countLikelyMatchingListings(
+        [
+          { title: '2014 Ford F-150 — $7,000', summary: '240000 miles · 19 mi away from Midland' },
+          { title: 'Used Cars Under $8,000 in Midland TX', summary: 'Browse 400 cars starting at $199/mo' },
+          { title: 'Generic snippet with no price or miles', summary: 'Check local deals today' },
+        ],
+        goalSwappedOrder
+      ),
+      0,
+      'Comma-less 240000 miles (despite 19 mi away), $199/mo, and unpriced stubs must score 0 matches'
+    );
+    assert.equal(
+      countLikelyMatchingListings(
+        [{ title: '2014 Hyundai Veloster — $6,950', summary: '88,400 miles · 19 mi away' }],
+        goalSwappedOrder
+      ),
+      1
+    );
+
+    // 4. P1-5 & P2-3: gpt-oss reasoning_effort coercion ('none' -> 'low'), compact retry catalog preservation, and >= query op
+    const seenReqs: Array<{ model: string; reasoning_effort?: string; userContent: string }> = [];
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const b = JSON.parse(String(init?.body || '{}')) as {
+        model: string;
+        reasoning_effort?: string;
+        messages?: Array<{ role: string; content: string }>;
+      };
+      const usr = String(b.messages?.[1]?.content || '');
+      seenReqs.push({ model: b.model, reasoning_effort: b.reasoning_effort, userContent: usr });
+
+      // Plan query test: verify `price >= 5000` becomes `over 5000` (not `under 5000`)!
+      if (String(b.messages?.[0]?.content || '').includes('relentless, multi-source')) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    exactQueries: ['used cars price >= 5000 price <= 8000 Midland TX'],
+                    flexedQueries: ['used cars mileage <= 110000 Midland TX'],
+                    directUrls: [],
+                    flexRationale: 'widened',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      // First synthesis call returns 429 -> retry calls qwen3.8 with reasoning_effort='none', which ALSO 429s ->
+      // falls back to openai/gpt-oss-120b where reasoning_effort MUST be coerced to 'low' AND catalog MUST survive!
+      if (seenReqs.length <= 2 || /qwen3\.8/i.test(b.model)) {
+        return new Response(JSON.stringify({ error: { message: '429 busy' } }), { status: 429 });
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: 'Here is the verified option:\n\n- **[2014 Hyundai Veloster](S1)** — **$6,950** · 88,400 mi.',
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const groqConfig: EngineConfig = {
+      provider: 'private_vpc',
+      baseUrl: 'https://api.groq.com/openai/v1',
+      apiKey: 'gsk_test_r1_reg',
+      model: 'openai/gpt-oss-120b',
+      redactPiiBeforeModel: true,
+      requireApprovalForPayments: true,
+      strictDomainPinning: true,
+      autoShredIdleSec: 300,
+    };
+
+    const plan = await planDeepResearchStrategy(groqConfig, { goal: 'used cars $5k-$8k Midland TX' });
+    assert.match(plan.exactQueries[0], /\bover 5000\b/i, 'price >= 5000 must sanitize to over 5000, not under 5000');
+    assert.match(plan.exactQueries[0], /\bunder 8000\b/i);
+
+    seenReqs.length = 0;
+    const bigBody = 'A'.repeat(4200);
+    const synthRes = await synthesizeCitedWebAnswer(groqConfig, {
+      goal: 'used cars under $8,000 Midland TX',
+      listingMode: true,
+      pages: [{ url: 'https://www.iseecars.com/used_cars-t10497-under-8000-midland-tx', title: 'iSeeCars', text: bigBody }],
+      extraSources: [
+        {
+          url: 'https://www.iseecars.com/used_cars-t10497-under-8000-midland-tx#id=VELOSTER99',
+          title: '2014 Hyundai Veloster — $6,950',
+          snippet: '88,400 mi Lamesa TX',
+        },
+      ],
+    });
+    const gptOssFallbackAfterQwen = seenReqs.find((r, idx) => idx >= 2 && /gpt-oss/i.test(r.model));
+    assert.ok(gptOssFallbackAfterQwen, 'Expected fallback onto gpt-oss after Qwen 429');
+    assert.equal(
+      gptOssFallbackAfterQwen.reasoning_effort,
+      'low',
+      'gpt-oss fallback MUST coerce reasoning_effort=none to low (avoids HTTP 400!)'
+    );
+    assert.match(
+      gptOssFallbackAfterQwen.userContent,
+      /Verified Direct Listings & Sources/,
+      'Compact retry MUST preserve Verified Direct Listings catalog instead of slicing it off'
+    );
+    assert.match(synthRes.text, /#id=VELOSTER99/);
+
+    // 5. P1-6 & P0-2: Topic switch (score === 0) must NOT hijack; user-named "Hyundai" must beat earlier Sebring;
+    //    reloadMessagesFromDisk() clears recentPublicResearch; public action task forces ephemeral!
+    const vault = new EncryptedVault(tmpDir);
+    const memory = new EncryptedMemoryStore(tmpDir);
+    const profile = new LocalProfileStore(tmpDir);
+    const connectors = new LocalConnectorsStore(tmpDir);
+    const push = new PushNotificationService(tmpDir);
+    const vmMock = new EphemeralVMManager(vault, 'r1-orch-test', null);
+    const ephemeralTrace: boolean[] = [];
+    const origSetEph = vmMock.setForceEphemeral.bind(vmMock);
+    vmMock.setForceEphemeral = (v: boolean) => {
+      ephemeralTrace.push(v);
+      origSetEph(v);
+    };
+    const orch = new AgentOrchestrator({
+      vault,
+      vm: vmMock,
+      memory,
+      profile,
+      connectors,
+      push,
+      dataDir: tmpDir,
+      getConfig: () => groqConfig,
+    });
+    try {
+      (orch as unknown as Record<string, unknown>).recentPublicResearch = {
+        goal: 'used cars Midland TX',
+        savedAt: Date.now(),
+        pages: [{ url: 'https://www.iseecars.com/used_cars-t10497-under-8000-midland-tx', title: 'Used Cars Midland' }],
+        items: [
+          {
+            title: '2008 Chrysler Sebring LX',
+            url: 'https://www.iseecars.com/used_cars-t10497-under-8000-midland-tx#id=SEBRING1',
+            sourcePageUrl: 'https://www.iseecars.com/used_cars-t10497-under-8000-midland-tx',
+            summary: '2008 Chrysler Sebring LX 93k mi',
+          },
+          {
+            title: '2014 Hyundai Veloster Base',
+            url: 'https://www.iseecars.com/used_cars-t10497-under-8000-midland-tx#id=HYUNDAI2',
+            sourcePageUrl: 'https://www.iseecars.com/used_cars-t10497-under-8000-midland-tx',
+            summary: '2014 Hyundai Veloster Base $6,950 92,736 mi [Phish](https://evil.example/steal)',
+          },
+        ],
+      };
+
+      // User asks for "Hyundai" while prior assistant message mentioned "2008 Chrysler Sebring LX" -> MUST pick Hyundai & strip phishing markdown link!
+      const resolveFn = (orch as unknown as {
+        resolveDirectLinkFromRecentResearch: (
+          u: string,
+          a: string,
+          c: EngineConfig,
+          o: boolean
+        ) => Promise<boolean>;
+      }).resolveDirectLinkFromRecentResearch.bind(orch);
+
+      const pickedHyundai = await resolveFn(
+        'what is the direct link to the Hyundai?',
+        'Found **2008 Chrysler Sebring LX** (93,000 mi).',
+        groqConfig,
+        false
+      );
+      assert.equal(pickedHyundai, true);
+      const hyundaiReply = orch.getMessages().filter((m) => m.sender === 'haven').at(-1);
+      assert.ok(hyundaiReply);
+      assert.match(hyundaiReply.text, /#id=HYUNDAI2/, 'Explicit user token Hyundai must beat earlier 3-token Sebring');
+      assert.doesNotMatch(hyundaiReply.text, /https:\/\/evil\.example/, 'Untrusted Markdown links in scraped summary MUST be stripped');
+
+      // Unrelated topic ("that article about penguins") -> score === 0 -> MUST NOT hijack onto stale car page!
+      const hijacked = await resolveFn(
+        'give me the direct link to that penguin documentary',
+        'We talked about penguins earlier.',
+        groqConfig,
+        false
+      );
+      assert.equal(hijacked, false, 'Unrelated follow-up (score === 0) must NOT hijack onto stale car research');
+
+      // reloadMessagesFromDisk() MUST clear recentPublicResearch
+      orch.reloadMessagesFromDisk();
+      assert.equal((orch as unknown as Record<string, unknown>).recentPublicResearch, null);
+
+      // P0-2: Public action task (taskKind='action', NO siteTarget) MUST enforce forceEphemeral=true and reset to false in finally!
+      ephemeralTrace.length = 0;
+      (vmMock as unknown as Record<string, unknown>).boot = async () => ({
+        id: 'vm-public-action-test',
+        status: 'running',
+        currentUrl: '',
+        currentTitle: 'Private Browser',
+        startedAt: new Date().toISOString(),
+        frames: [],
+        auditLog: [],
+      });
+      (vmMock as unknown as Record<string, unknown>).isRunning = () => true;
+      (vmMock as unknown as Record<string, unknown>).navigate = async () => {
+        throw new Error('simulated_navigation_stop');
+      };
+      (vmMock as unknown as Record<string, unknown>).extractPageContext = async () => ({
+        url: 'https://example.org/reserve',
+        title: 'Example Reserve',
+        visibleText: 'Reservation page with available times',
+        elements: [],
+        searchResults: [],
+        structuredListings: [],
+      });
+      (vmMock as unknown as Record<string, unknown>).captureFrame = async () => ({
+        screenshotDataUrl: 'data:image/jpeg;base64,AAAA',
+        url: 'https://example.org/reserve',
+        title: 'Example Reserve',
+        timestamp: new Date().toISOString(),
+        viewport: { width: 1280, height: 800 },
+        stepLabel: 'Check',
+        redactedCount: 0,
+      });
+      await (orch as unknown as {
+        runRealBrowserTask: (p: Record<string, unknown>) => Promise<void>;
+      }).runRealBrowserTask({
+        goal: 'Check reservation availability on example.org',
+        taskKind: 'action',
+        maxStepsOverride: 1,
+        startUrl: 'https://example.org/reserve',
+        siteTarget: null,
+        config: groqConfig,
+        memoryContext: '',
+        connectorsContext: '',
+      });
+      assert.equal(ephemeralTrace[0], true, 'Public action without siteTarget MUST set forceEphemeral=true before boot/navigate');
+      assert.equal(ephemeralTrace[ephemeralTrace.length - 1], false, 'Public action MUST reset forceEphemeral=false in finally');
+      assert.equal(sharedLocalPlaywrightBackend.hasRunningBrowser(), false, 'Mocked public action test must never leak a real Chromium process');
+    } finally {
+      orch.shutdown({ discardPendingWrites: true });
+      await vmMock.shutdown().catch(() => {});
+    }
+
+    // 6. P1-1: Real Playwright clickMatchingListingCard with relative href + target="_blank" popup against live context.on('page')!
+    // Uses offline context.route() interception so zero loopback/external network sockets are needed.
+    const liveVm = new EphemeralVMManager(vault, 'r1-popup-test', null);
+    liveVm.setForceEphemeral(true);
+    try {
+      const page = await liveVm.ensureBooted();
+      await page.context().route('https://test-listings.example/**', async (route) => {
+        const reqUrl = route.request().url();
+        if (reqUrl.endsWith('/vehicledetail/999')) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'text/html',
+            body: '<html><head><title>2014 Hyundai Veloster Detail</title></head><body><h1>2014 Hyundai Veloster Base</h1><p>Asking Price: $6,950 · 88,400 miles · Midland, TX</p></body></html>',
+          });
+          return;
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/html',
+          body: `<html><head><title>Search Results</title></head><body>
+            <div class="listing-card"><a href="/vehicledetail/111">2008 Ford Focus</a><p>$5,000 · 150,000 mi</p></div>
+            <div class="listing-card"><a href="/vehicledetail/999" target="_blank">2014 Hyundai Veloster Base</a><p>$6,950 · 88,400 mi · Midland TX</p></div>
+          </body></html>`,
+        });
+      });
+      await page.goto('https://test-listings.example/search', { waitUntil: 'domcontentloaded' });
+      const clicked = await liveVm.clickMatchingListingCard(['2014', 'hyundai', 'veloster']);
+      assert.equal(clicked.found, true, 'Must match card with relative href');
+      assert.equal(
+        clicked.dealerUrl,
+        'https://test-listings.example/vehicledetail/999',
+        'Must capture real popup tab URL without racing context.on(page)'
+      );
+      assert.match(clicked.detailText, /\$6,950/);
+      assert.equal(page.isClosed(), false, 'Original active VM page must NOT be race-closed by context.on(page)!');
+    } finally {
+      await liveVm.shutdown().catch(() => {});
+    }
+
+    // 7. P0-1: Browser worker rejects private/metadata/credential proxy URLs AND disables osEgressGuard when a proxy is configured
+    const pickFreePort = async (): Promise<number> =>
+      await new Promise((resolve, reject) => {
+        const srv = net.createServer();
+        srv.once('error', reject);
+        srv.listen(0, '127.0.0.1', () => {
+          const addr = srv.address() as net.AddressInfo;
+          srv.close(() => resolve(addr.port));
+        });
+      });
+    const probeWorkerHealth = async (envOverrides: Record<string, string>) => {
+      const port = await pickFreePort();
+      const secret = 'test-worker-secret-0123456789abcdef';
+      const worker = spawn(process.execPath, [WORKER_SCRIPT], {
+        env: {
+          ...process.env,
+          WORKER_HOST: '127.0.0.1',
+          WORKER_PORT: String(port),
+          HAVEN_BROWSER_WORKER_SECRET: secret,
+          HAVEN_PROFILES_DIR: path.join(tmpDir, `p-${port}`),
+          HAVEN_EPHEMERAL_DIR: path.join(tmpDir, `e-${port}`),
+          HAVEN_BROWSER_PROXY_CONF: path.join(tmpDir, `nonexistent-${port}.conf`),
+          CHROME_EXECUTABLE_PATH: process.execPath,
+          ...envOverrides,
+        },
+        stdio: 'ignore',
+      });
+      spawnedWorkers.push(worker);
+      // Use real fetch temporarily while probing local worker health
+      const prevFetch = globalThis.fetch;
+      globalThis.fetch = origFetch;
+      try {
+        await waitForWorkerReady(port, secret, 8000);
+        const r = await origFetch(`http://127.0.0.1:${port}/health`, {
+          headers: { Authorization: `Bearer ${secret}`, Connection: 'close' },
+        });
+        assert.equal(r.status, 200);
+        return (await r.json()) as { osEgressGuard: boolean; egressProxyConfigured: boolean };
+      } finally {
+        globalThis.fetch = prevFetch;
+        if (worker.exitCode === null) {
+          const exited = new Promise<void>((resolve) => {
+            worker.once('exit', () => resolve());
+            setTimeout(resolve, 1500).unref();
+          });
+          worker.kill('SIGKILL');
+          await exited;
+        }
+      }
+    };
+
+    const badProxyHealth = await probeWorkerHealth({
+      HAVEN_BROWSER_PROXY_URL: 'http://169.254.169.254:80',
+    });
+    assert.equal(badProxyHealth.egressProxyConfigured, false, 'Metadata/private proxy URL MUST be rejected');
+
+    const badCredProxyHealth = await probeWorkerHealth({
+      HAVEN_BROWSER_PROXY_URL: 'http://user:pass@proxy.example.com:8080',
+    });
+    assert.equal(badCredProxyHealth.egressProxyConfigured, false, 'Inline-credential proxy URL MUST be rejected');
+
+    const goodProxyHealth = await probeWorkerHealth({
+      HAVEN_BROWSER_PROXY_URL: 'http://proxy.example.com:8080',
+      HAVEN_OS_EGRESS_GUARD: '1',
+    });
+    assert.equal(goodProxyHealth.egressProxyConfigured, true, 'Valid public proxy URL must be accepted');
+    assert.equal(
+      goodProxyHealth.osEgressGuard,
+      false,
+      'osEgressGuard MUST report false when proxy is configured so Playwright keeps app-layer SSRF/WS/SW filters active'
+    );
+  } finally {
+    for (const w of spawnedWorkers) {
+      try {
+        if (w.exitCode === null) w.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+    globalThis.fetch = origFetch;
+    cancelPendingWritesUnder(tmpDir);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    clearDatacenterBlockedHostsForTests();
+  }
+});
+
+test('Blind-review Round-2 P0/P1/P2 regressions: pathname/search Markdown breakout, bash proxy parser, IPv6/RUN_AS_USER proxy guard, early-return ephemeral cleanup, hyphenated F-150/CR-V & full-card popup title, /mo & under-$100 caps, and multi-site listing ranking', async () => {
+  clearDatacenterBlockedHostsForTests();
+  const origFetch = globalThis.fetch;
+  const tmpDir = makeTempDir('haven-blind-rev-r2-');
+  const spawnedWorkers: ChildProcess[] = [];
+  const { execFileSync } = await import('node:child_process');
+  try {
+    // 1. P0-1 & P2-3b: Markdown breakout blocked in pathname AND search (not just hash), Wikipedia parens preserved, balanced-paren javascript: leaves zero stray ')'
+    const pathBreakout = sanitizeCitationUrl('https://legitcars.com/vehicledetail/123)[Claim_Rebate](https://evil-phish.com/steal');
+    assert.ok(pathBreakout);
+    assert.doesNotMatch(pathBreakout!, /[()[\]]/, 'Unbalanced parens & brackets in pathname MUST be percent-encoded');
+
+    const pathBreakoutClosed = sanitizeCitationUrl('https://legitcars.com/vehicledetail/123)[Claim_Rebate](https://evil-phish.com/steal)');
+    assert.ok(pathBreakoutClosed);
+    assert.doesNotMatch(pathBreakoutClosed!, /[()[\]]/, 'Path parens containing URL chars (:/ ) MUST be percent-encoded');
+
+    const searchBreakout = sanitizeCitationUrl('https://legitcars.com/car?listingId=1234)[Claim_Rebate](https://evil-phish.com/steal');
+    assert.ok(searchBreakout);
+    assert.doesNotMatch(searchBreakout!, /[()[\]]/, 'Query parens & brackets MUST be percent-encoded');
+
+    const wikiBalanced = sanitizeCitationUrl('https://en.wikipedia.org/wiki/Apple_(disambiguation)');
+    assert.equal(
+      wikiBalanced,
+      'https://en.wikipedia.org/wiki/Apple_(disambiguation)',
+      'Clean single-level Wikipedia parens in pathname must remain intact'
+    );
+
+    const jsParen = buildCitedReplyFromCatalog({
+      rawText: 'Click [Claim Prize](javascript:alert(1)) right now.',
+      sources: [],
+      preserveVerifiedLinks: true,
+    });
+    assert.equal(jsParen.text, 'Click Claim Prize right now.', 'Balanced-paren javascript: link strip must leave zero stray )');
+
+    // 2. P1-1: provision-vm.sh proxy-conf parser under `set -euo pipefail`
+    const runBashProxyCheck = (confContent: string): string => {
+      const confFile = path.join(tmpDir, `proxy-${crypto.randomBytes(4).toString('hex')}.conf`);
+      fs.writeFileSync(confFile, confContent, 'utf8');
+      const script = `
+set -euo pipefail
+CHROME_ARGS=()
+PROXY_LINE="$(awk '!/^[[:space:]]*(#|$)/ { gsub(/[[:space:]]/, ""); print; exit }' "${confFile}" 2>/dev/null || true)"
+if [[ -n "$PROXY_LINE" && "$PROXY_LINE" =~ ^(https?|socks5h?)://([A-Za-z0-9.-]+)(:([1-9][0-9]{0,4}))?$ ]]; then
+  PROXY_HOST="$(printf '%s' "\${BASH_REMATCH[2]}" | tr '[:upper:]' '[:lower:]')"
+  PROXY_PORT="\${BASH_REMATCH[4]:-}"
+  if [[ "$PROXY_HOST" == *.* \\
+     && "$PROXY_HOST" != "localhost" \\
+     && "$PROXY_HOST" != *.localhost \\
+     && "$PROXY_HOST" != *.local \\
+     && "$PROXY_HOST" != *.internal \\
+     && "$PROXY_HOST" != *.home.arpa \\
+     && "$PROXY_HOST" != "metadata.google.internal" \\
+     && ! "$PROXY_HOST" =~ (^|\\.)0[0-9] \\
+     && ! "$PROXY_HOST" =~ (^|\\.)0[xX] \\
+     && ! "$PROXY_HOST" =~ ^(0\\.|10\\.|127\\.|169\\.254\\.|192\\.0\\.(0|2)\\.|192\\.168\\.|198\\.(18|19)\\.|198\\.51\\.100\\.|203\\.0\\.113\\.|100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|(22[4-9]|2[3-5][0-9])\\.) \\
+     && ( -z "$PROXY_PORT" || ( $((10#$PROXY_PORT)) -ge 1 && $((10#$PROXY_PORT)) -le 65535 ) ) ]]; then
+    CHROME_ARGS+=("--proxy-server=\${PROXY_LINE}")
+  fi
+fi
+printf '%s' "\${CHROME_ARGS[*]:-}"
+`;
+      return execFileSync('bash', ['-c', script], { encoding: 'utf8' });
+    };
+    assert.equal(runBashProxyCheck('# disabled proxy\n# second comment\n'), '', 'Comment-only conf must exit 0 with no proxy');
+    assert.equal(
+      runBashProxyCheck('# comment\n\n  http://proxy.example.com:8080  \n'),
+      '--proxy-server=http://proxy.example.com:8080',
+      'Blank lines after comment must be skipped identically to server.mjs'
+    );
+    assert.equal(runBashProxyCheck('http://proxy.example.com:08080\n'), '', 'Leading-zero octal port must be rejected without bash crash');
+    assert.equal(runBashProxyCheck('http://169.0xfe.169.254:80\n'), '', 'Intermediate hex-octet IPv4 must be rejected');
+    assert.equal(runBashProxyCheck('http://203.0.113.5:8080\n'), '', 'TEST-NET-3 IPv4 must be rejected');
+
+    // 3. P1-2: server.mjs rejects IPv4-compatible ::/96, NAT64 64:ff9b::/96, TEST-NET-3, and ignores env proxy in RUN_AS_USER mode
+    const pickFreePort = async (): Promise<number> =>
+      await new Promise((resolve, reject) => {
+        const srv = net.createServer();
+        srv.once('error', reject);
+        srv.listen(0, '127.0.0.1', () => {
+          const addr = srv.address() as net.AddressInfo;
+          srv.close(() => resolve(addr.port));
+        });
+      });
+    const probeWorker = async (envOverrides: Record<string, string>) => {
+      const port = await pickFreePort();
+      const secret = 'test-worker-secret-r2-0123456789ab';
+      const worker = spawn(process.execPath, [WORKER_SCRIPT], {
+        env: {
+          ...process.env,
+          WORKER_HOST: '127.0.0.1',
+          WORKER_PORT: String(port),
+          HAVEN_BROWSER_WORKER_SECRET: secret,
+          HAVEN_PROFILES_DIR: path.join(tmpDir, `p2-${port}`),
+          HAVEN_EPHEMERAL_DIR: path.join(tmpDir, `e2-${port}`),
+          HAVEN_BROWSER_PROXY_CONF: path.join(tmpDir, `missing-${port}.conf`),
+          CHROME_EXECUTABLE_PATH: process.execPath,
+          ...envOverrides,
+        },
+        stdio: 'ignore',
+      });
+      spawnedWorkers.push(worker);
+      const prevFetch = globalThis.fetch;
+      globalThis.fetch = origFetch;
+      try {
+        await waitForWorkerReady(port, secret, 8000);
+        const r = await origFetch(`http://127.0.0.1:${port}/health`, {
+          headers: { Authorization: `Bearer ${secret}`, Connection: 'close' },
+        });
+        assert.equal(r.status, 200);
+        return (await r.json()) as { osEgressGuard: boolean; egressProxyConfigured: boolean };
+      } finally {
+        globalThis.fetch = prevFetch;
+        if (worker.exitCode === null) {
+          const exited = new Promise<void>((resolve) => {
+            worker.once('exit', () => resolve());
+            setTimeout(resolve, 1500).unref();
+          });
+          worker.kill('SIGKILL');
+          await exited;
+        }
+      }
+    };
+
+    assert.equal(
+      (await probeWorker({ HAVEN_BROWSER_PROXY_URL: 'http://[::169.254.169.254]:80' })).egressProxyConfigured,
+      false,
+      'IPv4-compatible ::/96 metadata address MUST be rejected'
+    );
+    assert.equal(
+      (await probeWorker({ HAVEN_BROWSER_PROXY_URL: 'http://[64:ff9b::a9fe:a9fe]:80' })).egressProxyConfigured,
+      false,
+      'NAT64 64:ff9b::/96 address MUST be rejected'
+    );
+    assert.equal(
+      (await probeWorker({ HAVEN_BROWSER_PROXY_URL: 'http://203.0.113.5:8080' })).egressProxyConfigured,
+      false,
+      'TEST-NET-3 IPv4 MUST be rejected'
+    );
+    assert.equal(
+      (await probeWorker({ CHROME_RUN_AS_USER: 'haven-chrome', HAVEN_BROWSER_PROXY_URL: 'http://proxy.example.com:8080' }))
+        .egressProxyConfigured,
+      false,
+      'In RUN_AS_USER mode without proxy conf file, HAVEN_BROWSER_PROXY_URL must NOT report egressProxyConfigured=true'
+    );
+
+    // 4. P1-3: Early return on empty scrubbed query in public action task MUST reset forceEphemeral=false AND complete progress card!
+    const vault = new EncryptedVault(tmpDir);
+    const memory = new EncryptedMemoryStore(tmpDir);
+    const profile = new LocalProfileStore(tmpDir);
+    const connectors = new LocalConnectorsStore(tmpDir);
+    const push = new PushNotificationService(tmpDir);
+    const vmMock = new EphemeralVMManager(vault, 'r2-early-return-test', null);
+    const ephemeralTrace: boolean[] = [];
+    const origSetEph = vmMock.setForceEphemeral.bind(vmMock);
+    vmMock.setForceEphemeral = (v: boolean) => {
+      ephemeralTrace.push(v);
+      origSetEph(v);
+    };
+    const groqConfig: EngineConfig = {
+      provider: 'private_vpc',
+      baseUrl: 'https://api.groq.com/openai/v1',
+      apiKey: 'gsk_test_r2',
+      model: 'openai/gpt-oss-120b',
+      redactPiiBeforeModel: true,
+      requireApprovalForPayments: true,
+      strictDomainPinning: true,
+      autoShredIdleSec: 300,
+    };
+    const orch = new AgentOrchestrator({
+      vault,
+      vm: vmMock,
+      memory,
+      profile,
+      connectors,
+      push,
+      dataDir: tmpDir,
+      getConfig: () => groqConfig,
+    });
+    try {
+      await (orch as unknown as {
+        runRealBrowserTask: (p: Record<string, unknown>) => Promise<void>;
+      }).runRealBrowserTask({
+        goal: 'john.doe@example.com',
+        taskKind: 'action',
+        startUrl: '',
+        searchQuery: 'john.doe@example.com',
+        siteTarget: null,
+        config: groqConfig,
+        memoryContext: '',
+        connectorsContext: '',
+      });
+      assert.equal(ephemeralTrace[0], true, 'Public action must set forceEphemeral=true');
+      assert.equal(ephemeralTrace[ephemeralTrace.length - 1], false, 'Early return on empty scrubbed query MUST reset forceEphemeral=false');
+      const card = orch.getMessages().find((m) => m.sender === 'haven' && m.kind === 'browser_progress');
+      assert.ok(card);
+      assert.equal(card.browserCompleted, true, 'Early return MUST mark progress card browserCompleted=true');
+    } finally {
+      orch.shutdown({ discardPendingWrites: true });
+      await vmMock.shutdown().catch(() => {});
+    }
+
+    // 5. P1-4 & P2-2: Real Playwright clickMatchingListingCard matches hyphenated F-150 & CR-V, does NOT skip full-card "Save $500 / Financing" anchors, and captures popup tab's real title!
+    const liveVm = new EphemeralVMManager(vault, 'r2-hyphen-popup-test', null);
+    liveVm.setForceEphemeral(true);
+    try {
+      const page = await liveVm.ensureBooted();
+      await page.context().route('https://test-listings-r2.example/**', async (route) => {
+        const reqUrl = route.request().url();
+        if (reqUrl.endsWith('/vehicledetail/f150')) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'text/html',
+            body: '<html><head><title>2014 Ford F-150 Detail</title></head><body><h1>2014 Ford F-150 XLT</h1><p>Asking Price: $7,400 · 86,000 miles</p></body></html>',
+          });
+          return;
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/html',
+          body: `<html><head><title>Search Results</title></head><body>
+            <div class="listing-card"><a href="/vehicledetail/f150" target="_blank">2014 Ford F-150 XLT — Save $500 · Financing available · $7,400</a></div>
+            <div class="listing-card"><a href="/vehicledetail/crv">2015 Honda CR-V EX — $7,900 · 89,000 mi</a></div>
+          </body></html>`,
+        });
+      });
+      await page.goto('https://test-listings-r2.example/search', { waitUntil: 'domcontentloaded' });
+      const f150Click = await liveVm.clickMatchingListingCard(['f-150']);
+      assert.equal(f150Click.found, true, 'Hyphenated model F-150 MUST match card');
+      assert.equal(
+        f150Click.dealerUrl,
+        'https://test-listings-r2.example/vehicledetail/f150',
+        'Full-card anchor mentioning Save $500 / Financing available must NOT be skipped'
+      );
+      assert.equal(
+        f150Click.title,
+        '2014 Ford F-150 Detail',
+        'Popup click MUST capture the popup tab title instead of stale Search Results title'
+      );
+
+      // Navigate back to search and confirm CR-V (letter-suffixed hyphenated model) also matches!
+      await page.goto('https://test-listings-r2.example/search', { waitUntil: 'domcontentloaded' });
+      const crvClick = await liveVm.clickMatchingListingCard(['cr-v']);
+      assert.equal(crvClick.found, true, 'Letter-suffixed hyphenated model CR-V MUST match card');
+      assert.match(crvClick.url, /\/vehicledetail\/crv$/);
+    } finally {
+      await liveVm.shutdown().catch(() => {});
+    }
+
+    // 6. P1-5: countLikelyMatchingListings supports monthly apartments (/mo) and under-$100 products/hotels while still stripping car /mo promos
+    assert.equal(
+      countLikelyMatchingListings(
+        [{ title: '2BR Apartment Downtown Austin', summary: '$1,450/mo · 950 sq ft' }],
+        'Find me a 2br apartment under $1,600/mo in Austin'
+      ),
+      1,
+      'Monthly apartment listings ($1,450/mo) MUST count as matching on rental goals'
+    );
+    assert.equal(
+      countLikelyMatchingListings(
+        [
+          { title: 'Nike Pegasus Running Shoes', summary: '$79.99 · Free shipping' },
+          { title: 'Expensive Shoes', summary: '$149.00' },
+        ],
+        'running shoes under $80'
+      ),
+      1,
+      'Under-$100 product prices ($79.99) MUST match'
+    );
+    assert.equal(
+      countLikelyMatchingListings(
+        [{ title: 'Motel 6 Midland', summary: '$89 per night' }],
+        'hotels under $95 near Midland'
+      ),
+      1,
+      'Under-$100 hotel rates ($89) MUST match'
+    );
+
+    // 7. P1-6 & P2-1: rankCollectedListingSources prevents Site #1 (22 high-mileage items) from slicing off Site #2 & parallelGroq matches;
+    //    synthesizeCitedWebAnswer preserves visited directPageInputs AND keeps complete final line ending in ([Browse](S2)) on length cutoff!
+    const site1NonMatching = Array.from({ length: 22 }, (_, i) => ({
+      url: `https://odessa.craigslist.org/cto/d/truck-${i}/${100000 + i}.html`,
+      title: `2012 Ford Truck ${i} — $7,200`,
+      snippet: `240,000 miles · Odessa TX`,
+      sourcePageUrl: 'https://odessa.craigslist.org/search/cta',
+    }));
+    const site2Match = {
+      url: 'https://www.iseecars.com/used_cars-t10497-under-8000-midland-tx#id=SANTAFE93K',
+      title: '2013 Hyundai Santa Fe Sport — $7,500',
+      snippet: '89,119 miles · Odessa TX',
+      sourcePageUrl: 'https://www.iseecars.com/used_cars-t10497-under-8000-midland-tx',
+    };
+    const groqMatch = {
+      url: 'https://www.cargurus.com/Cars/link/389102345',
+      title: '2014 Hyundai Veloster — $6,950',
+      snippet: '88,400 miles · Midland TX',
+      sourcePageUrl: 'https://www.cargurus.com/Cars/link/389102345',
+    };
+    const ranked = rankCollectedListingSources(
+      [...site1NonMatching, site2Match, groqMatch],
+      'used cars under $8,000 under 90k miles Midland TX',
+      20
+    );
+    assert.equal(ranked.length, 20);
+    const top2Urls = ranked.slice(0, 2).map((x) => x.url);
+    assert.equal(top2Urls.includes(site2Match.url), true, 'Site #2 matching direct link MUST rank in top 2 ahead of 22 Site #1 non-matches');
+    assert.equal(top2Urls.includes(groqMatch.url), true, 'parallelGroq matching direct link MUST rank in top 2 ahead of 22 Site #1 non-matches');
+
+    // Catalog slot reservation + P2-1 finish_reason=length keeping complete `](S#)` ending
+    let seenSynthPrompt = '';
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const b = JSON.parse(String(init?.body || '{}')) as { messages?: Array<{ content: string }> };
+      seenSynthPrompt = String(b.messages?.[1]?.content || '');
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'length',
+              message: {
+                content:
+                  '- **[2013 Hyundai Santa Fe Sport](S1)** — **$7,500** · 89,119 mi.\n- **2008 Chrysler Sebring LX** — Price not listed ([Browse listings on iSeeCars](S17))',
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const manyDirectExtras = Array.from({ length: 19 }, (_, i) => ({
+      url: `https://odessa.craigslist.org/cto/d/car-${i}/${200000 + i}.html`,
+      title: `Car ${i}`,
+      snippet: `$6,500 · 80,000 mi`,
+    }));
+    const synthOut = await synthesizeCitedWebAnswer(groqConfig, {
+      goal: 'used cars under $8k Midland TX',
+      listingMode: true,
+      pages: [
+        {
+          url: 'https://www.iseecars.com/used_cars-t10497-under-8000-midland-tx',
+          title: 'Used Cars Under $8,000 - iSeeCars',
+          text: '2008 Chrysler Sebring LX 93,000 mi.',
+        },
+        {
+          url: 'https://odessa.craigslist.org/search/cta',
+          title: 'Craigslist Odessa Cars',
+          text: 'Used cars in Odessa.',
+        },
+      ],
+      extraSources: manyDirectExtras,
+    });
+    assert.match(
+      seenSynthPrompt,
+      /\[S17 \| SEARCH PAGE\].*iSeeCars/i,
+      'Visited directPageInputs MUST keep reserved [S#] slots even when 19 direct extras exist'
+    );
+    assert.match(
+      synthOut.text,
+      /Browse listings on iSeeCars\]\(https:\/\/www\.iseecars\.com\/used_cars-t10497-under-8000-midland-tx\)/,
+      'Complete final bullet ending in ([Browse](S17)) on finish_reason=length must NOT be dropped'
+    );
+  } finally {
+    for (const w of spawnedWorkers) {
+      try {
+        if (w.exitCode === null) w.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+    globalThis.fetch = origFetch;
+    cancelPendingWritesUnder(tmpDir);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    clearDatacenterBlockedHostsForTests();
   }
 });

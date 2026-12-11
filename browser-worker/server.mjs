@@ -2,6 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -31,7 +32,119 @@ const HEADLESS_FALLBACK = process.env.CHROME_HEADLESS === '1' || process.env.CHR
 const OS_EGRESS_GUARD_ENABLED = process.env.HAVEN_OS_EGRESS_GUARD === '1';
 const OS_EGRESS_GUARD_MARKER = '/run/haven-browser/egress-guard.active';
 
+const HOST_PROXY_CONF_PATH = process.env.HAVEN_BROWSER_PROXY_CONF || '/etc/haven-browser-proxy.conf';
+
+function isPublicProxyIp(ip) {
+  const clean = String(ip || '').replace(/^\[|\]$/g, '').toLowerCase();
+  const ver = net.isIP(clean);
+  if (ver === 4) {
+    const parts = clean.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+    const [a, b, c] = parts;
+    if (a === 0 || a === 10 || a === 127) return false;
+    if (a === 100 && b >= 64 && b <= 127) return false; // CGNAT
+    if (a === 169 && b === 254) return false; // link-local / cloud metadata
+    if (a === 172 && b >= 16 && b <= 31) return false; // RFC1918
+    if (a === 192 && b === 0 && (c === 0 || c === 2)) return false; // IETF protocol / TEST-NET-1
+    if (a === 192 && b === 168) return false; // RFC1918
+    if (a === 198 && (b === 18 || b === 19)) return false; // benchmark
+    if (a === 198 && b === 51 && c === 100) return false; // TEST-NET-2
+    if (a === 203 && b === 0 && c === 113) return false; // TEST-NET-3
+    if (a >= 224) return false; // multicast / reserved
+    return true;
+  }
+  if (ver === 6) {
+    if (clean === '::' || clean === '::1') return false;
+    if (clean.startsWith('::ffff:')) {
+      const mapped = clean.slice(7);
+      if (net.isIP(mapped) === 4) return isPublicProxyIp(mapped);
+      return false;
+    }
+    // Block IPv4-compatible ::/96 (e.g. ::a9fe:a9fe, ::7f00:1), NAT64 64:ff9b::/96 & 64:ff9b:1::/48,
+    // discard 100::/64, documentation 2001:db8::/32, ULA fc00::/7, link-local fe80::/10, multicast ff00::/8
+    if (/^::[0-9a-f]{1,4}(?::[0-9a-f]{1,4})?$/i.test(clean)) return false;
+    if (/^(?:0+:){6}/i.test(clean)) return false;
+    if (/^64:ff9b(?::1)?:/i.test(clean)) return false;
+    if (/^100::/i.test(clean)) return false;
+    if (/^2001:db8:/i.test(clean)) return false;
+    if (/^(?:fc|fd|fe[89ab]|ff)/i.test(clean)) return false;
+    return true;
+  }
+  return false;
+}
+
+function sanitizeBrowserProxyUrl(raw) {
+  const val = String(raw || '').trim();
+  if (!val || /[\s;\u0000-\u001f\u007f]/.test(val)) return '';
+  try {
+    const u = new URL(val);
+    if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(u.protocol)) return '';
+    // Never accept inline credentials (leaks in /proc/<pid>/cmdline and breaks Chromium --proxy-server auth)
+    if (u.username || u.password) return '';
+    // Reject paths, queries, or hashes (Chrome --proxy-server expects scheme://host[:port] only)
+    if ((u.pathname && u.pathname !== '/') || u.search || u.hash) return '';
+    const rawHost = u.hostname.toLowerCase().replace(/\.+$/, '');
+    const bareHost = rawHost.replace(/^\[|\]$/g, '');
+    if (!bareHost) return '';
+    if (
+      bareHost === 'localhost' ||
+      bareHost.endsWith('.localhost') ||
+      bareHost.endsWith('.local') ||
+      bareHost.endsWith('.internal') ||
+      bareHost.endsWith('.home.arpa') ||
+      bareHost === 'metadata.google.internal'
+    ) {
+      return '';
+    }
+    const ipVer = net.isIP(bareHost);
+    if (ipVer !== 0) {
+      if (!isPublicProxyIp(bareHost)) return '';
+    } else if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(bareHost)) {
+      return '';
+    }
+    if (u.port) {
+      const p = Number(u.port);
+      if (!Number.isInteger(p) || p < 1 || p > 65535) return '';
+    }
+    const hostPart = ipVer === 6 ? `[${bareHost}]` : bareHost;
+    return `${u.protocol}//${hostPart}${u.port ? `:${u.port}` : ''}`;
+  } catch {
+    return '';
+  }
+}
+
+const BROWSER_PROXY_URL = sanitizeBrowserProxyUrl(process.env.HAVEN_BROWSER_PROXY_URL);
+if (RUN_AS_USER && process.env.HAVEN_BROWSER_PROXY_URL) {
+  console.warn(
+    '[BrowserWorker] Ignoring HAVEN_BROWSER_PROXY_URL in isolated RUN_AS_USER mode — configure /etc/haven-browser-proxy.conf instead.'
+  );
+}
+
+function hasHostProxyConfigured() {
+  // In isolated RUN_AS_USER mode, haven-chrome-launch ONLY reads /etc/haven-browser-proxy.conf (never env),
+  // so only check BROWSER_PROXY_URL when launching Chrome directly (!RUN_AS_USER).
+  if (!RUN_AS_USER && BROWSER_PROXY_URL) return true;
+  try {
+    if (!fs.existsSync(HOST_PROXY_CONF_PATH)) return false;
+    const line = fs
+      .readFileSync(HOST_PROXY_CONF_PATH, 'utf8')
+      .split('\n')
+      .map((l) => l.trim())
+      .find((l) => l && !l.startsWith('#'));
+    return Boolean(line);
+  } catch {
+    // Fail-closed: if proxy conf exists but cannot be inspected, assume proxy may be active
+    return fs.existsSync(HOST_PROXY_CONF_PATH);
+  }
+}
+
 function isOsEgressGuardActive() {
+  // CRITICAL SSRF DEFENSE (P0-1): When Chrome uses an upstream proxy (--proxy-server=...), kernel OUTPUT
+  // iptables rules only see the public proxy IP — NOT the tunneled inner destination! Return false so
+  // Playwright keeps context.route + routeWebSocket + Service-Worker SSRF filtering active!
+  if (hasHostProxyConfigured()) {
+    return false;
+  }
   if (process.platform !== 'linux' || RUN_AS_USER !== 'haven-chrome' || !OS_EGRESS_GUARD_ENABLED) {
     return false;
   }
@@ -677,6 +790,7 @@ async function createSession({ workspaceId, ephemeral = false, viewport, timeZon
         ];
         if (FORCE_NO_SANDBOX) args.push('--no-sandbox');
         if (HEADLESS_FALLBACK) args.push('--headless=new');
+        if (BROWSER_PROXY_URL) args.push(`--proxy-server=${BROWSER_PROXY_URL}`);
         args.push('about:blank');
 
         const childEnv = {
@@ -885,6 +999,7 @@ const server = http.createServer(async (req, res) => {
         headful: !HEADLESS_FALLBACK,
         isolatedUser: Boolean(RUN_AS_USER),
         osEgressGuard: isOsEgressGuardActive(),
+        egressProxyConfigured: hasHostProxyConfigured(),
         cdpTransport: 'pipe',
       });
       return;

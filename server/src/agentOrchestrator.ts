@@ -5,6 +5,8 @@ import { v4 as uuid } from 'uuid';
 import { EncryptedBrainStore } from './brainStore.js';
 import {
   buildDirectNewsCitedMessage,
+  canonicalizeCitationUrl,
+  isDirectItemListingUrl,
   isVerifiablePublicFactQuery,
   sanitizeCitationUrl,
   sanitizeExternalLocationLabel,
@@ -2001,12 +2003,192 @@ export function looksBlockedOrEmpty(text: string): boolean {
 }
 
 function normalizeUrlForDedup(rawUrl: string): string {
-  try {
-    const u = new URL(rawUrl);
-    return `${u.origin}${u.pathname}`.replace(/\/+$/, '').toLowerCase();
-  } catch {
-    return String(rawUrl || '').replace(/\/+$/, '').toLowerCase();
+  const safe = sanitizeCitationUrl(rawUrl);
+  return canonicalizeCitationUrl(safe || rawUrl);
+}
+
+function stripUntrustedMarkdownLinks(raw: string): string {
+  return String(raw || '')
+    .replace(/\[([^\]]+)\]\([^)\n]*\)/g, '$1')
+    .replace(/[\[\]]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// Adaptive per-process TTL cache of domains whose WAF/Akamai/Cloudflare edge blocked cloud-VM direct browsing
+// so subsequent searches immediately route Desktop Chrome to open high-inventory sites while parallel non-GCP
+// search covers the blocked sites cleanly (general across all categories — cars, retail, travel, real estate, etc.).
+const DATACENTER_BLOCKED_HOST_TTL_MS = 30 * 60_000;
+const DATACENTER_BLOCKED_HOSTS = new Map<string, number>();
+
+export function markDatacenterBlockedHost(rawHost: string, now = Date.now()): void {
+  const host = String(rawHost || '').toLowerCase().replace(/^www\./, '').trim();
+  if (!host || host === 'website' || !host.includes('.')) return;
+  DATACENTER_BLOCKED_HOSTS.set(host, now + DATACENTER_BLOCKED_HOST_TTL_MS);
+  if (DATACENTER_BLOCKED_HOSTS.size > 120) {
+    for (const [k, exp] of DATACENTER_BLOCKED_HOSTS.entries()) {
+      if (exp <= now || DATACENTER_BLOCKED_HOSTS.size > 100) {
+        DATACENTER_BLOCKED_HOSTS.delete(k);
+      }
+    }
   }
+}
+
+export function getRecentlyBlockedDatacenterHosts(now = Date.now()): string[] {
+  const active: string[] = [];
+  for (const [host, exp] of DATACENTER_BLOCKED_HOSTS.entries()) {
+    if (exp > now) active.push(host);
+    else DATACENTER_BLOCKED_HOSTS.delete(host);
+  }
+  return active;
+}
+
+export function clearDatacenterBlockedHostsForTests(): void {
+  DATACENTER_BLOCKED_HOSTS.clear();
+}
+
+/**
+ * General-purpose constraint check estimating how many harvested listings actually appear to satisfy
+ * the user's explicit numeric caps (price ceiling, mileage ceiling) so Haven NEVER stops digging early
+ * just because one site returned 10+ listings that blow past the user's limits (e.g. 240k-mi trucks when
+ * the user asked for under 90k miles!).
+ */
+export function countLikelyMatchingListings(
+  items: Array<{ title?: string; summary?: string; snippet?: string }>,
+  goal: string
+): number {
+  const g = String(goal || '');
+  // Extract upper price cap strictly from currency-anchored phrases (NEVER mis-parse "under 90k miles" or "up to 50 miles" as price!)
+  let maxPrice: number | null = null;
+  const priceCapMatch =
+    g.match(/\b(?:under|below|max|less\s+than|up\s+to|budget(?:\s+of)?)\s*\$\s*(\d{1,3}(?:,\d{3})*|\d+(?:\.\d+)?)\s*(k)?\b/i) ||
+    g.match(/\b(?:budget(?:\s+of)?|price(?:\s+under|\s+below|\s+max)?)\s*\$?\s*(\d{1,3}(?:,\d{3})*|\d+(?:\.\d+)?)\s*(k)?\b(?!\s*(?:mi|miles|km|yr|years|months|days|beds?|baths?|sq\s*ft))/i);
+  if (priceCapMatch) {
+    const rawNum = Number(priceCapMatch[1].replace(/,/g, ''));
+    if (Number.isFinite(rawNum) && rawNum > 0) {
+      maxPrice = priceCapMatch[2] ? rawNum * 1000 : rawNum;
+    }
+  }
+  // Extract upper mileage cap (e.g. "under 90k miles", "under ~90,000 mi", "below 100k mi")
+  let maxMiles: number | null = null;
+  const milesCapMatch = g.match(/\b(?:under|below|max|less\s+than|up\s+to)\s*~?\s*(\d{1,3}(?:,\d{3})*|\d+)\s*(k)?\s*(?:mi|miles)\b/i);
+  if (milesCapMatch) {
+    const rawNum = Number(milesCapMatch[1].replace(/,/g, ''));
+    if (Number.isFinite(rawNum) && rawNum > 0) {
+      maxMiles = milesCapMatch[2] ? rawNum * 1000 : rawNum;
+    }
+  }
+
+  const isMonthlyGoal = /\b(apartments?|rentals?|rent|lease|condos?|rooms?|studios?|\/\s*mo\b|per\s+month|monthly)\b/i.test(g);
+  let matches = 0;
+  for (const item of items) {
+    const blob = `${item.title || ''} ${item.summary || item.snippet || ''}`;
+    if (!blob.trim()) continue;
+    // Strip search-page filter title phrases ("Under $8,000"); strip "/mo" financing promos ONLY on non-rental goals!
+    let cleanedForPrice = blob.replace(/\b(?:under|below|max|from|up\s+to)\s*\$[1-9]\d{0,2}(?:,\d{3})*\b/gi, ' ');
+    if (!isMonthlyGoal) {
+      cleanedForPrice = cleanedForPrice.replace(/\$[1-9]\d{0,4}(?:,\d{3})*\s*(?:\/\s*mo\b|per\s+month\b)/gi, ' ');
+    }
+    const pMatch = cleanedForPrice.match(/\$([1-9]\d{0,2}(?:,\d{3})+|[1-9]\d{1,4})(?:\.\d{2})?\b/);
+    // Match odometer readings (comma'd 12,345 mi, comma-less 4-6 digits 240000 mi, or 90k mi) while excluding distance ("19 mi away")!
+    const mMatch = blob.match(
+      /\b(?:(\d{1,3}(?:,\d{3})+|\d{4,6})|(\d{2,3})\s*(k))\s*(?:mi|miles)\b(?!\s*(?:away|from|radius|drive))/i
+    );
+
+    // Never auto-pass unpriced / non-listing stubs when numeric constraints were specified!
+    if ((maxPrice !== null || maxMiles !== null) && !pMatch && !mMatch) {
+      continue;
+    }
+    let ok = true;
+    if (maxPrice !== null) {
+      if (!pMatch) {
+        ok = false;
+      } else {
+        const pVal = Number(pMatch[1].replace(/,/g, ''));
+        if (!Number.isFinite(pVal) || pVal > maxPrice * 1.05) ok = false;
+      }
+    }
+    if (ok && maxMiles !== null) {
+      if (mMatch) {
+        const mVal = mMatch[1]
+          ? Number(mMatch[1].replace(/,/g, ''))
+          : Number(mMatch[2]) * 1000;
+        if (!Number.isFinite(mVal) || mVal > maxMiles * 1.05) ok = false;
+      }
+    }
+    if (ok) matches += 1;
+  }
+  return matches;
+}
+
+/**
+ * Ranks harvested multi-site listing sources so constraint-matching & direct individual listing links
+ * across diverse domains ALWAYS surface ahead of non-matching bulk items from a single site (preventing
+ * Site #1's non-matching listings from slicing off Site #2 or parallel non-GCP matches!).
+ */
+export function rankCollectedListingSources<
+  T extends { url: string; title?: string; snippet?: string; summary?: string }
+>(items: T[], goal: string, maxItems: number): T[] {
+  if (!items.length || maxItems <= 0) return [];
+  const seen = new Set<string>();
+  const scoredByHost = new Map<string, Array<{ item: T; score: number; matchesGoal: boolean }>>();
+
+  for (const item of items) {
+    if (!item?.url || !/^https?:\/\//i.test(item.url)) continue;
+    const dedupKey = normalizeUrlForDedup(item.url);
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    const matchesGoal = countLikelyMatchingListings([item], goal) > 0;
+    const isDirect = isDirectItemListingUrl(item.url);
+    const score = (matchesGoal ? 100 : 0) + (isDirect ? 20 : 0);
+    const host = safeHostFromUrl(item.url) || 'other';
+    const bucket = scoredByHost.get(host) || [];
+    bucket.push({ item, score, matchesGoal });
+    scoredByHost.set(host, bucket);
+  }
+
+  for (const bucket of scoredByHost.values()) {
+    bucket.sort((a, b) => b.score - a.score);
+  }
+
+  const hostQueues = Array.from(scoredByHost.values()).sort(
+    (a, b) => (b[0]?.score || 0) - (a[0]?.score || 0)
+  );
+
+  const out: T[] = [];
+  // Tier 1: Round-robin constraint-matching items across all hosts first
+  let progressed = true;
+  while (out.length < maxItems && progressed) {
+    progressed = false;
+    for (const q of hostQueues) {
+      if (out.length >= maxItems) break;
+      if (q.length > 0 && q[0].matchesGoal) {
+        out.push(q.shift()!.item);
+        progressed = true;
+      }
+    }
+  }
+  // Tier 2: Round-robin remaining direct/close items across all hosts for domain diversity
+  progressed = true;
+  while (out.length < maxItems && progressed) {
+    progressed = false;
+    for (const q of hostQueues) {
+      if (out.length >= maxItems) break;
+      if (q.length > 0) {
+        out.push(q.shift()!.item);
+        progressed = true;
+      }
+    }
+  }
+  return out;
+}
+
+export function isDirectLinkFollowUpRequest(rawText: string): boolean {
+  const t = String(rawText || '').trim();
+  if (!t || t.length > 220) return false;
+  return /\b(?:actual\s+link|direct\s+link|exact\s+link|real\s+link|specific\s+link|individual\s+link|link\s+to\s+(?:the|that|this)\s+\w+|url\s+(?:to|for)\s+(?:the|that|this)\s+\w+|just\s+seeing\s+the\s+general|only\s+seeing\s+the\s+general|general\s+(?:search\s+)?page|search\s+page\s+instead|where(?:'s| is)\s+the\s+(?:actual\s+|direct\s+)?link|send\s+me\s+the\s+(?:actual\s+|direct\s+)?link|give\s+me\s+the\s+(?:actual\s+|direct\s+)?link)\b/i.test(
+    t
+  );
 }
 
 export function mergeUniqueSearchResults(
@@ -4028,6 +4210,12 @@ export class AgentOrchestrator {
   private supersededProactiveIds = new Set<string>();
   private pendingReflection: Promise<void> | null = null;
   private lastGentleBootstrapCheckAt = 0;
+  private recentPublicResearch: {
+    goal: string;
+    savedAt: number;
+    pages: Array<{ url: string; title: string }>;
+    items: Array<{ title: string; url: string; sourcePageUrl: string; summary: string }>;
+  } | null = null;
   private memoryMutationSeq = 0;
   private connectorsMutationSeq = 0;
   private lastBrainSweepFailureAt = 0;
@@ -6444,6 +6632,7 @@ export class AgentOrchestrator {
     this.restoreEpoch++;
     this.ideasEpoch++;
     this.recentAuthenticatedSites.clear();
+    this.recentPublicResearch = null;
     this.pendingQueuedMsgIds.clear();
     this.messageQueue = [];
     if (this.messageQueueTimer) {
@@ -6506,6 +6695,7 @@ export class AgentOrchestrator {
     this.turnSeq++;
     this.restoreEpoch++;
     this.reflectedMsgIds.clear();
+    this.recentPublicResearch = null;
     this.supersededProactiveIds.clear();
     this.pendingQueuedMsgIds.clear();
     this.messageQueue = [];
@@ -6974,6 +7164,9 @@ export class AgentOrchestrator {
    * invoked on browser profile wipe (`POST /api/vm/shred`), backup restore, and shutdown.
    */
   clearRecentSiteSessions(domain?: string, options?: { deferQueueDrain?: boolean }): void {
+    if (!domain) {
+      this.recentPublicResearch = null;
+    }
     if (domain) {
       const base = normalizeBaseDomain(domain);
       if (base) this.recentAuthenticatedSites.delete(base);
@@ -11837,6 +12030,30 @@ export class AgentOrchestrator {
       const willActOrRemind = (shouldBrowse && !askingClarifyingQuestion) || Boolean(resolvedReminderNote);
       applyReaction(chooseSmartReaction(text, decision.reaction, willActOrRemind));
 
+      // Direct-link follow-up interceptor: if the user asks for "the actual link to that car/listing" or says
+      // "I'm just seeing the general page", NEVER wander off to an unrelated website or random out-of-state listing!
+      // Instead, resolve the exact direct/deep link directly from our recent research page in Desktop Chrome.
+      if (
+        !options?.fromProactiveAction &&
+        !isScamCheck &&
+        !includeFullSelfDoc &&
+        !isPersonalAppQuery &&
+        this.recentPublicResearch &&
+        Date.now() - this.recentPublicResearch.savedAt < 30 * 60_000 &&
+        isDirectLinkFollowUpRequest(text)
+      ) {
+        const handledDirect = await this.resolveDirectLinkFromRecentResearch(
+          text,
+          immediateLastAssistant || '',
+          config,
+          shouldOfferLocationPrompt
+        );
+        if (handledDirect) {
+          turnUsedWebSearch = true;
+          return;
+        }
+      }
+
       if (!shouldBrowse || askingClarifyingQuestion) {
         // Never ship a dead-end browse / connect / siteCheck / googleAction / reminder / "Let me check..." stub when self-question guard or rejected siteCheck blocked an action!
         const selfBlockedActionStub =
@@ -12079,7 +12296,7 @@ export class AgentOrchestrator {
             await this.runRealBrowserTask({
               goal: redactIfExternal(effectiveGoal),
               taskKind: 'action',
-              intro: 'On it — opening that up for you now.',
+              intro: '',
               startUrl: '',
               searchQuery: decision.searchQuery || '',
               friendlyStatus,
@@ -12103,9 +12320,12 @@ export class AgentOrchestrator {
 
       const introLine = isLookup
         ? ''
-        : safeReply && !refusedLiveData && !/\[current time\]|\[date\]/i.test(safeReply)
+        : safeReply &&
+            !refusedLiveData &&
+            !/\[current time\]|\[date\]/i.test(safeReply) &&
+            !/^(?:on it|sure|got it|digging|looking|checking|opening)\b[^.!?]{0,45}[.…!]?$/i.test(safeReply.trim())
           ? safeReply
-          : 'On it — opening that up for you now.';
+          : '';
 
       turnUsedWebSearch = true;
       await this.runRealBrowserTask({
@@ -15826,6 +16046,262 @@ export class AgentOrchestrator {
     return true;
   }
 
+  /**
+   * Resolves follow-ups like "what is the actual link to the car? I'm just seeing the general page"
+   * directly against our most recent research page & items — clicking the exact card in Desktop Chrome
+   * when needed to capture its real direct/deep-link/dealer URL — instead of wandering onto an unrelated site!
+   */
+  private async resolveDirectLinkFromRecentResearch(
+    userText: string,
+    lastAssistantText: string,
+    config: EngineConfig,
+    offerLocationPrompt: boolean
+  ): Promise<boolean> {
+    const rec = this.recentPublicResearch;
+    if (!rec || (rec.pages.length === 0 && rec.items.length === 0)) return false;
+    if (this.vm.isRunning() && this.vm.getState().status === 'takeover') return false;
+
+    const stopWords = new Set([
+      'the', 'and', 'for', 'are', 'but', 'not', 'you', 'all', 'can', 'had', 'her', 'was', 'one', 'ones', 'our', 'out',
+      'get', 'getting', 'got', 'has', 'him', 'his', 'how', 'its', 'may', 'new', 'now', 'old', 'see', 'two', 'way',
+      'who', 'why', 'did', 'does', 'done', 'from', 'into', 'more', 'some', 'such', 'than', 'them', 'then', 'they',
+      'very', 'want', 'were', 'when', 'will', 'would', 'could', 'should', 'about', 'after', 'again', 'also', 'back',
+      'been', 'being', 'both', 'come', 'even', 'find', 'first', 'second', 'third', 'last', 'other', 'over', 'only',
+      'still', 'there', 'their', 'through', 'where', 'while', 'which', 'what', 'here', 'said', 'showed', 'shared',
+      'mentioned', 'earlier', 'before', 'actually', 'really', 'think', 'thought', 'seems', 'looks', 'looking',
+      'trying', 'need', 'click', 'open', 'opens', 'opened', 'going', 'goes', 'takes', 'taking', 'brings', 'bringing',
+      'redirect', 'redirects', 'leads', 'leading', 'same', 'wrong', 'different', 'broken', 'working', 'work', 'works',
+      'actual', 'direct', 'exact', 'real', 'specific', 'individual', 'link', 'links', 'url', 'urls', 'address',
+      'general', 'main', 'home', 'homepage', 'page', 'pages', 'search', 'results', 'result', 'seeing', 'just',
+      'right', 'currently', 'that', 'this', 'those', 'these', 'with', 'your', 'youre', 'have', 'found', 'match',
+      'matches', 'criteria', 'under', 'miles', 'away', 'send', 'give', 'show', 'pull', 'grab', 'please', 'thanks',
+      'thank', 'instead', 'car', 'cars', 'vehicle', 'vehicles', 'truck', 'suv', 'sedan', 'house', 'apartment',
+      'hotel', 'product', 'job', 'article', 'story', 'listing', 'listings', 'option', 'options', 'item', 'items',
+      'post', 'posting', 'offer', 'deal', 'website', 'site', 'sites', 'browse', 'view', 'closest', 'worth', 'look',
+      'check', 'checked',
+    ]);
+    const extractTokens = (raw: string): string[] => {
+      const words = (
+        String(raw || '')
+          .toLowerCase()
+          .match(/\b(?:199\d|20[0-2]\d|[a-z0-9]{1,5}-[a-z0-9]{1,5}|[a-z0-9]{3,})\b/g) || []
+      ).filter((w) => !stopWords.has(w) && !/^\d{1,3}$/.test(w));
+      return Array.from(new Set(words));
+    };
+
+    const userTokens = extractTokens(userText);
+    // Pull bold/linked item titles from the last 3 Haven text messages so even after an intervening
+    // question ("why couldn't you find that the first time?"), "the car" / "that one" still resolves cleanly!
+    const recentHavenTexts = this.messages
+      .filter((m) => m.sender === 'haven' && m.kind === 'text' && m.text.trim())
+      .slice(-3)
+      .map((m) => m.text)
+      .reverse();
+    const combinedHaven = [lastAssistantText, ...recentHavenTexts].filter(Boolean).join('\n');
+    const titleMatches = Array.from(
+      combinedHaven.matchAll(/(?:\*\*|\[)([^\]*\n]{6,85})(?:\*\*|\])/g)
+    ).map((m) => m[1]);
+    const assistantTokens = extractTokens(titleMatches.slice(0, 6).join(' ') || combinedHaven.slice(0, 600));
+    const userTokenSet = new Set(userTokens);
+    const targetTerms = (userTokens.length >= 2 ? userTokens : [...userTokens, ...assistantTokens]).slice(0, 8);
+    if (targetTerms.length === 0) return false;
+
+    // Weight explicit user-named tokens 3x higher than prior assistant tokens so "the Hyundai" NEVER gets
+    // outscored by an earlier 3-token car title ("2008 Chrysler Sebring")!
+    const scoreText = (blob: string): number => {
+      const lower = blob.toLowerCase();
+      let score = 0;
+      let userHits = 0;
+      for (const t of targetTerms) {
+        if (!lower.includes(t)) continue;
+        if (userTokenSet.has(t)) {
+          score += /^\d{4}$/.test(t) ? 5 : 4;
+          userHits += 1;
+        } else {
+          score += /^\d{4}$/.test(t) ? 2 : 1;
+        }
+      }
+      // If user explicitly named specific distinguishing terms, require at least one user token match!
+      if (userTokens.length > 0 && userHits === 0) return 0;
+      return score;
+    };
+
+    // 1. Fast path: if we ALREADY harvested a verified DIRECT item URL matching this exact item, return it cleanly!
+    const directMatches = rec.items
+      .filter((it) => isDirectItemListingUrl(it.url) && Boolean(sanitizeCitationUrl(it.url)))
+      .map((it) => ({ it, score: scoreText(`${it.title} ${it.summary}`) }))
+      .filter((x) => x.score >= (userTokens.length > 0 ? 4 : Math.min(2, targetTerms.length)))
+      .sort((a, b) => b.score - a.score);
+
+    if (directMatches.length > 0) {
+      const best = directMatches[0].it;
+      const safeUrl = sanitizeCitationUrl(best.url);
+      if (safeUrl) {
+        const cleanTitle = stripUntrustedMarkdownLinks(best.title) || 'Direct listing';
+        const cleanSummary = stripUntrustedMarkdownLinks(best.summary).slice(0, 220);
+        const summaryNote = cleanSummary && cleanSummary !== cleanTitle ? `\n\nDetails from the listing: ${cleanSummary}` : '';
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `Here’s the direct link to that exact listing:\n\n- **[${cleanTitle}](${safeUrl})**${summaryNote}`,
+          ...(offerLocationPrompt ? { locationPrompt: true } : {}),
+        });
+        return true;
+      }
+    }
+
+    // 2. Live Desktop Chrome click-to-resolve on the EXACT prior source page (NEVER hijack on score === 0!)
+    const pageCandidates = rec.pages
+      .filter((p) => !isSearchEngineUrl(p.url) && Boolean(sanitizeCitationUrl(p.url)))
+      .map((p) => {
+        const linkedItems = rec.items.filter((it) => normalizeUrlForDedup(it.sourcePageUrl) === normalizeUrlForDedup(p.url));
+        const maxItemScore = linkedItems.reduce((acc, it) => Math.max(acc, scoreText(`${it.title} ${it.summary}`)), 0);
+        return { p, score: Math.max(scoreText(p.title), maxItemScore) };
+      })
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score);
+
+    const targetPage = pageCandidates[0]?.p;
+    if (!targetPage) return false;
+
+    const directCitationRedactFn = (val: string) =>
+      config.redactPiiBeforeModel && config.provider !== 'local_ollama'
+        ? this.vault.redactTextForModel(val, { silent: true }).redacted
+        : this.vault.redactSecretsForPersistence(val);
+    const directSafeLoc = sanitizeExternalLocationLabel(
+      this.profile.getLocationSummary(),
+      config.redactPiiBeforeModel && config.provider !== 'local_ollama'
+        ? (val) => this.vault.redactTextForModel(val, { preserveEmails: false, silent: true }).redacted
+        : (val) => this.vault.redactSecretsForPersistence(val)
+    );
+    const safeUserAsk = directCitationRedactFn(userText).slice(0, 220);
+
+    const host = safeHostFromUrl(targetPage.url);
+    const steps: NonNullable<ChatMessage['browserSteps']> = [
+      { id: 'direct-open', label: `Opening ${host} to grab direct link`, status: 'running' },
+    ];
+    this.vm.setForceEphemeral(true);
+    this.vm.setSilent(false);
+    const progressMsgId = this.pushMessage({
+      sender: 'haven',
+      kind: 'browser_progress',
+      text: '',
+      browserSteps: [...steps],
+    }).id;
+    const syncDirectCard = (frame?: ChatMessage['frame'], browserCompleted?: boolean) => {
+      const running = steps.find((s) => s.status === 'running');
+      if (running) this.setActivity(`${running.label}…`);
+      this.updateMessage(progressMsgId, {
+        browserSteps: [...steps],
+        ...(frame ? { frame } : {}),
+        ...(browserCompleted !== undefined ? { browserCompleted } : {}),
+      });
+    };
+
+    try {
+      const frame = await this.vm.navigate(targetPage.url, `Opened ${host}`, 15000);
+      await this.vm.scrollPage(700).catch(() => {});
+      steps[0] = { id: 'direct-open', label: `Opened ${host}`, status: 'done', url: frame.url };
+      steps.push({ id: 'direct-click', label: 'Finding exact listing link', status: 'running' });
+      syncDirectCard(frame);
+
+      // Prefer user-explicit terms first when matching the card DOM so "the Hyundai" picks Hyundai!
+      const clickTerms = userTokens.length > 0 ? userTokens : targetTerms;
+      const clicked = await this.vm.clickMatchingListingCard(clickTerms);
+      steps[steps.length - 1] = {
+        id: 'direct-click',
+        label: clicked.found ? 'Found exact listing' : `Checked ${host}`,
+        status: 'done',
+      };
+      syncDirectCard(undefined, true);
+
+      const safeDealerUrl = clicked.dealerUrl ? sanitizeCitationUrl(clicked.dealerUrl) : null;
+      const safeResolvedUrl = clicked.url ? sanitizeCitationUrl(clicked.url) : null;
+      const bestUrl =
+        (safeDealerUrl && normalizeUrlForDedup(safeDealerUrl) !== normalizeUrlForDedup(targetPage.url)
+          ? safeDealerUrl
+          : null) ||
+        (safeResolvedUrl && normalizeUrlForDedup(safeResolvedUrl) !== normalizeUrlForDedup(targetPage.url)
+          ? safeResolvedUrl
+          : null);
+
+      // Redact FULL text BEFORE any slicing, and strip untrusted Markdown link syntax before fallback interpolation!
+      const safeDetailText = directCitationRedactFn(clicked.detailText || '');
+      const safeClickedTitle = directCitationRedactFn(clicked.title || targetPage.title || '');
+      const plainDetailPreview = stripUntrustedMarkdownLinks(safeDetailText).slice(0, 260);
+
+      if (clicked.found && bestUrl) {
+        const cited = await synthesizeCitedWebAnswer(config, {
+          goal: `Give the user the direct link to the exact listing they asked for (${safeUserAsk}) and clearly state the verified asking price (or note honestly if no asking price is listed vs estimated market value), mileage, and location shown on that listing card.`,
+          pages: [
+            {
+              url: bestUrl,
+              title: safeClickedTitle,
+              text: safeDetailText.slice(0, 2400) || `Resolved direct listing URL on ${host}.`,
+            },
+          ],
+          extraSources: [
+            {
+              url: bestUrl,
+              title: clickTerms.slice(0, 4).join(' ') || safeClickedTitle || 'Direct listing',
+              snippet: safeDetailText.slice(0, 240),
+            },
+          ],
+          userTimeZone: this.profile.getTimeZone(),
+          locationLabel: directSafeLoc,
+          listingMode: true,
+          redactFn: directCitationRedactFn,
+        }).catch(() => null);
+
+        const hasDirectMdLink = Boolean(cited?.text && cited.text.includes(bestUrl));
+        const finalMsg = hasDirectMdLink
+          ? cited!.text
+          : `Here’s the direct link to that exact listing on ${host}:\n\n- **[Open this exact listing on ${host}](${bestUrl})**${
+              plainDetailPreview ? `\n\nWhat the listing shows: ${plainDetailPreview}` : ''
+            }`;
+
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: finalMsg,
+          ...(cited?.citations?.length
+            ? { citations: cited.citations, ...(cited.citationMarks?.length ? { citationMarks: cited.citationMarks } : {}) }
+            : {}),
+          ...(offerLocationPrompt ? { locationPrompt: true } : {}),
+        });
+        return true;
+      }
+
+      // Honest fallback when the site keeps the listing inside a non-linkable modal or removed it —
+      // NEVER pivot to an unrelated website and NEVER emit raw unsanitized targetPage.url!
+      const safeSourceUrl = sanitizeCitationUrl(targetPage.url);
+      const safeSiteDisplay = safeSourceUrl ? `[${host}](${safeSourceUrl})` : host;
+      this.pushMessage({
+        sender: 'haven',
+        kind: 'text',
+        text: clicked.found
+          ? `I pulled that exact listing back up on ${host}, and ${host} doesn’t expose a separate standalone URL for it — it opens as an in-page card on ${safeSiteDisplay}.${
+              plainDetailPreview ? `\n\nHere’s exactly what that card shows right now: ${plainDetailPreview}` : ''
+            }`
+          : `I re-opened ${safeSiteDisplay} to pull the direct link, but that exact listing card didn’t appear on the page anymore (it may have been removed or moved off the first page). Want me to search for similar options?`,
+        ...(offerLocationPrompt ? { locationPrompt: true } : {}),
+      });
+      return true;
+    } catch {
+      for (const s of steps) {
+        if (s.status === 'running') s.status = 'done';
+      }
+      syncDirectCard(undefined, true);
+      return false;
+    } finally {
+      this.vm.setSilent(false);
+      this.vm.setForceEphemeral(false);
+      if (this.vm.isRunning()) {
+        await this.vm.shred('Direct link lookup finished — private browser closed').catch(() => {});
+      }
+    }
+  }
+
   private async runRealBrowserTask(params: {
     goal: string;
     taskKind: 'lookup' | 'action';
@@ -15884,13 +16360,15 @@ export class AgentOrchestrator {
       return;
     }
 
-    // For simple read-only questions that don't require login/takeover, keep the browser 100% invisible!
-    // For deep multi-site shopping/listing searches, promote to a visible live progress card (strictly ephemeral!)
-    // as soon as Haven launches the real Desktop Chrome VM so the user can see every site Haven checks.
+    // CRITICAL PROFILE ISOLATION (P0-2): ALL unauthenticated public tasks (BOTH `lookup` AND public `action`
+    // tasks without a `siteTarget`) MUST run strictly ephemeral (`forceEphemeral: true`) so untrusted public
+    // sites NEVER mount or share cookies/storage with the workspace's persistent authenticated banking profile!
+    const mustBeEphemeral = taskKind === 'lookup' || !siteTarget;
     this.vm.setSilent(isSilentLookup);
-    if (taskKind === 'lookup') {
+    if (mustBeEphemeral) {
       this.vm.setForceEphemeral(true);
     }
+    try {
 
     const steps: NonNullable<ChatMessage['browserSteps']> = existingProgress
       ? existingProgress.steps
@@ -15907,7 +16385,7 @@ export class AgentOrchestrator {
             browserSteps: [...steps],
           }).id;
 
-    const promoteToVisibleBrowserCard = (cardIntro?: string) => {
+    const promoteToVisibleBrowserCard = (cardIntro = '') => {
       if (!isSilentLookup || fromProactiveAction) return;
       isSilentLookup = false;
       this.vm.setForceEphemeral(true);
@@ -15916,7 +16394,7 @@ export class AgentOrchestrator {
         progressMsgId = this.pushMessage({
           sender: 'haven',
           kind: 'browser_progress',
-          text: cardIntro || 'Digging across multiple websites for you now…',
+          text: cardIntro,
           browserSteps: [...steps],
         }).id;
       }
@@ -15943,14 +16421,20 @@ export class AgentOrchestrator {
     const gatheredPages: Array<{ url: string; title: string; text: string }> = params.initialPages
       ? [...params.initialPages]
       : [];
-    const collectedListingSources: Array<{ url: string; title: string; snippet: string }> = [];
+    const collectedListingSources: Array<{ url: string; title: string; snippet: string; sourcePageUrl: string }> = [];
     const seenCollectedListingKeys = new Set<string>();
+    const perSourceListingCounts = new Map<string, number>();
     const addCollectedListings = (
-      items?: Array<{ url: string; title?: string; summary?: string; snippet?: string }>
+      items?: Array<{ url: string; title?: string; summary?: string; snippet?: string }>,
+      sourcePageUrl = ''
     ): number => {
       if (!items?.length) return 0;
+      const srcKey = sourcePageUrl ? normalizeUrlForDedup(sourcePageUrl) : '__general__';
       let added = 0;
       for (const it of items) {
+        if (collectedListingSources.length >= 64) break;
+        const perSourceCount = perSourceListingCounts.get(srcKey) || 0;
+        if (perSourceCount >= 14) break;
         if (!it?.url || !/^https?:\/\//i.test(it.url)) continue;
         const key = normalizeUrlForDedup(it.url);
         if (seenCollectedListingKeys.has(key)) continue;
@@ -15967,9 +16451,10 @@ export class AgentOrchestrator {
           url: it.url,
           title: safeTitle.slice(0, 120) || safeHostFromUrl(it.url),
           snippet: safeSnip.slice(0, 220),
+          sourcePageUrl: sourcePageUrl || it.url,
         });
+        perSourceListingCounts.set(srcKey, perSourceCount + 1);
         added += 1;
-        if (collectedListingSources.length >= 28) break;
       }
       return added;
     };
@@ -16118,45 +16603,22 @@ export class AgentOrchestrator {
 
       // 3. Native Groq live web search (120B `openai/gpt-oss-120b` -> fallback `openai/gpt-oss-20b` with `browser_search`):
       // Instant zero-CAPTCHA answers for quick factual/news/reference lookups.
-      // For broad multi-option shopping/listing searches (used cars, apartments, rentals, hotels, flights),
-      // skip burning 30-60s on a text-only search first and jump IMMEDIATELY into Section 3B (Visible Real Desktop Chrome)
-      // so the user sees live multi-site browsing within seconds (while Phase 2 still uses Groq search as backup if needed)!
+      // Broad multi-option shopping/listing searches skip straight to Section 3B (Visible Real Desktop Chrome + parallel Groq).
       if (taskKind === 'lookup' && !userRequestedExactSite && !isBroadResearch) {
         triedGroqSearch = true;
         this.setActivity(topStatus);
-        let groqSearch = await runGroqBrowserSearch(config, {
+        const groqSearch = await runGroqBrowserSearch(config, {
           goal: externalSearchGoal,
           userTimeZone: this.profile.getTimeZone(),
           locationLabel: safeLocationSummary,
           redactFn: citationRedactFn,
-          thorough: isBroadResearch,
         });
         if (groqSearch?.sources?.length) {
           addCollectedListings(
             groqSearch.sources.map((s) => ({ url: s.url, title: s.title, snippet: s.snippet }))
           );
         }
-
-        // For broad multi-option shopping/listing searches (used cars, apartments, rentals, hotels, flights, products):
-        // ONLY short-circuit without booting the real Desktop Chrome VM if Groq ALREADY delivered concrete priced options
-        // WITH verified clickable links/citations and zero punting! Otherwise escalate straight into Deep Real-Browser Research!
-        const hasStrongShoppingAnswer = (res: typeof groqSearch): boolean => {
-          if (!res?.answer) return false;
-          if (isPuntOrUnfulfilledShoppingReply(res.answer, goal)) return false;
-          if (!isBroadResearch) return true;
-          const distinctPrices = new Set(
-            (res.answer.match(/\$[1-9]\d{0,2}(?:,\d{3})+(?:\.\d{2})?|\$[1-9]\d{2,4}\b/g) || []).map((p) => p.trim())
-          );
-          const mdLinkCount = (res.answer.match(/\[[^\]]+\]\(https?:\/\//g) || []).length;
-          const citeCount = res.citations?.length || 0;
-          const askedForPrice = /\$|\b(under|below|budget|cheap|affordable|price|cars?|apartments?|rentals?|hotels?|flights?)\b/i.test(goal);
-          if (askedForPrice) {
-            return distinctPrices.size >= 3 && (mdLinkCount >= 2 || citeCount >= 3);
-          }
-          return (mdLinkCount >= 2 || citeCount >= 2) && res.answer.length >= 220;
-        };
-
-        if (groqSearch?.answer && hasStrongShoppingAnswer(groqSearch)) {
+        if (groqSearch?.answer) {
           this.pushMessage({
             sender: 'haven',
             kind: 'text',
@@ -16168,26 +16630,18 @@ export class AgentOrchestrator {
           });
           return;
         }
-        // Preserve any non-punting partial findings from Groq search as extra context for our real-browser dig
-        if (groqSearch?.answer && !isPuntOrUnfulfilledShoppingReply(groqSearch.answer, goal)) {
-          gatheredPages.push({
-            url: 'https://search.brave.com',
-            title: `Initial Web Research: ${cleanQuery || externalSearchGoal}`,
-            text: groqSearch.answer,
-          });
-        }
       }
 
       // 3B. DEEP MULTI-SITE REAL-BROWSER RESEARCH ENGINE ("Lift Heaven & Earth"):
-      // For shopping, used cars, apartments, rentals, travel, and local discovery where Groq search snippets
-      // came up empty, punted, or lacked concrete clickable listings, Haven ACTUALLY OPENS THE REAL DESKTOP
-      // CHROME BROWSER (`haven-browser-vm`), shows live visible progress, checks multiple real listing sites,
-      // harvests direct individual listing URLs, AUTOMATICALLY widens/flexes tight parameters if needed,
-      // and synthesizes concrete options WITH OBVIOUS CLICKABLE HYPERLINKS!
+      // Launches visible ephemeral Desktop Chrome IMMEDIATELY (zero canned filler text), routes around
+      // datacenter-blocked domains using our 30-min adaptive block cache while querying those exact sites
+      // IN PARALLEL via Groq's non-GCP browser_search edge, harvests JSON-LD + direct/deep item links,
+      // and automatically flexes tight numeric constraints whenever strict matches are scarce!
       if (taskKind === 'lookup' && isBroadResearch && !fromProactiveAction) {
-        promoteToVisibleBrowserCard('Digging across multiple websites for you now…');
+        promoteToVisibleBrowserCard('');
         const deepDeadline = Date.now() + 75_000;
-        const deepBlockedDomains = new Set<string>();
+        const recentlyBlocked = getRecentlyBlockedDatacenterHosts();
+        const deepBlockedDomains = new Set<string>(recentlyBlocked);
         const deepVisitedUrls = new Set<string>();
         // Seed real-browser leads with any verified source URLs already discovered by initial search!
         let deepAvailableResults: SearchResultItem[] = collectedListingSources.map((s, idx) => ({
@@ -16197,6 +16651,8 @@ export class AgentOrchestrator {
           snippet: s.snippet,
         }));
         let deepValidDirectPages = 0;
+        const visitedRealChromePages: Array<{ url: string; title: string }> = [];
+        const parallelGroqAbort = new AbortController();
 
         const browseAndHarvest = async (targetUrl: string, displayLabel: string): Promise<boolean> => {
           const normKey = normalizeUrlForDedup(targetUrl);
@@ -16211,36 +16667,45 @@ export class AgentOrchestrator {
           try {
             const frame = await this.vm.navigate(targetUrl, `Opened ${displayLabel}`, 14000);
             // Scroll once to hydrate lazy-loaded listing cards (non-fatal)
-            await this.vm.scrollPage(650).catch(() => {});
+            await this.vm.scrollPage(700).catch(() => {});
             const pageCtx = await this.vm.extractPageContext();
             const { redacted: pageSafe } = config.redactPiiBeforeModel
               ? this.vault.redactTextForModel(pageCtx.visibleText)
               : { redacted: pageCtx.visibleText };
+            const safePageTitle = citationRedactFn(pageCtx.title || '');
             const blocked = looksBlockedOrEmpty(pageSafe);
             if (blocked) {
               deepBlockedDomains.add(host);
+              markDatacenterBlockedHost(host);
               steps[steps.length - 1] = {
                 id: stepId,
-                label: `Skipped ${displayLabel} (blocked)`,
+                label: `Pivoted past ${displayLabel}`,
                 status: 'done',
                 url: frame.url,
               };
               syncCard();
               return false;
             }
-            const harvestedCount = addCollectedListings(pageCtx.listingLinks);
-            const listingLinesBlock = (pageCtx.listingLinks || [])
-              .slice(0, 12)
-              .map((l) => `- ${l.title}: ${l.summary}`)
-              .join('\n');
+            const harvestedCount = addCollectedListings(pageCtx.listingLinks, pageCtx.url);
+            // Redact this page's extracted listings directly so Site #2/#3 are NEVER starved by global buffer caps!
+            const pageListingLines = (pageCtx.listingLinks || [])
+              .slice(0, 14)
+              .map((l) => {
+                const t = citationRedactFn(String(l.title || '').replace(/\s+/g, ' ').trim()).slice(0, 120);
+                const s = citationRedactFn(String(l.summary || '').replace(/\s+/g, ' ').trim()).slice(0, 220);
+                return t ? `- ${t}${s ? `: ${s}` : ''}` : '';
+              })
+              .filter(Boolean);
+            const listingLinesBlock = pageListingLines.join('\n');
             const combinedText = listingLinesBlock
               ? `${pageSafe}\n\nEXTRACTED INDIVIDUAL LISTINGS:\n${listingLinesBlock}`
               : pageSafe;
             gatheredPages.push({
               url: pageCtx.url,
-              title: pageCtx.title,
+              title: safePageTitle,
               text: combinedText,
             });
+            visitedRealChromePages.push({ url: pageCtx.url, title: safePageTitle });
             deepValidDirectPages += 1;
             steps[steps.length - 1] = {
               id: stepId,
@@ -16255,7 +16720,8 @@ export class AgentOrchestrator {
             return true;
           } catch {
             deepBlockedDomains.add(host);
-            steps[steps.length - 1] = { id: stepId, label: `Skipped ${displayLabel}`, status: 'done' };
+            markDatacenterBlockedHost(host);
+            steps[steps.length - 1] = { id: stepId, label: `Pivoted past ${displayLabel}`, status: 'done' };
             syncCard();
             return false;
           }
@@ -16283,13 +16749,14 @@ export class AgentOrchestrator {
             return;
           }
           try {
-            const sFrame = await this.vm.searchWeb(cleanQ);
+            const sFrame = await this.vm.searchWeb(cleanQ, { deadlineMs: Math.min(deepDeadline, Date.now() + 20_000) });
             const sCtx = await this.vm.extractPageContext({ skipHydrationWait: true });
             const { redacted: sSafe } = config.redactPiiBeforeModel
               ? this.vault.redactTextForModel(sCtx.visibleText)
               : { redacted: sCtx.visibleText };
+            const safeSearchTitle = citationRedactFn(sCtx.title || '');
             if (!looksBlockedOrEmpty(sSafe)) {
-              gatheredPages.push({ url: sCtx.url, title: sCtx.title, text: sSafe });
+              gatheredPages.push({ url: sCtx.url, title: safeSearchTitle, text: sSafe });
             }
             if (sCtx.searchResults.length > 0) {
               deepAvailableResults = mergeUniqueSearchResults(
@@ -16311,15 +16778,35 @@ export class AgentOrchestrator {
           }
         };
 
+        try {
         steps[0] = { id: 'boot', label: 'Planning multi-site search', status: 'running' };
         syncCard();
         const strategy = await planDeepResearchStrategy(config, {
           goal: externalSearchGoal,
           locationLabel: safeLocationSummary,
           userTimeZone: this.profile.getTimeZone(),
+          blockedDomains: [...deepBlockedDomains],
         });
         steps[0] = { id: 'boot', label: 'Planned multi-site search', status: 'done' };
         syncCard();
+
+        // Fire non-GCP Groq browser_search IN PARALLEL with Desktop Chrome (zero added latency!):
+        // Covers sites that block GCP's datacenter IP (e.g. cars.com, autotrader.com, zillow.com, homedepot.com)
+        // from Groq's independent edge while Desktop Chrome harvests live DOM + JSON-LD on open sites!
+        const parallelGroqPromise = runGroqBrowserSearch(config, {
+          goal: `${externalSearchGoal}${strategy.flexRationale ? ` (Also include close flexible matches: ${strategy.flexRationale})` : ''}`,
+          userTimeZone: this.profile.getTimeZone(),
+          locationLabel: safeLocationSummary,
+          redactFn: citationRedactFn,
+          priorityDomains: recentlyBlocked.length > 0 ? recentlyBlocked : undefined,
+          thorough: true,
+          allowPartialResults: true,
+          singleModel: true,
+          timeoutMs: 24000,
+          signal: parallelGroqAbort.signal,
+          focusAngle:
+            'Find concrete individual listings with verified asking prices, key specs/mileage, locations, and direct individual URLs — include close ~10-20% flexed near-misses if exact matches are scarce. NEVER confuse market value with asking price and NEVER tell the user to search another site.',
+        }).catch(() => null);
 
         // Phase 1A: If the user explicitly asked for a specific site, try it first; then try planned filtered direct URLs
         const directTargets: string[] = [];
@@ -16334,8 +16821,9 @@ export class AgentOrchestrator {
           await browseAndHarvest(u, safeHostFromUrl(u));
         }
 
-        // Phase 1B: Run exact multi-site web searches and visit diverse non-blocked listing sites (CarGurus, Carfax, dealers, etc.)
-        if ((collectedListingSources.length < 6 || deepValidDirectPages < 2) && Date.now() < deepDeadline) {
+        // Phase 1B: Run exact multi-site web searches and visit diverse non-blocked listing sites (never stop early on 1 site!)
+        const matchingAfterDirect = countLikelyMatchingListings(collectedListingSources, goal);
+        if ((matchingAfterDirect < 4 || deepValidDirectPages < 2) && Date.now() < deepDeadline) {
           for (const eq of strategy.exactQueries.slice(0, 2)) {
             if (Date.now() > deepDeadline) break;
             await runDeepSearchQuery(eq, `Searching “${eq.slice(0, 38)}”`);
@@ -16352,10 +16840,11 @@ export class AgentOrchestrator {
           ];
           let visitedExactSites = 0;
           for (const lead of diverseLeads) {
+            const matchingNow = countLikelyMatchingListings(collectedListingSources, goal);
             if (
               Date.now() > deepDeadline ||
               visitedExactSites >= 4 ||
-              (collectedListingSources.length >= 10 && deepValidDirectPages >= 2)
+              (matchingNow >= 5 && deepValidDirectPages >= 2)
             ) {
               break;
             }
@@ -16366,10 +16855,12 @@ export class AgentOrchestrator {
           }
         }
 
-        // Phase 2: AUTOMATIC PARAMETER FLEXING — if strict criteria yielded < 4 individual listings,
-        // automatically widen radius / nearby cities / flexible budget or mileage without asking the user!
+        // Phase 2: CONSTRAINT-AWARE AUTOMATIC FLEXING — if fewer than 3 harvested listings actually match
+        // the user's strict numeric caps (e.g. Craigslist only had 240k-mi trucks for an under-90k search!)
+        // OR fewer than 2 independent direct sites loaded, automatically widen radius / ~15-20% cap tolerance!
         let didFlexSearch = false;
-        if (collectedListingSources.length < 4 || deepValidDirectPages < 2) {
+        const strictMatchCount = countLikelyMatchingListings(collectedListingSources, goal);
+        if (strictMatchCount < 3 || deepValidDirectPages < 2) {
           didFlexSearch = true;
           const flexLabel = strategy.flexRationale
             ? `Widening search (${strategy.flexRationale.slice(0, 42)})`
@@ -16380,56 +16871,70 @@ export class AgentOrchestrator {
           const rankedFlex = rankSearchResults(deepAvailableResults, strategy.flexedQueries[0] || externalSearchGoal, goal);
           let visitedFlexSites = 0;
           for (const lead of rankedFlex) {
-            if (Date.now() > deepDeadline || visitedFlexSites >= 3 || collectedListingSources.length >= 10) break;
+            if (Date.now() > deepDeadline || visitedFlexSites >= 3 || (deepValidDirectPages >= 3 && countLikelyMatchingListings(collectedListingSources, goal) >= 4)) break;
             const host = safeHostFromUrl(lead.url);
             if (deepBlockedDomains.has(host) || deepVisitedUrls.has(normalizeUrlForDedup(lead.url))) continue;
             const ok = await browseAndHarvest(lead.url, host);
             if (ok) visitedFlexSites += 1;
           }
-
-          // Complementary flexed Groq live search to catch indexed CarGurus / dealer / classified listings even if Playwright hit bot walls!
-          const flexGroq = await runGroqBrowserSearch(config, {
-            goal: `${externalSearchGoal}${strategy.flexRationale ? ` (Also include close flexible matches: ${strategy.flexRationale})` : ''}`,
-            userTimeZone: this.profile.getTimeZone(),
-            locationLabel: safeLocationSummary,
-            redactFn: citationRedactFn,
-            excludeDomains: [...deepBlockedDomains],
-            thorough: true,
-            allowPartialResults: true,
-            focusAngle:
-              'Find 4-6 concrete individual listings with real prices, mileage/specs, locations, and direct URLs across multiple sites (e.g. CarGurus, Craigslist, Carfax, local dealers) — widen radius to nearby cities and include close matches slightly over 1 constraint if exact matches are scarce. NEVER tell the user to search another website themselves.',
-          });
-          if (flexGroq?.sources?.length) {
-            addCollectedListings(
-              flexGroq.sources.map((s) => ({ url: s.url, title: s.title, snippet: s.snippet }))
-            );
-            // Also try opening up to 2 unblocked URLs discovered by Groq directly in Desktop Chrome to harvest full listing cards!
-            if (deepValidDirectPages < 2 && Date.now() < deepDeadline + 12_000) {
-              let openedFromGroq = 0;
-              for (const src of flexGroq.sources) {
-                if (openedFromGroq >= 2 || Date.now() > deepDeadline + 12_000) break;
-                const host = safeHostFromUrl(src.url);
-                if (deepBlockedDomains.has(host) || deepVisitedUrls.has(normalizeUrlForDedup(src.url))) continue;
-                const ok = await browseAndHarvest(src.url, host);
-                if (ok) openedFromGroq += 1;
-              }
-            }
-          }
-          if (flexGroq?.answer && flexGroq.answer.length >= 60 && !looksBlockedOrEmpty(flexGroq.answer)) {
-            gatheredPages.push({
-              url: flexGroq.sources?.[0]?.url || 'https://search.brave.com',
-              title: 'Multi-Source Flexible Listing Findings',
-              text: flexGroq.answer,
-            });
-          }
         }
 
-        // Phase 3: Synthesize concrete hyperlinked options from ALL browser pages + extracted listing URLs + search sources!
+        // Collect results from our parallel non-GCP Groq browser_search (already ran concurrently!)
+        const parallelGroq = await parallelGroqPromise;
+        if (parallelGroq?.sources?.length) {
+          addCollectedListings(
+            parallelGroq.sources.map((s) => ({ url: s.url, title: s.title, snippet: s.snippet }))
+          );
+          if (deepValidDirectPages < 2 && Date.now() < deepDeadline + 10_000) {
+            let openedFromGroq = 0;
+            for (const src of parallelGroq.sources) {
+              if (openedFromGroq >= 2 || Date.now() > deepDeadline + 10_000) break;
+              const host = safeHostFromUrl(src.url);
+              if (deepBlockedDomains.has(host) || deepVisitedUrls.has(normalizeUrlForDedup(src.url))) continue;
+              const ok = await browseAndHarvest(src.url, host);
+              if (ok) openedFromGroq += 1;
+            }
+          }
+        }
+        if (
+          parallelGroq?.answer &&
+          parallelGroq.answer.length >= 60 &&
+          !looksBlockedOrEmpty(parallelGroq.answer) &&
+          !isPuntOrUnfulfilledShoppingReply(parallelGroq.answer, goal)
+        ) {
+          // Use synthetic search.brave.com wrapper so multi-site Groq prose is never misattributed to one URL
+          // or pushed into recentPublicResearch.pages as a visited Chrome page!
+          gatheredPages.push({
+            url: 'https://search.brave.com',
+            title: 'Multi-Source Indexed Listing Findings',
+            text: parallelGroq.answer,
+          });
+        }
+
+        // Phase 3: Synthesize concrete hyperlinked options from ALL browser pages + JSON-LD + direct listing URLs + parallel non-GCP sources!
         const validDeepPages = gatheredPages.filter((p) => !looksBlockedOrEmpty(p.text));
         const unblockedDeepLeads = deepAvailableResults
           .filter((r) => !deepBlockedDomains.has(safeHostFromUrl(r.url)))
           .map((r) => ({ url: r.url, title: r.title, snippet: r.snippet }));
-        const allExtraListingSources = [...collectedListingSources, ...unblockedDeepLeads].slice(0, 20);
+        const allExtraListingSources = rankCollectedListingSources(
+          [...collectedListingSources, ...unblockedDeepLeads],
+          goal,
+          20
+        );
+
+        // Persist ONLY actually visited non-blocked Desktop Chrome pages & ranked redacted harvested items
+        // so direct-link follow-ups ("what's the actual link?") re-open THIS EXACT page!
+        this.recentPublicResearch = {
+          goal,
+          savedAt: Date.now(),
+          pages: visitedRealChromePages.slice(-6),
+          items: rankCollectedListingSources(collectedListingSources, goal, 24).map((it) => ({
+            title: it.title,
+            url: it.url,
+            sourcePageUrl: it.sourcePageUrl,
+            summary: it.snippet,
+          })),
+        };
 
         steps.push({ id: 'deep-synth', label: 'Putting best options together', status: 'running' });
         syncCard();
@@ -16442,8 +16947,8 @@ export class AgentOrchestrator {
         if (validDeepPages.length > 0 || allExtraListingSources.length > 0) {
           const flexGoalHint =
             didFlexSearch && strategy.flexRationale
-              ? `${goal}\n(Note: Exact matches were checked across multiple websites AND widened automatically for close options: ${strategy.flexRationale}. Show exact matches first, then close flexible matches with the 1 tradeoff clearly noted — include clickable [Title](S#) hyperlinks on EVERY option and NEVER tell the user to go check another site themselves!)`
-              : `${goal}\n(Include obvious clickable [Title](S#) hyperlinks on EVERY concrete option from the verified listings below, and NEVER tell the user to go check another website themselves!)`;
+              ? `${goal}\n(Note: Exact matches were checked across multiple websites AND widened automatically for close options: ${strategy.flexRationale}. Show exact matches first, then close flexible matches with the 1 tradeoff clearly noted — ONLY wrap an item's title in [Title](S#) when S# is a DIRECT LINK matching that exact item, NEVER disguise a SEARCH PAGE as a single car link, NEVER confuse market value with asking price, and NEVER punt the user to search another site!)`
+              : `${goal}\n(ONLY wrap an item's title in [Title](S#) when S# is a DIRECT LINK matching that exact item, NEVER disguise a SEARCH PAGE as a single item link, NEVER confuse market value with asking price, and NEVER tell the user to search another website themselves!)`;
           const citedDeep = await synthesizeCitedWebAnswer(config, {
             goal: flexGoalHint,
             pages: validDeepPages,
@@ -16478,10 +16983,17 @@ export class AgentOrchestrator {
           ...(offerLocationPrompt ? { locationPrompt: true } : {}),
         });
         return;
+        } finally {
+          parallelGroqAbort.abort();
+        }
       }
 
       // 4. If official Brave Search API key is configured, run instant zero-CAPTCHA Brave Search before Chromium!
       if (!resolvedStartUrl && !cleanQuery) {
+        for (const s of steps) {
+          if (s.status === 'running') s.status = 'done';
+        }
+        syncCard(undefined, true);
         this.pushMessage({
           sender: 'haven',
           kind: 'text',
@@ -16619,7 +17131,9 @@ export class AgentOrchestrator {
         : { redacted: initialCtx.visibleText };
       const initialBlocked = !braveApiSearch && looksBlockedOrEmpty(initialSafe);
       if (initialBlocked && initialCtx.url && !isSearchEngineUrl(initialCtx.url)) {
-        lookupBlockedDomains.add(safeHostFromUrl(initialCtx.url));
+        const initHost = safeHostFromUrl(initialCtx.url);
+        lookupBlockedDomains.add(initHost);
+        markDatacenterBlockedHost(initHost);
       } else if (!braveApiSearch && !initialBlocked) {
         gatheredPages.push({ url: initialCtx.url, title: initialCtx.title, text: initialSafe });
       }
@@ -17473,6 +17987,7 @@ export class AgentOrchestrator {
           const blockedHost = safeHostFromUrl(ctx.url);
           if (!currentOnSearchEngine && blockedHost && blockedHost !== 'website') {
             actionBlockedDomains.add(blockedHost);
+            markDatacenterBlockedHost(blockedHost);
             accumulatedActionResults = accumulatedActionResults.filter(
               (r) => safeHostFromUrl(r.url) !== blockedHost
             );
@@ -18657,6 +19172,11 @@ export class AgentOrchestrator {
       }
     };
 
-    await runLoop(1);
+      await runLoop(1);
+    } finally {
+      if (mustBeEphemeral) {
+        this.vm.setForceEphemeral(false);
+      }
+    }
   }
 }

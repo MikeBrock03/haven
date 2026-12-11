@@ -671,6 +671,54 @@ export function sanitizeCitationUrl(rawUrl: string): string | null {
     parsed.searchParams.delete(key);
   }
 
+  const pctEncodeChar = (ch: string) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`;
+
+  // Percent-encode Markdown-breaking characters across pathname, search, AND hash so crafted untrusted URLs
+  // (e.g. `/vehicledetail/123)[Phish](https://evil.com`, `?listingId=1234)[Phish](https://evil.com`, or
+  // `#id=aaaa)[Phish](https://evil.com`) can NEVER break out of `[Label](url)` Markdown links!
+  // In pathname, preserve clean single-level balanced parens like `/wiki/Apple_(disambiguation)` while
+  // encoding unbalanced/nested parens or parens containing URL-like chars (`/`, `:`, `\`).
+  if (/[()[\]<>'"]/.test(parsed.pathname)) {
+    const rawPath = parsed.pathname.replace(/[[\]<>'"]/g, pctEncodeChar);
+    const keepParen = new Set<number>();
+    let openIdx = -1;
+    let depth = 0;
+    for (let i = 0; i < rawPath.length; i++) {
+      const c = rawPath[i];
+      if (c === '(') {
+        depth += 1;
+        if (depth === 1) openIdx = i;
+        else openIdx = -1;
+      } else if (c === ')') {
+        if (depth === 1 && openIdx >= 0) {
+          const inner = rawPath.slice(openIdx + 1, i);
+          if (inner.length > 0 && /^[^\s()[\]<>'"/:\\]+$/.test(inner)) {
+            keepParen.add(openIdx);
+            keepParen.add(i);
+          }
+        }
+        depth = Math.max(0, depth - 1);
+        openIdx = -1;
+      }
+    }
+    let safePath = '';
+    for (let i = 0; i < rawPath.length; i++) {
+      const c = rawPath[i];
+      if ((c === '(' || c === ')') && !keepParen.has(i)) {
+        safePath += pctEncodeChar(c);
+      } else {
+        safePath += c;
+      }
+    }
+    parsed.pathname = safePath;
+  }
+  if (parsed.search && /[()[\]<>'"]/.test(parsed.search)) {
+    parsed.search = parsed.search.replace(/[()[\]<>'"]/g, pctEncodeChar);
+  }
+  if (parsed.hash && /[()[\]<>'"]/.test(parsed.hash)) {
+    parsed.hash = parsed.hash.replace(/[()[\]<>'"]/g, pctEncodeChar);
+  }
+
   return parsed.toString();
 }
 
@@ -730,15 +778,89 @@ function isValidPublicDomainHostname(host: string): boolean {
   return true;
 }
 
+const ANCHORED_SPA_ITEM_HASH_RE =
+  /^#(?:(?:id|listing|item|vehicle|vdp)=[a-z0-9._~%-]{4,128}|\/(?:car|vehicle|listing|item|detail|product)\/[a-z0-9._~/%-]{2,128})$/i;
+
 export function canonicalizeCitationUrl(rawUrl: string): string {
   try {
     const u = new URL(rawUrl);
     const host = u.hostname.toLowerCase().replace(/^www\./, '');
     const pathname = u.pathname.length > 1 ? u.pathname.replace(/\/+$/, '') : '/';
     const search = u.searchParams.toString();
-    return `${host}${pathname}${search ? `?${search}` : ''}`;
+    // Preserve ONLY strictly anchored SPA item deep-link hashes so individual listings stay distinct
+    // while rejecting any crafted hash containing Markdown breakout chars or arbitrary suffixes!
+    const hash = u.hash && ANCHORED_SPA_ITEM_HASH_RE.test(u.hash) ? u.hash : '';
+    return `${host}${pathname}${search ? `?${search}` : ''}${hash}`;
   } catch {
     return rawUrl.trim().toLowerCase().replace(/\/+$/, '');
+  }
+}
+
+/**
+ * General-purpose classifier distinguishing an individual item/listing detail URL
+ * (vehicle detail page, classifieds post, apartment/home page, product page, SPA #id= deep link)
+ * from a broad search-results, category, or homepage URL so Haven never disguises a general
+ * search page as a direct link to one specific item.
+ */
+export function isDirectItemListingUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    const p = u.pathname.toLowerCase().replace(/\/+$/, '') || '/';
+    const q = u.search.toLowerCase();
+    const h = u.hash;
+
+    // 1. Anchored SPA deep-link item hashes (e.g. #id=1FzYhtjuQlvPCeltD33oMLg%3D%3D, #/vehicle/12345)
+    if (h && ANCHORED_SPA_ITEM_HASH_RE.test(h)) {
+      return true;
+    }
+
+    // 2. Explicit item/listing ID query param (e.g. ?listingId=12345, ?vdp=...)
+    if (/[?&](?:listing_?id|vehicle_?id|item_?id|ad_?id|sku|vdp)=[a-z0-9._~%-]{4,}/i.test(q)) {
+      return true;
+    }
+
+    // 3. Definite direct detail paths across all categories (checked before broad category exclusion
+    //    ONLY for unambiguous item-ID / detail routes such as /cars-for-sale/vehicle/723456789)
+    //    ISO 3779 17-char VIN requires: valid VIN alphabet (no I/O/Q), at least 1 digit in positions 1-11,
+    //    at least 1 letter, and 4 trailing serial digits (rejecting English+year slugs like searchresults2026).
+    const isoVinPattern =
+      '(?=[a-hj-npr-z0-9]{17}(?:[/?&#]|$))(?=[a-hj-npr-z0-9]{0,10}\\d)(?=[a-hj-npr-z0-9]*[a-hj-npr-z])[a-hj-npr-z0-9]{13}\\d{4}';
+    if (
+      new RegExp(
+        `\\/(?:vehicledetail\\/[^/]+|vehicle\\/details\\/[^/]+|vehicle\\/\\d{5,}|vehicle\\/${isoVinPattern}(?:\\/|$)|[a-z]{3,4}\\/d\\/[^/]+|view\\/d\\/[^/]+|homedetails\\/[^/]+|realestateandhomes-detail\\/[^/]+|home\\/\\d{4,}|dp\\/[a-z0-9]{8,}|ip\\/[^/]+\\/\\d+|itm\\/\\d{6,}|rooms\\/\\d{4,}|inventory\\/(?:used|new|certified)-[^/]+|cars\\/link|classifieds\\/[^/]+\\/\\d+|details\\/\\d+|jobs\\/view\\/\\d+)`,
+        'i'
+      ).test(p)
+    ) {
+      return true;
+    }
+
+    // 4. Standalone 17-character ISO 3779 VIN segment or ?vin=/id= param (strictly rejects plain English words & searchresults2026)
+    if (new RegExp(`(?:\\/|[?&](?:vin|id)=)${isoVinPattern}(?:[/?&#]|$)`, 'i').test(`${p}${q}`)) {
+      return true;
+    }
+
+    // 5. Exclude general search / category / browse / homepage URLs BEFORE softer slug heuristics
+    if (
+      p === '/' ||
+      /(?:^|\/)(?:search|shopping\/results|cars-for-sale|used[_-]cars|new[_-]cars|for-sale|browse|category|categories|results|find-a-car|vdp-search)(?:\/|$)/i.test(
+        p
+      )
+    ) {
+      return false;
+    }
+
+    // 6. Item slug paths requiring concrete item identifiers (excluding generic category slugs like /car/used-cars or /product/search)
+    const genericSubSlugRe = /(?:^|\/)(?:search|browse|category|categories|all|index|used|new|used-cars|new-cars|deals|cheap|best|compare|top|near-me)(?:\/|$)/i;
+    if (
+      !genericSubSlugRe.test(p) &&
+      /\/(?:car|product|item|listing|property|hotel|vdp)\/[^/]*\d[^/]*/i.test(p)
+    ) {
+      return true;
+    }
+
+    return false;
+  } catch {
+    return false;
   }
 }
 
@@ -854,8 +976,10 @@ function preferHttpsUrl(existingUrl: string, candidateUrl: string): string {
  */
 export function buildSourcesFromPages(
   pages: Array<{ url: string; title?: string; text?: string; snippet?: string }>,
-  redactFn?: (val: string) => string
+  redactFn?: (val: string) => string,
+  maxSources = MAX_CITATIONS_PER_MESSAGE
 ): ExtractedWebSource[] {
+  const cap = Math.max(1, Math.min(24, Number(maxSources) || MAX_CITATIONS_PER_MESSAGE));
   const byCanonical = new Map<string, ExtractedWebSource>();
   const ordered: ExtractedWebSource[] = [];
 
@@ -902,7 +1026,7 @@ export function buildSourcesFromPages(
     };
     byCanonical.set(canonicalUrl, src);
     ordered.push(src);
-    if (ordered.length >= MAX_CITATIONS_PER_MESSAGE) break;
+    if (ordered.length >= cap) break;
   }
 
   return ordered;
@@ -1604,8 +1728,9 @@ export function buildCitedReplyFromCatalog(params: {
     return cleanLabel;
   });
   // Strictly strip unsafe/non-http markdown link schemes (javascript:, data:, vbscript:, file:, blob:)
+  // regardless of label length, whitespace, or single-level balanced parens inside the URI payload!
   working = working.replace(
-    /\[([^\]]{1,120})\]\(\s*(?:javascript|data|vbscript|file|blob):(?:[^\s()<>]+|\([^\s()<>]*\))*\s*\)/gi,
+    /\[([^\]]+)\]\(\s*(?:javascript|data|vbscript|file|blob):(?:[^()\n]|\([^()\n]*\))*\)/gi,
     (_full, label: string) => label.replace(/[\[\]]/g, '').trim()
   );
 

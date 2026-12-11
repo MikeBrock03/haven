@@ -244,6 +244,7 @@ export class EphemeralVMManager {
   private frameListeners = new Set<(frame: BrowserFrame) => void>();
   private cursorPos = { x: 206, y: 360 };
   private viewportMode: 'desktop' | 'mobile' = 'desktop';
+  private suppressAutoAdoptPopups = false;
 
   private withLifecycleLock<T>(fn: () => Promise<T>): Promise<T> {
     const run = this.lifecycleChain.catch(() => {}).then(fn);
@@ -391,7 +392,7 @@ export class EphemeralVMManager {
       // both on remote dedicated desktop workers AND local Playwright fallback!).
       if (this.page && !this.page.isClosed()) {
         const needsRecycle =
-          (this.remoteWorker && this.sessionEphemeral !== wantEphemeral) ||
+          this.sessionEphemeral !== wantEphemeral ||
           this.sessionSilentMode !== wantSilent;
         if (needsRecycle) {
           const savedSilent = Boolean(this.state.silent);
@@ -555,7 +556,8 @@ export class EphemeralVMManager {
           });
         };
 
-        // Follow real new tabs seamlessly into the active single view (ignore about:blank helper popups!)
+        // Follow real new tabs seamlessly into the active single view (ignore about:blank helper popups
+        // and temporary clickMatchingListingCard inspection popups so we never race-close the active page!)
         this.context.on('page', async (newPage) => {
           try {
             if (this.activeSession && !this.activeSession.osEgressGuard && this.context) {
@@ -567,7 +569,13 @@ export class EphemeralVMManager {
                 // non-fatal
               }
             }
+            if (this.suppressAutoAdoptPopups) {
+              return;
+            }
             await newPage.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
+            if (this.suppressAutoAdoptPopups || newPage.isClosed()) {
+              return;
+            }
             const nextUrl = newPage.url();
             if (!nextUrl.startsWith('http://') && !nextUrl.startsWith('https://')) {
               return;
@@ -757,7 +765,7 @@ export class EphemeralVMManager {
     }
   }
 
-  async searchWeb(query: string): Promise<BrowserFrame> {
+  async searchWeb(query: string, options?: { deadlineMs?: number }): Promise<BrowserFrame> {
     // Persistent multi-provider public search (NO Bing, NO Yahoo!): Brave -> Google -> DuckDuckGo HTML -> Mojeek.
     // Respects any human verification gate cleanly (never bypasses), tries alternate providers, and
     // falls back to a simplified keyword query if the full query yields empty/blocked results.
@@ -783,8 +791,12 @@ export class EphemeralVMManager {
     let lastFrame: BrowserFrame | null = null;
     for (const qAttempt of queryAttempts) {
       for (const url of buildProviders(qAttempt)) {
+        if (options?.deadlineMs && Date.now() >= options.deadlineMs) {
+          return lastFrame || this.captureFrame(`Searching “${query}”`);
+        }
         try {
-          const frame = await this.navigate(url, `Searching “${qAttempt}”`, 9000);
+          const remaining = options?.deadlineMs ? Math.max(3500, options.deadlineMs - Date.now()) : 9000;
+          const frame = await this.navigate(url, `Searching “${qAttempt}”`, Math.min(9000, remaining));
           lastFrame = frame;
           const ctx = await this.extractPageContext({ skipHydrationWait: true });
           const text = (ctx.visibleText || '').trim();
@@ -978,12 +990,6 @@ export class EphemeralVMManager {
           return Boolean(nt || nv);
         });
 
-        const digitsCompatible = (o: HTMLOptionElement): boolean => {
-          if (!wDigits.length) return true;
-          const hay = `${o.text} ${o.value}`.toLowerCase();
-          return wDigits.every((d) => hay.includes(d));
-        };
-
         // 1. Exact value or text match (case-insensitive)
         const exact = opts.find((o) => o.value.toLowerCase() === rawW || o.text.trim().toLowerCase() === rawW);
         if (exact) return exact.value;
@@ -997,8 +1003,12 @@ export class EphemeralVMManager {
         if (normExact) return normExact.value;
 
         // 3. Unique normalized substring match where option contains wanted (e.g. wanted="Roth IRA" -> "Roth IRA ···4321")
+        //    (Inlined digit-mask check — zero named helpers inside evaluate() so tsx/esbuild never injects __name!)
         const containsHits = opts.filter((o) => {
-          if (!digitsCompatible(o)) return false;
+          if (wDigits.length > 0) {
+            const hay = `${o.text} ${o.value}`.toLowerCase();
+            if (!wDigits.every((d) => hay.includes(d))) return false;
+          }
           const nt = o.text.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
           const nv = o.value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
           return nt.includes(normW) || nv.includes(normW);
@@ -1008,7 +1018,11 @@ export class EphemeralVMManager {
         // 4. Token-overlap match (strictly requires ALL digit masks to match AND a strict unique winner!)
         if (wTokens.length > 0) {
           const scored = opts
-            .filter((o) => digitsCompatible(o))
+            .filter((o) => {
+              if (!wDigits.length) return true;
+              const hay = `${o.text} ${o.value}`.toLowerCase();
+              return wDigits.every((d) => hay.includes(d));
+            })
             .map((o) => {
               const hayTokens = `${o.text} ${o.value}`
                 .toLowerCase()
@@ -2793,6 +2807,11 @@ export class EphemeralVMManager {
             }
 
             const rect = el.getBoundingClientRect();
+            // Skip collapsed filter/accordion dropdowns (overflow:hidden with 0px height) so 70-item make/category dropdowns
+            // don't push real listings out of visibleText!
+            if (!isSrOnly && rect.height === 0 && (style.overflow === 'hidden' || style.overflowY === 'hidden')) {
+              continue;
+            }
             // Skip off-screen horizontally scrolled picker tabs / hidden carousel items (except sr-only numbers!)
             if (!isSrOnly && rect.width > 0 && rect.height > 0 && (rect.right < -20 || rect.left > window.innerWidth + 20)) {
               continue;
@@ -3039,16 +3058,211 @@ export class EphemeralVMManager {
       }
 
       // Extract concrete individual listing/item links (cars, apartments, products, rentals, businesses)
-      // across BOTH light DOM and open Shadow DOM so Haven can link users directly to verified individual listings!
+      // across BOTH light DOM and open Shadow DOM, plus universal schema.org JSON-LD structured listings
+      // and SPA card deep-link attributes (data-fav-id / data-href / data-url) so Haven gets exact asking prices
+      // and verified direct item URLs across modern web apps!
       const listingLinks: Array<{ title: string; url: string; summary: string }> = [];
+      const structuredListingLines: string[] = [];
       if (!isSearchEngine) {
         const seenListingUrls = new Set<string>();
+        const currentBase = `${window.location.origin}${window.location.pathname}`.replace(/\/+$/, '');
+        const currentFullBase = `${window.location.origin}${window.location.pathname}${window.location.search}`;
+
+        // Pass 1: Build quick lookup map of card-level deep-link URLs by SKU/ID/title from DOM cards
+        // (supports JS-routed SPAs like iSeeCars `data-fav-id` -> `#id=...`, `data-href`, `data-url`, `data-link`)
+        const cardDeepLinksByToken = new Map<string, { url: string; text: string }>();
+        const spaCardLinks: Array<{ title: string; url: string; summary: string }> = [];
+        const cardEls = Array.from(
+          document.querySelectorAll<HTMLElement>(
+            '[data-fav-id], [data-href], [data-url], [data-listing-url], [class*="listing-card"], [class*="car-card"], [class*="result-card"]'
+          )
+        ).slice(0, 120);
+        for (const cel of cardEls) {
+          if (cel.closest('header, nav, footer')) continue;
+          let resolvedUrl = '';
+          const favEl = cel.hasAttribute('data-fav-id') ? cel : cel.querySelector<HTMLElement>('[data-fav-id]');
+          const favId = favEl?.getAttribute('data-fav-id')?.trim() || '';
+          const rawDataHref =
+            cel.getAttribute('data-listing-url') ||
+            cel.getAttribute('data-url') ||
+            cel.getAttribute('data-href') ||
+            '';
+          if (rawDataHref && !rawDataHref.startsWith('#') && !/^javascript:/i.test(rawDataHref)) {
+            try {
+              const abs = new URL(rawDataHref, window.location.href).toString();
+              if (/^https?:\/\//i.test(abs) && abs.split('#')[0].replace(/\/+$/, '') !== currentBase) {
+                resolvedUrl = abs;
+              }
+            } catch {
+              // ignore malformed data-href
+            }
+          }
+          if (!resolvedUrl && favId && favId.length >= 6 && favId.length <= 80 && !/\s/.test(favId)) {
+            resolvedUrl = `${currentFullBase}#id=${encodeURIComponent(favId)}`;
+          }
+          if (!resolvedUrl) continue;
+
+          const cardRoot =
+            cel.closest<HTMLElement>(
+              '[class*="listing-card"], [class*="car-card"], [class*="result-card"], article, li'
+            ) || cel.parentElement || cel;
+          const cardText = (cardRoot.innerText || cardRoot.textContent || '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 1800);
+          if (cardText.length < 12) continue;
+
+          const favElemId = favEl?.id || cel.id || '';
+          const skuMatch = favElemId.match(/(\d{7,16})/);
+          if (skuMatch) {
+            cardDeepLinksByToken.set(skuMatch[1], { url: resolvedUrl, text: cardText });
+          }
+          const headingText = (
+            cardRoot.querySelector('h1, h2, h3, h4, h5, h6, [class*="title"], [class*="name"]')?.textContent || ''
+          )
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 300);
+          const cleanTitle =
+            headingText.length >= 6
+              ? headingText
+              : cardText.match(/\b(?:199\d|20[0-2]\d)\s+[A-Z][A-Za-z0-9-]+\s+[A-Za-z0-9 .-]{2,40}/)?.[0]?.trim() ||
+                cardText.slice(0, 220);
+          if (cleanTitle.length >= 6) {
+            cardDeepLinksByToken.set(cleanTitle.toLowerCase(), { url: resolvedUrl, text: cardText });
+            spaCardLinks.push({ title: cleanTitle, url: resolvedUrl.slice(0, 1024), summary: cardText });
+          }
+        }
+
+        // Pass 2: Universal schema.org JSON-LD structured listings (exact asking prices, specs, mileage, URLs!)
+        const ldScripts = Array.from(document.querySelectorAll<HTMLScriptElement>('script[type="application/ld+json"]')).slice(0, 45);
+        const ldQueue: unknown[] = [];
+        for (const sc of ldScripts) {
+          const rawJson = (sc.textContent || '').trim();
+          if (!rawJson || rawJson.length > 150_000) continue;
+          try {
+            ldQueue.push(JSON.parse(rawJson));
+          } catch {
+            // ignore invalid JSON-LD
+          }
+        }
+        const ldTypeRe =
+          /^(?:Vehicle|Car|Motorcycle|Product|Offer|Apartment|SingleFamilyResidence|Residence|RealEstateListing|House|Condominium|Hotel|Motel|LodgingBusiness|JobPosting|Event|LocalBusiness|Restaurant)$/i;
+        const seenLdKeys = new Set<string>();
+        while (ldQueue.length > 0 && structuredListingLines.length < 22) {
+          const cur = ldQueue.shift();
+          if (!cur || typeof cur !== 'object') continue;
+          if (Array.isArray(cur)) {
+            for (const el of cur.slice(0, 30)) ldQueue.push(el);
+            continue;
+          }
+          const rec = cur as Record<string, unknown>;
+          if (Array.isArray(rec['@graph'])) {
+            for (const g of (rec['@graph'] as unknown[]).slice(0, 30)) ldQueue.push(g);
+          }
+          if (Array.isArray(rec.itemListElement)) {
+            for (const it of (rec.itemListElement as unknown[]).slice(0, 30)) {
+              if (it && typeof it === 'object' && 'item' in (it as Record<string, unknown>)) {
+                ldQueue.push((it as Record<string, unknown>).item);
+              } else {
+                ldQueue.push(it);
+              }
+            }
+          }
+          const rawType = Array.isArray(rec['@type']) ? String(rec['@type'][0] || '') : String(rec['@type'] || '');
+          if (!ldTypeRe.test(rawType)) continue;
+
+          const brandObj = rec.brand as Record<string, unknown> | string | undefined;
+          const brandName = typeof brandObj === 'string' ? brandObj : String(brandObj?.name || '');
+          const nameVal = String(
+            rec.name ||
+              rec.title ||
+              [rec.vehicleModelDate || rec.modelDate, brandName, rec.model].filter(Boolean).join(' ')
+          )
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 300);
+          if (!nameVal || nameVal.length < 4) continue;
+
+          const offersRaw = Array.isArray(rec.offers) ? rec.offers[0] : rec.offers;
+          const offerObj = offersRaw && typeof offersRaw === 'object' ? (offersRaw as Record<string, unknown>) : null;
+          const rawPrice = offerObj?.price ?? rec.price;
+          const numPrice = typeof rawPrice === 'number' ? rawPrice : Number(String(rawPrice || '').replace(/[^0-9.]/g, ''));
+          const priceStr = Number.isFinite(numPrice) && numPrice > 0 ? `$${Math.round(numPrice).toLocaleString('en-US')}` : '';
+
+          const rawMiles =
+            rec.mileageFromOdometer && typeof rec.mileageFromOdometer === 'object'
+              ? (rec.mileageFromOdometer as Record<string, unknown>).value
+              : rec.mileageFromOdometer;
+          const numMiles = typeof rawMiles === 'number' ? rawMiles : Number(String(rawMiles || '').replace(/[^0-9]/g, ''));
+          const milesStr = Number.isFinite(numMiles) && numMiles > 0 ? `${Math.round(numMiles).toLocaleString('en-US')} mi` : '';
+
+          const addrObj = rec.address && typeof rec.address === 'object' ? (rec.address as Record<string, unknown>) : null;
+          const locStr = addrObj
+            ? [addrObj.addressLocality, addrObj.addressRegion].filter(Boolean).join(', ')
+            : '';
+          const skuStr = String(rec.sku || rec.productID || '').trim();
+          const vinStr = String(rec.vehicleIdentificationNumber || '').trim();
+
+          let itemUrl = String(rec.url || offerObj?.url || '').trim();
+          if (itemUrl && !/^https?:\/\//i.test(itemUrl)) {
+            try {
+              itemUrl = new URL(itemUrl, window.location.href).toString();
+            } catch {
+              itemUrl = '';
+            }
+          }
+          let matchedCardText = '';
+          if ((!itemUrl || itemUrl.split('#')[0].replace(/\/+$/, '') === currentBase) && skuStr && cardDeepLinksByToken.has(skuStr)) {
+            const hit = cardDeepLinksByToken.get(skuStr)!;
+            itemUrl = hit.url;
+            matchedCardText = hit.text;
+          } else if (!itemUrl) {
+            const lowerName = nameVal.toLowerCase().replace(/\s*-\s*[\d,]+\s*mi.*$/i, '').trim();
+            const hit = cardDeepLinksByToken.get(lowerName);
+            if (hit) {
+              itemUrl = hit.url;
+              matchedCardText = hit.text;
+            }
+          }
+
+          const ldKey = `${nameVal.toLowerCase()}|${priceStr}|${milesStr}|${skuStr}`;
+          if (seenLdKeys.has(ldKey)) continue;
+          seenLdKeys.add(ldKey);
+
+          const parts = [nameVal];
+          if (priceStr) parts.push(`Asking Price: ${priceStr}`);
+          else parts.push('Asking Price: Not listed');
+          if (milesStr) parts.push(milesStr);
+          if (locStr) parts.push(locStr);
+          if (vinStr) parts.push(`VIN: ${vinStr}`);
+          structuredListingLines.push(`- ${parts.join(' | ')}`);
+
+          if (itemUrl && /^https?:\/\//i.test(itemUrl) && !seenListingUrls.has(itemUrl)) {
+            seenListingUrls.add(itemUrl);
+            listingLinks.push({
+              title: priceStr ? `${nameVal} — ${priceStr}` : nameVal,
+              url: itemUrl.slice(0, 1024),
+              summary: matchedCardText || parts.join(' | ').slice(0, 1800),
+            });
+          }
+        }
+
+        // Pass 3: Add any remaining SPA card deep links (e.g. FSBO cards without JSON-LD price)
+        for (const cl of spaCardLinks) {
+          if (listingLinks.length >= 22) break;
+          if (seenListingUrls.has(cl.url)) continue;
+          seenListingUrls.add(cl.url);
+          listingLinks.push(cl);
+        }
+
+        // Pass 4: Standard <a href> listing links across BOTH light DOM and open Shadow DOM
         const listingNavNoiseRe =
           /^(privacy|terms|cookie|sign in|log in|register|sell|finance|research|awards|articles|news|blog|reviews|advertise|careers|help|contact|about|home|back to|saved|favorites|menu|skip to|next|previous|filter|sort)/i;
         const listingNavPathRe =
           /\/(privacy|terms|legal|cookies?|login|signin|sign-in|register|signup|about|careers|contact|help|support|faq|awards|articles|news|blog|editorial|press|advertise|sitemap|account|saved|my-)/i;
         const detailPathHintRe =
-          /\/(vehicledetail|vehicle|listing|detail|view\/d\/|Cars\/link|homedetails|apartments|property|product|dp\/|ip\/|item|inventory\/used|inventory\/new|vdp|classifieds|car-for-sale|for-sale\/[a-z0-9-]+\/\d)/i;
+          /\/(vehicledetail|vehicle|listing|detail|view\/d\/|cto\/d\/|ctd\/d\/|Cars\/link|homedetails|apartments|property|product|dp\/|ip\/|item|inventory\/used|inventory\/new|vdp|classifieds|car-for-sale|for-sale\/[a-z0-9-]+\/\d)/i;
         const cardDataRe =
           /(\$[\d,]{3,7}|\b\d{1,3},\d{3}\s*(?:mi|miles)\b|\b(?:199\d|20[0-2]\d)\b|\b\d+\s*(?:bed|bd|br|bath|ba|sq\s*ft)\b)/i;
 
@@ -3071,13 +3285,19 @@ export class EphemeralVMManager {
           });
         }
 
-        const currentBase = `${window.location.origin}${window.location.pathname}`.replace(/\/+$/, '');
+        const spaHashRe =
+          /^#(?:(?:id|listing|item|vehicle|vdp)=[a-z0-9._~%-]{4,128}|\/(?:car|vehicle|listing|item|detail|product)\/[a-z0-9._~/%-]{2,128})$/i;
         for (const a of allAnchors) {
+          if (listingLinks.length >= 22) break;
           const href = (a.href || '').trim();
           if (!/^https?:\/\//i.test(href)) continue;
-          const cleanNoHash = href.split('#')[0].replace(/\/+$/, '');
-          if (!cleanNoHash || cleanNoHash === currentBase) continue;
-          if (seenListingUrls.has(cleanNoHash)) continue;
+          const hashIdx = href.indexOf('#');
+          const rawHash = hashIdx >= 0 ? href.slice(hashIdx) : '';
+          const cleanBase = (hashIdx >= 0 ? href.slice(0, hashIdx) : href).replace(/\/+$/, '');
+          const hasSpaHash = Boolean(rawHash && spaHashRe.test(rawHash));
+          const dedupKey = hasSpaHash ? `${cleanBase}${rawHash}` : cleanBase;
+          if (!cleanBase || (!hasSpaHash && cleanBase === currentBase)) continue;
+          if (seenListingUrls.has(dedupKey) || seenListingUrls.has(href)) continue;
           if (listingNavPathRe.test(href)) continue;
 
           const st = window.getComputedStyle(a);
@@ -3086,7 +3306,7 @@ export class EphemeralVMManager {
           const rawTitle = (a.innerText || a.getAttribute('aria-label') || a.getAttribute('title') || '')
             .replace(/\s+/g, ' ')
             .trim()
-            .slice(0, 120);
+            .slice(0, 300);
           if (rawTitle.length < 6 || listingNavNoiseRe.test(rawTitle)) continue;
 
           const card = a.closest(
@@ -3095,21 +3315,27 @@ export class EphemeralVMManager {
           const rawCard = ((card?.textContent || a.parentElement?.textContent || rawTitle) || '')
             .replace(/\s+/g, ' ')
             .trim()
-            .slice(0, 280);
+            .slice(0, 1800);
           const hasPrice = /\$[\d,]{3,7}/.test(`${rawTitle} ${rawCard}`);
           const hasCardData = cardDataRe.test(`${rawTitle} ${rawCard}`);
-          const hasDetailPath = detailPathHintRe.test(href);
+          const hasDetailPath = detailPathHintRe.test(href) || hasSpaHash;
           if (!hasDetailPath && !(hasPrice && rawTitle.length >= 10)) continue;
           if (!hasCardData && !hasDetailPath) continue;
 
-          seenListingUrls.add(cleanNoHash);
+          seenListingUrls.add(dedupKey);
           listingLinks.push({
             title: rawTitle,
             url: href.slice(0, 1024),
             summary: rawCard,
           });
-          if (listingLinks.length >= 18) break;
         }
+      }
+
+      if (structuredListingLines.length >= 2) {
+        visibleText = `STRUCTURED LISTINGS ON THIS PAGE (verified schema.org asking prices & specs):\n${structuredListingLines.join('\n')}\n\n${visibleText}`.slice(
+          0,
+          7500
+        );
       }
 
           return { visibleText, searchResults, listingLinks, elements };
@@ -3136,6 +3362,273 @@ export class EphemeralVMManager {
       }
     }
     throw new Error('Could not read page after repeated reloads');
+  }
+
+  /**
+   * Clicks the best-matching visible listing card on the currently open search/results page
+   * to resolve its real individual item URL (handling direct `<a href>`, SPA `#id=` deep-link modals,
+   * popup tabs, and "View on Dealer Site" / "View Listing" buttons without following finance/ad links).
+   */
+  async clickMatchingListingCard(targetTerms: string[]): Promise<{
+    found: boolean;
+    url: string;
+    dealerUrl?: string;
+    title: string;
+    detailText: string;
+  }> {
+    const terms = targetTerms
+      .map((t) => String(t || '').trim().toLowerCase())
+      .filter((t) => t.length >= 2)
+      .slice(0, 10);
+    if (terms.length === 0) {
+      return { found: false, url: '', title: '', detailText: '' };
+    }
+
+    const page = await this.ensureBooted();
+    const startUrl = page.url();
+    const matchInfo = await page.evaluate((searchTerms: string[]) => {
+      // Clear any stale target/CTA markers across document & open Shadow DOM before matching fresh!
+      const clearRoots: Array<Document | ShadowRoot> = [document];
+      const clearedRoots = new Set<Document | ShadowRoot>();
+      const candidates: HTMLElement[] = [];
+      const seenCand = new Set<HTMLElement>();
+      const cardSel =
+        '[class*="listing-card"], [class*="car-card"], [class*="result-card"], [class*="vehicle"], article, li, a[href]';
+
+      while (clearRoots.length > 0 && candidates.length < 400) {
+        const root = clearRoots.shift()!;
+        if (clearedRoots.has(root)) continue;
+        clearedRoots.add(root);
+        root.querySelectorAll<HTMLElement>('[data-haven-target-card], [data-haven-dealer-cta]').forEach((old) => {
+          old.removeAttribute('data-haven-target-card');
+          old.removeAttribute('data-haven-dealer-cta');
+        });
+        root.querySelectorAll<HTMLElement>(cardSel).forEach((el) => {
+          if (!seenCand.has(el)) {
+            seenCand.add(el);
+            candidates.push(el);
+          }
+        });
+        root.querySelectorAll<HTMLElement>('*').forEach((el) => {
+          if (el.shadowRoot && !clearedRoots.has(el.shadowRoot)) {
+            clearRoots.push(el.shadowRoot);
+          }
+        });
+      }
+
+      let bestEl: HTMLElement | null = null;
+      let bestScore = 0;
+      let bestLen = Infinity;
+
+      for (const el of candidates) {
+        if (el.closest('header, nav, footer')) continue;
+        const st = window.getComputedStyle(el);
+        if (st.display === 'none' || st.visibility === 'hidden') continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 20 || rect.height < 12) continue;
+        const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (txt.length < 12 || txt.length > 1400) continue;
+        const lowerTxt = txt.toLowerCase();
+        const tokens = new Set<string>();
+        for (const hTok of lowerTxt.match(/[a-z0-9]+(?:-[a-z0-9]+)*/g) || []) {
+          tokens.add(hTok);
+          if (hTok.includes('-')) {
+            tokens.add(hTok.replace(/-/g, ''));
+            for (const part of hTok.split('-')) {
+              if (part) tokens.add(part);
+            }
+          }
+        }
+        let score = 0;
+        for (const t of searchTerms) {
+          if (tokens.has(t) || (t.includes('-') && tokens.has(t.replace(/-/g, '')))) {
+            score += /^\d{4}$/.test(t) ? 2 : 1;
+          }
+        }
+        if (score < Math.min(2, searchTerms.length)) continue;
+        if (score > bestScore || (score === bestScore && txt.length < bestLen)) {
+          bestScore = score;
+          bestLen = txt.length;
+          bestEl = el;
+        }
+      }
+      if (!bestEl) return { found: false, directHref: '', cardText: '', inShadow: false };
+
+      bestEl.scrollIntoView({ block: 'center', inline: 'nearest' });
+      const cardText = (bestEl.innerText || bestEl.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 3000);
+      const favEl = bestEl.hasAttribute('data-fav-id') ? bestEl : bestEl.querySelector<HTMLElement>('[data-fav-id]');
+      const favId = favEl?.getAttribute('data-fav-id')?.trim() || '';
+      const baseNoHash = `${window.location.origin}${window.location.pathname}`.replace(/\/+$/, '');
+
+      // Check ALL a[href] (including relative `/vehicledetail/...` resolved via `.href`!) and prefer clicking the title anchor!
+      let clickTarget: HTMLElement = bestEl;
+      let directHref = '';
+      const cardAnchors: HTMLAnchorElement[] =
+        bestEl.tagName === 'A'
+          ? [bestEl as HTMLAnchorElement]
+          : Array.from(bestEl.querySelectorAll<HTMLAnchorElement>('a[href]'));
+      for (const a of cardAnchors) {
+        const resolved = (a.href || '').trim();
+        if (!/^https?:\/\//i.test(resolved)) continue;
+        const aText = (a.innerText || '').replace(/\s+/g, ' ').trim();
+        // Skip utility/finance/legal links by URL path or short CTA label — NEVER skip full-card <a> wrappers
+        // whose card text mentions "Save $500" or "Financing available"!
+        if (
+          /\/(?:financ|auto-?loan|credit|save|favorite|share|privacy|terms|login|signin|sign-in)(?:\/|$|[?#])/i.test(resolved) ||
+          (aText.length < 36 &&
+            /^(?:save|favorite|share|finance|apply for financing|get pre-?qualified|privacy|terms|sign in|log in)\b/i.test(
+              aText
+            ))
+        ) {
+          continue;
+        }
+        const aBase = resolved.split('#')[0].replace(/\/+$/, '');
+        if (aBase !== baseNoHash || /#(?:id|listing|item|vehicle|vdp)=/i.test(resolved)) {
+          directHref = resolved;
+          if (aText.length >= 4) {
+            clickTarget = a;
+            break;
+          }
+        }
+      }
+      if (!directHref && favId && favId.length >= 6 && favId.length <= 80 && !/\s/.test(favId)) {
+        directHref = `${window.location.origin}${window.location.pathname}${window.location.search}#id=${encodeURIComponent(favId)}`;
+      }
+      clickTarget.setAttribute('data-haven-target-card', '1');
+      const inShadow = clickTarget.getRootNode() instanceof ShadowRoot;
+      return { found: true, directHref, cardText, inShadow };
+    }, terms);
+
+    if (!matchInfo.found) {
+      return { found: false, url: startUrl, title: await page.title().catch(() => ''), detailText: '' };
+    }
+
+    const ctx = page.context();
+    let popupPage: Page | null = null;
+    this.suppressAutoAdoptPopups = true;
+    try {
+      const clickPromise = matchInfo.inShadow
+        ? page
+            .evaluate(() => {
+              const roots: Array<Document | ShadowRoot> = [document];
+              while (roots.length > 0) {
+                const r = roots.shift()!;
+                const t = r.querySelector<HTMLElement>('[data-haven-target-card="1"]');
+                if (t) {
+                  t.click();
+                  return;
+                }
+                r.querySelectorAll<HTMLElement>('*').forEach((el) => {
+                  if (el.shadowRoot) roots.push(el.shadowRoot);
+                });
+              }
+            })
+            .catch(() => {})
+        : page.locator('[data-haven-target-card="1"]').first().click({ timeout: 4500 }).catch(() => {});
+
+      const [pop] = await Promise.all([ctx.waitForEvent('page', { timeout: 3500 }).catch(() => null), clickPromise]);
+      popupPage = pop;
+      if (!popupPage && !page.isClosed()) {
+        await page.waitForTimeout(1800).catch(() => {});
+      }
+
+      let resolvedUrl = matchInfo.directHref || startUrl;
+      let dealerUrl: string | undefined;
+      let resolvedTitle = '';
+      let detailText = matchInfo.cardText;
+
+      if (popupPage) {
+        try {
+          await popupPage.waitForLoadState('domcontentloaded', { timeout: 6000 }).catch(() => {});
+          const pUrl = popupPage.url();
+          if (/^https?:\/\//i.test(pUrl) && pUrl !== startUrl) {
+            resolvedUrl = pUrl;
+            dealerUrl = pUrl;
+          }
+          resolvedTitle = await popupPage.title().catch(() => '');
+          const pText = await popupPage.evaluate(() => (document.body?.innerText || '').slice(0, 4000)).catch(() => '');
+          if (pText.trim().length > 40) detailText = pText.trim();
+        } finally {
+          if (!popupPage.isClosed() && popupPage !== this.page) {
+            await popupPage.close().catch(() => {});
+          }
+        }
+      } else if (!page.isClosed()) {
+        const afterUrl = page.url();
+        if (/^https?:\/\//i.test(afterUrl) && afterUrl !== startUrl) {
+          resolvedUrl = afterUrl;
+        }
+        // Only scan for dealer CTA links inside a genuine open dialog/modal (NEVER document.body or generic cards!)
+        const modalInfo = await page
+          .evaluate(() => {
+            const modalCandidates = Array.from(
+              document.querySelectorAll<HTMLElement>(
+                '[role="dialog"], [aria-modal="true"], [class*="modal"].show, [class*="modal"].in, [class*="modal"][style*="display: block"], [class*="modal"][style*="display: flex"]'
+              )
+            ).filter((m) => {
+              const st = window.getComputedStyle(m);
+              const r = m.getBoundingClientRect();
+              return st.display !== 'none' && st.visibility !== 'hidden' && r.width > 120 && r.height > 120;
+            });
+            const modal = modalCandidates[modalCandidates.length - 1];
+            if (!modal) return { modalText: '', ctaHref: '', hasClickableCta: false };
+
+            const modalText = (modal.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 3500);
+            const links = Array.from(modal.querySelectorAll<HTMLAnchorElement>('a[href]'));
+            const skipAdRe = /(financ|auto loan|insurance|warranty|credit|subscribe|sign in|log in|privacy|terms)/i;
+            const ctaRe = /(view on dealer|dealer site|view listing|see listing|original listing|visit dealer|go to listing)/i;
+            let ctaHref = '';
+            let hasClickableCta = false;
+            for (const a of links) {
+              const label = (a.innerText || a.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+              if (!ctaRe.test(label) || skipAdRe.test(label)) continue;
+              hasClickableCta = true;
+              a.setAttribute('data-haven-dealer-cta', '1');
+              if (/^https?:\/\//i.test(a.href) && !a.href.endsWith('#')) {
+                ctaHref = a.href;
+              }
+              break;
+            }
+            return { modalText, ctaHref, hasClickableCta };
+          })
+          .catch(() => ({ modalText: '', ctaHref: '', hasClickableCta: false }));
+
+        if (modalInfo.modalText.length > 60) {
+          detailText = `${matchInfo.cardText}\n${modalInfo.modalText}`.slice(0, 4000);
+        }
+        if (modalInfo.ctaHref) {
+          dealerUrl = modalInfo.ctaHref;
+        } else if (modalInfo.hasClickableCta) {
+          const [dealerPop] = await Promise.all([
+            ctx.waitForEvent('page', { timeout: 4000 }).catch(() => null),
+            page.locator('[data-haven-dealer-cta="1"]').first().click({ timeout: 3000 }).catch(() => {}),
+          ]);
+          if (dealerPop) {
+            try {
+              await dealerPop.waitForLoadState('domcontentloaded', { timeout: 6000 }).catch(() => {});
+              const dUrl = dealerPop.url();
+              if (/^https?:\/\//i.test(dUrl) && !dUrl.startsWith('about:')) {
+                dealerUrl = dUrl;
+              }
+            } finally {
+              if (!dealerPop.isClosed() && dealerPop !== this.page) {
+                await dealerPop.close().catch(() => {});
+              }
+            }
+          }
+        }
+      }
+
+      return {
+        found: true,
+        url: resolvedUrl,
+        ...(dealerUrl ? { dealerUrl } : {}),
+        title: resolvedTitle || (!page.isClosed() ? await page.title().catch(() => '') : ''),
+        detailText,
+      };
+    } finally {
+      this.suppressAutoAdoptPopups = false;
+    }
   }
 
   async wipePersistentProfile(): Promise<boolean> {
