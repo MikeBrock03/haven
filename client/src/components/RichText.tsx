@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowUpRight, Globe, Link2, X } from 'lucide-react';
+import { ArrowUpRight, Globe, X } from 'lucide-react';
 import type { InlineCitationMark, MessageCitation } from '../types';
 
 const INTERNAL_SUFFIXES = [
@@ -152,16 +152,24 @@ const InlineCitationCircle: React.FC<{
 
   if (safeSources.length === 0) return null;
 
-  const primaryLabel = safeSources[0].publisher || safeSources[0].domain;
+  const primaryLabel = safeSources[0].publisher || safeSources[0].domain || 'Source';
+  const shortChipLabel =
+    primaryLabel.length > 18
+      ? (safeSources[0].domain && safeSources[0].domain.length <= 20
+          ? safeSources[0].domain
+          : `${primaryLabel.slice(0, 16)}…`)
+      : primaryLabel;
+  const chipDisplay =
+    safeSources.length > 1 ? `${shortChipLabel} +${safeSources.length - 1}` : shortChipLabel;
   const ariaLabel =
     safeSources.length === 1
-      ? `View source: ${primaryLabel}`
-      : `View ${safeSources.length} sources (${primaryLabel} and more)`;
+      ? `Open source: ${primaryLabel}`
+      : `Open ${safeSources.length} sources (${primaryLabel} and more)`;
 
   return (
     <>
       {'\u2060'}
-      <span className="inline-flex align-middle ml-1 -translate-y-[0.06em]">
+      <span className="inline-flex align-middle ml-1.5 -translate-y-[0.06em]">
         <button
           ref={triggerRef}
           type="button"
@@ -173,15 +181,16 @@ const InlineCitationCircle: React.FC<{
             e.stopPropagation();
             setOpen((prev) => !prev);
           }}
-          className={`relative inline-flex items-center justify-center rounded-full transition-all select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-[#146C4B]/50 after:content-[''] after:absolute after:-inset-2 ${
-            largeText ? 'w-[22px] h-[22px]' : 'w-[19px] h-[19px]'
+          className={`relative inline-flex items-center gap-0.5 rounded-full border font-semibold leading-[1.3] transition-all select-none cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#146C4B]/50 after:content-[''] after:absolute after:-inset-1.5 ${
+            largeText ? 'px-2.5 py-[2px] text-[12px]' : 'px-2 py-[1px] text-[11px]'
           } ${
             open
-              ? 'bg-[#146C4B] text-white shadow-[0_2px_6px_rgba(20,108,75,0.28)] scale-[1.04]'
-              : 'bg-black/[0.075] hover:bg-[#146C4B]/[0.18] active:bg-[#146C4B]/25 text-zinc-600 hover:text-[#146C4B]'
+              ? 'bg-[#146C4B] border-[#146C4B] text-white shadow-[0_2px_6px_rgba(20,108,75,0.28)]'
+              : 'bg-[#EEF6F1] hover:bg-[#DCF0E4] active:bg-[#CBE8D7] border-[#146C4B]/25 hover:border-[#146C4B]/45 text-[#146C4B] shadow-[0_1px_2px_rgba(20,108,75,0.08)]'
           }`}
         >
-          <Link2 className={`${largeText ? 'w-[12.5px] h-[12.5px]' : 'w-[11px] h-[11px]'} -rotate-45 stroke-[2.2]`} />
+          <span className="max-w-[130px] truncate">{chipDisplay}</span>
+          <ArrowUpRight className={`${largeText ? 'w-[12px] h-[12px]' : 'w-[11px] h-[11px]'} shrink-0 stroke-[2.3]`} />
         </button>
 
         {open &&
@@ -313,6 +322,21 @@ function renderPlainWithMarks(
   return out;
 }
 
+function renderLinkLabel(label: string, keyPrefix: string): React.ReactNode {
+  if (!label.includes('**')) return label;
+  const parts = label.split(/(\*\*[^*\n]+\*\*)/g);
+  return parts.map((part, i) => {
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+      return (
+        <strong key={`${keyPrefix}-b-${i}`} className="font-semibold text-current">
+          {part.slice(2, -2)}
+        </strong>
+      );
+    }
+    return <React.Fragment key={`${keyPrefix}-t-${i}`}>{part}</React.Fragment>;
+  });
+}
+
 function renderInline(
   line: string,
   lineContentStart: number,
@@ -320,95 +344,160 @@ function renderInline(
   consumed: Set<number>,
   largeText: boolean
 ): React.ReactNode[] {
-  if (lineMarks.length === 0) {
-    const parts = line.split(/(\*\*[^*]+\*\*)/g);
-    return parts.map((part, i) => {
-      if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
-        return (
-          <strong key={i} className="font-semibold text-current">
-            {part.slice(2, -2)}
-          </strong>
-        );
-      }
-      return <React.Fragment key={i}>{part}</React.Fragment>;
-    });
-  }
-
   const out: React.ReactNode[] = [];
-  const boldRe = /(\*\*[^*]+\*\*)/g;
+  // Matches:
+  // 1) Bold-wrapped markdown link: **[Label](url)**
+  // 2) Markdown link: [Label](url) (allowing balanced single-level parens in URLs)
+  // 3) Bold span: **text**
+  const tokenRe =
+    /(\*\*\[([^\]\n]+)\]\(((?:[^\s()<>]+|\([^\s()<>]*\))+)\)\*\*|\[([^\]\n]+)\]\(((?:[^\s()<>]+|\([^\s()<>]*\))+)\)|\*\*([^*\n]+)\*\*)/g;
   let localCursor = 0;
   let partIdx = 0;
   let m: RegExpExecArray | null;
 
-  while ((m = boldRe.exec(line)) !== null) {
+  const pushPlain = (segment: string, segStart: number) => {
+    if (!segment) return;
+    if (lineMarks.length === 0) {
+      out.push(<React.Fragment key={`p-${partIdx++}`}>{segment}</React.Fragment>);
+      return;
+    }
+    out.push(
+      ...renderPlainWithMarks(segment, segStart, lineMarks, consumed, largeText, `p-${partIdx++}`)
+    );
+  };
+
+  while ((m = tokenRe.exec(line)) !== null) {
     if (m.index > localCursor) {
-      const plain = line.slice(localCursor, m.index);
-      out.push(
-        ...renderPlainWithMarks(
-          plain,
-          lineContentStart + localCursor,
-          lineMarks,
-          consumed,
-          largeText,
-          `p-${partIdx++}`
-        )
-      );
+      pushPlain(line.slice(localCursor, m.index), lineContentStart + localCursor);
     }
 
     const token = m[0];
     const tokenStart = lineContentStart + m.index;
     const tokenEnd = tokenStart + token.length;
-    const inner = token.slice(2, -2);
-    const innerStart = tokenStart + 2;
-    const innerEnd = tokenEnd - 2;
 
-    const leadingBoldMarks = lineMarks.filter(
-      (mk) => !consumed.has(mk.idx) && mk.charOffset >= tokenStart && mk.charOffset <= innerStart
-    );
-    const innerMarks = lineMarks.filter(
-      (mk) => !consumed.has(mk.idx) && mk.charOffset > innerStart && mk.charOffset < innerEnd
-    );
-    const trailingMarks = lineMarks.filter(
-      (mk) => !consumed.has(mk.idx) && mk.charOffset >= innerEnd && mk.charOffset <= tokenEnd
-    );
+    const isBoldLink = m[2] !== undefined && m[3] !== undefined;
+    const isLink = m[4] !== undefined && m[5] !== undefined;
 
-    for (const lm of leadingBoldMarks) {
-      consumed.add(lm.idx);
+    if (isBoldLink || isLink) {
+      const label = (isBoldLink ? m[2] : m[4]) || '';
+      const rawUrl = (isBoldLink ? m[3] : m[5]) || '';
+      const looksLikeScheme = /^[a-z][a-z0-9+.-]*:/i.test(rawUrl);
+
+      if (!looksLikeScheme) {
+        // Not a URL scheme (e.g. plain bracket notation) — keep literal text cleanly
+        pushPlain(token, tokenStart);
+      } else {
+        const leadingMarks =
+          lineMarks.length > 0
+            ? lineMarks.filter(
+                (mk) => !consumed.has(mk.idx) && mk.charOffset >= tokenStart && mk.charOffset <= tokenStart + 1
+              )
+            : [];
+        const afterMarks =
+          lineMarks.length > 0
+            ? lineMarks.filter(
+                (mk) => !consumed.has(mk.idx) && mk.charOffset > tokenStart + 1 && mk.charOffset <= tokenEnd
+              )
+            : [];
+
+        for (const lm of leadingMarks) {
+          consumed.add(lm.idx);
+          out.push(
+            <InlineCitationCircle key={`ll-${lm.idx}`} sources={lm.sources} largeText={largeText} />
+          );
+        }
+
+        if (isSafeExternalCitationUrl(rawUrl)) {
+          const linkKey = `lnk-${partIdx++}`;
+          out.push(
+            <a
+              key={linkKey}
+              href={rawUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="group inline font-semibold text-[#146C4B] hover:text-[#0E5238] underline decoration-[#146C4B]/55 hover:decoration-[#146C4B] decoration-[1.5px] underline-offset-[3px] rounded-[3px] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#146C4B]/50 transition-colors break-words"
+            >
+              {renderLinkLabel(label, linkKey)}
+              <ArrowUpRight
+                aria-hidden="true"
+                className="inline-block w-[0.9em] h-[0.9em] ml-0.5 -mt-0.5 align-baseline shrink-0 opacity-85 group-hover:opacity-100 group-hover:translate-x-[0.5px] group-hover:-translate-y-[0.5px] transition-transform stroke-[2.3]"
+              />
+            </a>
+          );
+        } else {
+          // Unsafe scheme or internal/localhost host — never link, render clean label only
+          const cleanLabel = label.replace(/\*\*/g, '');
+          out.push(
+            isBoldLink ? (
+              <strong key={`ul-${partIdx++}`} className="font-semibold text-current">
+                {cleanLabel}
+              </strong>
+            ) : (
+              <React.Fragment key={`ul-${partIdx++}`}>{cleanLabel}</React.Fragment>
+            )
+          );
+        }
+
+        for (const am of afterMarks) {
+          consumed.add(am.idx);
+          out.push(
+            <InlineCitationCircle key={`la-${am.idx}`} sources={am.sources} largeText={largeText} />
+          );
+        }
+      }
+    } else {
+      // Bold span (**text**)
+      const inner = m[6] || token.slice(2, -2);
+      const innerStart = tokenStart + 2;
+      const innerEnd = tokenEnd - 2;
+
+      const leadingBoldMarks =
+        lineMarks.length > 0
+          ? lineMarks.filter(
+              (mk) => !consumed.has(mk.idx) && mk.charOffset >= tokenStart && mk.charOffset <= innerStart
+            )
+          : [];
+      const innerMarks =
+        lineMarks.length > 0
+          ? lineMarks.filter(
+              (mk) => !consumed.has(mk.idx) && mk.charOffset > innerStart && mk.charOffset < innerEnd
+            )
+          : [];
+      const trailingMarks =
+        lineMarks.length > 0
+          ? lineMarks.filter(
+              (mk) => !consumed.has(mk.idx) && mk.charOffset >= innerEnd && mk.charOffset <= tokenEnd
+            )
+          : [];
+
+      for (const lm of leadingBoldMarks) {
+        consumed.add(lm.idx);
+        out.push(
+          <InlineCitationCircle key={`bl-${lm.idx}`} sources={lm.sources} largeText={largeText} />
+        );
+      }
+
       out.push(
-        <InlineCitationCircle key={`bl-${lm.idx}`} sources={lm.sources} largeText={largeText} />
+        <strong key={`b-${partIdx++}`} className="font-semibold text-current">
+          {innerMarks.length > 0
+            ? renderPlainWithMarks(inner, innerStart, innerMarks, consumed, largeText, `bi-${partIdx}`)
+            : inner}
+        </strong>
       );
-    }
 
-    out.push(
-      <strong key={`b-${partIdx++}`} className="font-semibold text-current">
-        {innerMarks.length > 0
-          ? renderPlainWithMarks(inner, innerStart, innerMarks, consumed, largeText, `bi-${partIdx}`)
-          : inner}
-      </strong>
-    );
-
-    for (const tm of trailingMarks) {
-      consumed.add(tm.idx);
-      out.push(
-        <InlineCitationCircle key={`bc-${tm.idx}`} sources={tm.sources} largeText={largeText} />
-      );
+      for (const tm of trailingMarks) {
+        consumed.add(tm.idx);
+        out.push(
+          <InlineCitationCircle key={`bc-${tm.idx}`} sources={tm.sources} largeText={largeText} />
+        );
+      }
     }
 
     localCursor = m.index + token.length;
   }
 
   if (localCursor < line.length) {
-    const tail = line.slice(localCursor);
-    out.push(
-      ...renderPlainWithMarks(
-        tail,
-        lineContentStart + localCursor,
-        lineMarks,
-        consumed,
-        largeText,
-        `p-${partIdx++}`
-      )
-    );
+    pushPlain(line.slice(localCursor), lineContentStart + localCursor);
   }
 
   // Emit any remaining marks that sat on trailing whitespace of this line cleanly at line end

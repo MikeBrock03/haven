@@ -769,7 +769,7 @@ export class EphemeralVMManager {
     ];
 
     const blockedRe =
-      /(http error 5|isn't working|access denied|403 forbidden|just a moment|attention required!?\s*\|\s*cloudflare|cloudflare ray id|checking your browser|performing security verification|pardon our interruption|press\s*(?:&|and)\s*hold|reference #18\.|one last step|verifying you'?re not a bot|please verify you are a human|verify you are human|confirm you are human|complete the (?:security )?challenge|protected by altcha|switch to traditional captcha|captcha|unusual traffic|our systems have detected unusual traffic|enable javascript|before you continue to google|bots (?:use|are using) duckduckgo|select all squares|verify you are not a bot|something went wrong|an error occurred|temporarily unavailable|service unavailable|too many requests|rate limit exceeded|bad gateway|gateway timeout)/i;
+      /(http error 5|isn't working|access denied|access to this page has been denied|403 forbidden|just a moment|attention required!?\s*\|\s*cloudflare|cloudflare ray id|checking your browser|performing security verification|pardon our interruption|press\s*(?:&|and)\s*hold|reference #18\.|incident number:\s*18\.|site is currently unavailable|one last step|verifying you'?re not a bot|please verify you are a human|verify you are human|confirm you are human|complete the (?:security )?challenge|protected by altcha|switch to traditional captcha|captcha|unusual traffic|our systems have detected unusual traffic|enable javascript|before you continue to google|bots (?:use|are using) duckduckgo|select all squares|verify you are not a bot|something went wrong|an error occurred|temporarily unavailable|service unavailable|too many requests|rate limit exceeded|bad gateway|gateway timeout)/i;
 
     const simplified = query
       .replace(/\b(today|tonight|right now|latest|current|please|check)\b/gi, ' ')
@@ -2494,6 +2494,7 @@ export class EphemeralVMManager {
     title: string;
     visibleText: string;
     searchResults: Array<{ index: number; title: string; url: string; snippet: string }>;
+    listingLinks?: Array<{ title: string; url: string; summary: string }>;
     elements: DOMElementSnapshot[];
   }> {
     const isTransientNavErr = (err: unknown): boolean => {
@@ -3037,7 +3038,81 @@ export class EphemeralVMManager {
         if (elements.length >= 44) break;
       }
 
-          return { visibleText, searchResults, elements };
+      // Extract concrete individual listing/item links (cars, apartments, products, rentals, businesses)
+      // across BOTH light DOM and open Shadow DOM so Haven can link users directly to verified individual listings!
+      const listingLinks: Array<{ title: string; url: string; summary: string }> = [];
+      if (!isSearchEngine) {
+        const seenListingUrls = new Set<string>();
+        const listingNavNoiseRe =
+          /^(privacy|terms|cookie|sign in|log in|register|sell|finance|research|awards|articles|news|blog|reviews|advertise|careers|help|contact|about|home|back to|saved|favorites|menu|skip to|next|previous|filter|sort)/i;
+        const listingNavPathRe =
+          /\/(privacy|terms|legal|cookies?|login|signin|sign-in|register|signup|about|careers|contact|help|support|faq|awards|articles|news|blog|editorial|press|advertise|sitemap|account|saved|my-)/i;
+        const detailPathHintRe =
+          /\/(vehicledetail|vehicle|listing|detail|view\/d\/|Cars\/link|homedetails|apartments|property|product|dp\/|ip\/|item|inventory\/used|inventory\/new|vdp|classifieds|car-for-sale|for-sale\/[a-z0-9-]+\/\d)/i;
+        const cardDataRe =
+          /(\$[\d,]{3,7}|\b\d{1,3},\d{3}\s*(?:mi|miles)\b|\b(?:199\d|20[0-2]\d)\b|\b\d+\s*(?:bed|bd|br|bath|ba|sq\s*ft)\b)/i;
+
+        // Collect all <a> across document + open Shadow DOM (preferring main/results regions, skipping header/nav/footer)
+        const listingRoots: Array<Document | ShadowRoot> = [document];
+        const visitedListingRoots = new Set<Document | ShadowRoot>();
+        const allAnchors: HTMLAnchorElement[] = [];
+        while (listingRoots.length > 0 && allAnchors.length < 450) {
+          const r = listingRoots.shift()!;
+          if (visitedListingRoots.has(r)) continue;
+          visitedListingRoots.add(r);
+          r.querySelectorAll<HTMLAnchorElement>('a[href]').forEach((a) => {
+            if (a.closest('header, nav, footer')) return;
+            allAnchors.push(a);
+          });
+          r.querySelectorAll<HTMLElement>('*').forEach((el) => {
+            if (el.shadowRoot && !visitedListingRoots.has(el.shadowRoot)) {
+              listingRoots.push(el.shadowRoot);
+            }
+          });
+        }
+
+        const currentBase = `${window.location.origin}${window.location.pathname}`.replace(/\/+$/, '');
+        for (const a of allAnchors) {
+          const href = (a.href || '').trim();
+          if (!/^https?:\/\//i.test(href)) continue;
+          const cleanNoHash = href.split('#')[0].replace(/\/+$/, '');
+          if (!cleanNoHash || cleanNoHash === currentBase) continue;
+          if (seenListingUrls.has(cleanNoHash)) continue;
+          if (listingNavPathRe.test(href)) continue;
+
+          const st = window.getComputedStyle(a);
+          if (st.display === 'none' || st.visibility === 'hidden') continue;
+
+          const rawTitle = (a.innerText || a.getAttribute('aria-label') || a.getAttribute('title') || '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 120);
+          if (rawTitle.length < 6 || listingNavNoiseRe.test(rawTitle)) continue;
+
+          const card = a.closest(
+            'article, li, [class*="vehicle"], [class*="listing"], [class*="result"], [class*="card"], [data-testid*="listing"], [data-testid*="card"], [data-testid*="vehicle"], section'
+          );
+          const rawCard = ((card?.textContent || a.parentElement?.textContent || rawTitle) || '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 280);
+          const hasPrice = /\$[\d,]{3,7}/.test(`${rawTitle} ${rawCard}`);
+          const hasCardData = cardDataRe.test(`${rawTitle} ${rawCard}`);
+          const hasDetailPath = detailPathHintRe.test(href);
+          if (!hasDetailPath && !(hasPrice && rawTitle.length >= 10)) continue;
+          if (!hasCardData && !hasDetailPath) continue;
+
+          seenListingUrls.add(cleanNoHash);
+          listingLinks.push({
+            title: rawTitle,
+            url: href.slice(0, 1024),
+            summary: rawCard,
+          });
+          if (listingLinks.length >= 18) break;
+        }
+      }
+
+          return { visibleText, searchResults, listingLinks, elements };
         });
 
         // Modern React / Auth0 / Web-Component SPAs (like Vanguard login) often hydrate 1-2s after domcontentloaded:

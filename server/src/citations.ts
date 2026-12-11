@@ -1223,6 +1223,7 @@ export function buildCitedReplyFromCatalog(params: {
   cursorMap?: Map<string, ExtractedWebSource>;
   allowFallbackMatching?: boolean;
   polishSynthesisBoilerplate?: boolean;
+  preserveVerifiedLinks?: boolean;
   redactFn?: (val: string) => string;
 }): CitedTextResult {
   // Scrub any pre-existing sentinel characters from untrusted model output on entry (blocks sentinel injection!)
@@ -1276,31 +1277,65 @@ export function buildCitedReplyFromCatalog(params: {
     return sources[n - 1];
   };
 
-  // 1. Replace markdown links `[Label](https://...)` (or parenthetical `([Label](https://...))`):
-  //    - Verified URL in `sources` -> clean text + inline citation sentinel!
-  //    - Unverified URL -> strip raw URL, NEVER fabricate a citation!
-  const parenMdLinkRe = new RegExp(`\\(\\s*\\[([^\\]]{1,100})\\]\\((${URL_BALANCED_PAREN_SRC})\\)\\s*\\)`, 'g');
-  const inlineMdLinkRe = new RegExp(`\\[([^\\]]{1,100})\\]\\((${URL_BALANCED_PAREN_SRC})\\)`, 'g');
+  // 1. Replace markdown links `[Label](https://...)` (or parenthetical `([Label](https://...))`, or `[Label](S#)`):
+  //    - When `preserveVerifiedLinks: true` (shopping/listings/multi-option replies), keep VERIFIED catalog links
+  //      as real clickable markdown hyperlinks `[Label](verifiedUrl)` while STILL stripping any unverified/hallucinated URLs!
+  //    - Otherwise convert verified URLs into clean inline citation circles and strip unverified URLs.
+  const preserveVerifiedLinks = Boolean(params.preserveVerifiedLinks);
+  const parenMdLinkRe = new RegExp(`\\(\\s*\\[([^\\]]{1,120})\\]\\((${URL_BALANCED_PAREN_SRC})\\)\\s*\\)`, 'g');
+  const inlineMdLinkRe = new RegExp(`\\[([^\\]]{1,120})\\]\\((${URL_BALANCED_PAREN_SRC})\\)`, 'g');
+
+  if (preserveVerifiedLinks) {
+    // Support compact `[Label](S3)` / `[Label]([S3])` syntax resolved strictly against verified `sources` catalog
+    working = working.replace(/\[([^\]]{1,120})\]\(\s*\[?S(\d{1,2})\]?\s*\)/gi, (_full, label: string, numStr: string) => {
+      const cleanLabel = label.replace(/[\[\]]/g, '').trim();
+      const matched = resolveSynthesisIndex(Number(numStr));
+      if (matched) {
+        const display = /^(?:source|link|here)$/i.test(cleanLabel)
+          ? `View on ${matched.publisher || matched.domain}`
+          : cleanLabel;
+        return `[${display}](${matched.url})`;
+      }
+      return cleanLabel;
+    });
+  }
 
   working = working.replace(parenMdLinkRe, (_full, label: string, rawUrl: string) => {
     const safe = sanitizeCitationUrl(rawUrl);
     const matched = safe ? urlMap.get(canonicalizeCitationUrl(safe)) : undefined;
+    const cleanLabel = label.replace(/[\[\]]/g, '').trim();
     if (matched) {
+      if (preserveVerifiedLinks) {
+        const display = /^(?:source|link|here|article|more|read more|website)$/i.test(cleanLabel)
+          ? `View on ${matched.publisher || matched.domain}`
+          : cleanLabel;
+        return `([${display}](${matched.url}))`;
+      }
       return makeSentinel([matched]);
     }
-    const cleanLabel = label.trim();
     return /^(?:source|link|here|article|more|read more|website)$/i.test(cleanLabel) ? '' : `(${cleanLabel})`;
   });
   working = working.replace(inlineMdLinkRe, (_full, label: string, rawUrl: string) => {
     const safe = sanitizeCitationUrl(rawUrl);
     const matched = safe ? urlMap.get(canonicalizeCitationUrl(safe)) : undefined;
-    const cleanLabel = label.trim();
+    const cleanLabel = label.replace(/[\[\]]/g, '').trim();
     if (matched) {
+      if (preserveVerifiedLinks) {
+        const display = /^(?:source|link|here|article)$/i.test(cleanLabel)
+          ? `View on ${matched.publisher || matched.domain}`
+          : cleanLabel;
+        return `[${display}](${matched.url})`;
+      }
       const sentinel = makeSentinel([matched]);
       return /^(?:source|link|here|article)$/i.test(cleanLabel) ? sentinel : `${cleanLabel}${sentinel}`;
     }
     return cleanLabel;
   });
+  // Strictly strip unsafe/non-http markdown link schemes (javascript:, data:, vbscript:, file:, blob:)
+  working = working.replace(
+    /\[([^\]]{1,120})\]\(\s*(?:javascript|data|vbscript|file|blob):(?:[^\s()<>]+|\([^\s()<>]*\))*\s*\)/gi,
+    (_full, label: string) => label.replace(/[\[\]]/g, '').trim()
+  );
 
   // 2. Parse Harmony citation clusters like `【1†L15-L18】【2†L4】` or `【0†source】`
   //    CRITICAL: Only consume horizontal whitespace `[ \t]*` BETWEEN adjacent markers — NEVER eat `\n` or trailing spaces!

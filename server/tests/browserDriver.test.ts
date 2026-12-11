@@ -20,12 +20,15 @@ import {
   selectStickyWorkerUrl,
   sharedLocalPlaywrightBackend,
 } from '../src/browserDriver.js';
+import { buildCitedReplyFromCatalog, buildSourcesFromPages } from '../src/citations.js';
 import { LocalConnectorsStore } from '../src/connectors.js';
 import { cancelPendingWritesUnder } from '../src/cryptoHelper.js';
 import {
   isBroadResearchOrShoppingQuery,
+  isPuntOrUnfulfilledShoppingReply,
   modelSupportsVision,
   planBrowserStep,
+  planDeepResearchStrategy,
   runGroqBrowserSearch,
   stripImageContentForTextModel,
 } from '../src/llmProviders.js';
@@ -933,6 +936,480 @@ test('AgentOrchestrator recovers end-to-end when Cloudflare blocks cars.com and 
         'Must keep pivoting past blocked sites to non-blocked alternatives'
       );
       assert.equal(sawGroqRescueWithExcludedDomains, true, 'Must rescue via Groq browser_search with blocked cars.com excluded');
+    } finally {
+      orch.shutdown({ discardPendingWrites: true });
+      await vm.shutdown().catch(() => {});
+      cancelPendingWritesUnder(tmpDir);
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('deep research guards: catches punting shopping replies, Akamai soft blocks, and spares quick fact lookups', () => {
+  const goal = 'find me a used car in Midland, TX under $8k, clean title, under 90k miles';
+
+  const terribleMidlandPunt =
+    "Hey! I ran the search for you, but I have to be upfront — the results didn't turn up any specific listings in Midland, TX that hit all three of your criteria (under $8k, clean title, under ~90k miles) at the same time.\n\n" +
+    'Here is what I did find:\n' +
+    '- Midland inventory (CARFAX): There are 1,462 used cars within 25 miles of 79701.\n' +
+    '- Closest match found: A 2014 Scion iQ in Oklahoma City at $3,300 with a clean title — 225,860 miles.\n\n' +
+    'What I would suggest:\n' +
+    '1. Widen the radius to 50-75 miles around Midland.\n' +
+    '2. Try AutoTrader or Cars.com directly with those exact filters.\n' +
+    '3. Check local dealers in Midland.\n' +
+    'Want me to try a different search angle or a wider radius?';
+
+  assert.equal(isPuntOrUnfulfilledShoppingReply(terribleMidlandPunt, goal), true);
+  assert.equal(
+    isPuntOrUnfulfilledShoppingReply(
+      'I found one option for $6,900. Try Cars.com directly for more.',
+      goal
+    ),
+    true
+  );
+
+  const concreteHyperlinkedReply =
+    'Here are real used cars near Midland, TX right now:\n\n' +
+    '- [2016 Ford Focus Electric Base](https://www.cars.com/vehicledetail/abc-1/) — **$7,124**, 41,264 miles, clean title in Midland.\n' +
+    '- [2016 Hyundai Veloster](https://odessa.craigslist.org/cto/d/midland-veloster/123.html) — **$6,995**, 78,400 miles, clean title in Odessa.';
+  assert.equal(isPuntOrUnfulfilledShoppingReply(concreteHyperlinkedReply, goal), false);
+
+  // Broad research vs quick fact lookups
+  assert.equal(isBroadResearchOrShoppingQuery(goal), true);
+  assert.equal(isBroadResearchOrShoppingQuery('find 2 bedroom apartments under $1,600 in Austin TX'), true);
+  assert.equal(isBroadResearchOrShoppingQuery('weather near me today'), false);
+  assert.equal(isBroadResearchOrShoppingQuery('Costco hours near me'), false);
+  assert.equal(isBroadResearchOrShoppingQuery('What is the 2026 Roth IRA contribution limit?'), false);
+
+  // Akamai soft block + 404 detection
+  assert.equal(
+    looksBlockedOrEmpty(
+      "We're sorry for any inconvenience, but the site is currently unavailable. Please try again later. Incident Number: 18.1277da17.177"
+    ),
+    true
+  );
+  assert.equal(
+    looksBlockedOrEmpty('Access to this page has been denied because we believe you are using automation tools.'),
+    true
+  );
+  assert.equal(looksBlockedOrEmpty("Page not found — we couldn't find the page you were looking for."), true);
+});
+
+test('citations preserveVerifiedLinks resolves [Label](S#) against verified catalog while stripping unverified URLs', () => {
+  const sources = buildSourcesFromPages([
+    {
+      url: 'https://www.cars.com/vehicledetail/midland-focus-1/?utm_source=test',
+      title: '2016 Ford Focus Electric Base — $7,124',
+      text: '2016 Ford Focus Electric Base priced at $7,124 with 41,264 miles in Midland, TX.',
+    },
+    {
+      url: 'https://odessa.craigslist.org/cto/d/midland-2016-veloster/98765.html',
+      title: '2016 Hyundai Veloster — $6,995',
+      text: 'Clean title 2016 Hyundai Veloster with 78,400 miles for $6,995 in Midland/Odessa.',
+    },
+  ]);
+
+  const raw =
+    'Exact matches near Midland, TX:\n' +
+    '- [2016 Ford Focus Electric](S1) — **$7,124** (41,264 mi, clean title) [S1].\n' +
+    '- [2016 Hyundai Veloster](S2) — **$6,995** (78,400 mi, clean title).\n' +
+    '- Also direct verified link: [Cars.com Focus](https://www.cars.com/vehicledetail/midland-focus-1/).\n' +
+    '- Unverified attempt: [Shady Deal](https://evil.example.com/scam) and [Ghost](S99) and [XSS](javascript:alert(1)).';
+
+  const cited = buildCitedReplyFromCatalog({
+    rawText: raw,
+    sources,
+    preserveVerifiedLinks: true,
+    allowFallbackMatching: false,
+  });
+
+  assert.match(
+    cited.text,
+    /\[2016 Ford Focus Electric\]\(https:\/\/www\.cars\.com\/vehicledetail\/midland-focus-1\/\)/,
+    'Should resolve [Label](S1) to sanitized verified catalog URL'
+  );
+  assert.match(
+    cited.text,
+    /\[2016 Hyundai Veloster\]\(https:\/\/odessa\.craigslist\.org\/cto\/d\/midland-2016-veloster\/98765\.html\)/,
+    'Should resolve [Label](S2) to verified catalog URL'
+  );
+  assert.match(
+    cited.text,
+    /\[Cars\.com Focus\]\(https:\/\/www\.cars\.com\/vehicledetail\/midland-focus-1\/\)/,
+    'Should preserve explicit catalog-verified markdown URL'
+  );
+  assert.doesNotMatch(cited.text, /evil\.example\.com|javascript:|S99/, 'Must strip all unverified/hallucinated URLs and bad tags');
+  assert.match(cited.text, /Shady Deal/, 'Should keep safe display text when stripping unverified link');
+});
+
+test('planDeepResearchStrategy filters guessed opaque city IDs and unsafe URLs from directUrls', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  exactQueries: [
+                    'used cars under 8000 under 90000 miles Midland TX cargurus cars.com',
+                    'clean title used car under $8,000 Odessa Midland TX craigslist',
+                  ],
+                  flexedQueries: ['used cars under 10000 Midland Odessa TX 75 miles'],
+                  directUrls: [
+                    'https://www.cars.com/shopping/results/?zip=79701&maximum_distance=50&mileage_max=90000&list_price_max=8000&stock_type=used',
+                    'https://www.carfax.com/Used-Cars-in-Midland-TX_c9684',
+                    'https://www.cargurus.com/Cars/l-Used-Car-Midland-L34365',
+                    'http://localhost:8080/internal',
+                  ],
+                  flexRationale: 'Widened to 75 miles and up to $9,500 / 110k miles',
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    const groqConfig: EngineConfig = {
+      provider: 'groq',
+      baseUrl: 'https://api.groq.com/openai/v1',
+      apiKey: 'gsk_test_strategy',
+      model: 'openai/gpt-oss-120b',
+      redactPiiBeforeModel: true,
+      requireApprovalForPayments: true,
+      strictDomainPinning: true,
+      allowLocalBrowser: false,
+    };
+
+    const plan = await planDeepResearchStrategy(groqConfig, {
+      goal: 'find me a used car in Midland, TX under $8,000, clean title, under 90k miles',
+      locationLabel: 'Midland, TX 79701',
+    });
+
+    assert.equal(plan.directUrls.length, 1, `Expected only the safe ZIP-parameter URL, got: ${plan.directUrls.join(', ')}`);
+    assert.match(plan.directUrls[0], /cars\.com\/shopping\/results\/\?zip=79701/);
+    assert.equal(plan.exactQueries.length, 2);
+    assert.equal(plan.flexedQueries.length, 1);
+    assert.match(plan.flexRationale, /75 miles/i);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('AgentOrchestrator rejects punting Groq search, escalates to visible ephemeral real browser, harvests listingLinks, and returns clickable verified hyperlinks', async () => {
+  const origFetch = globalThis.fetch;
+  const tmpDir = makeTempDir('haven-deep-midland-');
+  try {
+    const vault = new EncryptedVault(tmpDir);
+    const memory = new EncryptedMemoryStore(tmpDir);
+    const profile = new LocalProfileStore(tmpDir);
+    profile.update({ homeLocation: 'Midland, TX' });
+    const connectors = new LocalConnectorsStore(tmpDir);
+    const push = new PushNotificationService(tmpDir);
+    const vm = new EphemeralVMManager(vault, { workspaceId: 'midland-deep-test', allowLocalBrowser: false });
+
+    const groqConfig: EngineConfig = {
+      provider: 'groq',
+      baseUrl: 'https://api.groq.com/openai/v1',
+      apiKey: 'gsk_test_midland_deep',
+      model: 'openai/gpt-oss-120b',
+      redactPiiBeforeModel: true,
+      requireApprovalForPayments: true,
+      strictDomainPinning: true,
+      allowLocalBrowser: false,
+    };
+
+    let currentUrl = '';
+    const visitedUrls: string[] = [];
+    const ephemeralCalls: boolean[] = [];
+
+    const origSetForceEphemeral = vm.setForceEphemeral.bind(vm);
+    vm.setForceEphemeral = (enabled: boolean) => {
+      ephemeralCalls.push(enabled);
+      origSetForceEphemeral(enabled);
+    };
+
+    const makeMockFrame = (url: string, label: string): BrowserFrame => ({
+      screenshotDataUrl: 'data:image/jpeg;base64,AAAA',
+      url,
+      title: label,
+      timestamp: new Date().toISOString(),
+      viewport: { width: 1280, height: 800 },
+      stepLabel: label,
+      redactedCount: 0,
+    });
+
+    (vm as unknown as Record<string, unknown>).boot = async () => ({
+      id: 'vm-deep-midland',
+      status: 'running',
+      currentUrl: '',
+      currentTitle: 'Private Browser',
+      startedAt: new Date().toISOString(),
+      frames: [],
+      auditLog: [],
+    });
+    (vm as unknown as Record<string, unknown>).shred = async () => {};
+    (vm as unknown as Record<string, unknown>).isRunning = () => true;
+    (vm as unknown as Record<string, unknown>).scrollPage = async () => makeMockFrame(currentUrl, 'Scrolled');
+    (vm as unknown as Record<string, unknown>).navigate = async (url: string, label?: string): Promise<BrowserFrame> => {
+      currentUrl = url;
+      visitedUrls.push(url);
+      return makeMockFrame(url, label || `Opened ${url}`);
+    };
+    (vm as unknown as Record<string, unknown>).searchWeb = async (query: string): Promise<BrowserFrame> => {
+      currentUrl = `https://search.brave.com/search?q=${encodeURIComponent(query)}`;
+      visitedUrls.push(currentUrl);
+      return makeMockFrame(currentUrl, `Searched ${query}`);
+    };
+    vm.extractPageContext = async () => {
+      if (currentUrl.includes('autotrader.com')) {
+        return {
+          url: currentUrl,
+          title: 'Site Unavailable',
+          visibleText:
+            "We're sorry for any inconvenience, but the site is currently unavailable. Incident Number: 18.1277da17.177",
+          elements: [],
+          searchResults: [],
+          listingLinks: [],
+        };
+      }
+      if (currentUrl.includes('cars.com')) {
+        return {
+          url: currentUrl,
+          title: 'Used Cars Under $8,000 in Midland, TX - Cars.com',
+          visibleText:
+            'Used 2016 Ford Focus Electric Base — $7,124 — 41,264 mi — Clean Title — Midland, TX. ' +
+            'Used 2014 Nissan Versa Note SV — $6,850 — 72,100 mi — Clean Title — Midland, TX.',
+          elements: [],
+          searchResults: [],
+          listingLinks: [
+            {
+              title: '2016 Ford Focus Electric Base — $7,124 (41,264 mi)',
+              url: 'https://www.cars.com/vehicledetail/midland-focus-1/',
+              summary: '2016 Ford Focus Electric Base $7,124 41,264 mi Clean Title Midland TX',
+            },
+            {
+              title: '2014 Nissan Versa Note SV — $6,850 (72,100 mi)',
+              url: 'https://www.cars.com/vehicledetail/midland-versa-2/',
+              summary: '2014 Nissan Versa Note SV $6,850 72,100 mi Clean Title Midland TX',
+            },
+          ],
+        };
+      }
+      if (currentUrl.includes('craigslist.org')) {
+        return {
+          url: currentUrl,
+          title: 'Odessa / Midland Cars & Trucks - Craigslist',
+          visibleText:
+            '2016 Hyundai Veloster — $6,995 — 78,400 miles — clean title — Odessa TX. ' +
+            '2015 Mazda 3 i Sport — $7,800 — 84,200 miles — clean title — Midland TX.',
+          elements: [],
+          searchResults: [],
+          listingLinks: [
+            {
+              title: '2016 Hyundai Veloster — $6,995 (78,400 mi)',
+              url: 'https://odessa.craigslist.org/cto/d/midland-2016-veloster/12345.html',
+              summary: '2016 Hyundai Veloster $6,995 78,400 mi clean title Odessa TX',
+            },
+            {
+              title: '2015 Mazda 3 i Sport — $7,800 (84,200 mi)',
+              url: 'https://odessa.craigslist.org/cto/d/midland-2015-mazda3/67890.html',
+              summary: '2015 Mazda 3 i Sport $7,800 84,200 mi clean title Midland TX',
+            },
+          ],
+        };
+      }
+      return {
+        url: currentUrl,
+        title: 'Brave Search',
+        visibleText: 'Used cars under $8,000 in Midland TX on Cars.com, Craigslist, AutoTrader',
+        elements: [],
+        searchResults: [
+          {
+            index: 1,
+            title: 'AutoTrader Midland Used Cars',
+            url: 'https://www.autotrader.com/cars-for-sale/midland-tx',
+            snippet: 'Used cars in Midland TX',
+          },
+          {
+            index: 2,
+            title: 'Odessa / Midland Craigslist Cars',
+            url: 'https://odessa.craigslist.org/search/cta?max_price=8000&max_auto_miles=90000&auto_title_status=1',
+            snippet: 'Clean title cars under $8,000 in Midland/Odessa',
+          },
+        ],
+        listingLinks: [],
+      };
+    };
+
+    let groqSearchCalls = 0;
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body || '{}')) as {
+        tools?: Array<{ type?: string }>;
+        messages?: Array<{ role: string; content: unknown }>;
+      };
+      const sys = String(body.messages?.[0]?.content || '');
+      const hasBrowserSearchTool = Array.isArray(body.tools) && body.tools.some((t) => t.type === 'browser_search');
+
+      if (sys.includes('ROUTING') || sys.includes('ROUTING RULES')) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    mode: 'browse',
+                    taskKind: 'lookup',
+                    reply: 'On it — digging across multiple sites for used cars in Midland, TX now.',
+                    startUrl: null,
+                    searchQuery: 'used cars under 8000 clean title under 90k miles Midland TX',
+                    resolvedGoal: 'Find used cars in Midland, TX under $8,000 with clean title and under 90,000 miles',
+                    statusLabel: '🚗 Checking car listings…',
+                    suggestConnector: null,
+                    saveReminder: null,
+                    googleAction: null,
+                    siteCheck: null,
+                    reaction: '👍',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      // First Groq browser_search returns the EXACT bad punting reply Michael hated -> MUST be rejected!
+      if (hasBrowserSearchTool) {
+        groqSearchCalls += 1;
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content:
+                    "I ran the search, but the results didn't turn up any specific listings in Midland, TX. " +
+                    'Try AutoTrader or Cars.com directly with those exact filters, or check local dealers in Midland. ' +
+                    'Want me to try a wider radius?',
+                  executed_tools: [
+                    {
+                      type: 'browser.search',
+                      output: JSON.stringify({
+                        results: [{ title: 'CARFAX Midland', url: 'https://www.carfax.com/Used-Cars-in-Midland-TX' }],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      // Deep research planner returns direct cars.com URL + queries
+      if (sys.includes('relentless, multi-source real-browser web research')) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    exactQueries: ['used cars under 8000 clean title under 90k miles Midland TX'],
+                    flexedQueries: ['used cars under 10000 Midland Odessa TX'],
+                    directUrls: [
+                      'https://www.cars.com/shopping/results/?zip=79701&maximum_distance=50&mileage_max=90000&list_price_max=8000&stock_type=used',
+                    ],
+                    flexRationale: 'Widened to 75 miles around Midland/Odessa and up to $9,500',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      // Listing synthesizer picks verified [Title](S#) hyperlinks from harvested listingLinks!
+      if (sys.includes('SHOPPING, LISTINGS & MULTI-OPTION RULES') || sys.includes('OBVIOUS CLICKABLE HYPERLINKS')) {
+        const userPrompt = String(body.messages?.[1]?.content || '');
+        const findSourceTag = (substr: string) => {
+          const m = userPrompt.match(new RegExp(`\\[(S\\d+)\\][^\\n]*${substr}`, 'i'));
+          return m?.[1] || 'S1';
+        };
+        const focusTag = findSourceTag('2016 Ford Focus Electric');
+        const velosterTag = findSourceTag('2016 Hyundai Veloster');
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content:
+                    'Here are verified used cars near Midland, TX matching your budget and mileage:\n\n' +
+                    `- **[2016 Ford Focus Electric Base](${focusTag})** — **$7,124**, 41,264 miles, clean title in Midland [${focusTag}].\n` +
+                    `- **[2016 Hyundai Veloster](${velosterTag})** — **$6,995**, 78,400 miles, clean title in Odessa [${velosterTag}].`,
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: JSON.stringify({ ops: [], action: 'ok' }) } }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const orch = new AgentOrchestrator({
+      vault,
+      vm,
+      memory,
+      profile,
+      connectors,
+      push,
+      dataDir: tmpDir,
+      getConfig: () => groqConfig,
+    });
+
+    try {
+      await orch.handleUserMessage('find me a used car in Midland, TX under $8,000, clean title, under 90k miles');
+      const allMsgs = orch.getMessages();
+      const progressCard = allMsgs.find((m) => m.sender === 'haven' && m.kind === 'browser_progress');
+      assert.ok(progressCard, 'Must show visible browser_progress card as evidence Haven opened real websites');
+
+      const textMsgs = allMsgs.filter((m) => m.sender === 'haven' && m.kind === 'text');
+      const finalReply = textMsgs[textMsgs.length - 1];
+      assert.ok(finalReply, 'Expected a final reply');
+
+      assert.equal(groqSearchCalls >= 1, true, 'Initial Groq search should have been tried and rejected for punting');
+      assert.equal(ephemeralCalls.includes(true), true, 'Must enforce forceEphemeral(true) so public shopping never touches bank profile');
+      assert.equal(ephemeralCalls[ephemeralCalls.length - 1], false, 'Must reset forceEphemeral(false) in finally');
+      assert.equal(visitedUrls.some((u) => u.includes('cars.com')), true, 'Must visit cars.com in real browser');
+      assert.equal(visitedUrls.some((u) => u.includes('craigslist.org')), true, 'Must visit craigslist.org in real browser');
+
+      assert.equal(
+        /Try AutoTrader|Check local dealers|Something went wrong|Want me to try a wider/i.test(finalReply.text),
+        false,
+        `Final reply must NEVER punt the user to check sites themselves (got: ${finalReply.text})`
+      );
+      assert.match(
+        finalReply.text,
+        /\[2016 Ford Focus Electric Base\]\(https:\/\/www\.cars\.com\/vehicledetail\/midland-focus-1\/\)/,
+        'Final reply must contain verified clickable Cars.com listing hyperlink'
+      );
+      assert.match(
+        finalReply.text,
+        /\[2016 Hyundai Veloster\]\(https:\/\/odessa\.craigslist\.org\/cto\/d\/midland-2016-veloster\/12345\.html\)/,
+        'Final reply must contain verified clickable Craigslist listing hyperlink'
+      );
     } finally {
       orch.shutdown({ discardPendingWrites: true });
       await vm.shutdown().catch(() => {});
