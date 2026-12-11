@@ -15569,9 +15569,16 @@ export class AgentOrchestrator {
       // and synthesizes concrete options WITH OBVIOUS CLICKABLE HYPERLINKS!
       if (taskKind === 'lookup' && isBroadResearch && !fromProactiveAction) {
         promoteToVisibleBrowserCard('Digging across multiple websites for you now…');
+        const deepDeadline = Date.now() + 75_000;
         const deepBlockedDomains = new Set<string>();
         const deepVisitedUrls = new Set<string>();
-        let deepAvailableResults: SearchResultItem[] = [];
+        // Seed real-browser leads with any verified source URLs already discovered by initial search!
+        let deepAvailableResults: SearchResultItem[] = collectedListingSources.map((s, idx) => ({
+          index: idx + 1,
+          title: s.title,
+          url: s.url,
+          snippet: s.snippet,
+        }));
         let deepValidDirectPages = 0;
 
         const browseAndHarvest = async (targetUrl: string, displayLabel: string): Promise<boolean> => {
@@ -15706,12 +15713,14 @@ export class AgentOrchestrator {
           }
         }
         for (const u of directTargets.slice(0, 3)) {
+          if (Date.now() > deepDeadline) break;
           await browseAndHarvest(u, safeHostFromUrl(u));
         }
 
         // Phase 1B: Run exact multi-site web searches and visit diverse non-blocked listing sites (CarGurus, Carfax, dealers, etc.)
-        if (collectedListingSources.length < 6 || deepValidDirectPages < 2) {
+        if ((collectedListingSources.length < 6 || deepValidDirectPages < 2) && Date.now() < deepDeadline) {
           for (const eq of strategy.exactQueries.slice(0, 2)) {
+            if (Date.now() > deepDeadline) break;
             await runDeepSearchQuery(eq, `Searching “${eq.slice(0, 38)}”`);
             if (deepAvailableResults.length >= 10) break;
           }
@@ -15726,7 +15735,13 @@ export class AgentOrchestrator {
           ];
           let visitedExactSites = 0;
           for (const lead of diverseLeads) {
-            if (visitedExactSites >= 4 || (collectedListingSources.length >= 10 && deepValidDirectPages >= 3)) break;
+            if (
+              Date.now() > deepDeadline ||
+              visitedExactSites >= 4 ||
+              (collectedListingSources.length >= 10 && deepValidDirectPages >= 3)
+            ) {
+              break;
+            }
             const host = safeHostFromUrl(lead.url);
             if (deepBlockedDomains.has(host) || deepVisitedUrls.has(normalizeUrlForDedup(lead.url))) continue;
             const ok = await browseAndHarvest(lead.url, host);
@@ -15742,13 +15757,13 @@ export class AgentOrchestrator {
           const flexLabel = strategy.flexRationale
             ? `Widening search (${strategy.flexRationale.slice(0, 42)})`
             : 'Widening search to nearby options';
-          if (strategy.flexedQueries[0]) {
+          if (strategy.flexedQueries[0] && Date.now() < deepDeadline) {
             await runDeepSearchQuery(strategy.flexedQueries[0], flexLabel);
           }
           const rankedFlex = rankSearchResults(deepAvailableResults, strategy.flexedQueries[0] || externalSearchGoal, goal);
           let visitedFlexSites = 0;
           for (const lead of rankedFlex) {
-            if (visitedFlexSites >= 3 || collectedListingSources.length >= 10) break;
+            if (Date.now() > deepDeadline || visitedFlexSites >= 3 || collectedListingSources.length >= 10) break;
             const host = safeHostFromUrl(lead.url);
             if (deepBlockedDomains.has(host) || deepVisitedUrls.has(normalizeUrlForDedup(lead.url))) continue;
             const ok = await browseAndHarvest(lead.url, host);
@@ -15765,12 +15780,23 @@ export class AgentOrchestrator {
             thorough: true,
             allowPartialResults: true,
             focusAngle:
-              'Find concrete individual listings with real prices, mileage/specs, locations, and direct URLs — widen radius to nearby cities and include close matches slightly over 1 constraint if exact matches are scarce. NEVER tell the user to search another website themselves.',
+              'Find 4-6 concrete individual listings with real prices, mileage/specs, locations, and direct URLs across multiple sites (e.g. CarGurus, Craigslist, Carfax, local dealers) — widen radius to nearby cities and include close matches slightly over 1 constraint if exact matches are scarce. NEVER tell the user to search another website themselves.',
           });
           if (flexGroq?.sources?.length) {
             addCollectedListings(
               flexGroq.sources.map((s) => ({ url: s.url, title: s.title, snippet: s.snippet }))
             );
+            // Also try opening up to 2 unblocked URLs discovered by Groq directly in Desktop Chrome to harvest full listing cards!
+            if (deepValidDirectPages < 2 && Date.now() < deepDeadline + 12_000) {
+              let openedFromGroq = 0;
+              for (const src of flexGroq.sources) {
+                if (openedFromGroq >= 2 || Date.now() > deepDeadline + 12_000) break;
+                const host = safeHostFromUrl(src.url);
+                if (deepBlockedDomains.has(host) || deepVisitedUrls.has(normalizeUrlForDedup(src.url))) continue;
+                const ok = await browseAndHarvest(src.url, host);
+                if (ok) openedFromGroq += 1;
+              }
+            }
           }
           if (flexGroq?.answer && flexGroq.answer.length >= 60 && !looksBlockedOrEmpty(flexGroq.answer)) {
             gatheredPages.push({

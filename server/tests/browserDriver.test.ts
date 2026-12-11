@@ -1055,10 +1055,10 @@ test('planDeepResearchStrategy filters guessed opaque city IDs and unsafe URLs f
               message: {
                 content: JSON.stringify({
                   exactQueries: [
-                    'used cars under 8000 under 90000 miles Midland TX cargurus cars.com',
+                    'Cars.com "Midland, TX" "price <= 8000" site:cars.com',
                     'clean title used car under $8,000 Odessa Midland TX craigslist',
                   ],
-                  flexedQueries: ['used cars under 10000 Midland Odessa TX 75 miles'],
+                  flexedQueries: ['"used cars" "mileage <= 110000" Midland Odessa TX 75 miles'],
                   directUrls: [
                     'https://www.cars.com/shopping/results/?zip=79701&maximum_distance=50&mileage_max=90000&list_price_max=8000&stock_type=used',
                     'https://www.carfax.com/Used-Cars-in-Midland-TX_c9684',
@@ -1093,7 +1093,9 @@ test('planDeepResearchStrategy filters guessed opaque city IDs and unsafe URLs f
     assert.equal(plan.directUrls.length, 1, `Expected only the safe ZIP-parameter URL, got: ${plan.directUrls.join(', ')}`);
     assert.match(plan.directUrls[0], /cars\.com\/shopping\/results\/\?zip=79701/);
     assert.equal(plan.exactQueries.length, 2);
+    assert.doesNotMatch(plan.exactQueries[0], /["<>]|site:/, 'Must strip literal quotes, <= symbols, and site: operators');
     assert.equal(plan.flexedQueries.length, 1);
+    assert.doesNotMatch(plan.flexedQueries[0], /["<>]/, 'Must strip literal quotes and <= symbols from flexed queries');
     assert.match(plan.flexRationale, /75 miles/i);
   } finally {
     globalThis.fetch = origFetch;

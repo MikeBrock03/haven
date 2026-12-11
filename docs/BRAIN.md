@@ -130,9 +130,10 @@
 ## 6. Live Auto-Synced State
 
 <!-- AUTO-SYNC:START -->
-> Auto-synced from git on `HEAD` (`7b1e293`, 2026-12-10) via `scripts/sync-brain.mjs`.
+> Auto-synced from git on `feat/deep-browser-research` (`7615e9d`, 2026-12-10) via `scripts/sync-brain.mjs`.
 
 ### Recent Shipped Commits (All Tracks)
+- `7615e9d` (2026-12-10) — Migrate typography to rem/Dynamic Type and move Text Size under Settings Display _[client, docs, server-brain, server]_
 - `7b1e293` (2026-12-10) — Show website title and site logo on inline citation badges and popover _[client, docs, server, tests]_
 - `741a2c1` (2026-12-10) — Relentless multi-site real-browser research with verified clickable hyperlinks _[client, server, tests]_
 - `8a223b1` (2026-12-10) — Remove duplicate sidebar Haven Hub entry and hide People & Pets from frontend UI _[client, docs, server-brain]_
@@ -147,16 +148,15 @@
 - `92d5779` (2026-12-08) — Sync docs/BRAIN.md inventory for Haven Hub redesign _[docs]_
 - `6e3b483` (2026-12-08) — Merge main (54a6b47) into feat/haven-hub-redesign
 - `54a6b47` (2026-12-08) — Add Google AI Overview-style inline source citations for checkable web facts _[client, docs, server, tests]_
-- `2301dd4` (2026-12-08) — Redesign Haven Hub, streamlined navigation menu, History, Memory Orbit, and 19 rounds of security & UX hardening _[client, server, tests]_
 
 ### Live Codebase Inventory (Tracked / Staged)
 - **Server (`server/src/`, 24):** `activityStore.ts`, `agentOrchestrator.ts`, `brainStore.ts`, `browserDriver.ts`, `citations.ts`, `connectors.ts`, `conversationCompactor.ts`, `cryptoHelper.ts`, `feedbackStore.ts`, `ideasEngine.ts`, `index.ts`, `linkSafety.ts`, `llmProviders.ts`, `locationService.ts`, `memoryStore.ts`, `passwordResetEmail.ts`, `profileStore.ts`, `pushService.ts`, `realIntegrations.ts`, `timeUtils.ts`, `types.ts`, `vault.ts`, `vmManager.ts`, `workspaceManager.ts`
 - **Server (`server/brain/`, 4):** `PROACTIVE.md`, `REFLECTION.md`, `SELF.md`, `SOUL.md`
-- **Client UI (`client/src/components/`, 16):** `BrainInspectorModal.tsx`, `BrowserModal.tsx`, `EditorialBackdrop.tsx`, `FeedbackModal.tsx`, `GoalsView.tsx`, `HavenAvatar.tsx`, `HavenHubView.tsx`, `IdeasView.tsx`, `MessageCards.tsx`, `NavMenuDrawer.tsx`, `OnboardingFlow.tsx`, `RealConnectModal.tsx`, `RichText.tsx`, `RichText.tsx`, `RichText.tsx`, `WorkspaceViews.tsx`
+- **Client UI (`client/src/components/`, 14):** `BrainInspectorModal.tsx`, `BrowserModal.tsx`, `EditorialBackdrop.tsx`, `FeedbackModal.tsx`, `GoalsView.tsx`, `HavenAvatar.tsx`, `HavenHubView.tsx`, `IdeasView.tsx`, `MessageCards.tsx`, `NavMenuDrawer.tsx`, `OnboardingFlow.tsx`, `RealConnectModal.tsx`, `RichText.tsx`, `WorkspaceViews.tsx`
 - **Desktop Chrome VM Worker (`browser-worker/`):** `package.json`, `provision-vm.sh`, `server.mjs`
 - **Automated Tests (`server/tests/`):** `activityStore.test.ts`, `browserDriver.test.ts`, `citations.test.ts`, `conversationalResilience.test.ts`, `goalsAndIdeas.test.ts`, `memoryAndProactive.test.ts`, `passwordReset.test.ts`, `selfAwarenessAndCompaction.test.ts`
 - **Scripts (`scripts/`):** `deploy-browser-worker.sh`, `deploy-cloud-run.sh`, `dev.mjs`, `haven-supervisor.mjs`, `setup-permanent-tunnel.sh`, `sync-brain.mjs`
-- **Brain Docs (`docs/`):** `BRAIN.md`, `BRAIN.md`, `BRAIN.md`, `BROWSER_EXECUTION_ARCHITECTURE.md`, `LESSONS_LEARNED.md`
+- **Brain Docs (`docs/`):** `BRAIN.md`, `BROWSER_EXECUTION_ARCHITECTURE.md`, `LESSONS_LEARNED.md`
 - **Workspace Skills (`.agents/skills/`):** `haven-blind-review`, `haven-deploy-and-verify`
 - **Lifecycle Sync Hooks (`.agents/hooks/`):** `sync-context.mjs`
 <!-- AUTO-SYNC:END -->

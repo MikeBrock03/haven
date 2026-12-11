@@ -794,7 +794,7 @@ export class EphemeralVMManager {
             ctx.url.includes('consent.google.com') ||
             text.length < 150 ||
             blockedRe.test(text.slice(0, 750)) ||
-            (ctx.searchResults.length === 0 && text.length < 400);
+            ctx.searchResults.length === 0;
           if (!isBroken) return frame;
         } catch {
           // Try next open search provider cleanly

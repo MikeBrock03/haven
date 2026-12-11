@@ -2069,17 +2069,21 @@ export async function synthesizeCitedWebAnswer(
   }
 
   // Expose underlying direct listing URLs & verified search sources cleanly with their [S#] tags!
-  const extraCatalogLines: string[] = [];
+  // In listingMode, list direct individual listing URLs FIRST and also include visited pages so every option has an obvious [S#] tag!
+  const nonDirectCatalogLines: string[] = [];
+  const directCatalogLines: string[] = [];
   for (let i = 0; i < sources.length; i++) {
     const s = sources[i];
+    const line = `[S${i + 1}] ${s.title} (${s.publisher || s.domain})${s.snippet ? ` — ${s.snippet.slice(0, 140)}` : ''}`;
     if (!directCanonicalSet.has(s.canonicalUrl)) {
-      extraCatalogLines.push(
-        `[S${i + 1}] ${s.title} (${s.publisher || s.domain})${s.snippet ? ` — ${s.snippet.slice(0, 140)}` : ''}`
-      );
+      nonDirectCatalogLines.push(line);
+    } else if (useListingLinks) {
+      directCatalogLines.push(line);
     }
   }
+  const extraCatalogLines = [...nonDirectCatalogLines, ...directCatalogLines];
   if (extraCatalogLines.length > 0) {
-    const maxCatalog = useListingLinks ? 16 : 6;
+    const maxCatalog = useListingLinks ? 18 : 6;
     const header = useListingLinks
       ? '=== Verified Direct Listings & Sources (link each option with [Title](S#)!) ==='
       : '=== Verified Source Index ===';
@@ -2112,7 +2116,8 @@ export async function synthesizeCitedWebAnswer(
     {
       model,
       temperature: 0.15,
-      max_tokens: isLocalOllama ? 520 : useListingLinks ? 1200 : 900,
+      ...(isGroqCloud ? { reasoning_effort: 'low' } : {}),
+      max_tokens: isLocalOllama ? 520 : useListingLinks ? 2400 : isGroqCloud ? 1400 : 1000,
       messages: [
         { role: 'system', content: sysPrompt },
         { role: 'user', content: buildUserMsg(notesBlock) },
@@ -2129,10 +2134,11 @@ export async function synthesizeCitedWebAnswer(
       {
         model: 'openai/gpt-oss-20b',
         temperature: 0.15,
-        max_tokens: 850,
+        reasoning_effort: 'low',
+        max_tokens: useListingLinks ? 2200 : 1400,
         messages: [
           { role: 'system', content: sysPrompt },
-          { role: 'user', content: buildUserMsg(notesBlock.slice(0, 2800)) },
+          { role: 'user', content: buildUserMsg(notesBlock.slice(0, 3200)) },
         ],
       },
       30000
@@ -2142,7 +2148,36 @@ export async function synthesizeCitedWebAnswer(
   if (!res.ok) {
     throw new Error(`Synthesis error (${res.status})`);
   }
-  const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
+  let json = (await res.json()) as {
+    choices?: Array<{ finish_reason?: string; message?: { content?: string } }>;
+  };
+
+  // Self-heal mid-sentence truncation (finish_reason === 'length') cleanly on Groq cloud!
+  if (json.choices?.[0]?.finish_reason === 'length' && isGroqCloud) {
+    const retryRes = await postChatCompletion(
+      config,
+      {
+        model: 'openai/gpt-oss-20b',
+        temperature: 0.15,
+        reasoning_effort: 'low',
+        max_tokens: 2800,
+        messages: [
+          { role: 'system', content: sysPrompt },
+          { role: 'user', content: buildUserMsg(notesBlock.slice(0, 3600)) },
+        ],
+      },
+      30000
+    ).catch(() => null);
+    if (retryRes?.ok) {
+      const retryJson = (await retryRes.json().catch(() => null)) as {
+        choices?: Array<{ finish_reason?: string; message?: { content?: string } }>;
+      } | null;
+      if (retryJson?.choices?.[0]?.message?.content?.trim()) {
+        json = retryJson;
+      }
+    }
+  }
+
   const rawOut =
     stripThinkBlocks(json.choices?.[0]?.message?.content || '') ||
     "I checked online, though nothing live is posted yet — want me to check a specific team or site?";
@@ -2563,16 +2598,17 @@ export async function planDeepResearchStrategy(
       {
         model,
         temperature: 0.1,
-        max_tokens: 550,
+        ...(isGroqCloudConfig(config) ? { reasoning_effort: 'low' } : {}),
+        max_tokens: 900,
         response_format: { type: 'json_object' },
         messages: [
           {
             role: 'system',
             content: `You plan relentless, multi-source real-browser web research for Haven.
 Given a user's shopping, listing, rental, travel, or local-service request, output a JSON search strategy:
-1. "exactQueries": 3 distinct crisp search queries targeting DIFFERENT reputable marketplaces/directories/local sites matching the exact request (e.g. for used cars: include CarGurus, Cars.com, Craigslist, Carfax, Edmunds, local dealers; for apartments: Zillow, Apartments.com, Craigslist; etc.).
-2. "flexedQueries": 2 distinct widened/flexed queries that AUTOMATICALLY relax tight constraints slightly if exact inventory is thin (e.g. widen radius to nearby cities 50-100 mi away, flex price +15-25% for negotiation room, or flex mileage/specs slightly).
-3. "directUrls": 0 to 3 real, well-formed HTTPS search URLs using ONLY clean ZIP/city/query parameters (for example cars.com/shopping/results/?zip=79701&list_price_max=8000&mileage_max=90000&maximum_distance=75&stock_type=used or local craigslist.org/search/cta?max_price=8000&max_auto_miles=90000&auto_title_status=1). NEVER guess opaque numeric city/region IDs (like _c9684 or -L34365). If unsure of exact query params, leave directUrls as [].
+1. "exactQueries": 3 distinct PLAIN-KEYWORD search queries (4-9 words each, NO double quotes, NO <= or >= symbols, NO site: operators!) targeting DIFFERENT reputable marketplaces/directories/local sites (e.g. for used cars: "used cars under 8000 Midland TX cargurus", "used cars Midland Odessa TX craigslist", "used cars under 8000 Midland TX carfax"; for apartments: "2br apartments under 1600 Austin TX zillow", etc.).
+2. "flexedQueries": 2 distinct PLAIN-KEYWORD widened/flexed queries (NO quotes, NO <= symbols!) that AUTOMATICALLY relax tight constraints slightly if exact inventory is thin (e.g. widen radius to nearby cities 50-100 mi away, flex price +15-25% for negotiation room, or flex mileage/specs slightly).
+3. "directUrls": 0 to 3 real, well-formed HTTPS search URLs using ONLY clean ZIP/city/query parameters — ALWAYS include open non-WAF local sites when applicable (e.g. local craigslist.org/search/cta?max_price=8000&max_auto_miles=90000&auto_title_status=1 alongside cars.com/shopping/results/?zip=79701&list_price_max=8000&mileage_max=90000&maximum_distance=75&stock_type=used). NEVER guess opaque numeric city/region IDs (like _c9684 or -L34365). If unsure of exact query params, leave directUrls as [].
 4. "flexRationale": 1 short plain-English phrase describing sensible flexes (e.g. "nearby Odessa/Big Spring/Lubbock, budget up to ~$9.5k negotiable, or mileage up to ~110k").
 ${blockedNote}
 
@@ -2597,10 +2633,19 @@ Respond ONLY with JSON:
       return { exactQueries: fallbackExact, flexedQueries: fallbackFlexed, directUrls: [], flexRationale: '' };
     }
     const raw = parseLooseJson<Record<string, unknown>>(content);
+    const sanitizePlainQuery = (s: string) =>
+      s
+        .replace(/["'`]/g, ' ')
+        .replace(/\b(?:price|mileage|miles)\s*[<>]=?\s*/gi, 'under ')
+        .replace(/[<>]=?/g, ' ')
+        .replace(/\bsite:\S+/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 95);
     const cleanStrArr = (v: unknown, max: number) =>
       Array.isArray(v)
         ? v
-            .map((x) => (typeof x === 'string' ? x.replace(/\s+/g, ' ').trim().slice(0, 100) : ''))
+            .map((x) => (typeof x === 'string' ? sanitizePlainQuery(x) : ''))
             .filter((s) => s.length >= 4)
             .slice(0, max)
         : [];
