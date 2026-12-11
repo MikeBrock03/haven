@@ -34,7 +34,7 @@ export const GOAL_AREA_DISPLAY: Record<GoalArea, GoalAreaDisplay> = {
   travel: { label: 'Travel & Trips', icon: Plane },
   home: { label: 'Home & Errands', icon: Home },
   career: { label: 'Work & Projects', icon: Briefcase },
-  relationships: { label: 'People & Family', icon: Users },
+  relationships: { label: 'Family & Friends', icon: Users },
   interests: { label: 'Events & Hobbies', icon: Compass },
   everyday: { label: 'Everyday Life', icon: Target },
 };
@@ -68,7 +68,7 @@ const GOAL_STARTER_CATEGORIES: GoalStarterCategory[] = [
   {
     id: 'travel',
     title: 'Travel & Trips',
-    subtitle: 'Planning a trip, flights, or visiting people',
+    subtitle: 'Planning a trip, flights, or visiting family',
     sheetHeading: 'Create a Travel & Trips goal',
     chatTemplate: 'I want to create a Travel & Trips goal: ',
     icon: Plane,
@@ -91,10 +91,10 @@ const GOAL_STARTER_CATEGORIES: GoalStarterCategory[] = [
   },
   {
     id: 'relationships',
-    title: 'People & Family',
+    title: 'Family & Friends',
     subtitle: 'Staying in touch, special dates, or family plans',
-    sheetHeading: 'Create a People & Family goal',
-    chatTemplate: 'I want to create a People & Family goal: ',
+    sheetHeading: 'Create a Family & Friends goal',
+    chatTemplate: 'I want to create a Family & Friends goal: ',
     icon: Users,
   },
   {

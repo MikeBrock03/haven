@@ -3486,8 +3486,6 @@ export default function App() {
   const handleMenuNavigate = (dest: NavDestination) => {
     if (dest === 'chat') {
       setActiveView('chat');
-    } else if (dest === 'haven_settings') {
-      openHavenHub('settings');
     } else if (dest === 'goals') {
       setActiveView('goals');
     } else if (dest === 'ideas') {
@@ -3554,8 +3552,8 @@ export default function App() {
   const statusText = subtitle();
   const statusHasLeadingEmoji = /^[\p{Extended_Pictographic}]/u.test(statusText);
 
-  const currentNavDestination: NavDestination =
-    activeView === 'haven' ? 'haven_settings' : activeView;
+  const currentNavDestination: NavDestination | null =
+    activeView === 'haven' ? null : activeView;
 
   const memoryCategoryById = new Map<string, MemoryCategory>();
   for (const m of memory) {

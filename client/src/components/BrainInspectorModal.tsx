@@ -36,7 +36,6 @@ const FOLDER_LABELS: Record<string, string> = {
   hub: 'Core Brain',
   tasks: 'Tasks',
   goals: 'Goals',
-  people: 'People & Pets',
   plans: 'Plans',
   preferences: 'Preferences',
   lessons: 'Lessons',
@@ -49,7 +48,6 @@ const FOLDER_ORDER = [
   'hub',
   'tasks',
   'goals',
-  'people',
   'plans',
   'preferences',
   'lessons',
@@ -77,6 +75,35 @@ function normalizeWikilinkKey(rawTarget: string): string {
   if (lower === 'memory' || lower === 'memory.md') return 'MEMORY.md';
   if (lower === 'user' || lower === 'user.md') return 'USER.md';
   return lower.endsWith('.md') ? lower : `${lower}.md`;
+}
+
+function isHiddenPeoplePath(notePath: string): boolean {
+  const clean = notePath.trim().replace(/^\/+/, '').toLowerCase();
+  return clean === 'people' || clean.startsWith('people/');
+}
+
+function isHiddenPeopleNote(note: BrainNoteSummary): boolean {
+  return note.folder === 'people' || isHiddenPeoplePath(note.path);
+}
+
+function stripHiddenPeopleSection(content: string): string {
+  const lines = content.split(/\r?\n/);
+  const out: string[] = [];
+  let skipping = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^##\s+People\s*&\s*Pets\s*$/i.test(trimmed)) {
+      skipping = true;
+      continue;
+    }
+    if (skipping && /^##\s+/.test(trimmed)) {
+      skipping = false;
+    }
+    if (!skipping) {
+      out.push(line);
+    }
+  }
+  return out.join('\n').replace(/\n{3,}/g, '\n\n');
 }
 
 function extractScratchpadForEditor(memoryMdContent: string): string {
@@ -168,6 +195,15 @@ function renderInlineSegments(
         continue;
       }
       const canonical = normalizeWikilinkKey(rawTarget);
+      if (isHiddenPeoplePath(canonical)) {
+        const plainLabel =
+          pipeIdx >= 0 && displayLabel
+            ? displayLabel
+            : rawTarget.replace(/^\/+/, '').replace(/^people\//i, '').replace(/\.md$/i, '');
+        parts.push(plainLabel);
+        lastIndex = m.index + tok.length;
+        continue;
+      }
       const targetNote = noteMap.get(canonical.toLowerCase());
       parts.push(
         <button
@@ -251,7 +287,24 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
   const sweepNoticeTimerRef = useRef<number | null>(null);
   const sweepSeqRef = useRef<number>(0);
 
-  const notes = brain?.notes || [];
+  // Hide background People & Pets notes from the frontend inspector — they remain quietly in encrypted backend memory only
+  const notes = useMemo(() => {
+    const raw = brain?.notes || [];
+    return raw
+      .filter((n) => !isHiddenPeopleNote(n))
+      .map((n) => ({
+        ...n,
+        content: n.path === 'MEMORY.md' ? stripHiddenPeopleSection(n.content) : n.content,
+        links: n.links.filter((l) => !isHiddenPeoplePath(l)),
+        backlinks: n.backlinks.filter((b) => !isHiddenPeoplePath(b)),
+      }));
+  }, [brain]);
+
+  const visibleTotalLinks = useMemo(
+    () => notes.reduce((acc, n) => acc + n.links.length, 0),
+    [notes]
+  );
+
   const noteMap = useMemo(() => {
     const map = new Map<string, BrainNoteSummary>();
     for (const n of notes) map.set(n.path.toLowerCase(), n);
@@ -309,7 +362,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
       return;
     }
     if (initialPath) {
-      setSelectedPath(initialPath);
+      setSelectedPath(isHiddenPeoplePath(initialPath) ? 'MEMORY.md' : initialPath);
       setEditing(false);
       setCreating(false);
     }
@@ -401,6 +454,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
   };
 
   const handleFollowLink = (targetPath: string) => {
+    if (isHiddenPeoplePath(targetPath)) return;
     const existing = noteMap.get(targetPath.toLowerCase());
     if (existing) {
       selectNote(existing.path);
@@ -461,6 +515,10 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
       candidate = `${candidate}.md`;
     }
     const canonical = normalizeWikilinkKey(candidate);
+    if (isHiddenPeoplePath(canonical)) {
+      setActionError('Use folders like topics/, notes/, or goals/ for custom notes.');
+      return;
+    }
     if (noteMap.has(canonical.toLowerCase())) {
       setActionError(`A note at ${canonical} already exists. Open it from the sidebar to edit it.`);
       return;
@@ -675,7 +733,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
               </h2>
               <p className="text-[12px] text-zinc-500 truncate">
                 {brain
-                  ? `${brain.stats.totalNotes} notes · ${brain.stats.totalLinks} connections · ${
+                  ? `${notes.length} notes · ${visibleTotalLinks} connections · ${
                       lastSweptLabel ? `Tidied ${lastSweptLabel}` : 'Auto-tidied daily'
                     }`
                   : 'Encrypted Markdown brain notes'}
@@ -990,7 +1048,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
                       ) : (
                         <>
                           Tip: Link to any other note with{' '}
-                          <code className="font-mono text-[12px]">[[people/name.md]]</code> or{' '}
+                          <code className="font-mono text-[12px]">[[goals/my-goal.md]]</code> or{' '}
                           <code className="font-mono text-[12px]">[[MEMORY.md]]</code>.
                           {selectedNote.memoryId
                             ? ' Put longer multi-paragraph notes under a ## Notes heading to keep your card tidy.'

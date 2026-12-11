@@ -15,7 +15,6 @@ import { HavenAvatar } from './HavenAvatar';
 
 export type NavDestination =
   | 'chat'
-  | 'haven_settings'
   | 'goals'
   | 'ideas'
   | 'apps'
@@ -25,7 +24,7 @@ export type NavDestination =
 interface NavMenuDrawerProps {
   open: boolean;
   onClose: () => void;
-  activeDestination: NavDestination;
+  activeDestination: NavDestination | null;
   onNavigate: (dest: NavDestination) => void;
   profile: UserProfile;
   memoryCount: number;
@@ -115,8 +114,6 @@ export const NavMenuDrawer: React.FC<NavMenuDrawerProps> = ({
     },
   ];
 
-  const isHavenSettingsActive = activeDestination === 'haven_settings';
-
   return (
     <div
       className="fixed inset-0 z-50 flex justify-start bg-[#111213]/40 backdrop-blur-[4px]"
@@ -128,39 +125,18 @@ export const NavMenuDrawer: React.FC<NavMenuDrawerProps> = ({
       aria-label="Main menu"
     >
       <aside className="animate-sheet-left w-[88vw] max-w-[356px] bg-[#FAF9F6] h-full shadow-[16px_0_60px_rgba(0,0,0,0.22)] border-r border-black/[0.06] flex flex-col pt-[env(safe-area-inset-top)]">
-        {/* Top Tappable Haven Settings & History Card + Close */}
-        <div className="px-3.5 pt-4 pb-3.5 border-b border-black/[0.06] flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() => {
-              onNavigate('haven_settings');
-              onClose();
-            }}
-            className={`flex-1 min-w-0 min-h-[60px] px-3 py-2 rounded-[20px] flex items-center gap-3 text-left transition ${
-              isHavenSettingsActive
-                ? 'bg-white shadow-[0_4px_16px_rgba(24,24,27,0.08)] border border-black/[0.08]'
-                : 'bg-white/80 hover:bg-white border border-black/[0.06]'
-            }`}
-            aria-label={`Open ${name} settings, history and how I think`}
-          >
+        {/* Clean Non-Clickable Brand Header + Close (Settings/History/How I Think live only on the top chat icon) */}
+        <div className="px-4 pt-4 pb-3.5 border-b border-black/[0.06] flex items-center justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
             <HavenAvatar
-              size="md"
+              size="sm"
               styleVariant={profile.avatarStyle}
               mood={isWorking ? 'thinking' : 'idle'}
             />
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-1.5">
-                <span className={`font-semibold text-[#18181B] leading-snug truncate ${isLarge ? 'text-[18px]' : 'text-[16px]'}`}>
-                  {name}
-                </span>
-                <span className="h-2 w-2 rounded-full bg-[#1D6F52] shrink-0" />
-              </div>
-              <div className={`text-zinc-600 leading-snug mt-0.5 ${isLarge ? 'text-[13.5px]' : 'text-[12.5px]'}`}>
-                Settings, history &amp; how I think
-              </div>
-            </div>
-            <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
-          </button>
+            <span className={`font-semibold text-[#18181B] leading-snug truncate ${isLarge ? 'text-[18px]' : 'text-[16px]'}`}>
+              {name}
+            </span>
+          </div>
 
           <button
             type="button"
