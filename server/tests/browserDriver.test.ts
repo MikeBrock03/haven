@@ -2483,6 +2483,117 @@ printf '%s' "\${CHROME_ARGS[*]:-}"
     assert.equal(top2Urls.includes(site2Match.url), true, 'Site #2 matching direct link MUST rank in top 2 ahead of 22 Site #1 non-matches');
     assert.equal(top2Urls.includes(groqMatch.url), true, 'parallelGroq matching direct link MUST rank in top 2 ahead of 22 Site #1 non-matches');
 
+    // Priced direct listings MUST outrank bare unpriced title-only stubs when both miss one strict cap!
+    const pricedVsStub = rankCollectedListingSources(
+      [
+        {
+          url: 'https://www.autostoday.com/cars-for-sale/used-cars/listing/1FADP3FE9JL229722/2018-ford-focus-se',
+          title: '2018 Ford Focus SE Sedan',
+          snippet: 'Midland TX dealer listing',
+        },
+        {
+          url: 'https://odessa.craigslist.org/cto/d/midland-2014-ford-f150/999001.html',
+          title: '2014 Ford F-150 — $7,000',
+          snippet: '140,000 miles · Midland TX',
+        },
+      ],
+      'used cars under $8,000 under 90k miles Midland TX',
+      2
+    );
+    assert.match(pricedVsStub[0].url, /craigslist\.org/, 'Priced direct listing ($7,000) MUST outrank unpriced title-only stub');
+
+    // Round-8 P1-1: runGroqBrowserSearch(..., { allowFallbackCitations: false }) emits citationMarks ONLY for
+    // explicit 【#†...】 tool citations and ZERO synthetic fallback marks for uncited hallucinated Midland rows!
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content:
+                  '- **2018 Ford Focus SE** — **$8,981** · 90,357 mi · Midland, TX.【0†L1-L4】\n- **2015 Honda Civic EX** — **$7,400** · 62,000 mi · Midland, TX.',
+                executed_tools: [
+                  {
+                    type: 'browser_search',
+                    search_results: {
+                      results: [
+                        {
+                          title: 'Used 2018 Ford Focus SE in Midland, TX',
+                          url: 'https://www.toyotaofmidland.com/auto/used-2018-ford-focus-se/126780273/',
+                          content: '2018 Ford Focus SE $8,981 90,357 mi Midland TX',
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    const strictCitedGroq = await runGroqBrowserSearch(groqConfig, {
+      goal: 'used cars under $8k Midland TX',
+      allowPartialResults: true,
+      allowFallbackCitations: false,
+      singleModel: true,
+    });
+    assert.ok(strictCitedGroq, 'Expected strict Groq browser search result');
+    assert.equal(
+      (strictCitedGroq.citationMarks || []).length,
+      1,
+      'Must emit citationMark ONLY for the explicitly 【0†L1-L4】-cited Focus line, NOT the uncited hallucinated Civic line'
+    );
+    const focusLineEnd = strictCitedGroq.answer.indexOf('\n');
+    assert.equal(
+      (strictCitedGroq.citationMarks?.[0]?.charOffset || 0) <= focusLineEnd,
+      true,
+      'Explicit citationMark must land strictly on line 1 (Focus), leaving uncited hallucinated line 2 (Civic) with zero marks'
+    );
+
+    // Now test ALL-uncited hallucinated reply -> MUST produce zero citationMarks (no synthetic fallback laundering!)
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: '- **2015 Honda Civic EX** — **$7,400** · 62,000 mi · Midland, TX.',
+                executed_tools: [
+                  {
+                    type: 'browser_search',
+                    search_results: {
+                      results: [
+                        {
+                          title: 'Used 2014 Toyota Corolla LE in Midland, TX',
+                          url: 'https://www.toyotaofmidland.com/auto/used-2014-toyota-corolla-le/222222/',
+                          content: 'Used cars in Midland TX',
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    const allUncitedGroq = await runGroqBrowserSearch(groqConfig, {
+      goal: 'used cars under $8k Midland TX',
+      allowPartialResults: true,
+      allowFallbackCitations: false,
+      singleModel: true,
+    });
+    assert.ok(allUncitedGroq);
+    assert.equal(
+      (allUncitedGroq.citationMarks || []).length,
+      0,
+      'All-uncited hallucinated Midland row MUST receive ZERO fallback citationMarks when allowFallbackCitations=false'
+    );
+
     // Catalog slot reservation + P2-1 finish_reason=length keeping complete `](S#)` ending
     let seenSynthPrompt = '';
     globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {

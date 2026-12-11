@@ -2026,7 +2026,7 @@ SHOPPING, LISTINGS & MULTI-OPTION RULES (CRITICAL):
 - HONEST CLICKABLE HYPERLINKS & CLEAN DM FORMAT (NO TABLES):
   * ALWAYS use crisp "- " bullet lists — NEVER output Markdown tables (| ... |).
   * Each verified source below is tagged either [S# | DIRECT LINK] or [S# | SEARCH PAGE].
-  * ONLY wrap an item's title in a clickable link like \`- **[2013 Hyundai Santa Fe Sport](S3)** — **$7,500** · 93,119 mi · Odessa, TX\` when S# is a **DIRECT LINK** whose title/details genuinely match THAT EXACT item!
+  * ALWAYS format every option that has a matching [S# | DIRECT LINK] as a clickable bold title link like \`- **[2013 Hyundai Santa Fe Sport](S3)** — **$7,500** · 93,119 mi · Odessa, TX\` (do NOT leave it as plain text with \`[S3]\` at the end!).
   * NEVER disguise a SEARCH PAGE URL as an individual item's title link, and NEVER link to a different item or website! If you only have a SEARCH PAGE URL for an option, write the item title in plain bold (\`- **2008 Chrysler Sebring LX**\`) and link the search page honestly (e.g. \`[Browse these results on iSeeCars](S1)\`).
   * ONLY use \`(S#)\` tags literally present in the notes below — NEVER invent URLs or tags.
 - FLEXIBLE, THOROUGH & ZERO PUNTING:
@@ -2826,6 +2826,7 @@ export async function runGroqBrowserSearch(
     thorough?: boolean;
     focusAngle?: string;
     allowPartialResults?: boolean;
+    allowFallbackCitations?: boolean;
     singleModel?: boolean;
     timeoutMs?: number;
     signal?: AbortSignal;
@@ -2950,7 +2951,7 @@ LIVE RESEARCH RULES:
         rawText: stripThinkBlocks(msg?.content || ''),
         sources: extracted.sources,
         cursorMap: extracted.cursorMap,
-        allowFallbackMatching: true,
+        allowFallbackMatching: params.allowFallbackCitations ?? true,
         preserveVerifiedLinks: isShopping,
         redactFn: params.redactFn,
       });

@@ -2140,7 +2140,10 @@ export function rankCollectedListingSources<
     seen.add(dedupKey);
     const matchesGoal = countLikelyMatchingListings([item], goal) > 0;
     const isDirect = isDirectItemListingUrl(item.url);
-    const score = (matchesGoal ? 100 : 0) + (isDirect ? 20 : 0);
+    const hasConcretePrice = /\$\s*(?:[1-9]\d{0,2}(?:,\d{3})+|[1-9]\d{1,4})\b/.test(
+      `${item.title || ''} ${item.snippet || item.summary || ''}`
+    );
+    const score = (matchesGoal ? 100 : 0) + (isDirect ? 20 : 0) + (hasConcretePrice ? 10 : 0);
     const host = safeHostFromUrl(item.url) || 'other';
     const bucket = scoredByHost.get(host) || [];
     bucket.push({ item, score, matchesGoal });
@@ -16946,6 +16949,7 @@ export class AgentOrchestrator {
           priorityDomains: recentlyBlocked.length > 0 ? recentlyBlocked : undefined,
           thorough: true,
           allowPartialResults: true,
+          allowFallbackCitations: false,
           singleModel: true,
           timeoutMs: 24000,
           signal: parallelGroqAbort.signal,
@@ -17045,6 +17049,12 @@ export class AgentOrchestrator {
             }
           }
           const verifiedGroqUrlKeys = new Set(parallelGroq.sources.map((s) => normalizeUrlForDedup(s.url)));
+          const groqCitationById = new Map<string, string>();
+          for (const cit of parallelGroq.citations || []) {
+            if (cit?.url && verifiedGroqUrlKeys.has(normalizeUrlForDedup(cit.url))) {
+              groqCitationById.set(cit.id, cit.url);
+            }
+          }
           const groundedAnswerLines: string[] = [];
           if (
             parallelGroq.answer &&
@@ -17052,14 +17062,35 @@ export class AgentOrchestrator {
             !looksBlockedOrEmpty(parallelGroq.answer) &&
             !isPuntOrUnfulfilledShoppingReply(parallelGroq.answer, goal)
           ) {
+            let lineCursor = 0;
             for (const rawLine of parallelGroq.answer.split('\n')) {
+              const lineStart = lineCursor;
+              const lineEnd = lineStart + rawLine.length;
+              lineCursor = lineEnd + 1;
               const line = rawLine.trim();
               if (!line || /((?:[-_/][a-z0-9]{1,8}){1,3})\1{4,}/i.test(line)) continue;
               const lineUrls = (line.match(/https?:\/\/(?:[^\s()<>[\]]+|\([^\s()<>[\]]*\))+/gi) || []).map((u) =>
                 u.replace(/[.,;:!?]+$/, '')
               );
-              if (lineUrls.length > 0 && lineUrls.every((u) => verifiedGroqUrlKeys.has(normalizeUrlForDedup(u)))) {
-                groundedAnswerLines.push(citationRedactFn(line).slice(0, 320));
+              if (lineUrls.length > 0) {
+                if (lineUrls.every((u) => verifiedGroqUrlKeys.has(normalizeUrlForDedup(u)))) {
+                  groundedAnswerLines.push(citationRedactFn(line).slice(0, 320));
+                }
+                continue;
+              }
+              // Also keep lines grounded via Groq's native inline citationMarks (whose URLs were moved out of prose into marks)
+              const lineCitedUrls: string[] = [];
+              for (const mk of parallelGroq.citationMarks || []) {
+                if (mk.charOffset >= lineStart && mk.charOffset <= lineEnd) {
+                  for (const cid of mk.citationIds || []) {
+                    const u = groqCitationById.get(cid);
+                    if (u && !lineCitedUrls.includes(u)) lineCitedUrls.push(u);
+                  }
+                }
+              }
+              if (lineCitedUrls.length > 0) {
+                const safeLine = citationRedactFn(line).slice(0, 260);
+                groundedAnswerLines.push(`${safeLine} (${safeHostFromUrl(lineCitedUrls[0])})`);
               }
             }
           }
