@@ -736,6 +736,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
   const [homeSaving, setHomeSaving] = useState(false);
   const [pushBusy, setPushBusy] = useState(false);
   const [showPhoneSteps, setShowPhoneSteps] = useState(false);
+  const [displayExpanded, setDisplayExpanded] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [copyUrlHint, setCopyUrlHint] = useState<string | null>(null);
   const [unmutingSenders, setUnmutingSenders] = useState<Set<string>>(() => new Set());
@@ -1126,7 +1127,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
           aria-live="polite"
           className="pointer-events-none fixed top-3.5 left-1/2 -translate-x-1/2 z-[70]"
         >
-          <span className="animate-msg inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-[#146C4B] text-white text-[13.5px] font-semibold shadow-[0_10px_28px_-6px_rgba(20,108,75,0.5)]">
+          <span className="animate-msg inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-[#146C4B] text-white text-[0.84375rem] font-semibold shadow-[0_10px_28px_-6px_rgba(20,108,75,0.5)]">
             <Check className="w-3.5 h-3.5 stroke-[2.8]" />
             <span>{savedNotice}</span>
           </span>
@@ -1139,7 +1140,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
           <button
             type="button"
             onClick={handleLeaveToChat}
-            className="absolute top-0 left-0 min-h-[44px] px-3.5 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] text-[#18181B] font-semibold text-[14.5px] inline-flex items-center gap-1.5 transition"
+            className="absolute top-0 left-0 min-h-[44px] px-3.5 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] text-[#18181B] font-semibold text-[0.90625rem] inline-flex items-center gap-1.5 transition"
             aria-label={unreadChat ? 'Back to chat — new message waiting' : 'Back to chat'}
           >
             <ArrowLeft className="w-4 h-4 stroke-[2.2]" />
@@ -1177,7 +1178,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
           <div className="mt-1.5 flex items-center justify-center gap-1.5 max-w-[240px]">
             <h1
               className={`font-semibold tracking-[-0.02em] text-[#18181B] truncate ${
-                isLarge ? 'text-[21px]' : 'text-[19px]'
+                isLarge ? 'text-[1.3125rem]' : 'text-[1.1875rem]'
               }`}
             >
               {displayAssistant}
@@ -1201,11 +1202,11 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                 aria-selected={active}
                 type="button"
                 onClick={() => handleTabSwitch(t.id)}
-                className={`min-h-[44px] px-2 rounded-xl font-semibold transition whitespace-nowrap ${
+                className={`min-h-[44px] px-2 py-1.5 leading-tight rounded-xl font-semibold transition ${
                   active
                     ? 'bg-white text-[#18181B] shadow-[0_2px_8px_rgba(24,24,27,0.08)]'
                     : 'text-zinc-600 hover:text-zinc-900'
-                } ${isLarge ? 'text-[15px]' : 'text-[14px]'}`}
+                } ${isLarge ? 'text-[0.9375rem]' : 'text-[0.875rem]'}`}
               >
                 {t.label}
               </button>
@@ -1222,84 +1223,26 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
         {/* TAB 1: SETTINGS (Default) */}
         {activeTab === 'settings' && (
           <div className="space-y-4">
-            {/* 1. Text Size — VERY TOP for instant relief for older / low-vision readers */}
-            <section className="rounded-[24px] bg-[#F7F5F0] border border-black/[0.06] p-4 sm:p-5 space-y-3">
-              <div className="flex items-center gap-2">
-                <Type className="w-5 h-5 text-[#146C4B]" />
-                <h2 className={`font-semibold text-[#17171A] ${isLarge ? 'text-[18.5px]' : 'text-[16px]'}`}>
-                  Text Size
-                </h2>
-              </div>
-              <div className="grid grid-cols-2 gap-1.5 p-1 rounded-full bg-white border border-black/[0.07]">
-                <button
-                  type="button"
-                  onClick={async () => {
-                    if (draftTextSize === 'normal') return;
-                    const seq = ++textSizeSeqRef.current;
-                    setDraftTextSize('normal');
-                    try {
-                      await onSaveProfile({ textSize: 'normal' });
-                      if (seq === textSizeSeqRef.current) flashSaved('Standard text');
-                    } catch {
-                      if (seq === textSizeSeqRef.current && isMountedRef.current) {
-                        setDraftTextSize(prevProfileRef.current.textSize || 'normal');
-                      }
-                    }
-                  }}
-                  className={`min-h-[46px] rounded-full text-[15px] font-semibold transition ${
-                    draftTextSize === 'normal'
-                      ? 'bg-[#17171A] text-white shadow-sm'
-                      : 'text-zinc-700 hover:text-zinc-900'
-                  }`}
-                >
-                  Aa Standard
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    if (draftTextSize === 'large') return;
-                    const seq = ++textSizeSeqRef.current;
-                    setDraftTextSize('large');
-                    try {
-                      await onSaveProfile({ textSize: 'large' });
-                      if (seq === textSizeSeqRef.current) flashSaved('Large text on');
-                    } catch {
-                      if (seq === textSizeSeqRef.current && isMountedRef.current) {
-                        setDraftTextSize(prevProfileRef.current.textSize || 'normal');
-                      }
-                    }
-                  }}
-                  className={`min-h-[46px] rounded-full text-[17px] font-semibold transition ${
-                    draftTextSize === 'large'
-                      ? 'bg-[#146C4B] text-white shadow-sm'
-                      : 'text-zinc-700 hover:text-zinc-900'
-                  }`}
-                >
-                  AA Large
-                </button>
-              </div>
-            </section>
-
-            {/* 2. Alerts & Quiet Hours */}
+            {/* 1. Alerts & Quiet Hours */}
             <section className="rounded-[24px] bg-[#F7F5F0] border border-black/[0.06] p-4 sm:p-5 space-y-3.5">
               <div className="flex items-center gap-2">
                 <Bell className="w-5 h-5 text-[#146C4B]" />
-                <h2 className={`font-semibold text-[#17171A] ${isLarge ? 'text-[18.5px]' : 'text-[16px]'}`}>
+                <h2 className={`font-semibold text-[#17171A] ${isLarge ? 'text-[1.15625rem]' : 'text-[1rem]'}`}>
                   Alerts &amp; Quiet Hours
                 </h2>
               </div>
-              <p className={`text-zinc-600 leading-snug ${isLarge ? 'text-[15.5px]' : 'text-[13.5px]'}`}>
+              <p className={`text-zinc-600 leading-snug ${isLarge ? 'text-[0.96875rem]' : 'text-[0.84375rem]'}`}>
                 {displayAssistant} quietly watches your reminders, calendar, and important emails — reaching out only when something matters.
               </p>
 
               {/* Phone Alerts Control + Inline iPhone Home Screen Steps */}
               <div className="rounded-2xl bg-white border border-black/[0.07] p-3.5 space-y-3">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <span className={`font-semibold text-[#17171A] ${isLarge ? 'text-[16px]' : 'text-[14.5px]'}`}>
+                  <span className={`font-semibold text-[#17171A] ${isLarge ? 'text-[1rem]' : 'text-[0.90625rem]'}`}>
                     Phone Alerts
                   </span>
                   {notificationsEnabled && (
-                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#EEF6F1] text-[#174A38] text-[12.5px] font-semibold">
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#EEF6F1] text-[#174A38] text-[0.78125rem] font-semibold">
                       <Check className="w-3.5 h-3.5 stroke-[2.6]" />
                       On
                     </span>
@@ -1320,7 +1263,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                         }
                       }}
                       className={`min-h-[44px] px-4 rounded-full bg-[#EEF6F1] hover:bg-[#DFEFE5] text-[#174A38] font-semibold transition disabled:opacity-60 ${
-                        isLarge ? 'text-[15.5px]' : 'text-[14px]'
+                        isLarge ? 'text-[0.96875rem]' : 'text-[0.875rem]'
                       }`}
                     >
                       {pushBusy ? 'Sending…' : 'Send test alert'}
@@ -1338,7 +1281,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                         }
                       }}
                       className={`min-h-[44px] px-4 rounded-full bg-[#17171A] hover:bg-[#146C4B] text-white font-semibold inline-flex items-center gap-1.5 transition disabled:opacity-60 ${
-                        isLarge ? 'text-[15.5px]' : 'text-[14px]'
+                        isLarge ? 'text-[0.96875rem]' : 'text-[0.875rem]'
                       }`}
                     >
                       <Bell className="w-4 h-4 shrink-0" />
@@ -1350,7 +1293,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                     type="button"
                     onClick={() => setShowPhoneSteps((v) => !v)}
                     className={`min-h-[44px] px-3.5 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] text-[#18181B] font-semibold inline-flex items-center gap-1.5 transition ${
-                      isLarge ? 'text-[15px]' : 'text-[13.5px]'
+                      isLarge ? 'text-[0.9375rem]' : 'text-[0.84375rem]'
                     }`}
                   >
                     <Smartphone className="w-4 h-4 shrink-0" />
@@ -1359,24 +1302,24 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                 </div>
 
                 {showPhoneSteps && (
-                  <div className={`rounded-2xl bg-[#F5F4F0] p-3.5 space-y-2.5 text-zinc-700 ${isLarge ? 'text-[15px]' : 'text-[13px]'}`}>
+                  <div className={`rounded-2xl bg-[#F5F4F0] p-3.5 space-y-2.5 text-zinc-700 ${isLarge ? 'text-[0.9375rem]' : 'text-[0.8125rem]'}`}>
                     <div className="font-semibold text-[#18181B]">Add Haven to your iPhone Home Screen</div>
                     <ol className="space-y-1.5 list-decimal list-inside leading-relaxed">
                       <li>Open this link in Safari on your iPhone:</li>
                     </ol>
                     <div className="flex items-center gap-2 bg-white rounded-xl border border-black/[0.07] pl-3 pr-1.5 py-1">
-                      <span className="font-mono text-[12.5px] text-[#18181B] truncate flex-1">{phoneUrl}</span>
+                      <span className="font-mono text-[0.78125rem] text-[#18181B] truncate flex-1">{phoneUrl}</span>
                       <button
                         type="button"
                         onClick={() => void copyPhoneUrl()}
-                        className="shrink-0 min-h-[44px] px-3 rounded-lg bg-[#F5F4F0] hover:bg-[#EAE8E0] inline-flex items-center gap-1.5 text-[13.5px] font-semibold text-[#146C4B]"
+                        className="shrink-0 min-h-[44px] px-3 rounded-lg bg-[#F5F4F0] hover:bg-[#EAE8E0] inline-flex items-center gap-1.5 text-[0.84375rem] font-semibold text-[#146C4B]"
                       >
                         <Copy className="w-3.5 h-3.5" />
                         {copiedUrl ? 'Copied' : 'Copy'}
                       </button>
                     </div>
                     {copyUrlHint && (
-                      <p className="text-[12.5px] text-zinc-600 pl-1">{copyUrlHint}</p>
+                      <p className="text-[0.78125rem] text-zinc-600 pl-1">{copyUrlHint}</p>
                     )}
                     <ol start={2} className="space-y-1.5 list-decimal list-inside leading-relaxed">
                       <li>
@@ -1391,10 +1334,10 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
               {/* Quiet Hours (Sleep time) */}
               <div className="rounded-2xl bg-white border border-black/[0.07] p-3.5 space-y-2.5">
                 <div>
-                  <div className={`font-semibold text-[#17171A] ${isLarge ? 'text-[16px]' : 'text-[14.5px]'}`}>
+                  <div className={`font-semibold text-[#17171A] ${isLarge ? 'text-[1rem]' : 'text-[0.90625rem]'}`}>
                     Quiet Hours (Sleep time)
                   </div>
-                  <p className={`text-zinc-600 mt-0.5 ${isLarge ? 'text-[14.5px]' : 'text-[12.5px]'}`}>
+                  <p className={`text-zinc-600 mt-0.5 ${isLarge ? 'text-[0.90625rem]' : 'text-[0.78125rem]'}`}>
                     No alerts overnight — urgent reminders still come through.
                   </p>
                 </div>
@@ -1426,7 +1369,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                           active
                             ? 'bg-[#17171A] text-white'
                             : 'bg-[#F5F4F0] text-zinc-700 hover:bg-[#EAE8E0]'
-                        } ${isLarge ? 'text-[15px]' : 'text-[13.5px]'}`}
+                        } ${isLarge ? 'text-[0.9375rem]' : 'text-[0.84375rem]'}`}
                       >
                         {preset.label}
                       </button>
@@ -1439,10 +1382,10 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
               {mutedProactiveSenders.length > 0 && (
                 <div className="rounded-2xl bg-white border border-black/[0.07] p-3.5 space-y-2.5">
                   <div>
-                    <div className={`font-semibold text-[#17171A] ${isLarge ? 'text-[16px]' : 'text-[14.5px]'}`}>
+                    <div className={`font-semibold text-[#17171A] ${isLarge ? 'text-[1rem]' : 'text-[0.90625rem]'}`}>
                       Muted from alerts
                     </div>
-                    <p className={`text-zinc-600 mt-0.5 ${isLarge ? 'text-[14.5px]' : 'text-[12.5px]'}`}>
+                    <p className={`text-zinc-600 mt-0.5 ${isLarge ? 'text-[0.90625rem]' : 'text-[0.78125rem]'}`}>
                       Tap to allow alerts from them again.
                     </p>
                   </div>
@@ -1477,7 +1420,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                           }}
                           aria-label={`Allow alerts from ${sender} again`}
                           className={`min-h-[44px] max-w-full pl-3.5 pr-3 rounded-full bg-[#F5F4F0] hover:bg-[#EAE8E0] text-[#17171A] font-medium inline-flex items-center gap-2 transition disabled:opacity-40 ${
-                            isLarge ? 'text-[15px]' : 'text-[13.5px]'
+                            isLarge ? 'text-[0.9375rem]' : 'text-[0.84375rem]'
                           }`}
                         >
                           <span className="truncate">{sender}</span>
@@ -1494,24 +1437,24 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
               )}
             </section>
 
-            {/* 3. Location & Time */}
+            {/* 2. Location & Time */}
             <section className="rounded-[24px] bg-[#F7F5F0] border border-black/[0.06] p-4 sm:p-5 space-y-3.5">
               <div className="flex items-center gap-2">
                 <MapPin className="w-5 h-5 text-[#146C4B]" />
-                <h2 className={`font-semibold text-[#17171A] ${isLarge ? 'text-[18.5px]' : 'text-[16px]'}`}>
+                <h2 className={`font-semibold text-[#17171A] ${isLarge ? 'text-[1.15625rem]' : 'text-[1rem]'}`}>
                   Location &amp; Time
                 </h2>
               </div>
-              <p className={`text-zinc-600 leading-snug ${isLarge ? 'text-[15.5px]' : 'text-[13.5px]'}`}>
+              <p className={`text-zinc-600 leading-snug ${isLarge ? 'text-[0.96875rem]' : 'text-[0.84375rem]'}`}>
                 Helps {displayAssistant} give exact appointment times, local weather, and when to leave. Stays locked in your private workspace.
               </p>
 
               <div className="rounded-2xl bg-white border border-black/[0.07] p-3.5 space-y-2.5">
-                <div className={`flex items-center justify-between gap-2 ${isLarge ? 'text-[15.5px]' : 'text-[13.5px]'}`}>
+                <div className={`flex items-center justify-between gap-2 ${isLarge ? 'text-[0.96875rem]' : 'text-[0.84375rem]'}`}>
                   <span className="text-zinc-600 shrink-0">Time zone</span>
                   <span className="font-semibold text-[#17171A] text-right">{timezoneDisplay}</span>
                 </div>
-                <div className={`flex items-center justify-between gap-2 ${isLarge ? 'text-[15.5px]' : 'text-[13.5px]'}`}>
+                <div className={`flex items-center justify-between gap-2 ${isLarge ? 'text-[0.96875rem]' : 'text-[0.84375rem]'}`}>
                   <span className="text-zinc-600 shrink-0">Current area</span>
                   <span className="font-semibold text-[#146C4B] text-right">
                     {profile.currentLocation?.label || 'Not shared'}
@@ -1532,7 +1475,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                         }
                       }}
                       className={`flex-1 min-h-[44px] px-4 rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:opacity-60 text-white font-semibold flex items-center justify-center gap-2 transition ${
-                        isLarge ? 'text-[15.5px]' : 'text-[14px]'
+                        isLarge ? 'text-[0.96875rem]' : 'text-[0.875rem]'
                       }`}
                     >
                       {locBusy ? (
@@ -1560,7 +1503,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                           }
                         }}
                         className={`min-h-[44px] px-4 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold transition ${
-                          isLarge ? 'text-[15px]' : 'text-[13.5px]'
+                          isLarge ? 'text-[0.9375rem]' : 'text-[0.84375rem]'
                         }`}
                       >
                         Clear
@@ -1574,7 +1517,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
               <form onSubmit={(e) => void handleSaveHomeCity(e)} className="space-y-1.5">
                 <label
                   htmlFor="haven-home-city"
-                  className={`block font-semibold text-[#17171A] ${isLarge ? 'text-[16px]' : 'text-[14px]'}`}
+                  className={`block font-semibold text-[#17171A] ${isLarge ? 'text-[1rem]' : 'text-[0.875rem]'}`}
                 >
                   Home city (optional)
                 </label>
@@ -1590,7 +1533,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                     placeholder="e.g. Tulsa, OK"
                     maxLength={120}
                     className={`flex-1 min-w-0 px-4 py-3 rounded-2xl bg-white border border-black/[0.15] focus:border-[#146C4B] text-[#17171A] placeholder:text-zinc-500 outline-none transition ${
-                      isLarge ? 'text-[17px]' : 'text-[16px]'
+                      isLarge ? 'text-[1.0625rem]' : 'text-[1rem]'
                     }`}
                   />
                   {homeLocationDirty && (
@@ -1599,7 +1542,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                       disabled={homeSaving}
                       onMouseDown={(e) => e.preventDefault()}
                       className={`min-h-[48px] px-4 rounded-2xl bg-[#146C4B] hover:bg-[#0F553B] disabled:opacity-60 text-white font-semibold shrink-0 transition ${
-                        isLarge ? 'text-[15.5px]' : 'text-[14px]'
+                        isLarge ? 'text-[0.96875rem]' : 'text-[0.875rem]'
                       }`}
                     >
                       {homeSaving ? 'Saving…' : 'Save'}
@@ -1607,6 +1550,103 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                   )}
                 </div>
               </form>
+            </section>
+
+            {/* 3. Display & Text Size — deeper in Settings (collapsed by default; follows OS/browser font size automatically) */}
+            <section className="rounded-[24px] bg-[#F7F5F0] border border-black/[0.06] overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setDisplayExpanded((v) => !v)}
+                aria-expanded={displayExpanded}
+                className="w-full min-h-[60px] px-4 sm:px-5 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-black/[0.02] transition"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="h-9 w-9 rounded-2xl bg-white border border-black/[0.06] text-[#146C4B] flex items-center justify-center shrink-0">
+                    <Type className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div
+                      className={`font-semibold text-[#17171A] leading-snug ${
+                        isLarge ? 'text-[1.0625rem]' : 'text-[0.9375rem]'
+                      }`}
+                    >
+                      Display &amp; text size
+                    </div>
+                    <div
+                      className={`text-zinc-600 leading-snug ${
+                        isLarge ? 'text-[0.90625rem]' : 'text-[0.8125rem]'
+                      }`}
+                    >
+                      {draftTextSize === 'large' ? 'Larger text on' : 'Follows your device setting'}
+                    </div>
+                  </div>
+                </div>
+                <ChevronDown
+                  className={`w-5 h-5 text-zinc-500 shrink-0 transition-transform ${
+                    displayExpanded ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+
+              {displayExpanded && (
+                <div className="px-4 sm:px-5 pb-4 sm:pb-5 pt-3 space-y-3 border-t border-black/[0.05]">
+                  <p
+                    className={`text-zinc-600 leading-snug ${
+                      isLarge ? 'text-[0.9375rem]' : 'text-[0.8125rem]'
+                    }`}
+                  >
+                    Haven automatically follows your phone or browser text size. Choose larger text if you want Haven even bigger on its own.
+                  </p>
+                  <div className="grid grid-cols-2 gap-1.5 p-1 rounded-full bg-white border border-black/[0.07]">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        if (draftTextSize === 'normal') return;
+                        const seq = ++textSizeSeqRef.current;
+                        setDraftTextSize('normal');
+                        try {
+                          await onSaveProfile({ textSize: 'normal' });
+                          if (seq === textSizeSeqRef.current) flashSaved('Follows device size');
+                        } catch {
+                          if (seq === textSizeSeqRef.current && isMountedRef.current) {
+                            setDraftTextSize(prevProfileRef.current.textSize || 'normal');
+                          }
+                        }
+                      }}
+                      className={`min-h-[46px] px-2 py-2 leading-tight rounded-full text-[0.9375rem] font-semibold transition ${
+                        draftTextSize === 'normal'
+                          ? 'bg-[#17171A] text-white shadow-sm'
+                          : 'text-zinc-700 hover:text-zinc-900'
+                      }`}
+                    >
+                      Aa Standard
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        if (draftTextSize === 'large') return;
+                        const seq = ++textSizeSeqRef.current;
+                        setDraftTextSize('large');
+                        try {
+                          await onSaveProfile({ textSize: 'large' });
+                          if (seq === textSizeSeqRef.current) flashSaved('Larger text on');
+                        } catch {
+                          if (seq === textSizeSeqRef.current && isMountedRef.current) {
+                            setDraftTextSize(prevProfileRef.current.textSize || 'normal');
+                          }
+                        }
+                      }}
+                      className={`min-h-[46px] px-2 py-2 leading-tight rounded-full text-[1.0625rem] font-semibold transition ${
+                        draftTextSize === 'large'
+                          ? 'bg-[#146C4B] text-white shadow-sm'
+                          : 'text-zinc-700 hover:text-zinc-900'
+                      }`}
+                    >
+                      AA Large
+                    </button>
+                  </div>
+                </div>
+              )}
             </section>
           </div>
         )}
@@ -1630,11 +1670,11 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                     key={f.id}
                     type="button"
                     onClick={() => setHistoryFilter(f.id)}
-                    className={`flex-auto min-w-0 min-h-[44px] px-1.5 sm:px-2 rounded-xl font-semibold transition whitespace-nowrap ${
+                    className={`flex-auto min-w-0 min-h-[44px] px-1.5 sm:px-2 py-1.5 leading-tight rounded-xl font-semibold transition ${
                       active
                         ? 'bg-white text-[#18181B] shadow-[0_2px_8px_rgba(24,24,27,0.08)]'
                         : 'text-zinc-600 hover:text-zinc-900'
-                    } ${isLarge ? 'text-[14px]' : 'text-[13.5px]'}`}
+                    } ${isLarge ? 'text-[0.875rem]' : 'text-[0.84375rem]'}`}
                   >
                     {f.label}
                   </button>
@@ -1647,10 +1687,10 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                 <div className="mx-auto h-11 w-11 rounded-2xl bg-[#EEF6F1] text-[#146C4B] flex items-center justify-center">
                   <Sparkles className="w-5 h-5" />
                 </div>
-                <h3 className={`font-semibold text-[#18181B] ${isLarge ? 'text-[18px]' : 'text-[16px]'}`}>
+                <h3 className={`font-semibold text-[#18181B] ${isLarge ? 'text-[1.125rem]' : 'text-[1rem]'}`}>
                   No recent history yet
                 </h3>
-                <p className={`text-zinc-600 leading-relaxed max-w-[340px] mx-auto ${isLarge ? 'text-[15.5px]' : 'text-[14px]'}`}>
+                <p className={`text-zinc-600 leading-relaxed max-w-[340px] mx-auto ${isLarge ? 'text-[0.96875rem]' : 'text-[0.875rem]'}`}>
                   Tasks, approvals, and alerts from {displayAssistant} will appear here.
                 </p>
               </div>
@@ -1658,7 +1698,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
               <div className="space-y-5">
                 {groupedHistory.map((group) => (
                   <div key={group.label} className="space-y-2">
-                    <div className={`px-1 font-semibold text-zinc-600 ${isLarge ? 'text-[14.5px]' : 'text-[12.5px]'}`}>
+                    <div className={`px-1 font-semibold text-zinc-600 ${isLarge ? 'text-[0.90625rem]' : 'text-[0.78125rem]'}`}>
                       {group.label}
                     </div>
                     <div className="space-y-2">
@@ -1681,27 +1721,27 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                             </div>
                             <div className="min-w-0 flex-1">
                               <div className="flex items-start justify-between gap-2">
-                                <span className={`font-semibold text-[#18181B] leading-snug break-words min-w-0 ${isLarge ? 'text-[16.5px]' : 'text-[15px]'}`}>
+                                <span className={`font-semibold text-[#18181B] leading-snug break-words min-w-0 ${isLarge ? 'text-[1.03125rem]' : 'text-[0.9375rem]'}`}>
                                   {item.title}
                                 </span>
-                                <span className={`text-zinc-600 whitespace-nowrap shrink-0 mt-0.5 ${isLarge ? 'text-[13.5px]' : 'text-[12px]'}`}>
+                                <span className={`text-zinc-600 whitespace-nowrap shrink-0 mt-0.5 ${isLarge ? 'text-[0.84375rem]' : 'text-[0.75rem]'}`}>
                                   {formatHistoryTime(item.timestamp)}
                                 </span>
                               </div>
                               {item.detail && (
-                                <p className={`text-zinc-600 leading-snug mt-1 line-clamp-2 break-words ${isLarge ? 'text-[15px]' : 'text-[13.5px]'}`}>
+                                <p className={`text-zinc-600 leading-snug mt-1 line-clamp-2 break-words ${isLarge ? 'text-[0.9375rem]' : 'text-[0.84375rem]'}`}>
                                   {item.detail}
                                 </p>
                               )}
                               {(statusInfo || item.privacyTag) && (
                                 <div className="flex items-center gap-1.5 flex-wrap mt-2">
                                   {statusInfo && (
-                                    <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[12px] font-semibold ${statusInfo.cls}`}>
+                                    <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[0.75rem] font-semibold ${statusInfo.cls}`}>
                                       {statusInfo.label}
                                     </span>
                                   )}
                                   {item.privacyTag && (
-                                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white border border-black/[0.07] text-[12px] font-medium text-[#174A38]">
+                                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white border border-black/[0.07] text-[0.75rem] font-medium text-[#174A38]">
                                       <Lock className="w-3 h-3 text-[#146C4B]" />
                                       <span>{item.privacyTag}</span>
                                     </span>
@@ -1750,10 +1790,10 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
           <div className="space-y-4">
             <div className="rounded-[24px] bg-[#FAF9F6] border border-black/[0.07] p-4 space-y-3">
               <div className="space-y-1">
-                <h2 className={`font-semibold text-[#18181B] ${isLarge ? 'text-[18px]' : 'text-[16px]'}`}>
+                <h2 className={`font-semibold text-[#18181B] ${isLarge ? 'text-[1.125rem]' : 'text-[1rem]'}`}>
                   How {displayAssistant} thinks
                 </h2>
-                <p className={`text-zinc-600 leading-relaxed ${isLarge ? 'text-[15px]' : 'text-[13.5px]'}`}>
+                <p className={`text-zinc-600 leading-relaxed ${isLarge ? 'text-[0.9375rem]' : 'text-[0.84375rem]'}`}>
                   Everything here is customizable — just tell {displayAssistant} in chat how you want it to talk, alert you, or double-check things.
                 </p>
               </div>
@@ -1762,14 +1802,14 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                 <button
                   type="button"
                   onClick={() => onStartChatWithPrompt('Change how you work for me: ')}
-                  className="w-full min-h-[46px] px-4 rounded-2xl bg-[#146C4B] hover:bg-[#0F553B] text-white text-[14.5px] font-semibold inline-flex items-center justify-center gap-2 transition"
+                  className="w-full min-h-[46px] px-4 rounded-2xl bg-[#146C4B] hover:bg-[#0F553B] text-white text-[0.90625rem] font-semibold inline-flex items-center justify-center gap-2 transition"
                 >
                   <MessageCircle className="w-4 h-4 shrink-0" />
                   <span>Customize in chat</span>
                 </button>
               )}
 
-              {mindError && <p className="text-[13.5px] font-medium text-rose-700">{mindError}</p>}
+              {mindError && <p className="text-[0.84375rem] font-medium text-rose-700">{mindError}</p>}
             </div>
 
             {/* Live Customizable Guide Cards */}
@@ -1797,11 +1837,11 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex items-center gap-2 flex-wrap min-w-0">
-                            <span className={`font-semibold text-[#18181B] ${isLarge ? 'text-[17px]' : 'text-[15.5px]'}`}>
+                            <span className={`font-semibold text-[#18181B] ${isLarge ? 'text-[1.0625rem]' : 'text-[0.96875rem]'}`}>
                               {g.title}
                             </span>
                             {sectionRules.length > 0 && (
-                              <span className="px-2 py-0.5 rounded-full bg-[#EEF6F1] text-[#174A38] text-[12px] font-semibold">
+                              <span className="px-2 py-0.5 rounded-full bg-[#EEF6F1] text-[#174A38] text-[0.75rem] font-semibold">
                                 {sectionRules.length} custom
                               </span>
                             )}
@@ -1812,7 +1852,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                             }`}
                           />
                         </div>
-                        <p className={`text-zinc-600 leading-snug mt-0.5 ${isLarge ? 'text-[14.5px]' : 'text-[13.5px]'}`}>
+                        <p className={`text-zinc-600 leading-snug mt-0.5 ${isLarge ? 'text-[0.90625rem]' : 'text-[0.84375rem]'}`}>
                           {g.summary}
                         </p>
                       </div>
@@ -1824,7 +1864,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                         {g.section && sectionRules.length > 0 && (
                           <div className="space-y-2">
                             <div className="flex items-center justify-between gap-2 flex-wrap">
-                              <span className="text-[12.5px] font-semibold text-[#174A38]">
+                              <span className="text-[0.78125rem] font-semibold text-[#174A38]">
                                 Your custom preferences
                               </span>
                               {onResetCustomRules && (
@@ -1834,7 +1874,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                                       type="button"
                                       disabled={resettingSection === g.section}
                                       onClick={() => setConfirmResetSection(null)}
-                                      className="min-h-[44px] px-3 rounded-full bg-[#F4F3EE] text-zinc-700 text-[13px] font-medium"
+                                      className="min-h-[44px] px-3 rounded-full bg-[#F4F3EE] text-zinc-700 text-[0.8125rem] font-medium"
                                     >
                                       Keep
                                     </button>
@@ -1842,7 +1882,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                                       type="button"
                                       disabled={resettingSection === g.section}
                                       onClick={() => void handleResetSection(g.section!)}
-                                      className="min-h-[44px] px-3.5 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-[13px] font-semibold"
+                                      className="min-h-[44px] px-3.5 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-[0.8125rem] font-semibold"
                                     >
                                       {resettingSection === g.section ? 'Resetting…' : 'Reset'}
                                     </button>
@@ -1851,7 +1891,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                                   <button
                                     type="button"
                                     onClick={() => setConfirmResetSection(g.section!)}
-                                    className="min-h-[44px] px-2.5 rounded-full text-[13px] font-medium text-zinc-600 hover:text-zinc-900 hover:bg-[#F4F3EE] inline-flex items-center gap-1 transition"
+                                    className="min-h-[44px] px-2.5 rounded-full text-[0.8125rem] font-medium text-zinc-600 hover:text-zinc-900 hover:bg-[#F4F3EE] inline-flex items-center gap-1 transition"
                                   >
                                     <RotateCcw className="w-3.5 h-3.5" />
                                     <span>Reset</span>
@@ -1869,7 +1909,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                                     key={rule.id}
                                     className="rounded-2xl bg-[#EEF6F1] border border-[#146C4B]/20 px-3.5 py-2.5 flex items-center justify-between gap-2 flex-wrap"
                                   >
-                                    <p className={`text-[#174A38] font-medium leading-snug break-words min-w-0 flex-1 ${isLarge ? 'text-[15.5px]' : 'text-[14px]'}`}>
+                                    <p className={`text-[#174A38] font-medium leading-snug break-words min-w-0 flex-1 ${isLarge ? 'text-[0.96875rem]' : 'text-[0.875rem]'}`}>
                                       {rule.text}
                                     </p>
                                     {onDeleteCustomRule && (
@@ -1879,7 +1919,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                                             type="button"
                                             disabled={isDeleting}
                                             onClick={() => setConfirmDeleteRuleId(null)}
-                                            className="min-h-[44px] px-3 rounded-full bg-white text-zinc-700 text-[13px] font-medium"
+                                            className="min-h-[44px] px-3 rounded-full bg-white text-zinc-700 text-[0.8125rem] font-medium"
                                           >
                                             Keep
                                           </button>
@@ -1887,7 +1927,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                                             type="button"
                                             disabled={isDeleting}
                                             onClick={() => void handleDeleteRule(rule.id)}
-                                            className="min-h-[44px] px-3 rounded-full bg-rose-600 text-white text-[13px] font-semibold"
+                                            className="min-h-[44px] px-3 rounded-full bg-rose-600 text-white text-[0.8125rem] font-semibold"
                                           >
                                             Remove
                                           </button>
@@ -1915,7 +1955,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                         {/* Plain-English Built-in Defaults */}
                         <div className="space-y-1.5">
                           {g.section && (
-                            <span className="text-[12px] font-semibold text-zinc-500">
+                            <span className="text-[0.75rem] font-semibold text-zinc-500">
                               Built-in defaults
                             </span>
                           )}
@@ -1923,7 +1963,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                             {g.defaultBullets.map((line, i) => (
                               <li
                                 key={`${g.id}-b-${i}`}
-                                className={`text-zinc-700 leading-relaxed ${isLarge ? 'text-[15.5px]' : 'text-[13.5px]'}`}
+                                className={`text-zinc-700 leading-relaxed ${isLarge ? 'text-[0.96875rem]' : 'text-[0.84375rem]'}`}
                               >
                                 {line}
                               </li>
@@ -1937,7 +1977,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                             <button
                               type="button"
                               onClick={() => onStartChatWithPrompt(g.customizePrompt!)}
-                              className="min-h-[44px] px-4 rounded-full bg-[#EEF6F1] hover:bg-[#DDEEE4] text-[#174A38] text-[13.5px] font-semibold inline-flex items-center gap-1.5 transition"
+                              className="min-h-[44px] px-4 rounded-full bg-[#EEF6F1] hover:bg-[#DDEEE4] text-[#174A38] text-[0.84375rem] font-semibold inline-flex items-center gap-1.5 transition"
                             >
                               <MessageCircle className="w-4 h-4" />
                               <span>Customize in chat</span>
@@ -1950,7 +1990,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                             <button
                               type="button"
                               onClick={() => onOpenBrainInspector(g.path)}
-                              className="min-h-[44px] px-3 rounded-full text-zinc-600 hover:text-[#146C4B] hover:bg-[#F4F3EE] text-[13px] font-medium inline-flex items-center gap-1.5 transition"
+                              className="min-h-[44px] px-3 rounded-full text-zinc-600 hover:text-[#146C4B] hover:bg-[#F4F3EE] text-[0.8125rem] font-medium inline-flex items-center gap-1.5 transition"
                             >
                               <BookOpen className="w-3.5 h-3.5" />
                               <span>Read full guide</span>
@@ -1965,12 +2005,12 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
             </div>
 
             {organizeNotice && (
-              <div className="rounded-xl bg-[#EEF6F1] border border-[#146C4B]/25 px-3.5 py-2.5 text-[13.5px] font-medium text-[#174A38]">
+              <div className="rounded-xl bg-[#EEF6F1] border border-[#146C4B]/25 px-3.5 py-2.5 text-[0.84375rem] font-medium text-[#174A38]">
                 {organizeNotice}
               </div>
             )}
             {organizeError && (
-              <div className="rounded-xl bg-rose-50 border border-rose-200/70 px-3.5 py-2.5 text-[13.5px] font-medium text-rose-800">
+              <div className="rounded-xl bg-rose-50 border border-rose-200/70 px-3.5 py-2.5 text-[0.84375rem] font-medium text-rose-800">
                 {organizeError}
               </div>
             )}
@@ -1983,7 +2023,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                     type="button"
                     disabled={organizing}
                     onClick={() => void handleOrganizeNow()}
-                    className="min-h-[44px] px-3.5 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] text-[#18181B] text-[13.5px] font-semibold inline-flex items-center gap-1.5 transition disabled:opacity-50"
+                    className="min-h-[44px] px-3.5 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] text-[#18181B] text-[0.84375rem] font-semibold inline-flex items-center gap-1.5 transition disabled:opacity-50"
                   >
                     {organizing ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin text-[#146C4B]" />
@@ -2004,7 +2044,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                   <button
                     type="button"
                     onClick={() => onOpenBrainInspector('MEMORY.md')}
-                    className="min-h-[44px] px-3 rounded-full text-zinc-600 hover:text-[#18181B] hover:bg-[#F4F3EE] text-[13px] font-medium inline-flex items-center gap-1.5 transition"
+                    className="min-h-[44px] px-3 rounded-full text-zinc-600 hover:text-[#18181B] hover:bg-[#F4F3EE] text-[0.8125rem] font-medium inline-flex items-center gap-1.5 transition"
                   >
                     <BookOpen className="w-3.5 h-3.5" />
                     <span>View text files</span>
@@ -2033,7 +2073,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
           >
             {/* Sheet Header */}
             <div className="px-5 py-4 border-b border-black/[0.07] flex items-center justify-between gap-2 shrink-0">
-              <h3 className={`font-semibold text-[#18181B] ${isLarge ? 'text-[20px]' : 'text-[18px]'}`}>
+              <h3 className={`font-semibold text-[#18181B] ${isLarge ? 'text-[1.25rem]' : 'text-[1.125rem]'}`}>
                 Name &amp; Look
               </h3>
               <button
@@ -2051,7 +2091,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
             <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
               {/* Compact 3x2 Avatar Grid */}
               <div className="space-y-2.5">
-                <div className={`font-semibold text-[#17171A] ${isLarge ? 'text-[16.5px]' : 'text-[14.5px]'}`}>
+                <div className={`font-semibold text-[#17171A] ${isLarge ? 'text-[1.03125rem]' : 'text-[0.90625rem]'}`}>
                   Choose a look
                 </div>
                 <div className="grid grid-cols-3 gap-2.5">
@@ -2074,7 +2114,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                           </span>
                         )}
                         <HavenAvatar size="md" styleVariant={opt.id} mood="idle" />
-                        <span className={`font-semibold text-[#17171A] mt-2 ${isLarge ? 'text-[14.5px]' : 'text-[13px]'}`}>
+                        <span className={`font-semibold text-[#17171A] mt-2 ${isLarge ? 'text-[0.90625rem]' : 'text-[0.8125rem]'}`}>
                           {opt.name}
                         </span>
                       </button>
@@ -2088,7 +2128,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                 <div className="space-y-1.5">
                   <label
                     htmlFor="hub-assistant-name"
-                    className={`block font-semibold text-[#17171A] ${isLarge ? 'text-[16.5px]' : 'text-[14.5px]'}`}
+                    className={`block font-semibold text-[#17171A] ${isLarge ? 'text-[1.03125rem]' : 'text-[0.90625rem]'}`}
                   >
                     Assistant’s name
                   </label>
@@ -2100,7 +2140,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                     placeholder="Haven"
                     maxLength={32}
                     className={`w-full px-4 py-3 rounded-2xl bg-[#FAF9F6] border border-black/[0.15] focus:border-[#146C4B] text-[#17171A] outline-none transition ${
-                      isLarge ? 'text-[18px]' : 'text-[16px]'
+                      isLarge ? 'text-[1.125rem]' : 'text-[1rem]'
                     }`}
                   />
                 </div>
@@ -2108,7 +2148,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                 <div className="space-y-1.5">
                   <label
                     htmlFor="hub-user-name"
-                    className={`block font-semibold text-[#17171A] ${isLarge ? 'text-[16.5px]' : 'text-[14.5px]'}`}
+                    className={`block font-semibold text-[#17171A] ${isLarge ? 'text-[1.03125rem]' : 'text-[0.90625rem]'}`}
                   >
                     What should {draftAssistantName.trim() || 'Haven'} call you?
                   </label>
@@ -2120,7 +2160,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                     placeholder="e.g. Margaret, Michael, Mom"
                     maxLength={40}
                     className={`w-full px-4 py-3 rounded-2xl bg-[#FAF9F6] border border-black/[0.15] focus:border-[#146C4B] text-[#17171A] outline-none transition ${
-                      isLarge ? 'text-[18px]' : 'text-[16px]'
+                      isLarge ? 'text-[1.125rem]' : 'text-[1rem]'
                     }`}
                   />
                 </div>
@@ -2133,7 +2173,7 @@ export const HavenHubView: React.FC<HavenHubViewProps> = ({
                 type="submit"
                 disabled={savingIdentity}
                 className={`w-full min-h-[50px] rounded-full bg-[#17171A] hover:bg-[#146C4B] disabled:opacity-60 text-white font-semibold transition flex items-center justify-center gap-2 ${
-                  isLarge ? 'text-[17px]' : 'text-[15.5px]'
+                  isLarge ? 'text-[1.0625rem]' : 'text-[0.96875rem]'
                 }`}
               >
                 <Check className="w-4 h-4 stroke-[2.5]" />

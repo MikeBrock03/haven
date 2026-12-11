@@ -133,7 +133,7 @@ export const NavMenuDrawer: React.FC<NavMenuDrawerProps> = ({
               styleVariant={profile.avatarStyle}
               mood={isWorking ? 'thinking' : 'idle'}
             />
-            <span className={`font-semibold text-[#18181B] leading-snug truncate ${isLarge ? 'text-[18px]' : 'text-[16px]'}`}>
+            <span className={`font-semibold text-[#18181B] leading-snug truncate ${isLarge ? 'text-[1.125rem]' : 'text-[1rem]'}`}>
               {name}
             </span>
           </div>
@@ -178,7 +178,7 @@ export const NavMenuDrawer: React.FC<NavMenuDrawerProps> = ({
 
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center gap-1.5">
-                    <span className={`font-semibold leading-snug ${isLarge ? 'text-[17px]' : 'text-[15px]'}`}>
+                    <span className={`font-semibold leading-snug ${isLarge ? 'text-[1.0625rem]' : 'text-[0.9375rem]'}`}>
                       {item.label}
                     </span>
                     {item.highlightDot && (
@@ -186,11 +186,11 @@ export const NavMenuDrawer: React.FC<NavMenuDrawerProps> = ({
                     )}
                   </div>
                   <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
-                    <p className={`text-zinc-600 leading-snug ${isLarge ? 'text-[14.5px]' : 'text-[13px]'}`}>
+                    <p className={`text-zinc-600 leading-snug ${isLarge ? 'text-[0.90625rem]' : 'text-[0.8125rem]'}`}>
                       {item.subtitle}
                     </p>
                     {item.ownerFeedbackPill && (
-                      <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-[#EEF6F1] text-[#146C4B] text-[11.5px] font-semibold">
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-[#EEF6F1] text-[#146C4B] text-[0.71875rem] font-semibold">
                         {item.ownerFeedbackPill} new feedback
                       </span>
                     )}
@@ -198,7 +198,7 @@ export const NavMenuDrawer: React.FC<NavMenuDrawerProps> = ({
                 </div>
 
                 {item.badge !== undefined ? (
-                  <span className="px-2.5 py-0.5 rounded-full bg-[#EEF6F1] text-[#174A38] text-[13px] font-semibold tabular-nums shrink-0">
+                  <span className="px-2.5 py-0.5 rounded-full bg-[#EEF6F1] text-[#174A38] text-[0.8125rem] font-semibold tabular-nums shrink-0">
                     {item.badge}
                   </span>
                 ) : (
@@ -212,11 +212,11 @@ export const NavMenuDrawer: React.FC<NavMenuDrawerProps> = ({
         {/* Slim Privacy Footer */}
         <div className="px-4 py-3.5 pb-[max(1.25rem,env(safe-area-inset-bottom))] border-t border-black/[0.06] shrink-0 bg-[#F4F3EE]/80 space-y-1">
           {profile.userName && (
-            <div className={`text-center font-medium text-[#18181B] ${isLarge ? 'text-[14.5px]' : 'text-[13px]'}`}>
+            <div className={`text-center font-medium text-[#18181B] ${isLarge ? 'text-[0.90625rem]' : 'text-[0.8125rem]'}`}>
               Hi, {profile.userName}
             </div>
           )}
-          <div className={`flex items-center justify-center gap-1.5 text-zinc-600 font-medium ${isLarge ? 'text-[14px]' : 'text-[12.5px]'}`}>
+          <div className={`flex items-center justify-center gap-1.5 text-zinc-600 font-medium ${isLarge ? 'text-[0.875rem]' : 'text-[0.78125rem]'}`}>
             <Lock className="w-3.5 h-3.5 text-[#1D6F52] shrink-0" />
             <span>Private &amp; encrypted · Only yours</span>
           </div>

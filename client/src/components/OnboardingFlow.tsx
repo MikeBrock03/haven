@@ -812,10 +812,10 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
           <div className="mb-5 animate-companion-pop">
             <HavenAvatar size="xl" styleVariant={avatarStyle} mood="thinking" />
           </div>
-          <h2 className="font-display font-bold text-[30px] text-[#1C1917] leading-tight">
+          <h2 className="font-display font-bold text-[1.875rem] text-[#1C1917] leading-tight">
             {cleanUser ? `Welcome, ${cleanUser}` : `Welcome to ${cleanAssistant}`}
           </h2>
-          <p className="text-[16px] text-[#57534E] mt-2">Opening your private chat…</p>
+          <p className="text-[1rem] text-[#57534E] mt-2">Opening your private chat…</p>
         </div>
       )}
 
@@ -825,13 +825,13 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
           {step === 1 ? (
             <div className="inline-flex items-center gap-2.5 min-w-0">
               <HavenSquircleMark size="sm" />
-              <span className="text-[17px] font-bold tracking-[-0.02em] text-[#1C1917]">Haven</span>
+              <span className="text-[1.0625rem] font-bold tracking-[-0.02em] text-[#1C1917]">Haven</span>
             </div>
           ) : (
             <button
               type="button"
               onClick={() => setStep((s) => Math.max(1, s - 1))}
-              className="min-h-[44px] px-3.5 rounded-full bg-white hover:bg-[#F5F2EB] border border-black/[0.08] text-[#1C1917] inline-flex items-center justify-center gap-1.5 text-[14.5px] font-semibold shadow-2xs transition active:scale-[0.97] shrink-0"
+              className="min-h-[44px] px-3.5 rounded-full bg-white hover:bg-[#F5F2EB] border border-black/[0.08] text-[#1C1917] inline-flex items-center justify-center gap-1.5 text-[0.90625rem] font-semibold shadow-2xs transition active:scale-[0.97] shrink-0"
             >
               <ArrowLeft className="w-4 h-4 shrink-0" />
               <span>Back</span>
@@ -847,7 +847,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                   setLoginError(null);
                   setSignInOpen(true);
                 }}
-                className="min-h-[44px] px-3.5 sm:px-4 rounded-full bg-white hover:bg-[#F5F2EB] border border-black/[0.1] text-[#1C1917] text-[14px] font-semibold shadow-2xs whitespace-nowrap transition active:scale-[0.97]"
+                className="min-h-[44px] px-3.5 sm:px-4 rounded-full bg-white hover:bg-[#F5F2EB] border border-black/[0.1] text-[#1C1917] text-[0.875rem] font-semibold shadow-2xs whitespace-nowrap transition active:scale-[0.97]"
               >
                 Sign in
               </button>
@@ -861,7 +861,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
               <button
                 type="button"
                 onClick={() => handleSelectTextSize('normal')}
-                className={`min-h-[44px] px-2.5 sm:px-3.5 rounded-full text-[13.5px] font-semibold whitespace-nowrap transition outline-none focus-visible:ring-2 focus-visible:ring-[#146C4B]/50 ${
+                className={`min-h-[44px] px-2.5 sm:px-3.5 rounded-full text-[0.84375rem] font-semibold whitespace-nowrap transition outline-none focus-visible:ring-2 focus-visible:ring-[#146C4B]/50 ${
                   textSize === 'normal'
                     ? 'bg-white text-[#1C1917] shadow-xs'
                     : 'text-[#57534E] hover:text-[#1C1917]'
@@ -873,7 +873,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
               <button
                 type="button"
                 onClick={() => handleSelectTextSize('large')}
-                className={`min-h-[44px] px-2.5 sm:px-3.5 rounded-full text-[14px] font-bold whitespace-nowrap transition outline-none focus-visible:ring-2 focus-visible:ring-[#146C4B]/50 ${
+                className={`min-h-[44px] px-2.5 sm:px-3.5 rounded-full text-[0.875rem] font-bold whitespace-nowrap transition outline-none focus-visible:ring-2 focus-visible:ring-[#146C4B]/50 ${
                   textSize === 'large'
                     ? 'bg-white text-[#146C4B] shadow-xs'
                     : 'text-[#57534E] hover:text-[#1C1917]'
@@ -889,7 +889,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
         {/* Explicit Step Progress Row (Steps 2–4) */}
         {step > 1 && (
           <div className="max-w-[500px] mx-auto space-y-1.5">
-            <div className="flex items-center justify-between text-[13.5px] font-semibold text-[#57534E]">
+            <div className="flex items-center justify-between text-[0.84375rem] font-semibold text-[#57534E]">
               <span>Step {step} of {TOTAL_STEPS}</span>
               <span>
                 {step === 2 ? (needsAuth ? 'Create your private Haven' : 'Your name') : step === 3 ? 'Look & name' : 'Optional apps'}
@@ -916,7 +916,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
             >
               {/* Left Column — Clean 2-Line Balanced Headline & Instant Clarity */}
               <div className="space-y-2.5 sm:space-y-4 lg:space-y-6 text-center lg:text-left">
-                <div className="inline-flex items-center justify-center lg:justify-start gap-1.5 text-[13px] sm:text-[14px] font-semibold text-[#146C4B] whitespace-nowrap">
+                <div className="inline-flex items-center justify-center lg:justify-start gap-1.5 text-[0.8125rem] sm:text-[0.875rem] font-semibold text-[#146C4B] whitespace-nowrap">
                   <Lock className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
                   <span>Private workspace · Your data stays yours</span>
                 </div>
@@ -925,8 +925,8 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                 <h1
                   className={`animate-blur-in-1 font-display font-bold text-[#1C1917] leading-[1.08] tracking-[-0.03em] ${
                     isLarge
-                      ? 'text-[30px] sm:text-[40px] lg:text-[46px]'
-                      : 'text-[28px] sm:text-[38px] lg:text-[44px]'
+                      ? 'text-[1.875rem] sm:text-[2.5rem] lg:text-[2.875rem]'
+                      : 'text-[1.75rem] sm:text-[2.375rem] lg:text-[2.75rem]'
                   }`}
                 >
                   <span className="block">A personal assistant,</span>
@@ -936,7 +936,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                 {/* Tight 2-Line Subcopy on Both Mobile & Desktop (Zero Orphan, Non-Breaking Em-Dash!) */}
                 <p
                   className={`animate-blur-in-2 text-[#44403C] leading-[1.45] sm:leading-relaxed max-w-[448px] mx-auto lg:mx-0 ${
-                    isLarge ? 'text-[16.5px] sm:text-[18px]' : 'text-[15.5px] sm:text-[17.5px]'
+                    isLarge ? 'text-[1.03125rem] sm:text-[1.125rem]' : 'text-[0.96875rem] sm:text-[1.09375rem]'
                   }`}
                 >
                   Haven keeps up with emails, appointments, and bills&nbsp;— and always asks before acting.
@@ -948,13 +948,13 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                     type="button"
                     onClick={() => setStep(2)}
                     className={`cta-sheen relative overflow-hidden min-h-[58px] px-9 rounded-full bg-[#1C1917] hover:bg-[#146C4B] text-white font-semibold shadow-[0_16px_36px_-12px_rgba(28,25,23,0.38)] transition active:scale-[0.985] inline-flex items-center justify-center gap-2.5 ${
-                      isLarge ? 'text-[19px]' : 'text-[17px]'
+                      isLarge ? 'text-[1.1875rem]' : 'text-[1.0625rem]'
                     }`}
                   >
                     <span>Get started</span>
                     <ArrowRight className="w-5 h-5" />
                   </button>
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[14px] font-medium text-[#57534E]">
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[0.875rem] font-medium text-[#57534E]">
                     <span className="inline-flex items-center gap-1.5">
                       <Check className="w-4 h-4 text-[#146C4B] stroke-[2.5]" />
                       <span>Takes 1 minute</span>
@@ -964,7 +964,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                       <span>Nothing happens until you tap Yes</span>
                     </span>
                   </div>
-                  <div className="flex items-center gap-2 text-[13px] text-[#78716C]">
+                  <div className="flex items-center gap-2 text-[0.8125rem] text-[#78716C]">
                     <a
                       href="./privacy.html"
                       target="_blank"
@@ -996,10 +996,10 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                       <div className="flex items-center gap-2.5 min-w-0">
                         <HavenSquircleMark size="sm" thinking={demoStage === 'working'} />
                         <div className="min-w-0">
-                          <div className="text-[15px] font-bold text-[#1C1917] leading-tight">
+                          <div className="text-[0.9375rem] font-bold text-[#1C1917] leading-tight">
                             Haven
                           </div>
-                          <div className="text-[13px] font-medium text-[#57534E] leading-tight whitespace-nowrap">
+                          <div className="text-[0.8125rem] font-medium text-[#57534E] leading-tight whitespace-nowrap">
                             {demoStage === 'working' ? activeStory.workingLabel : 'Private assistant'}
                           </div>
                         </div>
@@ -1009,13 +1009,13 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                         <button
                           type="button"
                           onClick={handleReplayDemo}
-                          className="min-h-[44px] px-3 rounded-full bg-[#F5F2EB] hover:bg-[#EAE5DA] text-[13.5px] font-semibold text-[#1C1917] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition active:scale-[0.97]"
+                          className="min-h-[44px] px-3 rounded-full bg-[#F5F2EB] hover:bg-[#EAE5DA] text-[0.84375rem] font-semibold text-[#1C1917] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition active:scale-[0.97]"
                         >
                           <RotateCcw className="w-3.5 h-3.5 shrink-0" />
                           <span>Replay</span>
                         </button>
                       ) : (
-                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-[#F5F2EB] text-[12.5px] font-semibold text-[#44403C] whitespace-nowrap shrink-0">
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-[#F5F2EB] text-[0.78125rem] font-semibold text-[#44403C] whitespace-nowrap shrink-0">
                           {storySourceIcon(activeStory.id)}
                           <span>{activeStory.sourceLabel}</span>
                         </span>
@@ -1029,7 +1029,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                         {activeStory.mode === 'proactive' ? (
                           <div
                             className={`rounded-[18px] sm:rounded-[20px] rounded-tl-[6px] bg-[#F4F1EA] text-[#1C1917] px-3.5 sm:px-4 py-2.5 sm:py-3 leading-snug font-medium ${
-                              isLarge ? 'text-[16px] sm:text-[16.5px]' : 'text-[14.5px] sm:text-[15px]'
+                              isLarge ? 'text-[1rem] sm:text-[1.03125rem]' : 'text-[0.90625rem] sm:text-[0.9375rem]'
                             }`}
                           >
                             {activeStory.firstBubble}
@@ -1038,7 +1038,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                           <div className="flex justify-end">
                             <div
                               className={`max-w-[92%] rounded-[18px] sm:rounded-[20px] rounded-br-[6px] bg-[#146C4B] text-white px-3.5 sm:px-4 py-2.5 sm:py-3 leading-snug font-medium ${
-                                isLarge ? 'text-[16px] sm:text-[16.5px]' : 'text-[14.5px] sm:text-[15px]'
+                                isLarge ? 'text-[1rem] sm:text-[1.03125rem]' : 'text-[0.90625rem] sm:text-[0.9375rem]'
                               }`}
                             >
                               {activeStory.firstBubble}
@@ -1055,14 +1055,14 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                             <div className="min-w-0 flex-1">
                               <div
                                 className={`font-bold text-[#1C1917] leading-snug ${
-                                  isLarge ? 'text-[15px] sm:text-[15.5px]' : 'text-[14.5px]'
+                                  isLarge ? 'text-[0.9375rem] sm:text-[0.96875rem]' : 'text-[0.90625rem]'
                                 }`}
                               >
                                 {activeStory.detailTitle}
                               </div>
                               <div
                                 className={`text-[#57534E] leading-snug ${
-                                  isLarge ? 'text-[14px] sm:text-[14.5px]' : 'text-[13.5px]'
+                                  isLarge ? 'text-[0.875rem] sm:text-[0.90625rem]' : 'text-[0.84375rem]'
                                 }`}
                               >
                                 {activeStory.detailSub}
@@ -1076,7 +1076,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                           <div className="animate-scene-in flex justify-end">
                             <div
                               className={`rounded-[16px] rounded-br-[5px] bg-[#146C4B] text-white px-3.5 py-1.5 sm:py-2 font-semibold shadow-2xs ${
-                                isLarge ? 'text-[15px] sm:text-[15.5px]' : 'text-[14px]'
+                                isLarge ? 'text-[0.9375rem] sm:text-[0.96875rem]' : 'text-[0.875rem]'
                               }`}
                             >
                               {activeStory.userReplyBubble}
@@ -1100,14 +1100,14 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                             <div className="min-w-0">
                               <div
                                 className={`font-bold text-[#0E4A33] leading-snug ${
-                                  isLarge ? 'text-[15px] sm:text-[15.5px]' : 'text-[14.5px]'
+                                  isLarge ? 'text-[0.9375rem] sm:text-[0.96875rem]' : 'text-[0.90625rem]'
                                 }`}
                               >
                                 {activeStory.receiptTitle}
                               </div>
                               <div
                                 className={`text-[#17573E] leading-snug mt-0.5 ${
-                                  isLarge ? 'text-[14px]' : 'text-[13.5px]'
+                                  isLarge ? 'text-[0.875rem]' : 'text-[0.84375rem]'
                                 }`}
                               >
                                 {activeStory.receiptDetail}
@@ -1118,7 +1118,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
 
                         {/* Dismissed State */}
                         {demoStage === 'dismissed' && (
-                          <div className="animate-scene-in rounded-[16px] rounded-tl-[6px] bg-[#F4F1EA] text-[#44403C] px-3.5 sm:px-4 py-2.5 sm:py-3 text-[14.5px] leading-snug">
+                          <div className="animate-scene-in rounded-[16px] rounded-tl-[6px] bg-[#F4F1EA] text-[#44403C] px-3.5 sm:px-4 py-2.5 sm:py-3 text-[0.90625rem] leading-snug">
                             {activeStory.dismissedText}
                           </div>
                         )}
@@ -1131,7 +1131,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                             <button
                               type="button"
                               onClick={handleDismissDemo}
-                              className="min-h-[46px] sm:min-h-[48px] px-3 rounded-full bg-[#F3F0E8] hover:bg-[#E7E3D8] text-[#1C1917] text-[14.5px] font-semibold transition"
+                              className="min-h-[46px] sm:min-h-[48px] px-3 rounded-full bg-[#F3F0E8] hover:bg-[#E7E3D8] text-[#1C1917] text-[0.90625rem] font-semibold transition"
                             >
                               {activeStory.secondaryButton}
                             </button>
@@ -1139,7 +1139,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                           <button
                             type="button"
                             onClick={handleApproveDemo}
-                            className="min-h-[46px] sm:min-h-[48px] px-4 rounded-full bg-[#146C4B] hover:bg-[#0F553B] text-white text-[14.5px] font-semibold shadow-[0_8px_20px_-6px_rgba(20,108,75,0.45)] flex items-center justify-center gap-1.5 transition active:scale-[0.98]"
+                            className="min-h-[46px] sm:min-h-[48px] px-4 rounded-full bg-[#146C4B] hover:bg-[#0F553B] text-white text-[0.90625rem] font-semibold shadow-[0_8px_20px_-6px_rgba(20,108,75,0.45)] flex items-center justify-center gap-1.5 transition active:scale-[0.98]"
                           >
                             <Check className="w-4 h-4 stroke-[2.6] shrink-0" />
                             <span>{activeStory.primaryButton}</span>
@@ -1151,7 +1151,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
 
                   {/* Proportional De-Escalated Scenario Switcher (Elevated White Pill on Recessed Stone — ZERO Black-Pill Conflict, ZERO Clip on 390px!) */}
                   <div className="space-y-1.5 sm:space-y-2">
-                    <div className="text-center text-[13px] font-medium text-[#57534E]">
+                    <div className="text-center text-[0.8125rem] font-medium text-[#57534E]">
                       Try another example
                     </div>
                     <div
@@ -1168,7 +1168,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                             role="tab"
                             aria-selected={active}
                             onClick={() => handleSelectStory(idx)}
-                            className={`flex-auto min-h-[44px] px-3 sm:px-4 rounded-full font-semibold text-[13.5px] sm:text-[14px] whitespace-nowrap transition outline-none focus-visible:ring-2 focus-visible:ring-[#146C4B]/50 ${
+                            className={`flex-auto min-h-[44px] px-3 sm:px-4 rounded-full font-semibold text-[0.84375rem] sm:text-[0.875rem] whitespace-nowrap transition outline-none focus-visible:ring-2 focus-visible:ring-[#146C4B]/50 ${
                               active
                                 ? 'bg-white text-[#1C1917] shadow-sm'
                                 : 'text-[#57534E] hover:text-[#1C1917]'
@@ -1196,12 +1196,12 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                 <div className="space-y-1.5">
                   <h1
                     className={`font-display font-bold text-[#1C1917] leading-tight ${
-                      isLarge ? 'text-[30px]' : 'text-[27px] sm:text-[30px]'
+                      isLarge ? 'text-[1.875rem]' : 'text-[1.6875rem] sm:text-[1.875rem]'
                     }`}
                   >
                     {cleanUser ? `Nice to meet you, ${cleanUser}` : 'What should Haven call you?'}
                   </h1>
-                  <p className={`text-[#57534E] leading-relaxed ${isLarge ? 'text-[17px]' : 'text-[15.5px]'}`}>
+                  <p className={`text-[#57534E] leading-relaxed ${isLarge ? 'text-[1.0625rem]' : 'text-[0.96875rem]'}`}>
                     {needsAuth
                       ? 'Add your email and a private passcode so your chats, emails, and saved accounts stay completely private to you.'
                       : 'Your first name — or skip if you’d rather not share.'}
@@ -1210,14 +1210,14 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
 
                 <form onSubmit={(e) => void handleStep2Submit(e)} className="space-y-3 text-left">
                   {regError && (
-                    <div className="rounded-2xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-[14px] text-rose-700 flex items-center gap-2">
+                    <div className="rounded-2xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-[0.875rem] text-rose-700 flex items-center gap-2">
                       <AlertCircle className="w-4 h-4 shrink-0" />
                       <span>{regError}</span>
                     </div>
                   )}
 
                   <div>
-                    <label htmlFor="onboard-user-name" className={`block font-semibold text-[#57534E] mb-1 pl-1 ${isLarge ? 'text-[14.5px]' : 'text-[12.5px]'}`}>
+                    <label htmlFor="onboard-user-name" className={`block font-semibold text-[#57534E] mb-1 pl-1 ${isLarge ? 'text-[0.90625rem]' : 'text-[0.78125rem]'}`}>
                       First name
                     </label>
                     <input
@@ -1233,8 +1233,8 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                       }}
                       placeholder="Your first name"
                       maxLength={40}
-                      className={`w-full ${needsAuth ? 'px-4 py-3.5 text-[18px]' : 'text-center px-5 py-4 text-[22px]'} rounded-[20px] bg-[#F6F4EE] focus:bg-white border-2 border-black/[0.08] focus:border-[#146C4B] font-bold text-[#1C1917] placeholder:text-[#A8A29E] outline-none transition ${
-                        isLarge && !needsAuth ? 'text-[24px]' : ''
+                      className={`w-full ${needsAuth ? 'px-4 py-3.5 text-[1.125rem]' : 'text-center px-5 py-4 text-[1.375rem]'} rounded-[20px] bg-[#F6F4EE] focus:bg-white border-2 border-black/[0.08] focus:border-[#146C4B] font-bold text-[#1C1917] placeholder:text-[#A8A29E] outline-none transition ${
+                        isLarge && !needsAuth ? 'text-[1.5rem]' : ''
                       }`}
                     />
                   </div>
@@ -1242,7 +1242,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                   {needsAuth && (
                     <>
                       <div>
-                        <label htmlFor="onboard-email" className={`block font-semibold text-[#57534E] mb-1 pl-1 ${isLarge ? 'text-[14.5px]' : 'text-[12.5px]'}`}>
+                        <label htmlFor="onboard-email" className={`block font-semibold text-[#57534E] mb-1 pl-1 ${isLarge ? 'text-[0.90625rem]' : 'text-[0.78125rem]'}`}>
                           Email address
                         </label>
                         <input
@@ -1258,11 +1258,11 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                             if (regError) setRegError(null);
                           }}
                           placeholder="you@gmail.com"
-                          className="w-full px-4 py-3.5 rounded-[18px] bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] placeholder:text-[#A8A29E] outline-none transition"
+                          className="w-full px-4 py-3.5 rounded-[18px] bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[1rem] text-[#1C1917] placeholder:text-[#A8A29E] outline-none transition"
                         />
                       </div>
                       <div>
-                        <label htmlFor="onboard-passcode" className={`block font-semibold text-[#57534E] mb-1 pl-1 ${isLarge ? 'text-[14.5px]' : 'text-[12.5px]'}`}>
+                        <label htmlFor="onboard-passcode" className={`block font-semibold text-[#57534E] mb-1 pl-1 ${isLarge ? 'text-[0.90625rem]' : 'text-[0.78125rem]'}`}>
                           Private passcode
                         </label>
                         <div className="flex items-center rounded-[18px] bg-[#F6F4EE] focus-within:bg-white border border-black/[0.1] focus-within:border-[#146C4B] pr-1.5 transition">
@@ -1280,12 +1280,12 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                               if (regError) setRegError(null);
                             }}
                             placeholder="At least 6 characters"
-                            className="flex-1 min-w-0 px-4 py-3.5 bg-transparent text-[16px] text-[#1C1917] placeholder:text-[#A8A29E] outline-none"
+                            className="flex-1 min-w-0 px-4 py-3.5 bg-transparent text-[1rem] text-[#1C1917] placeholder:text-[#A8A29E] outline-none"
                           />
                           <button
                             type="button"
                             onClick={() => setShowRegPasscode((v) => !v)}
-                            className="shrink-0 min-h-[44px] px-3 rounded-xl text-[13.5px] font-semibold text-[#57534E] hover:bg-black/[0.05] transition"
+                            className="shrink-0 min-h-[44px] px-3 rounded-xl text-[0.84375rem] font-semibold text-[#57534E] hover:bg-black/[0.05] transition"
                             aria-label={showRegPasscode ? 'Hide private passcode' : 'Show private passcode'}
                           >
                             {showRegPasscode ? 'Hide' : 'Show'}
@@ -1305,7 +1305,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                       }
                       className={`cta-sheen relative overflow-hidden w-full min-h-[54px] rounded-full text-white font-semibold shadow-[0_14px_30px_-10px_rgba(28,25,23,0.34)] disabled:bg-black/[0.12] disabled:text-zinc-500 disabled:shadow-none transition active:scale-[0.985] flex items-center justify-center gap-2 ${
                         cleanUser ? 'bg-[#146C4B] hover:bg-[#0F553B]' : 'bg-[#1C1917] hover:bg-[#146C4B]'
-                      } ${isLarge ? 'text-[18.5px]' : 'text-[17px]'}`}
+                      } ${isLarge ? 'text-[1.15625rem]' : 'text-[1.0625rem]'}`}
                     >
                       <span>
                         {regBusy
@@ -1327,7 +1327,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                           setLoginError(null);
                           setSignInOpen(true);
                         }}
-                        className="w-full min-h-[44px] rounded-full text-[14.5px] font-semibold text-[#57534E] hover:text-[#146C4B] transition"
+                        className="w-full min-h-[44px] rounded-full text-[0.90625rem] font-semibold text-[#57534E] hover:text-[#146C4B] transition"
                       >
                         Already have a Haven? Sign in
                       </button>
@@ -1336,7 +1336,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                         <button
                           type="button"
                           onClick={() => setStep(3)}
-                          className="w-full min-h-[46px] rounded-full text-[15px] font-semibold text-[#57534E] hover:text-[#1C1917] transition"
+                          className="w-full min-h-[46px] rounded-full text-[0.9375rem] font-semibold text-[#57534E] hover:text-[#1C1917] transition"
                         >
                           Skip for now
                         </button>
@@ -1356,12 +1356,12 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                   <div key={avatarStyle} className="mb-2.5 animate-companion-pop">
                     <HavenAvatar size="xl" styleVariant={avatarStyle} mood="idle" />
                   </div>
-                  <div className="text-[14px] font-semibold text-[#146C4B]">
+                  <div className="text-[0.875rem] font-semibold text-[#146C4B]">
                     {cleanUser ? `${cleanUser}’s assistant` : 'Your personal assistant'}
                   </div>
                   <h1
                     className={`font-display font-bold text-[#1C1917] leading-tight mt-0.5 ${
-                      isLarge ? 'text-[28px]' : 'text-[25px] sm:text-[27px]'
+                      isLarge ? 'text-[1.75rem]' : 'text-[1.5625rem] sm:text-[1.6875rem]'
                     }`}
                   >
                     {cleanAssistant}
@@ -1394,7 +1394,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                         <HavenAvatar size="sm" styleVariant={opt.id} mood="idle" />
                         <span
                           className={`font-semibold text-[#1C1917] mt-1.5 leading-none whitespace-nowrap ${
-                            isLarge ? 'text-[14.5px]' : 'text-[14px]'
+                            isLarge ? 'text-[0.90625rem]' : 'text-[0.875rem]'
                           }`}
                         >
                           {opt.name}
@@ -1408,7 +1408,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                 <div className="space-y-1.5">
                   <label
                     htmlFor="onboard-assistant-name"
-                    className={`block font-semibold text-[#1C1917] ${isLarge ? 'text-[16.5px]' : 'text-[15px]'}`}
+                    className={`block font-semibold text-[#1C1917] ${isLarge ? 'text-[1.03125rem]' : 'text-[0.9375rem]'}`}
                   >
                     Assistant’s name
                   </label>
@@ -1423,7 +1423,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                     placeholder="Haven"
                     maxLength={32}
                     className={`w-full px-4 py-3 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] font-semibold text-[#1C1917] placeholder:text-[#A8A29E] outline-none transition ${
-                      isLarge ? 'text-[18px]' : 'text-[16px]'
+                      isLarge ? 'text-[1.125rem]' : 'text-[1rem]'
                     }`}
                   />
                 </div>
@@ -1432,7 +1432,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                   type="button"
                   onClick={() => setStep(4)}
                   className={`cta-sheen relative overflow-hidden w-full min-h-[54px] rounded-full bg-[#1C1917] hover:bg-[#146C4B] text-white font-semibold shadow-[0_14px_30px_-10px_rgba(28,25,23,0.34)] transition active:scale-[0.985] flex items-center justify-center gap-2 ${
-                    isLarge ? 'text-[18.5px]' : 'text-[17px]'
+                    isLarge ? 'text-[1.15625rem]' : 'text-[1.0625rem]'
                   }`}
                 >
                   <span>Continue</span>
@@ -1449,12 +1449,12 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                 <div className="text-center space-y-1">
                   <h1
                     className={`font-display font-bold text-[#1C1917] leading-tight ${
-                      isLarge ? 'text-[28px]' : 'text-[25px] sm:text-[27px]'
+                      isLarge ? 'text-[1.75rem]' : 'text-[1.5625rem] sm:text-[1.6875rem]'
                     }`}
                   >
                     Connect what’s helpful
                   </h1>
-                  <p className={`text-[#57534E] leading-snug ${isLarge ? 'text-[16.5px]' : 'text-[15px]'}`}>
+                  <p className={`text-[#57534E] leading-snug ${isLarge ? 'text-[1.03125rem]' : 'text-[0.9375rem]'}`}>
                     Optional — link Google or your bank securely in seconds, or skip straight to chat.
                   </p>
                 </div>
@@ -1475,10 +1475,10 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                         <GoogleLogoMark className="w-5 h-5" />
                       </div>
                       <div className="min-w-0 flex-1">
-                        <div className={`font-semibold text-[#1C1917] ${isLarge ? 'text-[16.5px]' : 'text-[15.5px]'}`}>
+                        <div className={`font-semibold text-[#1C1917] ${isLarge ? 'text-[1.03125rem]' : 'text-[0.96875rem]'}`}>
                           Google
                         </div>
-                        <div className="text-[13.5px] text-[#57534E] leading-snug">
+                        <div className="text-[0.84375rem] text-[#57534E] leading-snug">
                           {googleConnected
                             ? gmailConnector?.sourceLabel || calConnector?.sourceLabel || 'Calendar & Gmail linked'
                             : 'Calendar & Gmail · Add events & send email'}
@@ -1486,7 +1486,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                       </div>
                     </div>
                     <span
-                      className={`min-h-[38px] px-3.5 rounded-full text-[13.5px] font-semibold inline-flex items-center gap-1 shrink-0 ${
+                      className={`min-h-[38px] px-3.5 rounded-full text-[0.84375rem] font-semibold inline-flex items-center gap-1 shrink-0 ${
                         googleConnected
                           ? 'bg-white text-[#146C4B] border border-[#146C4B]/25'
                           : 'bg-[#1C1917] text-white'
@@ -1522,10 +1522,10 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                         <Landmark className="w-5 h-5" />
                       </div>
                       <div className="min-w-0 flex-1">
-                        <div className={`font-semibold text-[#1C1917] ${isLarge ? 'text-[16.5px]' : 'text-[15.5px]'}`}>
+                        <div className={`font-semibold text-[#1C1917] ${isLarge ? 'text-[1.03125rem]' : 'text-[0.96875rem]'}`}>
                           Banks &amp; Cards
                         </div>
-                        <div className="text-[13.5px] text-[#57534E] leading-snug">
+                        <div className="text-[0.84375rem] text-[#57534E] leading-snug">
                           {plaidConnector?.connected
                             ? `Linked · ${plaidConnector.itemCount} transactions`
                             : savedBanks.length > 0
@@ -1537,7 +1537,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                       </div>
                     </div>
                     <span
-                      className={`min-h-[38px] px-3.5 rounded-full text-[13.5px] font-semibold inline-flex items-center gap-1 shrink-0 ${
+                      className={`min-h-[38px] px-3.5 rounded-full text-[0.84375rem] font-semibold inline-flex items-center gap-1 shrink-0 ${
                         banksConnected
                           ? 'bg-white text-[#146C4B] border border-[#146C4B]/25'
                           : 'bg-[#1C1917] text-white'
@@ -1573,10 +1573,10 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                         <Calendar className="w-5 h-5" />
                       </div>
                       <div className="min-w-0 flex-1">
-                        <div className={`font-semibold text-[#1C1917] ${isLarge ? 'text-[16.5px]' : 'text-[15.5px]'}`}>
+                        <div className={`font-semibold text-[#1C1917] ${isLarge ? 'text-[1.03125rem]' : 'text-[0.96875rem]'}`}>
                           Apple Calendar
                         </div>
-                        <div className="text-[13.5px] text-[#57534E] leading-snug">
+                        <div className="text-[0.84375rem] text-[#57534E] leading-snug">
                           {appleCalConnected
                             ? `${calConnector?.sourceLabel || 'Apple Calendar'} · ${calConnector?.itemCount || 0} events`
                             : 'Apple Calendar share link (view-only · use Google to edit)'}
@@ -1584,7 +1584,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                       </div>
                     </div>
                     <span
-                      className={`min-h-[38px] px-3.5 rounded-full text-[13.5px] font-semibold inline-flex items-center gap-1 shrink-0 ${
+                      className={`min-h-[38px] px-3.5 rounded-full text-[0.84375rem] font-semibold inline-flex items-center gap-1 shrink-0 ${
                         appleCalConnected
                           ? 'bg-white text-[#146C4B] border border-[#146C4B]/25'
                           : 'bg-[#1C1917] text-white'
@@ -1604,7 +1604,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
 
                 {/* Readable 14px Device Portability Note + Single-Line Restore Button */}
                 <div className="pt-2.5 border-t border-black/[0.06] space-y-1">
-                  <div className="flex items-start gap-2 text-[14px] text-[#57534E] leading-snug">
+                  <div className="flex items-start gap-2 text-[0.875rem] text-[#57534E] leading-snug">
                     <Lock className="w-4 h-4 text-[#146C4B] shrink-0 mt-0.5" />
                     <span>
                       Everything stays encrypted in your private workspace — save a Recovery Backup anytime under{' '}
@@ -1617,7 +1617,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                       setRestoreErr(null);
                       setRestoreModalOpen(true);
                     }}
-                    className="min-h-[46px] pl-6 inline-flex items-center gap-2 text-[14px] font-semibold text-[#146C4B] hover:underline whitespace-nowrap"
+                    className="min-h-[46px] pl-6 inline-flex items-center gap-2 text-[0.875rem] font-semibold text-[#146C4B] hover:underline whitespace-nowrap"
                   >
                     <Upload className="w-4 h-4 shrink-0" />
                     <span>Restore from another device</span>
@@ -1633,7 +1633,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                     connectedCount > 0
                       ? 'bg-[#146C4B] hover:bg-[#0F553B] shadow-[0_14px_34px_-10px_rgba(20,108,75,0.48)]'
                       : 'bg-[#1C1917] hover:bg-[#146C4B] shadow-[0_14px_34px_-10px_rgba(28,25,23,0.38)]'
-                  } ${isLarge ? 'text-[18.5px]' : 'text-[17px]'}`}
+                  } ${isLarge ? 'text-[1.15625rem]' : 'text-[1.0625rem]'}`}
                 >
                   <span>
                     {connectedCount > 0
@@ -1655,13 +1655,13 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
             type="button"
             onClick={() => setStep(2)}
             className={`cta-sheen relative overflow-hidden w-full min-h-[56px] rounded-full bg-[#1C1917] hover:bg-[#146C4B] text-white font-semibold shadow-[0_14px_32px_-10px_rgba(28,25,23,0.4)] transition active:scale-[0.985] flex items-center justify-center gap-2 ${
-              isLarge ? 'text-[18.5px]' : 'text-[17px]'
+              isLarge ? 'text-[1.15625rem]' : 'text-[1.0625rem]'
             }`}
           >
             <span>Get started</span>
             <ArrowRight className="w-5 h-5" />
           </button>
-          <div className="flex flex-wrap items-center justify-center gap-x-1 text-[13px] font-medium text-[#57534E]">
+          <div className="flex flex-wrap items-center justify-center gap-x-1 text-[0.8125rem] font-medium text-[#57534E]">
             <span className="min-h-[44px] inline-flex items-center gap-1 pr-1.5">
               <Check className="w-3.5 h-3.5 text-[#146C4B] stroke-[2.5]" />
               <span>Takes 1 minute</span>
@@ -1704,10 +1704,10 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
               <div className="flex items-center gap-3">
                 <HavenAvatar size="md" styleVariant={avatarStyle} mood="idle" />
                 <div>
-                  <h2 className="font-display font-bold text-[22px] text-[#1C1917] leading-tight">
+                  <h2 className="font-display font-bold text-[1.375rem] text-[#1C1917] leading-tight">
                     {authModalView === 'signin' ? 'Sign in to Haven' : 'Reset your passcode'}
                   </h2>
-                  <p className="text-[14px] text-[#57534E] mt-0.5">
+                  <p className="text-[0.875rem] text-[#57534E] mt-0.5">
                     {authModalView === 'signin'
                       ? 'Welcome back — unlock your private workspace.'
                       : authModalView === 'reset_request'
@@ -1731,7 +1731,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
             {authModalView === 'signin' ? (
               <>
                 {loginError && (
-                  <div className="rounded-2xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-[14px] text-rose-700 flex items-center gap-2">
+                  <div className="rounded-2xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-[0.875rem] text-rose-700 flex items-center gap-2">
                     <AlertCircle className="w-4 h-4 shrink-0" />
                     <span>{loginError}</span>
                   </div>
@@ -1739,7 +1739,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
 
                 <form noValidate onSubmit={(e) => void handleSignInSubmit(e)} className="space-y-3">
                   <div>
-                    <label htmlFor="signin-email" className={`block font-semibold text-[#57534E] mb-1 pl-1 ${isLarge ? 'text-[14.5px]' : 'text-[12.5px]'}`}>
+                    <label htmlFor="signin-email" className={`block font-semibold text-[#57534E] mb-1 pl-1 ${isLarge ? 'text-[0.90625rem]' : 'text-[0.78125rem]'}`}>
                       Email address
                     </label>
                     <input
@@ -1755,12 +1755,12 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                         if (loginError) setLoginError(null);
                       }}
                       placeholder="you@gmail.com"
-                      className="w-full px-4 py-3.5 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none transition"
+                      className="w-full px-4 py-3.5 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[1rem] text-[#1C1917] outline-none transition"
                     />
                   </div>
                   <div>
                     <div className="flex items-center justify-between gap-2 mb-1 pl-1">
-                      <label htmlFor="signin-passcode" className={`font-semibold text-[#57534E] ${isLarge ? 'text-[14.5px]' : 'text-[12.5px]'}`}>
+                      <label htmlFor="signin-passcode" className={`font-semibold text-[#57534E] ${isLarge ? 'text-[0.90625rem]' : 'text-[0.78125rem]'}`}>
                         Passcode
                       </label>
                       {onRequestPasswordReset && (
@@ -1774,7 +1774,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                             setResetEmail(loginHandle.trim());
                             setAuthModalView('reset_request');
                           }}
-                          className="min-h-[44px] px-2 -my-2.5 text-[13px] font-semibold text-[#146C4B] hover:underline disabled:opacity-40"
+                          className="min-h-[44px] px-2 -my-2.5 text-[0.8125rem] font-semibold text-[#146C4B] hover:underline disabled:opacity-40"
                         >
                           Forgot passcode?
                         </button>
@@ -1793,12 +1793,12 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                           if (loginError) setLoginError(null);
                         }}
                         placeholder="Your Haven passcode"
-                        className="flex-1 min-w-0 px-4 py-3.5 bg-transparent text-[16px] text-[#1C1917] outline-none"
+                        className="flex-1 min-w-0 px-4 py-3.5 bg-transparent text-[1rem] text-[#1C1917] outline-none"
                       />
                       <button
                         type="button"
                         onClick={() => setShowLoginPasscode((v) => !v)}
-                        className="shrink-0 min-h-[44px] px-3 rounded-xl text-[13.5px] font-semibold text-[#57534E] hover:bg-black/[0.05] transition"
+                        className="shrink-0 min-h-[44px] px-3 rounded-xl text-[0.84375rem] font-semibold text-[#57534E] hover:bg-black/[0.05] transition"
                         aria-label={showLoginPasscode ? 'Hide passcode' : 'Show passcode'}
                       >
                         {showLoginPasscode ? 'Hide' : 'Show'}
@@ -1808,7 +1808,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                   <button
                     type="submit"
                     disabled={loginBusy || !loginPasscode.trim()}
-                    className="w-full min-h-[52px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[16px] font-semibold shadow-sm transition"
+                    className="w-full min-h-[52px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[1rem] font-semibold shadow-sm transition"
                   >
                     {loginBusy ? 'Opening your Haven…' : 'Unlock Haven'}
                   </button>
@@ -1821,7 +1821,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                     setSignInOpen(false);
                     setStep(2);
                   }}
-                  className="w-full min-h-[44px] rounded-full text-[14px] font-semibold text-[#57534E] hover:text-[#146C4B] disabled:opacity-40 transition"
+                  className="w-full min-h-[44px] rounded-full text-[0.875rem] font-semibold text-[#57534E] hover:text-[#146C4B] disabled:opacity-40 transition"
                 >
                   New to Haven? Create a private account &rarr;
                 </button>
@@ -1829,7 +1829,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
             ) : authModalView === 'reset_request' ? (
               <>
                 {resetError && (
-                  <div className="rounded-2xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-[14px] text-rose-700 flex items-center gap-2">
+                  <div className="rounded-2xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-[0.875rem] text-rose-700 flex items-center gap-2">
                     <AlertCircle className="w-4 h-4 shrink-0" />
                     <span>{resetError}</span>
                   </div>
@@ -1837,7 +1837,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
 
                 <form noValidate onSubmit={(e) => void handleResetRequestSubmit(e)} className="space-y-3">
                   <div>
-                    <label htmlFor="reset-req-email" className={`block font-semibold text-[#57534E] mb-1 pl-1 ${isLarge ? 'text-[14.5px]' : 'text-[12.5px]'}`}>
+                    <label htmlFor="reset-req-email" className={`block font-semibold text-[#57534E] mb-1 pl-1 ${isLarge ? 'text-[0.90625rem]' : 'text-[0.78125rem]'}`}>
                       Account email address
                     </label>
                     <input
@@ -1854,13 +1854,13 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                         if (resetError) setResetError(null);
                       }}
                       placeholder="you@gmail.com"
-                      className="w-full px-4 py-3.5 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none transition"
+                      className="w-full px-4 py-3.5 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[1rem] text-[#1C1917] outline-none transition"
                     />
                   </div>
                   <button
                     type="submit"
                     disabled={resetBusy || !resetEmail.trim()}
-                    className="w-full min-h-[52px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[16px] font-semibold shadow-sm transition"
+                    className="w-full min-h-[52px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[1rem] font-semibold shadow-sm transition"
                   >
                     {resetBusy ? 'Sending reset code…' : 'Send reset code'}
                   </button>
@@ -1874,7 +1874,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                       setResetError(null);
                       setAuthModalView('reset_confirm');
                     }}
-                    className="w-full min-h-[44px] rounded-full text-[14px] font-semibold text-[#146C4B] hover:bg-[#EEF6F1] disabled:opacity-40 transition"
+                    className="w-full min-h-[44px] rounded-full text-[0.875rem] font-semibold text-[#146C4B] hover:bg-[#EEF6F1] disabled:opacity-40 transition"
                   >
                     Already have a reset code? Enter it &rarr;
                   </button>
@@ -1890,7 +1890,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                       onClearInitialPasswordReset?.();
                       setAuthModalView('signin');
                     }}
-                    className="w-full min-h-[44px] rounded-full text-[14px] font-semibold text-[#57534E] hover:text-[#1C1917] disabled:opacity-40 transition"
+                    className="w-full min-h-[44px] rounded-full text-[0.875rem] font-semibold text-[#57534E] hover:text-[#1C1917] disabled:opacity-40 transition"
                   >
                     &larr; Back to sign in
                   </button>
@@ -1899,13 +1899,13 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
             ) : (
               <>
                 {resetNotice && (
-                  <div className="rounded-2xl bg-[#EEF6F1] border border-[#146C4B]/20 px-3.5 py-2.5 text-[13.5px] text-[#0F4D36] flex items-start gap-2 leading-snug">
+                  <div className="rounded-2xl bg-[#EEF6F1] border border-[#146C4B]/20 px-3.5 py-2.5 text-[0.84375rem] text-[#0F4D36] flex items-start gap-2 leading-snug">
                     <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-[#146C4B]" />
                     <span>{resetNotice}</span>
                   </div>
                 )}
                 {resetError && (
-                  <div className="rounded-2xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-[14px] text-rose-700 flex items-center gap-2">
+                  <div className="rounded-2xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-[0.875rem] text-rose-700 flex items-center gap-2">
                     <AlertCircle className="w-4 h-4 shrink-0" />
                     <span>{resetError}</span>
                   </div>
@@ -1913,7 +1913,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
 
                 <form noValidate onSubmit={(e) => void handleResetConfirmSubmit(e)} className="space-y-3">
                   <div>
-                    <label htmlFor="reset-confirm-email" className={`block font-semibold text-[#57534E] mb-1 pl-1 ${isLarge ? 'text-[14.5px]' : 'text-[12.5px]'}`}>
+                    <label htmlFor="reset-confirm-email" className={`block font-semibold text-[#57534E] mb-1 pl-1 ${isLarge ? 'text-[0.90625rem]' : 'text-[0.78125rem]'}`}>
                       Account email address
                     </label>
                     <input
@@ -1929,11 +1929,11 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                         if (resetError) setResetError(null);
                       }}
                       placeholder="you@gmail.com"
-                      className="w-full px-4 py-3.5 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[16px] text-[#1C1917] outline-none transition"
+                      className="w-full px-4 py-3.5 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[1rem] text-[#1C1917] outline-none transition"
                     />
                   </div>
                   <div>
-                    <label htmlFor="reset-confirm-code" className={`block font-semibold text-[#57534E] mb-1 pl-1 ${isLarge ? 'text-[14.5px]' : 'text-[12.5px]'}`}>
+                    <label htmlFor="reset-confirm-code" className={`block font-semibold text-[#57534E] mb-1 pl-1 ${isLarge ? 'text-[0.90625rem]' : 'text-[0.78125rem]'}`}>
                       One-time reset code
                     </label>
                     <input
@@ -1950,11 +1950,11 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                         if (resetError) setResetError(null);
                       }}
                       placeholder="XXXX-XXXX"
-                      className="w-full px-4 py-3.5 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] font-mono tracking-[0.12em] text-[16px] text-[#1C1917] outline-none transition"
+                      className="w-full px-4 py-3.5 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] font-mono tracking-[0.12em] text-[1rem] text-[#1C1917] outline-none transition"
                     />
                   </div>
                   <div>
-                    <label htmlFor="reset-new-passcode" className={`block font-semibold text-[#57534E] mb-1 pl-1 ${isLarge ? 'text-[14.5px]' : 'text-[12.5px]'}`}>
+                    <label htmlFor="reset-new-passcode" className={`block font-semibold text-[#57534E] mb-1 pl-1 ${isLarge ? 'text-[0.90625rem]' : 'text-[0.78125rem]'}`}>
                       New passcode
                     </label>
                     <div className="flex items-center rounded-2xl bg-[#F6F4EE] focus-within:bg-white border-2 border-black/[0.1] focus-within:border-[#146C4B] pr-1.5 transition">
@@ -1972,12 +1972,12 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                           if (resetError) setResetError(null);
                         }}
                         placeholder="At least 6 characters"
-                        className="flex-1 min-w-0 px-4 py-3.5 bg-transparent text-[16px] text-[#1C1917] outline-none"
+                        className="flex-1 min-w-0 px-4 py-3.5 bg-transparent text-[1rem] text-[#1C1917] outline-none"
                       />
                       <button
                         type="button"
                         onClick={() => setShowResetPasscode((v) => !v)}
-                        className="shrink-0 min-h-[44px] px-3 rounded-xl text-[13.5px] font-semibold text-[#57534E] hover:bg-black/[0.05] transition"
+                        className="shrink-0 min-h-[44px] px-3 rounded-xl text-[0.84375rem] font-semibold text-[#57534E] hover:bg-black/[0.05] transition"
                         aria-label={showResetPasscode ? 'Hide new passcode' : 'Show new passcode'}
                       >
                         {showResetPasscode ? 'Hide' : 'Show'}
@@ -1992,7 +1992,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                       !resetCode.trim() ||
                       resetNewPasscode.trim().length < 6
                     }
-                    className="w-full min-h-[52px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[16px] font-semibold shadow-sm transition"
+                    className="w-full min-h-[52px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[1rem] font-semibold shadow-sm transition"
                   >
                     {resetBusy ? 'Saving & signing in…' : 'Save new passcode & sign in'}
                   </button>
@@ -2007,7 +2007,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                       setResetNotice(null);
                       setAuthModalView('reset_request');
                     }}
-                    className="w-full min-h-[44px] rounded-full text-[14px] font-semibold text-[#146C4B] hover:bg-[#EEF6F1] disabled:opacity-40 transition"
+                    className="w-full min-h-[44px] rounded-full text-[0.875rem] font-semibold text-[#146C4B] hover:bg-[#EEF6F1] disabled:opacity-40 transition"
                   >
                     Need a new code? Send again
                   </button>
@@ -2023,7 +2023,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                       onClearInitialPasswordReset?.();
                       setAuthModalView('signin');
                     }}
-                    className="w-full min-h-[44px] rounded-full text-[14px] font-semibold text-[#57534E] hover:text-[#1C1917] disabled:opacity-40 transition"
+                    className="w-full min-h-[44px] rounded-full text-[0.875rem] font-semibold text-[#57534E] hover:text-[#1C1917] disabled:opacity-40 transition"
                   >
                     &larr; Back to sign in
                   </button>
@@ -2087,10 +2087,10 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
           <div className="animate-modal w-full sm:max-w-[440px] max-h-[90dvh] flex flex-col overflow-hidden rounded-t-[30px] sm:rounded-[30px] bg-white shadow-[0_32px_90px_-16px_rgba(0,0,0,0.34)] border border-black/[0.07]">
             <div className="flex items-start justify-between gap-3 px-6 pt-6 pb-3 shrink-0">
               <div>
-                <h2 className="font-display font-bold text-[20px] text-[#1C1917]">
+                <h2 className="font-display font-bold text-[1.25rem] text-[#1C1917]">
                   Restore your Haven
                 </h2>
-                <p className="text-[14px] text-[#57534E] mt-0.5">
+                <p className="text-[0.875rem] text-[#57534E] mt-0.5">
                   Choose the encrypted <span className="font-mono">.haven</span> backup file from your previous device.
                 </p>
               </div>
@@ -2108,7 +2108,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
             <div className="flex-1 min-h-0 overflow-y-auto px-6 pt-1 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
             <form onSubmit={handleRestoreSubmit} className="space-y-3">
               {restoreErr && (
-                <div className="rounded-xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-[14px] text-rose-700 flex items-center gap-2">
+                <div className="rounded-xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-[0.875rem] text-rose-700 flex items-center gap-2">
                   <AlertCircle className="w-4 h-4 shrink-0" />
                   <span>{restoreErr}</span>
                 </div>
@@ -2125,14 +2125,14 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                 type="button"
                 disabled={restoreBusy}
                 onClick={() => fileInputRef.current?.click()}
-                className="w-full min-h-[48px] px-4 rounded-xl bg-[#F7F5F0] hover:bg-[#EFECE4] border border-black/[0.1] disabled:opacity-50 text-[14.5px] font-semibold text-[#1C1917] transition"
+                className="w-full min-h-[48px] px-4 rounded-xl bg-[#F7F5F0] hover:bg-[#EFECE4] border border-black/[0.1] disabled:opacity-50 text-[0.90625rem] font-semibold text-[#1C1917] transition"
               >
                 {restoreFileName ? `Selected: ${restoreFileName}` : 'Choose .haven backup file'}
               </button>
               <div className="space-y-1">
                 <label
                   htmlFor="onboarding-restore-phrase"
-                  className="block text-[13.5px] font-semibold text-[#1C1917]"
+                  className="block text-[0.84375rem] font-semibold text-[#1C1917]"
                 >
                   Recovery phrase
                 </label>
@@ -2145,12 +2145,12 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                     value={restorePhrase}
                     onChange={(e) => setRestorePhrase(e.target.value)}
                     placeholder="Enter your recovery phrase"
-                    className="flex-1 min-w-0 px-4 py-3 bg-transparent text-[16px] outline-none"
+                    className="flex-1 min-w-0 px-4 py-3 bg-transparent text-[1rem] outline-none"
                   />
                   <button
                     type="button"
                     onClick={() => setShowRestorePhrase((v) => !v)}
-                    className="shrink-0 min-h-[44px] px-3 rounded-lg text-[13.5px] font-semibold text-[#57534E] hover:bg-black/[0.05] transition"
+                    className="shrink-0 min-h-[44px] px-3 rounded-lg text-[0.84375rem] font-semibold text-[#57534E] hover:bg-black/[0.05] transition"
                     aria-label={showRestorePhrase ? 'Hide recovery phrase' : 'Show recovery phrase'}
                   >
                     {showRestorePhrase ? 'Hide' : 'Show'}
@@ -2160,7 +2160,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
               <button
                 type="submit"
                 disabled={restoreBusy || !restoreJson || !restorePhrase.trim()}
-                className="w-full min-h-[50px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[15.5px] font-semibold transition"
+                className="w-full min-h-[50px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[0.96875rem] font-semibold transition"
               >
                 {restoreBusy ? 'Restoring…' : 'Restore to this device'}
               </button>

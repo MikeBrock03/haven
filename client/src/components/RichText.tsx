@@ -53,7 +53,7 @@ const SiteFavicon: React.FC<{
   const imgDim =
     size === 'lg' ? 'w-[13px] h-[13px]' : size === 'md' ? 'w-[12px] h-[12px]' : 'w-[10.5px] h-[10.5px]';
   const monoSize =
-    size === 'lg' ? 'text-[9.5px]' : size === 'md' ? 'text-[9px]' : 'text-[8px]';
+    size === 'lg' ? 'text-[0.59375rem]' : size === 'md' ? 'text-[0.5625rem]' : 'text-[0.5rem]';
   const ringClass = cutout
     ? inverted
       ? 'ring-[1.5px] ring-[#146C4B]'
@@ -249,7 +249,7 @@ const InlineCitationBadge: React.FC<{
         </span>
         <span
           className={`truncate font-medium leading-none tracking-[-0.01em] ${
-            largeText ? 'max-w-[132px] text-[12px]' : 'max-w-[112px] text-[11px]'
+            largeText ? 'max-w-[132px] text-[0.75rem]' : 'max-w-[112px] text-[0.6875rem]'
           }`}
         >
           {primaryLabel}
@@ -257,7 +257,7 @@ const InlineCitationBadge: React.FC<{
         {extraCount > 0 && (
           <span
             className={`shrink-0 font-semibold leading-none ${
-              largeText ? 'text-[11px]' : 'text-[10px]'
+              largeText ? 'text-[0.6875rem]' : 'text-[0.625rem]'
             } ${open ? 'text-white/90' : 'text-zinc-600 group-hover:text-[#146C4B]'}`}
           >
             +{extraCount}
@@ -292,7 +292,7 @@ const InlineCitationBadge: React.FC<{
               className="animate-modal rounded-2xl bg-white/[0.98] backdrop-blur-md border border-black/[0.09] shadow-[0_14px_38px_rgba(24,24,27,0.16)] overflow-hidden text-[#18181B]"
             >
               <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-black/[0.06] bg-[#FAFAF8]">
-                <div className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[#174A38]">
+                <div className="inline-flex items-center gap-1.5 text-[0.75rem] font-semibold text-[#174A38]">
                   <span className="h-1.5 w-1.5 rounded-full bg-[#146C4B]" />
                   <span>{safeSources.length === 1 ? 'Source' : `${safeSources.length} sources`}</span>
                 </div>
@@ -333,12 +333,12 @@ const InlineCitationBadge: React.FC<{
                           <span
                             className={`${
                               showDomainSub ? 'shrink-0 max-w-[65%]' : 'min-w-0 flex-1'
-                            } text-[12px] font-semibold text-[#174A38] truncate`}
+                            } text-[0.75rem] font-semibold text-[#174A38] truncate`}
                           >
                             {pub}
                           </span>
                           {showDomainSub && (
-                            <span className="min-w-0 flex-1 text-[11px] text-zinc-500 truncate">
+                            <span className="min-w-0 flex-1 text-[0.6875rem] text-zinc-500 truncate">
                               · {displayDomain}
                             </span>
                           )}
@@ -346,12 +346,12 @@ const InlineCitationBadge: React.FC<{
                         <ArrowUpRight className="w-3.5 h-3.5 text-zinc-500 group-hover:text-[#146C4B] group-hover:translate-x-[1px] group-hover:-translate-y-[1px] transition shrink-0" />
                       </div>
 
-                      <div className="text-[13.5px] font-semibold text-[#18181B] leading-[1.35] group-hover:text-[#146C4B] transition line-clamp-2">
+                      <div className="text-[0.84375rem] font-semibold text-[#18181B] leading-[1.35] group-hover:text-[#146C4B] transition line-clamp-2">
                         {src.title}
                       </div>
 
                       {src.snippet && (
-                        <p className="mt-1 text-[12px] text-zinc-600 leading-[1.42] line-clamp-2">
+                        <p className="mt-1 text-[0.75rem] text-zinc-600 leading-[1.42] line-clamp-2">
                           {src.snippet}
                         </p>
                       )}
@@ -661,7 +661,7 @@ export const RichText: React.FC<{
           return (
             <div
               key={idx}
-              className="border-l-2 border-[#146C4B]/50 bg-black/[0.03] px-3 py-1.5 rounded-r-lg text-[13.5px] opacity-90 italic"
+              className="border-l-2 border-[#146C4B]/50 bg-black/[0.03] px-3 py-1.5 rounded-r-lg text-[0.84375rem] opacity-90 italic"
             >
               {renderInline(trimmed.slice(2), contentStart + 2, lineMarks, consumed, largeText)}
             </div>

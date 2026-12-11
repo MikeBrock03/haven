@@ -910,12 +910,12 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
             <div className="min-w-0">
               <h2
                 className={`font-display font-bold text-[#17171A] leading-tight ${
-                  largeText ? 'text-[21px]' : 'text-[19px]'
+                  largeText ? 'text-[1.3125rem]' : 'text-[1.1875rem]'
                 }`}
               >
                 {headerMeta.title}
               </h2>
-              <p className={`text-zinc-600 mt-0.5 leading-snug ${largeText ? 'text-[14.5px]' : 'text-[13px]'}`}>
+              <p className={`text-zinc-600 mt-0.5 leading-snug ${largeText ? 'text-[0.90625rem]' : 'text-[0.8125rem]'}`}>
                 {headerMeta.sub}
               </p>
             </div>
@@ -933,7 +933,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
         {/* Body */}
         <div className="flex-1 overflow-y-auto px-5 sm:px-6 pt-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] space-y-4">
           {error && (
-            <div className="rounded-2xl bg-rose-50 border border-rose-200 px-4 py-3 flex items-start gap-2.5 text-rose-800 text-[14px] leading-snug">
+            <div className="rounded-2xl bg-rose-50 border border-rose-200 px-4 py-3 flex items-start gap-2.5 text-rose-800 text-[0.875rem] leading-snug">
               <AlertCircle className="w-[18px] h-[18px] shrink-0 mt-0.5 text-rose-600" />
               <span>{error}</span>
             </div>
@@ -941,16 +941,16 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
 
           {successMsg && (
             <div className="rounded-2xl bg-[#EEF6F1] border border-[#146C4B]/25 px-4 py-3.5 space-y-2.5 text-[#0F4D36]">
-              <div className="flex items-start gap-2.5 text-[14.5px] font-semibold leading-snug">
+              <div className="flex items-start gap-2.5 text-[0.90625rem] font-semibold leading-snug">
                 <CheckCircle2 className="w-5 h-5 shrink-0 mt-0.5 text-[#146C4B]" />
                 <span>{successMsg}</span>
               </div>
               {calPreview && calPreview.length > 0 && (
-                <div className="pl-7 space-y-1.5 text-[13.5px] text-[#17171A]">
+                <div className="pl-7 space-y-1.5 text-[0.84375rem] text-[#17171A]">
                   {calPreview.map((ev, i) => (
                     <div key={i} className="rounded-xl bg-white/90 border border-black/[0.06] px-3 py-2">
                       <div className="font-semibold truncate">{ev.title}</div>
-                      <div className="text-[12.5px] text-zinc-600">{ev.start}</div>
+                      <div className="text-[0.78125rem] text-zinc-600">{ev.start}</div>
                     </div>
                   ))}
                 </div>
@@ -964,13 +964,13 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
               {googleConnected && (
                 <div className="rounded-2xl bg-[#EEF6F1] border border-[#146C4B]/20 p-4 space-y-3">
                   <div className="min-w-0">
-                    <div className="text-[14.5px] font-semibold text-[#0F4D36] flex items-center gap-1.5">
+                    <div className="text-[0.90625rem] font-semibold text-[#0F4D36] flex items-center gap-1.5">
                       <CheckCircle2 className="w-4 h-4 text-[#146C4B] shrink-0" />
                       <span className="truncate">
                         {gmailConnector?.sourceLabel || calConnector?.sourceLabel || 'Google connected'}
                       </span>
                     </div>
-                    <div className="text-[13px] text-[#174A38] mt-0.5">
+                    <div className="text-[0.8125rem] text-[#174A38] mt-0.5">
                       {[
                         calConnector?.connected ? `${calConnector.itemCount} upcoming events` : null,
                         gmailConnector?.connected ? `${gmailConnector.itemCount} recent emails` : null,
@@ -984,7 +984,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                       type="button"
                       disabled={busy}
                       onClick={() => void handleSyncGoogleNow()}
-                      className="flex-1 min-w-[120px] min-h-[44px] px-3 rounded-full bg-white border border-black/[0.08] hover:bg-[#FAF9F6] text-[#17171A] text-[13.5px] font-semibold inline-flex items-center justify-center gap-1.5 transition"
+                      className="flex-1 min-w-[120px] min-h-[44px] px-3 rounded-full bg-white border border-black/[0.08] hover:bg-[#FAF9F6] text-[#17171A] text-[0.84375rem] font-semibold inline-flex items-center justify-center gap-1.5 transition"
                     >
                       <RefreshCw className={`w-4 h-4 ${busy ? 'animate-spin' : ''}`} />
                       <span>Sync now</span>
@@ -995,7 +995,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                           type="button"
                           disabled={busy}
                           onClick={() => setConfirmDisconnectKey(null)}
-                          className="min-h-[44px] px-3.5 rounded-full bg-white border border-black/[0.08] text-zinc-700 text-[13.5px] font-semibold disabled:opacity-50"
+                          className="min-h-[44px] px-3.5 rounded-full bg-white border border-black/[0.08] text-zinc-700 text-[0.84375rem] font-semibold disabled:opacity-50"
                         >
                           Keep
                         </button>
@@ -1006,7 +1006,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                             setConfirmDisconnectKey(null);
                             await handleDisconnect(['calendar', 'gmail']);
                           }}
-                          className="min-h-[44px] px-4 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-[13.5px] font-semibold disabled:opacity-50 transition"
+                          className="min-h-[44px] px-4 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-[0.84375rem] font-semibold disabled:opacity-50 transition"
                         >
                           Disconnect
                         </button>
@@ -1016,7 +1016,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                         type="button"
                         disabled={busy}
                         onClick={() => setConfirmDisconnectKey('google')}
-                        className="min-h-[44px] px-4 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 text-[13.5px] font-semibold shrink-0 transition"
+                        className="min-h-[44px] px-4 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 text-[0.84375rem] font-semibold shrink-0 transition"
                       >
                         Disconnect
                       </button>
@@ -1025,7 +1025,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                 </div>
               )}
 
-              <div className="rounded-[22px] bg-[#F7F5F0] border border-black/[0.06] p-4 space-y-2.5 text-[14px] text-zinc-700">
+              <div className="rounded-[22px] bg-[#F7F5F0] border border-black/[0.06] p-4 space-y-2.5 text-[0.875rem] text-zinc-700">
                 <div className="flex items-start gap-2.5">
                   <ShieldCheck className="w-[18px] h-[18px] text-[#146C4B] shrink-0 mt-0.5" />
                   <span>
@@ -1044,7 +1044,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                 type="button"
                 disabled={busy}
                 onClick={handleContinueWithGoogle}
-                className="w-full min-h-[54px] px-5 rounded-full bg-white hover:bg-[#FAF9F6] border-2 border-black/[0.14] hover:border-[#146C4B] text-[#17171A] text-[16px] font-semibold shadow-xs flex items-center justify-center gap-3 transition active:scale-[0.985]"
+                className="w-full min-h-[54px] px-5 rounded-full bg-white hover:bg-[#FAF9F6] border-2 border-black/[0.14] hover:border-[#146C4B] text-[#17171A] text-[1rem] font-semibold shadow-xs flex items-center justify-center gap-3 transition active:scale-[0.985]"
               >
                 {busy ? (
                   <>
@@ -1058,7 +1058,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                   </>
                 )}
               </button>
-              <p className="text-[12.5px] text-zinc-500 text-center leading-snug px-2">
+              <p className="text-[0.78125rem] text-zinc-500 text-center leading-snug px-2">
                 Preview tip: if Google shows an unverified app notice, tap <strong>Advanced</strong> → <strong>Go to Haven</strong> to finish signing in.
               </p>
             </div>
@@ -1070,11 +1070,11 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
               {plaidConnector?.connected && (
                 <div className="rounded-2xl bg-[#EEF6F1] border border-[#146C4B]/20 p-4 flex flex-col gap-3">
                   <div className="min-w-0">
-                    <div className="text-[14.5px] font-semibold text-[#0F4D36] flex items-center gap-1.5">
+                    <div className="text-[0.90625rem] font-semibold text-[#0F4D36] flex items-center gap-1.5">
                       <CheckCircle2 className="w-4 h-4 text-[#146C4B] shrink-0" />
                       <span>Connected via Plaid</span>
                     </div>
-                    <div className="text-[13px] text-[#174A38] mt-0.5 leading-snug">
+                    <div className="text-[0.8125rem] text-[#174A38] mt-0.5 leading-snug">
                       {plaidConnector.itemCount > 0
                         ? `${plaidConnector.sourceLabel ? `${plaidConnector.sourceLabel} · ` : ''}${plaidConnector.itemCount} ${plaidConnector.itemCount === 1 ? 'item' : 'items'} synced view-only`
                         : `${plaidConnector.sourceLabel || 'Bank accounts linked'} · Synced view-only`}
@@ -1085,7 +1085,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                       type="button"
                       disabled={busy}
                       onClick={() => void handleSyncPlaidNow()}
-                      className="min-h-[44px] px-4 rounded-full bg-white hover:bg-[#FAF9F6] border border-[#146C4B]/25 text-[#0F4D36] text-[13.5px] font-semibold flex items-center gap-1.5 transition"
+                      className="min-h-[44px] px-4 rounded-full bg-white hover:bg-[#FAF9F6] border border-[#146C4B]/25 text-[#0F4D36] text-[0.84375rem] font-semibold flex items-center gap-1.5 transition"
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
                       <span>Sync now</span>
@@ -1096,7 +1096,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                           type="button"
                           disabled={busy}
                           onClick={() => setConfirmDisconnectKey(null)}
-                          className="min-h-[44px] px-3.5 rounded-full bg-white border border-black/[0.08] text-zinc-700 text-[13.5px] font-semibold disabled:opacity-50"
+                          className="min-h-[44px] px-3.5 rounded-full bg-white border border-black/[0.08] text-zinc-700 text-[0.84375rem] font-semibold disabled:opacity-50"
                         >
                           Keep
                         </button>
@@ -1107,7 +1107,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                             setConfirmDisconnectKey(null);
                             await handleDisconnect(['plaid']);
                           }}
-                          className="min-h-[44px] px-4 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-[13.5px] font-semibold disabled:opacity-50 transition"
+                          className="min-h-[44px] px-4 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-[0.84375rem] font-semibold disabled:opacity-50 transition"
                         >
                           Disconnect
                         </button>
@@ -1117,7 +1117,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                         type="button"
                         disabled={busy}
                         onClick={() => setConfirmDisconnectKey('plaid')}
-                        className="min-h-[44px] px-4 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 text-[13.5px] font-semibold transition"
+                        className="min-h-[44px] px-4 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 text-[0.84375rem] font-semibold transition"
                       >
                         Disconnect
                       </button>
@@ -1128,7 +1128,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
 
               {integrations.plaidConfigured && !showWebsiteBankFallback && !selectedBank ? (
                 <>
-                  <div className="rounded-[22px] bg-[#F7F5F0] border border-black/[0.06] p-4 space-y-2.5 text-[14px] text-zinc-700">
+                  <div className="rounded-[22px] bg-[#F7F5F0] border border-black/[0.06] p-4 space-y-2.5 text-[0.875rem] text-zinc-700">
                     <div className="flex items-start gap-2.5">
                       <ShieldCheck className="w-[18px] h-[18px] text-[#146C4B] shrink-0 mt-0.5" />
                       <span>
@@ -1147,7 +1147,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                     type="button"
                     disabled={busy}
                     onClick={() => void launchPlaidLink()}
-                    className="w-full min-h-[54px] px-5 rounded-full bg-[#1C1917] hover:bg-[#146C4B] text-white text-[16px] font-semibold shadow-sm flex items-center justify-center gap-2.5 transition"
+                    className="w-full min-h-[54px] px-5 rounded-full bg-[#1C1917] hover:bg-[#146C4B] text-white text-[1rem] font-semibold shadow-sm flex items-center justify-center gap-2.5 transition"
                   >
                     {busy ? (
                       <>
@@ -1163,7 +1163,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                   </button>
 
                   {integrations.plaidEnv === 'sandbox' && (
-                    <p className="text-[12.5px] text-zinc-500 text-center leading-snug px-2">
+                    <p className="text-[0.78125rem] text-zinc-500 text-center leading-snug px-2">
                       Plaid Sandbox mode active — pick any bank and sign in with test credentials{' '}
                       <code className="px-1.5 py-0.5 rounded bg-black/[0.05] text-zinc-700">user_good</code> /{' '}
                       <code className="px-1.5 py-0.5 rounded bg-black/[0.05] text-zinc-700">pass_good</code>.
@@ -1175,7 +1175,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                       <button
                         type="button"
                         onClick={() => setShowWebsiteBankFallback(true)}
-                        className="min-h-[44px] px-3 text-[13.5px] font-medium text-zinc-600 hover:text-[#17171A] underline underline-offset-2"
+                        className="min-h-[44px] px-3 text-[0.84375rem] font-medium text-zinc-600 hover:text-[#17171A] underline underline-offset-2"
                       >
                         Bank not supported on Plaid? Sign in on its website instead
                       </button>
@@ -1188,12 +1188,12 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                     <button
                       type="button"
                       onClick={() => setShowWebsiteBankFallback(false)}
-                      className="min-h-[44px] px-4 rounded-full bg-[#F7F5F0] hover:bg-[#EFECE4] text-[13.5px] font-semibold text-zinc-700 inline-flex items-center gap-1.5"
+                      className="min-h-[44px] px-4 rounded-full bg-[#F7F5F0] hover:bg-[#EFECE4] text-[0.84375rem] font-semibold text-zinc-700 inline-flex items-center gap-1.5"
                     >
                       <span>← Back to Plaid</span>
                     </button>
                   )}
-                  <div className="rounded-[20px] bg-[#F7F5F0] border border-black/[0.06] px-4 py-3 flex items-start gap-2.5 text-[13.5px] text-zinc-700">
+                  <div className="rounded-[20px] bg-[#F7F5F0] border border-black/[0.06] px-4 py-3 flex items-start gap-2.5 text-[0.84375rem] text-zinc-700">
                     <ShieldCheck className="w-[18px] h-[18px] text-[#146C4B] shrink-0 mt-0.5" />
                     <span>
                       Choose your bank below to sign in directly on its official website —{' '}
@@ -1228,14 +1228,14 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                           }`}
                         >
                           <div className="flex items-center justify-between gap-1.5 w-full">
-                            <span className="font-semibold text-[#17171A] text-[14.5px]">{bank.siteName}</span>
+                            <span className="font-semibold text-[#17171A] text-[0.90625rem]">{bank.siteName}</span>
                             {alreadySaved && (
                               <span className="h-5 w-5 rounded-full bg-[#146C4B] text-white flex items-center justify-center shrink-0">
                                 <Check className="w-3 h-3 stroke-[2.8]" />
                               </span>
                             )}
                           </div>
-                          <span className="text-[12.5px] text-zinc-600 mt-0.5">
+                          <span className="text-[0.78125rem] text-zinc-600 mt-0.5">
                             {alreadySaved ? 'Connected privately' : bank.badge}
                           </span>
                         </button>
@@ -1244,7 +1244,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                   </div>
 
                   {savedBanks.length > 0 && (
-                    <p className="text-[13px] text-[#146C4B] font-medium text-center">
+                    <p className="text-[0.8125rem] text-[#146C4B] font-medium text-center">
                       {savedBanks.length} {savedBanks.length === 1 ? 'account' : 'accounts'} connected in your private workspace
                     </p>
                   )}
@@ -1253,10 +1253,10 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                 <div className="rounded-[22px] bg-[#F7F5F0] border border-black/[0.06] p-4 space-y-3.5 animate-scene-in">
                   <div className="flex items-center justify-between gap-2">
                     <div>
-                      <div className="font-bold text-[16px] text-[#17171A]">
+                      <div className="font-bold text-[1rem] text-[#17171A]">
                         {selectedBank.id === 'other' ? 'Connect any bank' : selectedBank.siteName}
                       </div>
-                      <div className="text-[13px] text-zinc-600">
+                      <div className="text-[0.8125rem] text-zinc-600">
                         {selectedBank.domain || 'Enter your bank’s website below'}
                       </div>
                     </div>
@@ -1275,7 +1275,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                         setConfirmRemoveBankId(null);
                         setError(null);
                       }}
-                      className="min-h-[44px] px-3.5 rounded-full bg-white border border-black/[0.08] disabled:opacity-40 text-[13.5px] font-semibold text-zinc-700"
+                      className="min-h-[44px] px-3.5 rounded-full bg-white border border-black/[0.08] disabled:opacity-40 text-[0.84375rem] font-semibold text-zinc-700"
                     >
                       Back
                     </button>
@@ -1292,11 +1292,11 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                       return (
                         <div className="rounded-2xl bg-[#EEF6F1] border border-[#146C4B]/20 px-3.5 py-3 flex flex-wrap items-center justify-between gap-2.5">
                           <div className="min-w-0">
-                            <div className="text-[13.5px] font-semibold text-[#0F4D36] flex items-center gap-1.5">
+                            <div className="text-[0.84375rem] font-semibold text-[#0F4D36] flex items-center gap-1.5">
                               <CheckCircle2 className="w-4 h-4 text-[#146C4B] shrink-0" />
                               <span>Connected privately</span>
                             </div>
-                            <div className="text-[12.5px] text-[#174A38] mt-0.5 leading-snug">
+                            <div className="text-[0.78125rem] text-[#174A38] mt-0.5 leading-snug">
                               {savedEntry.hasSavedSession
                                 ? 'Saved session · Ready in chat'
                                 : 'Login locked in your workspace'}
@@ -1309,7 +1309,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                                   type="button"
                                   disabled={busy}
                                   onClick={() => setConfirmRemoveBankId(null)}
-                                  className="min-h-[44px] px-3 rounded-full bg-white border border-black/[0.08] text-[13px] font-semibold text-zinc-700 disabled:opacity-50"
+                                  className="min-h-[44px] px-3 rounded-full bg-white border border-black/[0.08] text-[0.8125rem] font-semibold text-zinc-700 disabled:opacity-50"
                                 >
                                   Keep
                                 </button>
@@ -1343,7 +1343,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                                       if (seq === modalSeqRef.current && isMountedRef.current) setBusy(false);
                                     }
                                   }}
-                                  className="min-h-[44px] px-3.5 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-[13px] font-semibold disabled:opacity-50 transition"
+                                  className="min-h-[44px] px-3.5 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-[0.8125rem] font-semibold disabled:opacity-50 transition"
                                 >
                                   {busy ? 'Removing…' : 'Remove'}
                                 </button>
@@ -1353,7 +1353,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                                 type="button"
                                 disabled={busy}
                                 onClick={() => setConfirmRemoveBankId(savedEntry.id)}
-                                className="min-h-[44px] px-3.5 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 text-[13px] font-semibold shrink-0 disabled:opacity-50 transition"
+                                className="min-h-[44px] px-3.5 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 text-[0.8125rem] font-semibold shrink-0 disabled:opacity-50 transition"
                               >
                                 Remove
                               </button>
@@ -1366,7 +1366,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                   {selectedBank.id === 'other' && (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       <div className="space-y-1">
-                        <label htmlFor="connect-custom-bank-name" className="block text-[13px] font-semibold text-zinc-700">
+                        <label htmlFor="connect-custom-bank-name" className="block text-[0.8125rem] font-semibold text-zinc-700">
                           Bank name
                         </label>
                         <input
@@ -1376,11 +1376,11 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                           value={customBankName}
                           onChange={(e) => setCustomBankName(e.target.value)}
                           placeholder="e.g. Wells Fargo"
-                          className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-black/[0.12] text-[16px] outline-none"
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-black/[0.12] text-[1rem] outline-none"
                         />
                       </div>
                       <div className="space-y-1">
-                        <label htmlFor="connect-custom-bank-domain" className="block text-[13px] font-semibold text-zinc-700">
+                        <label htmlFor="connect-custom-bank-domain" className="block text-[0.8125rem] font-semibold text-zinc-700">
                           Website address
                         </label>
                         <input
@@ -1390,7 +1390,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                           value={customBankDomain}
                           onChange={(e) => setCustomBankDomain(e.target.value)}
                           placeholder="wellsfargo.com"
-                          className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-black/[0.12] text-[16px] outline-none"
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-black/[0.12] text-[1rem] outline-none"
                         />
                       </div>
                     </div>
@@ -1403,7 +1403,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                         type="button"
                         disabled={busy}
                         onClick={() => void handleLaunchInteractiveBank()}
-                        className="w-full min-h-[52px] px-4 rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:opacity-60 text-white text-[15px] font-semibold shadow-sm flex items-center justify-center gap-2 transition"
+                        className="w-full min-h-[52px] px-4 rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:opacity-60 text-white text-[0.9375rem] font-semibold shadow-sm flex items-center justify-center gap-2 transition"
                       >
                         {busy ? (
                           <>
@@ -1419,7 +1419,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                           </>
                         )}
                       </button>
-                      <p className="text-[12.5px] text-zinc-600 text-center leading-snug">
+                      <p className="text-[0.78125rem] text-zinc-600 text-center leading-snug">
                         Opens {selectedBank.id === 'other' ? 'your bank’s' : `${selectedBank.siteName}’s`} official sign-in page privately — you never type your password into {assistantName}.
                       </p>
                     </div>
@@ -1439,7 +1439,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                           return !v;
                         })
                       }
-                      className="w-full min-h-[44px] flex items-center justify-between text-[13.5px] font-semibold text-zinc-700 hover:text-[#17171A]"
+                      className="w-full min-h-[44px] flex items-center justify-between text-[0.84375rem] font-semibold text-zinc-700 hover:text-[#17171A]"
                     >
                       <span>Or lock login in your private workspace</span>
                       {showVaultLoginForm ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
@@ -1447,11 +1447,11 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
 
                     {showVaultLoginForm && (
                       <form onSubmit={handleSaveDirectBank} className="pt-2 space-y-2.5">
-                        <p className="text-[12.5px] text-zinc-600 leading-snug">
+                        <p className="text-[0.78125rem] text-zinc-600 leading-snug">
                           Helpful for banks that automatically sign out every 15 minutes — {assistantName} signs back in only when you tap <strong>Yes</strong>.
                         </p>
                         <div className="space-y-1">
-                          <label htmlFor="connect-bank-username" className="block text-[13px] font-semibold text-zinc-700">
+                          <label htmlFor="connect-bank-username" className="block text-[0.8125rem] font-semibold text-zinc-700">
                             Username or email
                           </label>
                           <input
@@ -1461,11 +1461,11 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                             value={bankUsername}
                             onChange={(e) => setBankUsername(e.target.value)}
                             placeholder="you@example.com"
-                            className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-black/[0.14] text-[16px] outline-none"
+                            className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-black/[0.14] text-[1rem] outline-none"
                           />
                         </div>
                         <div className="space-y-1">
-                          <label htmlFor="connect-bank-password" className="block text-[13px] font-semibold text-zinc-700">
+                          <label htmlFor="connect-bank-password" className="block text-[0.8125rem] font-semibold text-zinc-700">
                             Password
                           </label>
                           <div className="flex items-center gap-1.5 rounded-xl bg-white border border-black/[0.14] focus-within:border-[#146C4B] pr-1">
@@ -1476,12 +1476,12 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                               value={bankPassword}
                               onChange={(e) => setBankPassword(e.target.value)}
                               placeholder="Enter password"
-                              className="flex-1 min-w-0 px-3.5 py-2.5 bg-transparent text-[16px] outline-none"
+                              className="flex-1 min-w-0 px-3.5 py-2.5 bg-transparent text-[1rem] outline-none"
                             />
                             <button
                               type="button"
                               onClick={() => setShowBankPass((v) => !v)}
-                              className="shrink-0 min-h-[44px] px-3 rounded-lg inline-flex items-center justify-center gap-1 text-[13px] font-semibold text-zinc-700 hover:bg-black/[0.05]"
+                              className="shrink-0 min-h-[44px] px-3 rounded-lg inline-flex items-center justify-center gap-1 text-[0.8125rem] font-semibold text-zinc-700 hover:bg-black/[0.05]"
                               aria-label={showBankPass ? 'Hide password' : 'Show password'}
                             >
                               {showBankPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -1492,7 +1492,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                         <button
                           type="submit"
                           disabled={busy}
-                          className="w-full min-h-[46px] rounded-full bg-[#1C1917] hover:bg-[#146C4B] text-white text-[14.5px] font-semibold"
+                          className="w-full min-h-[46px] rounded-full bg-[#1C1917] hover:bg-[#146C4B] text-white text-[0.90625rem] font-semibold"
                         >
                           Save in private workspace
                         </button>
@@ -1510,11 +1510,11 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
               {calConnector?.connected && !calConnector.sourceLabel?.includes('Google') && (
                 <div className="rounded-2xl bg-[#EEF6F1] border border-[#146C4B]/20 p-4 flex flex-col gap-3">
                   <div>
-                    <div className="text-[14.5px] font-semibold text-[#0F4D36] flex items-center gap-1.5">
+                    <div className="text-[0.90625rem] font-semibold text-[#0F4D36] flex items-center gap-1.5">
                       <CheckCircle2 className="w-4 h-4 text-[#146C4B]" />
                       <span>Connected: {calConnector.sourceLabel || 'Calendar'}</span>
                     </div>
-                    <div className="text-[13px] text-[#174A38] mt-0.5">
+                    <div className="text-[0.8125rem] text-[#174A38] mt-0.5">
                       {calConnector.itemCount} upcoming {calConnector.itemCount === 1 ? 'event' : 'events'} synced view-only
                     </div>
                   </div>
@@ -1523,7 +1523,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                       type="button"
                       disabled={busy}
                       onClick={() => void handleRefreshCalendar()}
-                      className="flex-1 min-w-[120px] min-h-[44px] px-3 rounded-full bg-white border border-black/[0.08] text-[#17171A] text-[13.5px] font-semibold inline-flex items-center justify-center gap-1.5"
+                      className="flex-1 min-w-[120px] min-h-[44px] px-3 rounded-full bg-white border border-black/[0.08] text-[#17171A] text-[0.84375rem] font-semibold inline-flex items-center justify-center gap-1.5"
                     >
                       <RefreshCw className={`w-4 h-4 ${busy ? 'animate-spin' : ''}`} />
                       <span>Refresh</span>
@@ -1534,7 +1534,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                           type="button"
                           disabled={busy}
                           onClick={() => setConfirmDisconnectKey(null)}
-                          className="min-h-[44px] px-3.5 rounded-full bg-white border border-black/[0.08] text-zinc-700 text-[13.5px] font-semibold disabled:opacity-50"
+                          className="min-h-[44px] px-3.5 rounded-full bg-white border border-black/[0.08] text-zinc-700 text-[0.84375rem] font-semibold disabled:opacity-50"
                         >
                           Keep
                         </button>
@@ -1545,7 +1545,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                             setConfirmDisconnectKey(null);
                             await handleDisconnect(['calendar']);
                           }}
-                          className="min-h-[44px] px-4 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-[13.5px] font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50 transition"
+                          className="min-h-[44px] px-4 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-[0.84375rem] font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50 transition"
                         >
                           <Trash2 className="w-4 h-4" />
                           <span>Disconnect</span>
@@ -1556,7 +1556,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                         type="button"
                         disabled={busy}
                         onClick={() => setConfirmDisconnectKey('apple')}
-                        className="min-h-[44px] px-4 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 text-[13.5px] font-semibold inline-flex items-center justify-center gap-1.5"
+                        className="min-h-[44px] px-4 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 text-[0.84375rem] font-semibold inline-flex items-center justify-center gap-1.5"
                       >
                         <Trash2 className="w-4 h-4" />
                         <span>Disconnect</span>
@@ -1576,11 +1576,11 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                 <div>
                   <label
                     htmlFor="apple-cal-url"
-                    className={`block font-semibold text-[#17171A] ${largeText ? 'text-[16.5px]' : 'text-[15px]'}`}
+                    className={`block font-semibold text-[#17171A] ${largeText ? 'text-[1.03125rem]' : 'text-[0.9375rem]'}`}
                   >
                     Share link from Apple Calendar (no Apple ID password needed)
                   </label>
-                  <p className="text-[13.5px] text-zinc-600 mt-0.5 leading-relaxed">
+                  <p className="text-[0.84375rem] text-zinc-600 mt-0.5 leading-relaxed">
                     Apple doesn’t use web sign-in for iCloud calendars — pasting your view-only share link keeps your Apple password completely private.
                   </p>
                 </div>
@@ -1592,20 +1592,20 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                   value={icsUrl}
                   onChange={(e) => setIcsUrl(e.target.value)}
                   placeholder="webcal://icloud.com/…"
-                  className="w-full px-3.5 py-3 rounded-xl bg-white border border-black/[0.14] focus:border-[#146C4B] text-[16px] text-[#17171A] placeholder:text-zinc-400 outline-none"
+                  className="w-full px-3.5 py-3 rounded-xl bg-white border border-black/[0.14] focus:border-[#146C4B] text-[1rem] text-[#17171A] placeholder:text-zinc-400 outline-none"
                 />
 
                 <button
                   type="button"
                   onClick={() => setShowAppleHelp((v) => !v)}
-                  className="min-h-[44px] inline-flex items-center gap-1.5 text-[13.5px] font-semibold text-[#146C4B] hover:underline"
+                  className="min-h-[44px] inline-flex items-center gap-1.5 text-[0.84375rem] font-semibold text-[#146C4B] hover:underline"
                 >
                   {showAppleHelp ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
                   <span>How to copy your link in Apple Calendar (2 steps)</span>
                 </button>
 
                 {showAppleHelp && (
-                  <ol className="rounded-xl bg-white border border-black/[0.06] p-3.5 space-y-1.5 list-decimal list-inside text-[13.5px] text-zinc-700 leading-relaxed">
+                  <ol className="rounded-xl bg-white border border-black/[0.06] p-3.5 space-y-1.5 list-decimal list-inside text-[0.84375rem] text-zinc-700 leading-relaxed">
                     <li>Open the <strong>Calendar</strong> app on your iPhone, tap <strong>Calendars</strong> at the bottom, and tap the <strong>(i)</strong> info button next to your calendar.</li>
                     <li>Turn on <strong>Public Calendar</strong>, tap <strong>Share Link</strong> → <strong>Copy</strong>, and paste it above.</li>
                   </ol>
@@ -1614,7 +1614,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
                 <button
                   type="submit"
                   disabled={busy || !icsUrl.trim()}
-                  className="w-full min-h-[50px] rounded-full bg-[#1C1917] hover:bg-[#146C4B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[15.5px] font-semibold flex items-center justify-center gap-2 transition"
+                  className="w-full min-h-[50px] rounded-full bg-[#1C1917] hover:bg-[#146C4B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[0.96875rem] font-semibold flex items-center justify-center gap-2 transition"
                 >
                   {busy ? (
                     <>
@@ -1636,7 +1636,7 @@ export const RealConnectModal: React.FC<RealConnectModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="w-full min-h-[48px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] text-white text-[15px] font-semibold transition"
+              className="w-full min-h-[48px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] text-white text-[0.9375rem] font-semibold transition"
             >
               Done
             </button>

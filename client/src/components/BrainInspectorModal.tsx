@@ -179,7 +179,7 @@ function renderInlineSegments(
       parts.push(
         <code
           key={`${keyPrefix}-code-${idx++}`}
-          className="px-1.5 py-0.5 rounded-md bg-[#F4F3EE] font-mono text-[12.5px] text-[#18181B]"
+          className="px-1.5 py-0.5 rounded-md bg-[#F4F3EE] font-mono text-[0.78125rem] text-[#18181B]"
         >
           {tok.slice(1, -1)}
         </code>
@@ -210,7 +210,7 @@ function renderInlineSegments(
           key={`${keyPrefix}-wl-${idx++}`}
           type="button"
           onClick={() => onFollowLink(targetNote ? targetNote.path : canonical)}
-          className={`inline-flex items-center gap-1 px-2 py-0.5 mx-0.5 rounded-lg text-[13px] font-semibold transition align-baseline ${
+          className={`inline-flex items-center gap-1 px-2 py-0.5 mx-0.5 rounded-lg text-[0.8125rem] font-semibold transition align-baseline ${
             targetNote
               ? 'bg-[#EEF6F1] hover:bg-[#DFEFE5] text-[#146C4B]'
               : 'bg-[#F4F3EE] hover:bg-[#EAE8E0] text-zinc-700 border border-dashed border-black/[0.18]'
@@ -590,7 +590,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
       elements.push(
         <pre
           key={key}
-          className="my-3 p-3.5 rounded-xl bg-[#F5F4F0] border border-black/[0.06] overflow-x-auto font-mono text-[12.5px] leading-relaxed text-[#18181B]"
+          className="my-3 p-3.5 rounded-xl bg-[#F5F4F0] border border-black/[0.06] overflow-x-auto font-mono text-[0.78125rem] leading-relaxed text-[#18181B]"
         >
           <code>{codeFenceLines.join('\n')}</code>
         </pre>
@@ -628,7 +628,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
       if (h1) {
         flushBullets(`ul-h1-${idx}`);
         elements.push(
-          <h3 key={`h1-${idx}`} className="text-[20px] font-semibold tracking-[-0.02em] text-[#18181B] mt-1 mb-2.5">
+          <h3 key={`h1-${idx}`} className="text-[1.25rem] font-semibold tracking-[-0.02em] text-[#18181B] mt-1 mb-2.5">
             {renderInlineSegments(h1[1], noteMap, handleFollowLink, `h1-${idx}`)}
           </h3>
         );
@@ -638,7 +638,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
       if (h2) {
         flushBullets(`ul-h2-${idx}`);
         elements.push(
-          <h4 key={`h2-${idx}`} className="text-[15.5px] font-semibold text-[#18181B] mt-5 mb-2">
+          <h4 key={`h2-${idx}`} className="text-[0.96875rem] font-semibold text-[#18181B] mt-5 mb-2">
             {renderInlineSegments(h2[1], noteMap, handleFollowLink, `h2-${idx}`)}
           </h4>
         );
@@ -648,7 +648,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
       if (h3) {
         flushBullets(`ul-h3-${idx}`);
         elements.push(
-          <h5 key={`h3-${idx}`} className="text-[14px] font-semibold text-zinc-700 mt-3.5 mb-1.5">
+          <h5 key={`h3-${idx}`} className="text-[0.875rem] font-semibold text-zinc-700 mt-3.5 mb-1.5">
             {renderInlineSegments(h3[1], noteMap, handleFollowLink, `h3-${idx}`)}
           </h5>
         );
@@ -659,7 +659,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
         if (listKind === 'ol') flushBullets(`ol-switch-${idx}`);
         listKind = 'ul';
         listBuffer.push(
-          <li key={`li-${idx}`} className="text-[14.5px] text-zinc-700 leading-relaxed">
+          <li key={`li-${idx}`} className="text-[0.90625rem] text-zinc-700 leading-relaxed">
             {renderInlineSegments(unordered[1], noteMap, handleFollowLink, `li-${idx}`)}
           </li>
         );
@@ -670,7 +670,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
         if (listKind === 'ul') flushBullets(`ul-switch-${idx}`);
         listKind = 'ol';
         listBuffer.push(
-          <li key={`oli-${idx}`} className="text-[14.5px] text-zinc-700 leading-relaxed">
+          <li key={`oli-${idx}`} className="text-[0.90625rem] text-zinc-700 leading-relaxed">
             {renderInlineSegments(ordered[1], noteMap, handleFollowLink, `oli-${idx}`)}
           </li>
         );
@@ -678,7 +678,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
       }
       flushBullets(`ul-p-${idx}`);
       elements.push(
-        <p key={`p-${idx}`} className="text-[14.5px] text-zinc-700 leading-relaxed my-2">
+        <p key={`p-${idx}`} className="text-[0.90625rem] text-zinc-700 leading-relaxed my-2">
           {renderInlineSegments(trimmed, noteMap, handleFollowLink, `p-${idx}`)}
         </p>
       );
@@ -728,10 +728,10 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
               <BookOpen className="w-[18px] h-[18px]" />
             </div>
             <div className="min-w-0">
-              <h2 className="text-[16px] sm:text-[17px] font-semibold tracking-[-0.015em] text-[#18181B] truncate">
+              <h2 className="text-[1rem] sm:text-[1.0625rem] font-semibold tracking-[-0.015em] text-[#18181B] truncate">
                 {assistantName}’s Linked Brain Notes
               </h2>
-              <p className="text-[12px] text-zinc-500 truncate">
+              <p className="text-[0.75rem] text-zinc-500 truncate">
                 {brain
                   ? `${notes.length} notes · ${visibleTotalLinks} connections · ${
                       lastSweptLabel ? `Tidied ${lastSweptLabel}` : 'Auto-tidied daily'
@@ -747,7 +747,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
                 type="button"
                 onClick={() => void handleSweepNow()}
                 disabled={loading || saving || sweeping || editing || creating}
-                className="min-h-[44px] px-3 sm:px-3.5 rounded-full bg-[#EEF6F1] hover:bg-[#DFEFE5] text-[#146C4B] text-[13px] font-semibold inline-flex items-center gap-1.5 transition disabled:opacity-50"
+                className="min-h-[44px] px-3 sm:px-3.5 rounded-full bg-[#EEF6F1] hover:bg-[#DFEFE5] text-[#146C4B] text-[0.8125rem] font-semibold inline-flex items-center gap-1.5 transition disabled:opacity-50"
                 title="Clean up outdated one-off notes and weave connections across related memories"
                 aria-label="Tidy and link brain notes"
               >
@@ -784,7 +784,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
             onClick={() => setMobileListOpen((v) => !v)}
             className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-white border border-black/[0.1] flex items-center justify-between gap-2 text-left"
           >
-            <span className="truncate text-[14px] font-semibold text-[#18181B]">
+            <span className="truncate text-[0.875rem] font-semibold text-[#18181B]">
               {creating ? 'New note…' : selectedNote ? selectedNote.path : 'Choose a note'}
             </span>
             <ChevronDown className={`w-4 h-4 text-zinc-500 shrink-0 transition-transform ${mobileListOpen ? 'rotate-180' : ''}`} />
@@ -793,7 +793,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
             type="button"
             disabled={saving || sweeping}
             onClick={() => openNewNoteForm()}
-            className="min-h-[44px] px-3.5 rounded-xl bg-[#18181B] text-white text-[13.5px] font-semibold inline-flex items-center gap-1 shrink-0 disabled:opacity-50"
+            className="min-h-[44px] px-3.5 rounded-xl bg-[#18181B] text-white text-[0.84375rem] font-semibold inline-flex items-center gap-1 shrink-0 disabled:opacity-50"
           >
             <Plus className="w-4 h-4" />
             <span>New</span>
@@ -816,14 +816,14 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Filter notes…"
-                  className="w-full min-h-[44px] sm:min-h-[38px] pl-9 pr-3 rounded-xl bg-white border border-black/[0.1] text-[16px] sm:text-[13.5px] text-[#18181B] placeholder:text-zinc-500 outline-none focus:border-[#146C4B]"
+                  className="w-full min-h-[44px] sm:min-h-[38px] pl-9 pr-3 rounded-xl bg-white border border-black/[0.1] text-[1rem] sm:text-[0.84375rem] text-[#18181B] placeholder:text-zinc-500 outline-none focus:border-[#146C4B]"
                 />
               </div>
               <button
                 type="button"
                 disabled={saving || sweeping}
                 onClick={() => openNewNoteForm()}
-                className="hidden sm:flex w-full min-h-[44px] px-3.5 rounded-xl bg-[#18181B] hover:bg-[#146C4B] text-white text-[13.5px] font-semibold items-center justify-center gap-1.5 transition disabled:opacity-50"
+                className="hidden sm:flex w-full min-h-[44px] px-3.5 rounded-xl bg-[#18181B] hover:bg-[#146C4B] text-white text-[0.84375rem] font-semibold items-center justify-center gap-1.5 transition disabled:opacity-50"
               >
                 <Plus className="w-4 h-4" />
                 <span>New Markdown Note</span>
@@ -833,7 +833,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
             <div className="flex-1 overflow-y-auto p-2.5 space-y-3.5">
               {groupedNotes.map((group) => (
                 <div key={group.folder} className="space-y-1">
-                  <div className="px-2 text-[11px] font-semibold uppercase tracking-[0.06em] text-zinc-500">
+                  <div className="px-2 text-[0.6875rem] font-semibold uppercase tracking-[0.06em] text-zinc-500">
                     {group.label}
                   </div>
                   {group.items.map((note) => {
@@ -859,14 +859,14 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
                             ) : (
                               <FileText className="w-3 h-3 text-zinc-400 shrink-0" />
                             )}
-                            <span className="text-[13.5px] font-semibold truncate">{note.title}</span>
+                            <span className="text-[0.84375rem] font-semibold truncate">{note.title}</span>
                           </div>
-                          <div className="text-[11.5px] font-mono text-zinc-500 truncate mt-0.5">
+                          <div className="text-[0.71875rem] font-mono text-zinc-500 truncate mt-0.5">
                             {note.path}
                           </div>
                         </div>
                         {totalConns > 0 && (
-                          <span className="shrink-0 px-1.5 py-0.5 rounded-full bg-[#EEF6F1] text-[#146C4B] text-[10.5px] font-semibold mt-0.5">
+                          <span className="shrink-0 px-1.5 py-0.5 rounded-full bg-[#EEF6F1] text-[#146C4B] text-[0.65625rem] font-semibold mt-0.5">
                             {totalConns}
                           </span>
                         )}
@@ -876,7 +876,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
                 </div>
               ))}
               {!loading && groupedNotes.length === 0 && (
-                <p className="text-[13px] text-zinc-500 text-center py-6 px-3">
+                <p className="text-[0.8125rem] text-zinc-500 text-center py-6 px-3">
                   No notes match “{searchQuery}”.
                 </p>
               )}
@@ -886,23 +886,23 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
           {/* Right Reader / Editor Pane */}
           <div ref={contentScrollRef} className="flex-1 min-w-0 overflow-y-auto bg-white p-4 sm:p-6">
             {error && (
-              <div className="mb-4 rounded-xl bg-rose-50 border border-rose-200/80 px-3.5 py-2.5 text-[13.5px] font-medium text-rose-800">
+              <div className="mb-4 rounded-xl bg-rose-50 border border-rose-200/80 px-3.5 py-2.5 text-[0.84375rem] font-medium text-rose-800">
                 {error}
               </div>
             )}
             {actionError && (
-              <div className="mb-4 rounded-xl bg-rose-50 border border-rose-200/80 px-3.5 py-2.5 text-[13.5px] font-medium text-rose-800">
+              <div className="mb-4 rounded-xl bg-rose-50 border border-rose-200/80 px-3.5 py-2.5 text-[0.84375rem] font-medium text-rose-800">
                 {actionError}
               </div>
             )}
             {savedToast && (
-              <div className="mb-4 rounded-xl bg-[#EEF6F1] border border-[#146C4B]/20 px-3.5 py-2 text-[13px] font-semibold text-[#146C4B] inline-flex items-center gap-1.5">
+              <div className="mb-4 rounded-xl bg-[#EEF6F1] border border-[#146C4B]/20 px-3.5 py-2 text-[0.8125rem] font-semibold text-[#146C4B] inline-flex items-center gap-1.5">
                 <Check className="w-4 h-4" />
                 <span>Saved &amp; encrypted</span>
               </div>
             )}
             {sweepNotice && (
-              <div className="mb-4 rounded-xl bg-[#EEF6F1] border border-[#146C4B]/20 px-3.5 py-2 text-[13px] font-semibold text-[#146C4B] inline-flex items-center gap-1.5">
+              <div className="mb-4 rounded-xl bg-[#EEF6F1] border border-[#146C4B]/20 px-3.5 py-2 text-[0.8125rem] font-semibold text-[#146C4B] inline-flex items-center gap-1.5">
                 <Sparkles className="w-4 h-4 shrink-0" />
                 <span>{sweepNotice}</span>
               </div>
@@ -911,32 +911,32 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
             {creating ? (
               <form onSubmit={(e) => void handleCreateNote(e)} className="space-y-4">
                 <div>
-                  <h3 className="text-[18px] font-semibold text-[#18181B]">Create a new linked note</h3>
-                  <p className="text-[13px] text-zinc-600 mt-0.5">
-                    Use lowercase paths ending in <code className="font-mono text-[12px]">.md</code> (for example{' '}
-                    <code className="font-mono text-[12px]">topics/japan-trip.md</code>) and link notes with{' '}
-                    <code className="font-mono text-[12px]">[[other-note.md]]</code>.
+                  <h3 className="text-[1.125rem] font-semibold text-[#18181B]">Create a new linked note</h3>
+                  <p className="text-[0.8125rem] text-zinc-600 mt-0.5">
+                    Use lowercase paths ending in <code className="font-mono text-[0.75rem]">.md</code> (for example{' '}
+                    <code className="font-mono text-[0.75rem]">topics/japan-trip.md</code>) and link notes with{' '}
+                    <code className="font-mono text-[0.75rem]">[[other-note.md]]</code>.
                   </p>
                 </div>
                 <div className="space-y-1.5">
-                  <label className="text-[12.5px] font-semibold text-zinc-700">Note path</label>
+                  <label className="text-[0.78125rem] font-semibold text-zinc-700">Note path</label>
                   <input
                     type="text"
                     required
                     value={newPath}
                     onChange={(e) => setNewPath(e.target.value)}
                     placeholder="topics/my-note.md"
-                    className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#FAF9F6] border border-black/[0.14] font-mono text-[16px] sm:text-[13.5px] text-[#18181B] outline-none focus:border-[#146C4B]"
+                    className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#FAF9F6] border border-black/[0.14] font-mono text-[1rem] sm:text-[0.84375rem] text-[#18181B] outline-none focus:border-[#146C4B]"
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <label className="text-[12.5px] font-semibold text-zinc-700">Markdown content</label>
+                  <label className="text-[0.78125rem] font-semibold text-zinc-700">Markdown content</label>
                   <textarea
                     required
                     rows={12}
                     value={newContent}
                     onChange={(e) => setNewContent(e.target.value)}
-                    className="w-full px-3.5 py-3 rounded-xl bg-[#FAF9F6] border border-black/[0.14] font-mono text-[16px] sm:text-[13.5px] leading-relaxed text-[#18181B] outline-none focus:border-[#146C4B]"
+                    className="w-full px-3.5 py-3 rounded-xl bg-[#FAF9F6] border border-black/[0.14] font-mono text-[1rem] sm:text-[0.84375rem] leading-relaxed text-[#18181B] outline-none focus:border-[#146C4B]"
                   />
                 </div>
                 <div className="flex items-center justify-end gap-2">
@@ -949,14 +949,14 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
                       setNewContent(DEFAULT_NEW_CONTENT);
                       setActionError(null);
                     }}
-                    className="min-h-[44px] px-4 rounded-full bg-[#ECEAE3] text-[14px] font-medium text-zinc-700 disabled:opacity-50"
+                    className="min-h-[44px] px-4 rounded-full bg-[#ECEAE3] text-[0.875rem] font-medium text-zinc-700 disabled:opacity-50"
                   >
                     Cancel
                   </button>
                   <button
                     type="submit"
                     disabled={saving || !newPath.trim() || !newContent.trim()}
-                    className="min-h-[44px] px-5 rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:opacity-50 text-white text-[14px] font-semibold inline-flex items-center gap-1.5"
+                    className="min-h-[44px] px-5 rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:opacity-50 text-white text-[0.875rem] font-semibold inline-flex items-center gap-1.5"
                   >
                     <Check className="w-4 h-4" />
                     <span>{saving ? 'Saving…' : 'Create Note'}</span>
@@ -964,24 +964,24 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
                 </div>
               </form>
             ) : loading && !selectedNote ? (
-              <div className="py-16 text-center text-[14px] text-zinc-500">Loading your encrypted brain notes…</div>
+              <div className="py-16 text-center text-[0.875rem] text-zinc-500">Loading your encrypted brain notes…</div>
             ) : selectedNote ? (
               <div className="space-y-5">
                 {/* Note Header Bar */}
                 <div className="flex items-start justify-between gap-3 pb-3.5 border-b border-black/[0.07]">
                   <div className="min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
-                      <span className="font-mono text-[12.5px] font-semibold text-[#146C4B] bg-[#EEF6F1] px-2.5 py-1 rounded-lg">
+                      <span className="font-mono text-[0.78125rem] font-semibold text-[#146C4B] bg-[#EEF6F1] px-2.5 py-1 rounded-lg">
                         {selectedNote.path}
                       </span>
                       {selectedNote.readOnly && (
-                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#F4F3EE] text-zinc-600 text-[12px] font-medium">
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#F4F3EE] text-zinc-600 text-[0.75rem] font-medium">
                           <Lock className="w-3 h-3" />
                           Built-in guide
                         </span>
                       )}
                       {selectedNote.memoryId && (
-                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#F4F3EE] text-zinc-600 text-[12px] font-medium">
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#F4F3EE] text-zinc-600 text-[0.75rem] font-medium">
                           Synced with card
                         </span>
                       )}
@@ -994,7 +994,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
                         type="button"
                         disabled={saving || sweeping}
                         onClick={startEdit}
-                        className="min-h-[44px] px-4 rounded-full bg-[#18181B] hover:bg-[#146C4B] text-white text-[13.5px] font-semibold inline-flex items-center gap-1.5 transition disabled:opacity-50"
+                        className="min-h-[44px] px-4 rounded-full bg-[#18181B] hover:bg-[#146C4B] text-white text-[0.84375rem] font-semibold inline-flex items-center gap-1.5 transition disabled:opacity-50"
                       >
                         <Pencil className="w-3.5 h-3.5" />
                         <span>{selectedNote.path === 'MEMORY.md' ? 'Edit Scratchpad' : 'Edit'}</span>
@@ -1017,7 +1017,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
                               type="button"
                               disabled={saving || sweeping}
                               onClick={() => setConfirmDelete(false)}
-                              className="min-h-[44px] px-3 rounded-full bg-[#F4F3EE] text-[13px] font-medium text-zinc-700 disabled:opacity-50"
+                              className="min-h-[44px] px-3 rounded-full bg-[#F4F3EE] text-[0.8125rem] font-medium text-zinc-700 disabled:opacity-50"
                             >
                               Keep
                             </button>
@@ -1025,7 +1025,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
                               type="button"
                               disabled={saving || sweeping}
                               onClick={() => void handleDeleteCurrent()}
-                              className="min-h-[44px] px-3.5 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-[13px] font-semibold disabled:opacity-50"
+                              className="min-h-[44px] px-3.5 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-[0.8125rem] font-semibold disabled:opacity-50"
                             >
                               {selectedNote.path === 'USER.md' ? 'Reset' : 'Delete'}
                             </button>
@@ -1037,19 +1037,19 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
 
                 {editing ? (
                   <form onSubmit={(e) => void handleSaveEdit(e)} className="space-y-3.5">
-                    <p className="text-[12.5px] text-zinc-600 bg-[#FAF9F6] border border-black/[0.06] rounded-xl px-3.5 py-2">
+                    <p className="text-[0.78125rem] text-zinc-600 bg-[#FAF9F6] border border-black/[0.06] rounded-xl px-3.5 py-2">
                       {isEditingMemoryHub ? (
                         <>
                           The Memory Index above updates automatically from your cards. Edit your{' '}
                           <strong>Personal Scratchpad</strong> notes or add{' '}
-                          <code className="font-mono text-[12px]">[[other-note.md]]</code> links below (leave blank to
+                          <code className="font-mono text-[0.75rem]">[[other-note.md]]</code> links below (leave blank to
                           clear).
                         </>
                       ) : (
                         <>
                           Tip: Link to any other note with{' '}
-                          <code className="font-mono text-[12px]">[[goals/my-goal.md]]</code> or{' '}
-                          <code className="font-mono text-[12px]">[[MEMORY.md]]</code>.
+                          <code className="font-mono text-[0.75rem]">[[goals/my-goal.md]]</code> or{' '}
+                          <code className="font-mono text-[0.75rem]">[[MEMORY.md]]</code>.
                           {selectedNote.memoryId
                             ? ' Put longer multi-paragraph notes under a ## Notes heading to keep your card tidy.'
                             : ''}{' '}
@@ -1067,7 +1067,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
                           ? 'Add personal overview notes or [[topics/example.md]] links…'
                           : undefined
                       }
-                      className="w-full px-3.5 py-3 rounded-xl bg-[#FAF9F6] border border-black/[0.14] font-mono text-[16px] sm:text-[13.5px] leading-relaxed text-[#18181B] outline-none focus:border-[#146C4B]"
+                      className="w-full px-3.5 py-3 rounded-xl bg-[#FAF9F6] border border-black/[0.14] font-mono text-[1rem] sm:text-[0.84375rem] leading-relaxed text-[#18181B] outline-none focus:border-[#146C4B]"
                     />
                     <div className="flex items-center justify-end gap-2">
                       <button
@@ -1077,14 +1077,14 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
                           setEditing(false);
                           setActionError(null);
                         }}
-                        className="min-h-[44px] px-4 rounded-full bg-[#ECEAE3] text-[14px] font-medium text-zinc-700 disabled:opacity-50"
+                        className="min-h-[44px] px-4 rounded-full bg-[#ECEAE3] text-[0.875rem] font-medium text-zinc-700 disabled:opacity-50"
                       >
                         Cancel
                       </button>
                       <button
                         type="submit"
                         disabled={saving || (!isEditingMemoryHub && !draftContent.trim())}
-                        className="min-h-[44px] px-5 rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:opacity-50 text-white text-[14px] font-semibold inline-flex items-center gap-1.5"
+                        className="min-h-[44px] px-5 rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:opacity-50 text-white text-[0.875rem] font-semibold inline-flex items-center gap-1.5"
                       >
                         <Check className="w-4 h-4" />
                         <span>{saving ? 'Saving…' : 'Save Changes'}</span>
@@ -1101,7 +1101,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
                       <div className="pt-5 mt-6 border-t border-black/[0.07] space-y-3.5">
                         {selectedNote.links.length > 0 && (
                           <div className="space-y-1.5">
-                            <div className="text-[11.5px] font-semibold uppercase tracking-[0.06em] text-zinc-500">
+                            <div className="text-[0.71875rem] font-semibold uppercase tracking-[0.06em] text-zinc-500">
                               Links to ({selectedNote.links.length})
                             </div>
                             <div className="flex flex-wrap gap-2">
@@ -1112,7 +1112,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
                                     key={`out-${target}`}
                                     type="button"
                                     onClick={() => handleFollowLink(targetNote ? targetNote.path : target)}
-                                    className="min-h-[44px] sm:min-h-[36px] px-3 py-1.5 rounded-full bg-[#EEF6F1] hover:bg-[#DFEFE5] text-[#146C4B] text-[13px] font-semibold inline-flex items-center gap-1.5 transition"
+                                    className="min-h-[44px] sm:min-h-[36px] px-3 py-1.5 rounded-full bg-[#EEF6F1] hover:bg-[#DFEFE5] text-[#146C4B] text-[0.8125rem] font-semibold inline-flex items-center gap-1.5 transition"
                                   >
                                     <span>{targetNote ? targetNote.title : target}</span>
                                     <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
@@ -1125,7 +1125,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
 
                         {selectedNote.backlinks.length > 0 && (
                           <div className="space-y-1.5">
-                            <div className="text-[11.5px] font-semibold uppercase tracking-[0.06em] text-zinc-500">
+                            <div className="text-[0.71875rem] font-semibold uppercase tracking-[0.06em] text-zinc-500">
                               Linked from ({selectedNote.backlinks.length})
                             </div>
                             <div className="flex flex-wrap gap-2">
@@ -1136,7 +1136,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
                                     key={`in-${src}`}
                                     type="button"
                                     onClick={() => selectNote(srcNote ? srcNote.path : src)}
-                                    className="min-h-[44px] sm:min-h-[36px] px-3 py-1.5 rounded-full bg-[#F5F4F0] hover:bg-[#EAE8E0] text-[#18181B] text-[13px] font-medium inline-flex items-center gap-1.5 transition"
+                                    className="min-h-[44px] sm:min-h-[36px] px-3 py-1.5 rounded-full bg-[#F5F4F0] hover:bg-[#EAE8E0] text-[#18181B] text-[0.8125rem] font-medium inline-flex items-center gap-1.5 transition"
                                   >
                                     <Link2 className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
                                     <span>{srcNote ? srcNote.title : src}</span>
@@ -1152,7 +1152,7 @@ export const BrainInspectorModal: React.FC<BrainInspectorModalProps> = ({
                 )}
               </div>
             ) : (
-              <div className="py-16 text-center text-[14px] text-zinc-500">Select a note to inspect.</div>
+              <div className="py-16 text-center text-[0.875rem] text-zinc-500">Select a note to inspect.</div>
             )}
           </div>
         </div>

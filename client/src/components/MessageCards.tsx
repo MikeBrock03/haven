@@ -106,11 +106,11 @@ const InlineCredentialCard: React.FC<{
           <KeyRound className="w-[18px] h-[18px]" />
         </div>
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-zinc-600">
+          <div className="flex items-center gap-1.5 text-[0.78125rem] font-medium text-zinc-600">
             <Lock className="w-3.5 h-3.5 text-[#1D6F52]" />
             <span className="truncate">{card.domain}</span>
           </div>
-          <h3 className="text-[16.5px] font-semibold tracking-[-0.015em] text-[#18181B] mt-0.5">
+          <h3 className="text-[1.03125rem] font-semibold tracking-[-0.015em] text-[#18181B] mt-0.5">
             {isSaveMode ? `Add ${card.siteName} login` : `Sign in to ${card.siteName}?`}
           </h3>
         </div>
@@ -131,7 +131,7 @@ const InlineCredentialCard: React.FC<{
             }}
             className="space-y-3"
           >
-            <p className="text-[13.5px] text-zinc-600 leading-relaxed">
+            <p className="text-[0.84375rem] text-zinc-600 leading-relaxed">
               Stored safely on this device and only ever entered on <strong className="text-[#18181B]">{card.domain}</strong>. Nobody else can see your password.
             </p>
 
@@ -142,7 +142,7 @@ const InlineCredentialCard: React.FC<{
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 placeholder={`${card.siteName} username or email`}
-                className="w-full px-3.5 py-3 rounded-xl bg-[#F5F4F0] focus:bg-white border border-black/[0.08] focus:border-[#1D6F52] text-[16px] text-[#18181B] placeholder:text-zinc-500 outline-none transition"
+                className="w-full px-3.5 py-3 rounded-xl bg-[#F5F4F0] focus:bg-white border border-black/[0.08] focus:border-[#1D6F52] text-[1rem] text-[#18181B] placeholder:text-zinc-500 outline-none transition"
               />
 
               <div className="relative">
@@ -152,7 +152,7 @@ const InlineCredentialCard: React.FC<{
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="Password (locked on this device)"
-                  className="w-full pl-3.5 pr-12 py-3 rounded-xl bg-[#F5F4F0] focus:bg-white border border-black/[0.08] focus:border-[#1D6F52] text-[16px] text-[#18181B] placeholder:text-zinc-500 outline-none transition"
+                  className="w-full pl-3.5 pr-12 py-3 rounded-xl bg-[#F5F4F0] focus:bg-white border border-black/[0.08] focus:border-[#1D6F52] text-[1rem] text-[#18181B] placeholder:text-zinc-500 outline-none transition"
                 />
                 <button
                   type="button"
@@ -165,7 +165,7 @@ const InlineCredentialCard: React.FC<{
               </div>
             </div>
 
-            <label className="flex items-center gap-2.5 text-[13.5px] text-zinc-700 cursor-pointer select-none pt-0.5 min-h-[44px]">
+            <label className="flex items-center gap-2.5 text-[0.84375rem] text-zinc-700 cursor-pointer select-none pt-0.5 min-h-[44px]">
               <input
                 type="checkbox"
                 checked={rememberSession}
@@ -180,14 +180,14 @@ const InlineCredentialCard: React.FC<{
                 type="button"
                 disabled={submitting}
                 onClick={() => void submitDecision({ decision: 'reject', rememberSession: false })}
-                className="min-h-[46px] px-3 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] disabled:opacity-50 text-[#18181B] text-[14.5px] font-semibold whitespace-nowrap transition"
+                className="min-h-[46px] px-3 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] disabled:opacity-50 text-[#18181B] text-[0.90625rem] font-semibold whitespace-nowrap transition"
               >
                 No, cancel
               </button>
               <button
                 type="submit"
                 disabled={!canSubmit}
-                className="min-h-[46px] px-3 rounded-full bg-[#18181B] hover:bg-[#1D6F52] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[14.5px] font-semibold whitespace-nowrap shadow-[0_4px_14px_rgba(24,24,27,0.18)] transition"
+                className="min-h-[46px] px-3 rounded-full bg-[#18181B] hover:bg-[#1D6F52] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[0.90625rem] font-semibold whitespace-nowrap shadow-[0_4px_14px_rgba(24,24,27,0.18)] transition"
               >
                 {submitting ? 'Signing in…' : 'Yes, sign in'}
               </button>
@@ -204,7 +204,7 @@ const InlineCredentialCard: React.FC<{
                     credentialPromptId: card.id,
                   })
                 }
-                className="w-full min-h-[44px] px-3 rounded-full bg-[#EEF6F1] hover:bg-[#DFEFE5] disabled:opacity-50 disabled:cursor-not-allowed text-[#0F4D36] text-[13.5px] font-semibold transition"
+                className="w-full min-h-[44px] px-3 rounded-full bg-[#EEF6F1] hover:bg-[#DFEFE5] disabled:opacity-50 disabled:cursor-not-allowed text-[#0F4D36] text-[0.84375rem] font-semibold transition"
               >
                 Or sign in on {card.siteName}’s website (no password in Haven)
               </button>
@@ -212,7 +212,7 @@ const InlineCredentialCard: React.FC<{
           </form>
         ) : !isSaveMode && card.status === 'pending' ? (
           <div className="space-y-3">
-            <div className="space-y-2 text-[14px]">
+            <div className="space-y-2 text-[0.875rem]">
               {card.actionSummary?.trim() && (
                 <div className="flex items-baseline justify-between gap-3">
                   <span className="text-zinc-600 shrink-0">Purpose</span>
@@ -250,7 +250,7 @@ const InlineCredentialCard: React.FC<{
                 type="button"
                 disabled={submitting}
                 onClick={() => void submitDecision({ decision: 'reject', rememberSession: false })}
-                className="min-h-[46px] px-3 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] disabled:opacity-50 text-[#18181B] text-[14.5px] font-semibold whitespace-nowrap transition"
+                className="min-h-[46px] px-3 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] disabled:opacity-50 text-[#18181B] text-[0.90625rem] font-semibold whitespace-nowrap transition"
               >
                 No, cancel
               </button>
@@ -258,7 +258,7 @@ const InlineCredentialCard: React.FC<{
                 type="button"
                 disabled={submitting}
                 onClick={() => void submitDecision({ decision: 'approve', rememberSession: true })}
-                className="min-h-[46px] px-3 rounded-full bg-[#18181B] hover:bg-[#1D6F52] disabled:opacity-50 text-white text-[14.5px] font-semibold whitespace-nowrap shadow-[0_4px_14px_rgba(24,24,27,0.18)] transition flex items-center justify-center gap-1.5"
+                className="min-h-[46px] px-3 rounded-full bg-[#18181B] hover:bg-[#1D6F52] disabled:opacity-50 text-white text-[0.90625rem] font-semibold whitespace-nowrap shadow-[0_4px_14px_rgba(24,24,27,0.18)] transition flex items-center justify-center gap-1.5"
               >
                 <Check className="w-4 h-4 stroke-[2.3] shrink-0" />
                 <span>
@@ -272,12 +272,12 @@ const InlineCredentialCard: React.FC<{
             </div>
           </div>
         ) : card.status === 'approved' ? (
-          <div className="inline-flex items-center gap-1.5 text-[13.5px] font-semibold text-[#174A38]">
+          <div className="inline-flex items-center gap-1.5 text-[0.84375rem] font-semibold text-[#174A38]">
             <CheckCircle2 className="w-4 h-4" />
             <span>Signed in safely · Password stays private on your device</span>
           </div>
         ) : (
-          <div className="inline-flex items-center gap-1.5 text-[13.5px] text-zinc-600 font-medium">
+          <div className="inline-flex items-center gap-1.5 text-[0.84375rem] text-zinc-600 font-medium">
             <X className="w-4 h-4" />
             <span>Cancelled · Nothing entered</span>
           </div>
@@ -367,17 +367,17 @@ const InlineTwoFactorCard: React.FC<{
           <ShieldCheck className="w-5 h-5" />
         </div>
         <div className="min-w-0 flex-1">
-          <div className="flex items-center flex-wrap gap-1.5 text-[11.5px] font-medium text-zinc-400">
+          <div className="flex items-center flex-wrap gap-1.5 text-[0.71875rem] font-medium text-zinc-400">
             <span className="inline-flex items-center gap-1 text-zinc-500">
               <Lock className="w-3 h-3 text-[#1D6F52]" />
               <span className="truncate">{card.domain}</span>
             </span>
             <span className="text-zinc-300">·</span>
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#ECF6F0] text-[#1D6F52] text-[10.5px] font-semibold">
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#ECF6F0] text-[#1D6F52] text-[0.65625rem] font-semibold">
               Private · Never saved
             </span>
           </div>
-          <h3 className="text-[15.5px] font-semibold tracking-[-0.015em] text-[#18181B] mt-0.5">
+          <h3 className="text-[0.96875rem] font-semibold tracking-[-0.015em] text-[#18181B] mt-0.5">
             {card.siteName} {isPushMode ? 'verification' : 'security code'}
           </h3>
         </div>
@@ -386,7 +386,7 @@ const InlineTwoFactorCard: React.FC<{
       <div className="px-5 py-4 space-y-3.5">
         {card.status === 'pending' ? (
           <form onSubmit={handleSubmitCode} className="space-y-3.5">
-            <p className="text-[13.5px] text-zinc-600 leading-relaxed">{card.promptText}</p>
+            <p className="text-[0.84375rem] text-zinc-600 leading-relaxed">{card.promptText}</p>
 
             {isPushMode && !showCodeOnPush ? (
               <div className="space-y-2.5">
@@ -394,7 +394,7 @@ const InlineTwoFactorCard: React.FC<{
                   type="button"
                   disabled={submitting}
                   onClick={handleApprovedPush}
-                  className="w-full min-h-[48px] px-4 rounded-2xl bg-[#1D6F52] hover:bg-[#175941] disabled:opacity-60 text-white text-[14.5px] font-semibold flex items-center justify-center gap-2 shadow-sm transition"
+                  className="w-full min-h-[48px] px-4 rounded-2xl bg-[#1D6F52] hover:bg-[#175941] disabled:opacity-60 text-white text-[0.90625rem] font-semibold flex items-center justify-center gap-2 shadow-sm transition"
                 >
                   {submitting ? (
                     <>
@@ -415,7 +415,7 @@ const InlineTwoFactorCard: React.FC<{
                     setShowCodeOnPush(true);
                     setTimeout(() => otpInputRef.current?.focus(), 60);
                   }}
-                  className="w-full py-1.5 text-[12.5px] font-medium text-zinc-500 hover:text-[#18181B] transition"
+                  className="w-full py-1.5 text-[0.78125rem] font-medium text-zinc-500 hover:text-[#18181B] transition"
                 >
                   Or enter a security code instead
                 </button>
@@ -440,7 +440,7 @@ const InlineTwoFactorCard: React.FC<{
                       onBlur={() => setFocused(false)}
                       onChange={(e) => handleOtpChange(e.target.value)}
                       disabled={submitting}
-                      className="absolute inset-0 w-full h-full opacity-0 cursor-text z-10 text-[16px]"
+                      className="absolute inset-0 w-full h-full opacity-0 cursor-text z-10 text-[1rem]"
                     />
                     <div className="flex items-center justify-between gap-1.5">
                       {slots.map((idx) => {
@@ -454,7 +454,7 @@ const InlineTwoFactorCard: React.FC<{
                               </span>
                             )}
                             <div
-                              className={`flex-1 h-[54px] rounded-2xl border flex items-center justify-center font-mono text-[22px] font-semibold transition-all ${
+                              className={`flex-1 h-[54px] rounded-2xl border flex items-center justify-center font-mono text-[1.375rem] font-semibold transition-all ${
                                 isActive
                                   ? 'bg-white border-[#1D6F52] ring-2 ring-[#1D6F52]/15 text-[#18181B] shadow-xs'
                                   : char
@@ -485,11 +485,11 @@ const InlineTwoFactorCard: React.FC<{
                     onChange={(e) => handleOtpChange(e.target.value)}
                     disabled={submitting}
                     placeholder="Enter security code"
-                    className="w-full h-[52px] px-4 rounded-2xl bg-[#F5F4F0] focus:bg-white border border-black/[0.08] focus:border-[#1D6F52] focus:ring-2 focus:ring-[#1D6F52]/15 text-center font-mono text-[19px] font-semibold tracking-[0.2em] text-[#18181B] placeholder:text-zinc-400 placeholder:tracking-normal placeholder:font-sans placeholder:text-[14px] outline-none transition"
+                    className="w-full h-[52px] px-4 rounded-2xl bg-[#F5F4F0] focus:bg-white border border-black/[0.08] focus:border-[#1D6F52] focus:ring-2 focus:ring-[#1D6F52]/15 text-center font-mono text-[1.1875rem] font-semibold tracking-[0.2em] text-[#18181B] placeholder:text-zinc-400 placeholder:tracking-normal placeholder:font-sans placeholder:text-[0.875rem] outline-none transition"
                   />
                 )}
 
-                <div className="flex items-center justify-between pt-0.5 text-[11.5px] text-zinc-500">
+                <div className="flex items-center justify-between pt-0.5 text-[0.71875rem] text-zinc-500">
                   <button
                     type="button"
                     onClick={() => setMasked((m) => !m)}
@@ -515,7 +515,7 @@ const InlineTwoFactorCard: React.FC<{
                     type="button"
                     disabled={submitting}
                     onClick={() => setShowCodeOnPush(false)}
-                    className="w-full pt-0.5 text-[12px] font-medium text-[#1D6F52] hover:underline transition text-left"
+                    className="w-full pt-0.5 text-[0.75rem] font-medium text-[#1D6F52] hover:underline transition text-left"
                   >
                     ← Back to phone approval
                   </button>
@@ -524,17 +524,17 @@ const InlineTwoFactorCard: React.FC<{
             )}
 
             {errorText && (
-              <div className="rounded-xl bg-rose-50 border border-rose-200/80 px-3 py-2 text-[12px] font-medium text-rose-700">
+              <div className="rounded-xl bg-rose-50 border border-rose-200/80 px-3 py-2 text-[0.75rem] font-medium text-rose-700">
                 {errorText}
               </div>
             )}
 
-            <div className="rounded-xl bg-[#F7F8F6] border border-black/[0.05] px-3 py-2 flex items-center gap-2 text-[11.5px] text-zinc-500">
+            <div className="rounded-xl bg-[#F7F8F6] border border-black/[0.05] px-3 py-2 flex items-center gap-2 text-[0.71875rem] text-zinc-500">
               <KeyRound className="w-3.5 h-3.5 text-[#1D6F52] shrink-0" />
               <span>Typed directly into your private browser · Never logged or sent to AI</span>
             </div>
 
-            <label className="flex items-center gap-2.5 min-h-[40px] text-[13px] text-zinc-700 cursor-pointer select-none">
+            <label className="flex items-center gap-2.5 min-h-[40px] text-[0.8125rem] text-zinc-700 cursor-pointer select-none">
               <input
                 type="checkbox"
                 checked={trustDevice}
@@ -551,14 +551,14 @@ const InlineTwoFactorCard: React.FC<{
                   type="button"
                   disabled={submitting}
                   onClick={handleCancel}
-                  className="min-h-[46px] px-3 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] disabled:opacity-50 text-[#18181B] text-[14px] font-semibold transition"
+                  className="min-h-[46px] px-3 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] disabled:opacity-50 text-[#18181B] text-[0.875rem] font-semibold transition"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={!code.trim() || submitting}
-                  className="min-h-[46px] px-3 rounded-full bg-[#18181B] hover:bg-[#1D6F52] disabled:bg-black/[0.1] disabled:text-zinc-500 text-white text-[14px] font-semibold inline-flex items-center justify-center gap-1.5 transition"
+                  className="min-h-[46px] px-3 rounded-full bg-[#18181B] hover:bg-[#1D6F52] disabled:bg-black/[0.1] disabled:text-zinc-500 text-white text-[0.875rem] font-semibold inline-flex items-center justify-center gap-1.5 transition"
                 >
                   {submitting ? (
                     <>
@@ -575,19 +575,19 @@ const InlineTwoFactorCard: React.FC<{
                 type="button"
                 disabled={submitting}
                 onClick={handleCancel}
-                className="w-full min-h-[42px] px-3 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] disabled:opacity-50 text-[#18181B] text-[13.5px] font-semibold transition"
+                className="w-full min-h-[42px] px-3 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] disabled:opacity-50 text-[#18181B] text-[0.84375rem] font-semibold transition"
               >
                 Cancel sign-in
               </button>
             )}
           </form>
         ) : card.status === 'submitted' ? (
-          <div className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-[#1D6F52]">
+          <div className="inline-flex items-center gap-1.5 text-[0.78125rem] font-medium text-[#1D6F52]">
             <CheckCircle2 className="w-4 h-4" />
             <span>Verified privately · Never saved or shared with AI</span>
           </div>
         ) : (
-          <div className="inline-flex items-center gap-1.5 text-[12.5px] text-zinc-400">
+          <div className="inline-flex items-center gap-1.5 text-[0.78125rem] text-zinc-400">
             <X className="w-4 h-4" />
             <span>Verification cancelled</span>
           </div>
@@ -695,7 +695,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
         <div className="relative max-w-[82%] sm:max-w-[72%]">
           <div
             className={`${cornerClass} bg-[#18181B] text-[#FAFAFA] px-4 py-2.5 ${
-              largeText ? 'text-[18px] leading-[1.5]' : 'text-[15.5px] leading-[1.46]'
+              largeText ? 'text-[1.125rem] leading-[1.5]' : 'text-[0.96875rem] leading-[1.46]'
             } break-words [overflow-wrap:anywhere] shadow-[0_1px_2px_rgba(24,24,27,0.12)]`}
           >
             <RichText text={message.text} />
@@ -703,7 +703,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
           {message.reaction && (
             <span
               title={`${assistantName} reacted ${message.reaction}`}
-              className="animate-msg absolute -bottom-2.5 -left-2 inline-flex items-center justify-center h-[22px] min-w-[22px] px-1.5 rounded-full bg-white border border-black/[0.08] shadow-[0_2px_8px_rgba(24,24,27,0.12)] text-[11.5px] leading-none select-none"
+              className="animate-msg absolute -bottom-2.5 -left-2 inline-flex items-center justify-center h-[22px] min-w-[22px] px-1.5 rounded-full bg-white border border-black/[0.08] shadow-[0_2px_8px_rgba(24,24,27,0.12)] text-[0.71875rem] leading-none select-none"
             >
               {message.reaction}
             </span>
@@ -712,7 +712,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
         {isLastInGroup && (
           <span
             className={`${message.reaction ? 'mt-2.5' : 'mt-1'} mr-1.5 ${
-              largeText ? 'text-[13px]' : 'text-[12px]'
+              largeText ? 'text-[0.8125rem]' : 'text-[0.75rem]'
             } text-zinc-600 tabular-nums select-none`}
           >
             {time}
@@ -806,7 +806,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
     <div className={`animate-msg ${isFirstInGroup ? 'mt-4' : 'mt-1'}`}>
       {message.isProactive && (
         <div
-          className={`ml-[40px] mb-1 inline-flex items-center gap-1.5 text-[12px] font-semibold ${
+          className={`ml-[40px] mb-1 inline-flex items-center gap-1.5 text-[0.75rem] font-semibold ${
             isIgnoredProactive ? 'text-zinc-500' : 'text-[#174A38]'
           }`}
         >
@@ -829,7 +829,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
           {message.text && (
             <div
               className={`inline-block max-w-full ${havenCorner} bg-[#F1F0EB] px-4 py-2.5 ${
-                largeText ? 'text-[18px] leading-[1.52]' : 'text-[15.5px] leading-[1.48]'
+                largeText ? 'text-[1.125rem] leading-[1.52]' : 'text-[0.96875rem] leading-[1.48]'
               } text-[#18181B] break-words [overflow-wrap:anywhere] transition-opacity ${
                 isIgnoredProactive ? 'opacity-65' : ''
               }`}
@@ -854,7 +854,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                     key={`${upd.id}-${i}`}
                     type="button"
                     onClick={() => onOpenMemory?.(upd.id)}
-                    className="min-h-[44px] sm:min-h-[34px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#EEF6F1] hover:bg-[#DFEFE5] text-[#174A38] text-[12.5px] font-medium transition max-w-full"
+                    className="min-h-[44px] sm:min-h-[34px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#EEF6F1] hover:bg-[#DFEFE5] text-[#174A38] text-[0.78125rem] font-medium transition max-w-full"
                     title="View saved detail"
                   >
                     <Sparkles className="w-3 h-3 shrink-0 text-[#1D6F52]" />
@@ -888,7 +888,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                     title={action.kind === 'prompt' ? action.prompt || action.label : undefined}
                     onClick={() => void triggerProactiveAction(action.id)}
                     className={`min-h-[44px] sm:min-h-[36px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full transition active:scale-[0.98] disabled:opacity-60 ${styleClass} ${
-                      largeText ? 'text-[15px]' : 'text-[13.5px]'
+                      largeText ? 'text-[0.9375rem]' : 'text-[0.84375rem]'
                     }`}
                   >
                     {isBusy ? (
@@ -905,14 +905,14 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
 
           {/* Resolved Proactive Action Status Pill */}
           {isActedProactive && message.proactiveActionState?.chosenLabel && (
-            <div className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-[#174A38] pt-0.5">
+            <div className="inline-flex items-center gap-1.5 text-[0.78125rem] font-medium text-[#174A38] pt-0.5">
               <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-[#1D6F52]" />
               <span>{message.proactiveActionState.chosenLabel}</span>
             </div>
           )}
 
           {isIgnoredProactive && (
-            <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[12.5px] text-zinc-500">
+            <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[0.78125rem] text-zinc-500">
               <span className="inline-flex items-center gap-1 font-medium">
                 <X className="w-3.5 h-3.5 shrink-0" />
                 <span>Ignored</span>
@@ -950,7 +950,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                     type="button"
                     onClick={() => onQuickReply(replyText)}
                     className={`min-h-[44px] sm:min-h-[38px] px-3.5 py-1.5 rounded-full bg-white hover:bg-[#EEF6F1] border border-black/[0.11] hover:border-[#146C4B]/40 text-[#18181B] hover:text-[#174A38] font-semibold transition active:scale-[0.98] shadow-[0_1px_2px_rgba(24,24,27,0.05)] ${
-                      largeText ? 'text-[15px]' : 'text-[13.5px]'
+                      largeText ? 'text-[0.9375rem]' : 'text-[0.84375rem]'
                     }`}
                   >
                     {replyText}
@@ -973,7 +973,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                     setSharingLoc(false);
                   }
                 }}
-                className="inline-flex items-center gap-2 min-h-[44px] px-4 rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:opacity-60 text-white text-[14px] font-semibold shadow-sm transition active:scale-[0.98]"
+                className="inline-flex items-center gap-2 min-h-[44px] px-4 rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:opacity-60 text-white text-[0.875rem] font-semibold shadow-sm transition active:scale-[0.98]"
               >
                 {sharingLoc ? (
                   <>
@@ -1017,18 +1017,18 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                     <ConnectorIcon id={card.connectorId} className="w-5 h-5" />
                   </div>
                   <div className="min-w-0">
-                    <h3 className="text-[15.5px] font-semibold tracking-[-0.015em] text-[#18181B]">
+                    <h3 className="text-[0.96875rem] font-semibold tracking-[-0.015em] text-[#18181B]">
                       Connect {card.name}
                     </h3>
-                    <p className="text-[12px] text-zinc-500 mt-0.5">{card.providerLabel}</p>
+                    <p className="text-[0.75rem] text-zinc-500 mt-0.5">{card.providerLabel}</p>
                   </div>
                 </div>
 
-                <p className="text-[13.5px] text-zinc-600 leading-relaxed">
+                <p className="text-[0.84375rem] text-zinc-600 leading-relaxed">
                   {card.permissionSummary.replace(/\bHaven\b/g, assistantName)}
                 </p>
 
-                <div className="inline-flex items-center gap-1.5 text-[11.5px] text-[#1D6F52] font-medium">
+                <div className="inline-flex items-center gap-1.5 text-[0.71875rem] text-[#1D6F52] font-medium">
                   <Lock className="w-3 h-3" />
                   <span>{card.accessLevel}</span>
                 </div>
@@ -1047,7 +1047,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                           setConnectSubmitting(false);
                         }
                       }}
-                      className="w-full min-h-[46px] px-4 rounded-full bg-[#18181B] hover:bg-[#146C4B] disabled:opacity-50 disabled:cursor-not-allowed active:scale-[0.99] text-white text-[14.5px] font-semibold shadow-[0_4px_14px_rgba(24,24,27,0.16)] transition"
+                      className="w-full min-h-[46px] px-4 rounded-full bg-[#18181B] hover:bg-[#146C4B] disabled:opacity-50 disabled:cursor-not-allowed active:scale-[0.99] text-white text-[0.90625rem] font-semibold shadow-[0_4px_14px_rgba(24,24,27,0.16)] transition"
                     >
                       Connect {card.name}
                     </button>
@@ -1063,18 +1063,18 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                           setConnectSubmitting(false);
                         }
                       }}
-                      className="w-full min-h-[44px] rounded-full text-[13.5px] font-medium text-zinc-600 hover:text-zinc-900 hover:bg-[#F5F4F0] disabled:opacity-50 disabled:cursor-not-allowed transition"
+                      className="w-full min-h-[44px] rounded-full text-[0.84375rem] font-medium text-zinc-600 hover:text-zinc-900 hover:bg-[#F5F4F0] disabled:opacity-50 disabled:cursor-not-allowed transition"
                     >
                       Not now
                     </button>
                   </div>
                 ) : card.status === 'connected' ? (
-                  <div className="pt-2 border-t border-black/[0.05] inline-flex items-center gap-1.5 text-[12.5px] font-medium text-[#1D6F52]">
+                  <div className="pt-2 border-t border-black/[0.05] inline-flex items-center gap-1.5 text-[0.78125rem] font-medium text-[#1D6F52]">
                     <CheckCircle2 className="w-4 h-4" />
                     <span>{card.name} connected privately</span>
                   </div>
                 ) : (
-                  <div className="pt-2 border-t border-black/[0.05] text-[12.5px] text-zinc-400">
+                  <div className="pt-2 border-t border-black/[0.05] text-[0.78125rem] text-zinc-400">
                     Skipped for now
                   </div>
                 )}
@@ -1096,7 +1096,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                 <button
                   type="button"
                   onClick={() => setExpandedCard(true)}
-                  className="inline-flex items-center gap-1.5 max-w-full min-h-[44px] px-3.5 rounded-full bg-[#F5F4F0] hover:bg-[#ECEAE3] text-[13px] text-zinc-600 hover:text-zinc-900 transition"
+                  className="inline-flex items-center gap-1.5 max-w-full min-h-[44px] px-3.5 rounded-full bg-[#F5F4F0] hover:bg-[#ECEAE3] text-[0.8125rem] text-zinc-600 hover:text-zinc-900 transition"
                 >
                   <Lock className="w-3 h-3 text-[#1D6F52] shrink-0" />
                   <span className="truncate">
@@ -1118,7 +1118,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                     <div className="flex items-center justify-between px-3.5 py-2 bg-white/95 backdrop-blur-sm border-b border-black/[0.05]">
                       <div className="flex items-center gap-1.5 min-w-0">
                         <Lock className="w-3 h-3 text-[#1D6F52] shrink-0" />
-                        <span className="text-[12px] font-medium text-zinc-700 truncate">
+                        <span className="text-[0.75rem] font-medium text-zinc-700 truncate">
                           {prettyHost(message.frame.url)}
                         </span>
                       </div>
@@ -1130,13 +1130,13 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                               e.stopPropagation();
                               setExpandedCard(false);
                             }}
-                            className="min-h-[44px] px-2.5 text-[13px] font-medium text-zinc-500 hover:text-zinc-900 transition"
+                            className="min-h-[44px] px-2.5 text-[0.8125rem] font-medium text-zinc-500 hover:text-zinc-900 transition"
                           >
                             Hide
                           </button>
                         )}
                         {!isFinished && (
-                          <span className="inline-flex items-center gap-0.5 text-[11.5px] font-medium text-zinc-400 group-hover:text-zinc-900 transition">
+                          <span className="inline-flex items-center gap-0.5 text-[0.71875rem] font-medium text-zinc-400 group-hover:text-zinc-900 transition">
                             <span>Watch live</span>
                             <ArrowUpRight className="w-3 h-3" />
                           </span>
@@ -1157,7 +1157,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                 {message.browserSteps && (
                   <div className="px-4 py-3 space-y-2 bg-white">
                     {message.browserSteps.map((step) => (
-                      <div key={step.id} className="flex items-center justify-between gap-3 text-[12.5px]">
+                      <div key={step.id} className="flex items-center justify-between gap-3 text-[0.78125rem]">
                         <div className="flex items-center gap-2 min-w-0">
                           {step.status === 'running' && (
                             <Loader2 className="w-3.5 h-3.5 text-[#1D6F52] animate-spin shrink-0" />
@@ -1179,7 +1179,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                           </span>
                         </div>
                         {step.privacyTag && (
-                          <span className="shrink-0 inline-flex items-center gap-1 text-[11px] text-[#1D6F52] font-medium">
+                          <span className="shrink-0 inline-flex items-center gap-1 text-[0.6875rem] text-[#1D6F52] font-medium">
                             <Lock className="w-2.5 h-2.5" />
                             {step.privacyTag}
                           </span>
@@ -1199,7 +1199,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                           onOpenBrowser(message.frame, true);
                         }
                       }}
-                      className="w-full min-h-[48px] px-4 rounded-full bg-[#146C4B] hover:bg-[#0F553B] text-white text-[14.5px] font-semibold shadow-sm flex items-center justify-center gap-2 transition active:scale-[0.985]"
+                      className="w-full min-h-[48px] px-4 rounded-full bg-[#146C4B] hover:bg-[#0F553B] text-white text-[0.90625rem] font-semibold shadow-sm flex items-center justify-center gap-2 transition active:scale-[0.985]"
                     >
                       <Lock className="w-4 h-4 shrink-0" />
                       <span>Sign in on {message.manualSignInSite.siteName}</span>
@@ -1221,17 +1221,17 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
               <div className="rounded-[24px] bg-white border border-black/[0.08] shadow-[0_14px_38px_-14px_rgba(24,24,27,0.13)] overflow-hidden">
                 <div className="px-5 pt-4 pb-3.5 flex items-start justify-between gap-4 border-b border-black/[0.06]">
                   <div className="min-w-0">
-                    <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-zinc-400">
+                    <div className="flex items-center gap-1.5 text-[0.71875rem] font-medium text-zinc-400">
                       <Lock className="w-3 h-3 text-[#1D6F52]" />
                       <span>{appr.merchantOrSite}</span>
                     </div>
-                    <h3 className="text-[16px] font-semibold tracking-[-0.015em] text-[#18181B] mt-0.5">
+                    <h3 className="text-[1rem] font-semibold tracking-[-0.015em] text-[#18181B] mt-0.5">
                       {appr.title}
                     </h3>
                   </div>
                   {isRealPayment && appr.amount && (
                     <div className="text-right shrink-0">
-                      <div className="text-[20px] font-semibold tracking-[-0.025em] text-[#18181B] tabular-nums leading-none mt-1">
+                      <div className="text-[1.25rem] font-semibold tracking-[-0.025em] text-[#18181B] tabular-nums leading-none mt-1">
                         {appr.amount}
                       </div>
                     </div>
@@ -1255,14 +1255,14 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                   <div className="px-5 py-3.5 space-y-2.5">
                     {appr.details.map((row, idx) =>
                       row.label === 'Message' || row.value.length > 52 ? (
-                        <div key={idx} className="space-y-1 text-[13.5px]">
+                        <div key={idx} className="space-y-1 text-[0.84375rem]">
                           <div className="text-zinc-500 font-medium">{row.label}</div>
                           <div className="rounded-xl bg-[#F7F5F0] border border-black/[0.05] px-3 py-2 text-[#18181B] leading-relaxed whitespace-pre-wrap">
                             {row.value}
                           </div>
                         </div>
                       ) : (
-                        <div key={idx} className="flex items-baseline justify-between gap-6 text-[13.5px]">
+                        <div key={idx} className="flex items-baseline justify-between gap-6 text-[0.84375rem]">
                           <span className="text-zinc-500 shrink-0">{row.label}</span>
                           <span className="text-[#18181B] font-medium text-right">{row.value}</span>
                         </div>
@@ -1288,7 +1288,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                               setApprovalSubmitting(false);
                             }
                           }}
-                          className="min-h-[46px] px-3 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] disabled:opacity-50 text-[#18181B] text-[14.5px] font-semibold transition"
+                          className="min-h-[46px] px-3 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] disabled:opacity-50 text-[#18181B] text-[0.90625rem] font-semibold transition"
                         >
                           No, cancel
                         </button>
@@ -1305,7 +1305,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                               setApprovalSubmitting(false);
                             }
                           }}
-                          className="min-h-[46px] px-3 rounded-full bg-[#18181B] hover:bg-[#1D6F52] disabled:opacity-50 active:scale-[0.99] text-white text-[14.5px] font-semibold tracking-[-0.01em] shadow-[0_4px_14px_rgba(24,24,27,0.2)] transition flex items-center justify-center gap-1.5"
+                          className="min-h-[46px] px-3 rounded-full bg-[#18181B] hover:bg-[#1D6F52] disabled:opacity-50 active:scale-[0.99] text-white text-[0.90625rem] font-semibold tracking-[-0.01em] shadow-[0_4px_14px_rgba(24,24,27,0.2)] transition flex items-center justify-center gap-1.5"
                         >
                           <Check className="w-4 h-4 stroke-[2.2]" />
                           <span>
@@ -1318,7 +1318,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                         </button>
                       </div>
                       {appr.screenshotDataUrl && (
-                        <div className="flex items-center justify-center text-[12.5px] text-zinc-500 pt-0.5">
+                        <div className="flex items-center justify-center text-[0.78125rem] text-zinc-500 pt-0.5">
                           <button
                             type="button"
                             onClick={() => onOpenBrowser(undefined, true)}
@@ -1330,7 +1330,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                       )}
                     </div>
                   ) : (
-                    <div className="pt-2 border-t border-black/[0.05] flex items-center justify-between text-[13px]">
+                    <div className="pt-2 border-t border-black/[0.05] flex items-center justify-between text-[0.8125rem]">
                       {appr.status === 'approved' ? (
                         <span className="inline-flex items-center gap-1.5 text-[#1D6F52] font-semibold">
                           <CheckCircle2 className="w-4 h-4" />
@@ -1357,11 +1357,11 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                   <span className="h-5 w-5 rounded-full bg-[#1D6F52] text-white flex items-center justify-center shrink-0">
                     <Check className="w-3 h-3 stroke-[2.75]" />
                   </span>
-                  <span className="text-[14.5px] font-semibold tracking-[-0.015em] text-[#18181B]">
+                  <span className="text-[0.90625rem] font-semibold tracking-[-0.015em] text-[#18181B]">
                     {message.receipt.title}
                   </span>
                 </div>
-                <span className="font-mono text-[12px] font-medium text-zinc-600 bg-[#F4F3EE] px-2.5 py-1 rounded-full">
+                <span className="font-mono text-[0.75rem] font-medium text-zinc-600 bg-[#F4F3EE] px-2.5 py-1 rounded-full">
                   {message.receipt.confirmationCode}
                 </span>
               </div>
@@ -1370,8 +1370,8 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                 <div className="grid grid-cols-2 gap-x-6 gap-y-3">
                   {message.receipt.items.map((it, i) => (
                     <div key={i}>
-                      <div className="text-[11px] text-zinc-400">{it.label}</div>
-                      <div className="text-[13.5px] font-medium text-[#18181B] mt-0.5 tabular-nums">
+                      <div className="text-[0.6875rem] text-zinc-400">{it.label}</div>
+                      <div className="text-[0.84375rem] font-medium text-[#18181B] mt-0.5 tabular-nums">
                         {it.value}
                       </div>
                     </div>
@@ -1388,7 +1388,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                       alt="Confirmation screen"
                       className="w-full max-h-44 object-cover object-top transition duration-300 group-hover:scale-[1.01]"
                     />
-                    <div className="absolute bottom-2.5 right-2.5 px-2.5 py-1 rounded-full bg-black/70 backdrop-blur-md text-white text-[11px] font-medium">
+                    <div className="absolute bottom-2.5 right-2.5 px-2.5 py-1 rounded-full bg-black/70 backdrop-blur-md text-white text-[0.6875rem] font-medium">
                       View receipt
                     </div>
                   </div>
@@ -1397,7 +1397,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                 <button
                   type="button"
                   onClick={onOpenPrivacy}
-                  className="w-full min-h-[44px] pt-3 border-t border-black/[0.06] flex items-center justify-between text-[13px] text-zinc-600 hover:text-zinc-900 transition text-left"
+                  className="w-full min-h-[44px] pt-3 border-t border-black/[0.06] flex items-center justify-between text-[0.8125rem] text-zinc-600 hover:text-zinc-900 transition text-left"
                 >
                   <span className="inline-flex items-center gap-1.5">
                     <Lock className="w-3 h-3 text-[#1D6F52]" />
@@ -1413,14 +1413,14 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
 
       {isLastInGroup && !hasRichAttachment && (
         <div className="ml-[40px] mt-1.5 flex items-center gap-3 select-none">
-          <span className={`${largeText ? 'text-[13px]' : 'text-[12px]'} text-zinc-600 tabular-nums`}>
+          <span className={`${largeText ? 'text-[0.8125rem]' : 'text-[0.75rem]'} text-zinc-600 tabular-nums`}>
             {time}
           </span>
           {message.text && message.text.length >= 24 && !message.id.startsWith('welcome-') && (
             <button
               type="button"
               onClick={() => void handleCopyReply()}
-              className="h-[44px] inline-flex items-center gap-1.5 px-3.5 rounded-full bg-[#F5F4F0] hover:bg-[#EAE8E0] text-zinc-700 text-[13px] font-semibold transition"
+              className="h-[44px] inline-flex items-center gap-1.5 px-3.5 rounded-full bg-[#F5F4F0] hover:bg-[#EAE8E0] text-zinc-700 text-[0.8125rem] font-semibold transition"
               aria-label="Copy reply"
             >
               {copiedText ? (

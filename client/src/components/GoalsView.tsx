@@ -384,7 +384,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
 
           <div className="flex-1 min-w-0 space-y-2">
             {/* Clean metadata line (plain text, zero pill clutter) */}
-            <div className="flex items-center gap-2 flex-wrap text-[12.5px] font-medium text-zinc-500">
+            <div className="flex items-center gap-2 flex-wrap text-[0.78125rem] font-medium text-zinc-500">
               <span className="inline-flex items-center gap-1 text-[#174A38]">
                 <AreaIcon className="w-3.5 h-3.5 shrink-0" />
                 <span>{areaDisp.label}</span>
@@ -405,14 +405,14 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
               <h3
                 className={`font-semibold text-[#18181B] leading-snug break-words ${
                   isDone ? 'line-through text-zinc-500' : ''
-                } ${largeText ? 'text-[17.5px]' : 'text-[16px]'}`}
+                } ${largeText ? 'text-[1.09375rem]' : 'text-[1rem]'}`}
               >
                 {item.title}
               </h3>
               {item.detail && (
                 <p
                   className={`text-zinc-600 mt-1 leading-relaxed break-words ${
-                    largeText ? 'text-[15.5px]' : 'text-[14px]'
+                    largeText ? 'text-[0.96875rem]' : 'text-[0.875rem]'
                   }`}
                 >
                   {item.detail}
@@ -423,14 +423,14 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
             {/* Missing Detail Nudge */}
             {!isDone && item.needsDetail && (
               <div className="rounded-xl bg-amber-50/90 border border-amber-200/70 px-3 py-2.5 flex items-center justify-between gap-2 flex-wrap">
-                <div className="flex items-start gap-1.5 text-[13px] font-medium text-amber-900 min-w-0 flex-1">
+                <div className="flex items-start gap-1.5 text-[0.8125rem] font-medium text-amber-900 min-w-0 flex-1">
                   <HelpCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                   <span className="break-words min-w-0">{item.needsDetail}</span>
                 </div>
                 <button
                   type="button"
                   onClick={() => onStartChatWithPrompt(`About my goal "${item.title}": `)}
-                  className="min-h-[44px] px-3.5 py-2 rounded-xl bg-amber-100/90 hover:bg-amber-200/70 text-[13px] font-semibold text-amber-950 transition"
+                  className="min-h-[44px] px-3.5 py-2 rounded-xl bg-amber-100/90 hover:bg-amber-200/70 text-[0.8125rem] font-semibold text-amber-950 transition"
                 >
                   Reply in chat
                 </button>
@@ -445,7 +445,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                   onClick={() =>
                     launchGoalWorkInChat(`Help me take the next step on my goal: ${item.title}.`)
                   }
-                  className="min-h-[44px] px-4 py-2 rounded-xl bg-[#EEF6F1] hover:bg-[#DDEEE4] text-[#174A38] text-[13.5px] font-semibold inline-flex items-center gap-1.5 transition"
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-[#EEF6F1] hover:bg-[#DDEEE4] text-[#174A38] text-[0.84375rem] font-semibold inline-flex items-center gap-1.5 transition"
                 >
                   <MessageCircle className="w-4 h-4 shrink-0" />
                   <span>Work on this</span>
@@ -461,7 +461,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                       type="button"
                       disabled={isDeleting}
                       onClick={() => setConfirmDeleteId(null)}
-                      className="min-h-[44px] px-3.5 rounded-xl bg-[#F4F3EE] text-zinc-700 text-[13.5px] font-medium disabled:opacity-60"
+                      className="min-h-[44px] px-3.5 rounded-xl bg-[#F4F3EE] text-zinc-700 text-[0.84375rem] font-medium disabled:opacity-60"
                     >
                       Keep
                     </button>
@@ -469,7 +469,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                       type="button"
                       disabled={isDeleting}
                       onClick={() => handleDeleteItem(item.id)}
-                      className="min-h-[44px] px-3.5 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white text-[13.5px] font-semibold transition"
+                      className="min-h-[44px] px-3.5 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white text-[0.84375rem] font-semibold transition"
                     >
                       {isDeleting ? 'Removing…' : 'Remove'}
                     </button>
@@ -515,7 +515,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
         <button
           type="button"
           onClick={onBackToChat}
-          className="min-h-[44px] px-3.5 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] text-[#18181B] font-semibold text-[14.5px] inline-flex items-center gap-1.5 transition shrink-0"
+          className="min-h-[44px] px-3.5 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] text-[#18181B] font-semibold text-[0.90625rem] inline-flex items-center gap-1.5 transition shrink-0"
           aria-label={unreadChat ? 'Back to chat — new message waiting' : 'Back to chat'}
         >
           <ArrowLeft className="w-4 h-4 stroke-[2.2]" />
@@ -527,7 +527,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
 
         <h1
           className={`font-semibold tracking-[-0.02em] text-[#18181B] text-center truncate px-1 ${
-            largeText ? 'text-[18.5px]' : 'text-[17px]'
+            largeText ? 'text-[1.15625rem]' : 'text-[1.0625rem]'
           }`}
         >
           Goals
@@ -538,7 +538,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
 
       <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 pb-[max(1.75rem,env(safe-area-inset-bottom))] space-y-6">
         {actionError && (
-          <div className="rounded-2xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 flex items-center justify-between gap-2 text-[13.5px] font-medium text-rose-800">
+          <div className="rounded-2xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 flex items-center justify-between gap-2 text-[0.84375rem] font-medium text-rose-800">
             <span className="break-words min-w-0 flex-1">{actionError}</span>
             <button
               type="button"
@@ -554,11 +554,11 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
         {/* Section 1: Actual Goals */}
         <section className="space-y-3" aria-label="Your goals">
           <div className="flex items-baseline justify-between gap-2 px-1">
-            <h2 className={`font-semibold text-[#18181B] ${largeText ? 'text-[18px]' : 'text-[16px]'}`}>
+            <h2 className={`font-semibold text-[#18181B] ${largeText ? 'text-[1.125rem]' : 'text-[1rem]'}`}>
               Your goals
             </h2>
             {activeGoals.length > 0 && (
-              <span className="text-[13px] font-medium text-zinc-500 tabular-nums">
+              <span className="text-[0.8125rem] font-medium text-zinc-500 tabular-nums">
                 {activeGoals.length} active
               </span>
             )}
@@ -568,7 +568,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
             <div className="space-y-2.5">{activeGoals.map((item) => renderGoalCard(item))}</div>
           ) : (
             <div className="rounded-[22px] bg-[#FAF9F6] border border-black/[0.07] px-4 py-4">
-              <p className={`text-zinc-700 leading-relaxed ${largeText ? 'text-[16px]' : 'text-[14.5px]'}`}>
+              <p className={`text-zinc-700 leading-relaxed ${largeText ? 'text-[1rem]' : 'text-[0.90625rem]'}`}>
                 No goals saved yet. Pick an area below and we’ll shape one together in chat.
               </p>
             </div>
@@ -580,7 +580,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
               <button
                 type="button"
                 onClick={() => setShowCompleted((v) => !v)}
-                className="w-full min-h-[44px] px-3.5 py-2 rounded-2xl bg-[#FAF9F6] hover:bg-[#F3F1EA] border border-black/[0.06] flex items-center justify-between text-[14px] font-semibold text-zinc-700 transition"
+                className="w-full min-h-[44px] px-3.5 py-2 rounded-2xl bg-[#FAF9F6] hover:bg-[#F3F1EA] border border-black/[0.06] flex items-center justify-between text-[0.875rem] font-semibold text-zinc-700 transition"
                 aria-expanded={showCompleted}
               >
                 <span className="inline-flex items-center gap-2">
@@ -605,10 +605,10 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
         {/* Section 2: Ideas for Goals (Clean Vertical Category List — ZERO Pills, ZERO Text Inputs!) */}
         <section className="space-y-2.5" aria-label="Start a new goal">
           <div className="px-1 space-y-0.5">
-            <h2 className={`font-semibold text-[#18181B] ${largeText ? 'text-[18px]' : 'text-[16px]'}`}>
+            <h2 className={`font-semibold text-[#18181B] ${largeText ? 'text-[1.125rem]' : 'text-[1rem]'}`}>
               Start a new goal
             </h2>
-            <p className={`text-zinc-600 leading-snug ${largeText ? 'text-[15px]' : 'text-[13.5px]'}`}>
+            <p className={`text-zinc-600 leading-snug ${largeText ? 'text-[0.9375rem]' : 'text-[0.84375rem]'}`}>
               Pick a category — we’ll refine it together in chat with {assistantName}.
             </p>
           </div>
@@ -629,14 +629,14 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                   <div className="min-w-0 flex-1">
                     <div
                       className={`font-semibold text-[#18181B] leading-snug ${
-                        largeText ? 'text-[17px]' : 'text-[15.5px]'
+                        largeText ? 'text-[1.0625rem]' : 'text-[0.96875rem]'
                       }`}
                     >
                       {cat.title}
                     </div>
                     <div
                       className={`text-zinc-600 leading-snug mt-0.5 ${
-                        largeText ? 'text-[14.5px]' : 'text-[13px]'
+                        largeText ? 'text-[0.90625rem]' : 'text-[0.8125rem]'
                       }`}
                     >
                       {cat.subtitle}
@@ -670,7 +670,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                 <h2
                   id="goal-starter-sheet-title"
                   className={`font-semibold text-[#18181B] leading-snug ${
-                    largeText ? 'text-[19px]' : 'text-[17.5px]'
+                    largeText ? 'text-[1.1875rem]' : 'text-[1.09375rem]'
                   }`}
                 >
                   {selectedCategory.sheetHeading}
@@ -688,15 +688,15 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
             </div>
 
             <div className="px-5 pb-2 space-y-4">
-              <p className={`text-zinc-700 leading-relaxed ${largeText ? 'text-[16px]' : 'text-[15px]'}`}>
+              <p className={`text-zinc-700 leading-relaxed ${largeText ? 'text-[1rem]' : 'text-[0.9375rem]'}`}>
                 No forms to fill out. We’ll open your chat with {assistantName} so you can describe what you’re aiming for, refine it together, and figure out where to start.
               </p>
 
               <div className="rounded-2xl bg-[#FAF9F6] border border-black/[0.07] px-4 py-3 space-y-1">
-                <div className="text-[12px] font-semibold uppercase tracking-wide text-zinc-500">
+                <div className="text-[0.75rem] font-semibold uppercase tracking-wide text-zinc-500">
                   Your message will start with
                 </div>
-                <p className={`font-medium text-[#18181B] leading-snug ${largeText ? 'text-[16px]' : 'text-[14.5px]'}`}>
+                <p className={`font-medium text-[#18181B] leading-snug ${largeText ? 'text-[1rem]' : 'text-[0.90625rem]'}`}>
                   “{selectedCategory.chatTemplate}…”
                 </p>
               </div>
@@ -706,7 +706,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                   type="button"
                   onClick={handleConfirmStarterSheet}
                   className={`w-full min-h-[50px] px-5 rounded-2xl bg-[#146C4B] hover:bg-[#0F553B] text-white font-semibold inline-flex items-center justify-center gap-2 transition ${
-                    largeText ? 'text-[16.5px]' : 'text-[15.5px]'
+                    largeText ? 'text-[1.03125rem]' : 'text-[0.96875rem]'
                   }`}
                 >
                   <MessageCircle className="w-5 h-5 shrink-0" />
@@ -715,7 +715,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setSelectedCategory(null)}
-                  className="w-full min-h-[44px] px-4 rounded-2xl text-zinc-600 hover:bg-[#F4F3EE] font-medium text-[14.5px] transition"
+                  className="w-full min-h-[44px] px-4 rounded-2xl text-zinc-600 hover:bg-[#F4F3EE] font-medium text-[0.90625rem] transition"
                 >
                   Not now
                 </button>

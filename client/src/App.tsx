@@ -3781,10 +3781,10 @@ export default function App() {
             <HavenAvatar size="lg" styleVariant={profile.avatarStyle} mood="idle" />
           </div>
           <div className="space-y-1.5">
-            <h1 className="font-display font-bold text-[22px] text-[#1C1917]">
+            <h1 className="font-display font-bold text-[1.375rem] text-[#1C1917]">
               Waking up Haven…
             </h1>
-            <p className="text-[15px] text-[#57534E] leading-relaxed">
+            <p className="text-[0.9375rem] text-[#57534E] leading-relaxed">
               Haven is starting up or temporarily unreachable. Tap below to reconnect in a second.
             </p>
           </div>
@@ -3796,7 +3796,7 @@ export default function App() {
               setServerOffline(false);
               setBootstrapTick((t) => t + 1);
             }}
-            className="w-full min-h-[50px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] text-white text-[16px] font-semibold shadow-sm transition"
+            className="w-full min-h-[50px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] text-white text-[1rem] font-semibold shadow-sm transition"
           >
             Reconnect to Haven
           </button>
@@ -3807,7 +3807,7 @@ export default function App() {
                 setApiBase('');
                 window.location.reload();
               }}
-              className="w-full min-h-[44px] text-[14px] font-semibold text-[#146C4B] hover:underline"
+              className="w-full min-h-[44px] text-[0.875rem] font-semibold text-[#146C4B] hover:underline"
             >
               Reset connection settings
             </button>
@@ -3825,8 +3825,8 @@ export default function App() {
           <div className="animate-msg fixed top-3 sm:top-5 left-1/2 -translate-x-1/2 z-[90] w-[calc(100%-24px)] max-w-[390px] rounded-[22px] bg-[#18181B]/95 backdrop-blur-xl text-white px-4 py-3 shadow-[0_20px_50px_rgba(0,0,0,0.34)] border border-white/10 flex items-start gap-3 text-left">
             <HavenAvatar size="sm" styleVariant={profile.avatarStyle} />
             <div className="min-w-0 flex-1">
-              <div className="text-[12px] font-semibold">{toast.title}</div>
-              <p className="text-[13px] text-white/90 leading-snug mt-0.5">{toast.body}</p>
+              <div className="text-[0.75rem] font-semibold">{toast.title}</div>
+              <p className="text-[0.8125rem] text-white/90 leading-snug mt-0.5">{toast.body}</p>
             </div>
           </div>
         )}
@@ -3888,11 +3888,11 @@ export default function App() {
         >
           <HavenAvatar size="sm" styleVariant={profile.avatarStyle} />
           <div className="min-w-0 flex-1">
-            <div className="flex items-center justify-between gap-2 text-[12px]">
+            <div className="flex items-center justify-between gap-2 text-[0.75rem]">
               <span className="font-semibold">{toast.title}</span>
-              <span className="text-white/50 text-[11px]">now</span>
+              <span className="text-white/50 text-[0.6875rem]">now</span>
             </div>
-            <p className="text-[13px] text-white/90 leading-snug line-clamp-2 mt-0.5">{toast.body}</p>
+            <p className="text-[0.8125rem] text-white/90 leading-snug line-clamp-2 mt-0.5">{toast.body}</p>
           </div>
         </button>
       )}
@@ -3909,7 +3909,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setMenuOpen(true)}
-                  className="relative h-11 px-3 rounded-2xl bg-[#F5F4F0] hover:bg-[#EAE8E0] text-[#18181B] inline-flex items-center gap-1.5 font-semibold text-[14px] transition active:scale-[0.96]"
+                  className="relative h-11 px-3 rounded-2xl bg-[#F5F4F0] hover:bg-[#EAE8E0] text-[#18181B] inline-flex items-center gap-1.5 font-semibold text-[0.875rem] transition active:scale-[0.96]"
                   title="Open menu"
                   aria-label="Open menu"
                 >
@@ -3937,7 +3937,7 @@ export default function App() {
                 <div className="mt-1 inline-flex items-center gap-0.5 max-w-full">
                   <h1
                     className={`font-semibold tracking-[-0.02em] text-[#18181B] leading-tight truncate ${
-                      isLarge ? 'text-[18px]' : 'text-[16px]'
+                      isLarge ? 'text-[1.125rem]' : 'text-[1rem]'
                     }`}
                   >
                     {assistantName}
@@ -3949,7 +3949,7 @@ export default function App() {
                     isWorking
                       ? 'bg-[#EEF6F1] text-[#174A38] font-medium'
                       : 'text-zinc-600'
-                  } ${isLarge ? 'text-[13.5px]' : 'text-[12.5px]'}`}
+                  } ${isLarge ? 'text-[0.84375rem]' : 'text-[0.78125rem]'}`}
                 >
                   {(!isWorking || !statusHasLeadingEmoji) && (
                     <span
@@ -3968,7 +3968,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => handleOpenBrowser(vm.lastFrame || undefined, false)}
-                    className="h-11 px-3 rounded-2xl bg-[#EEF6F1] hover:bg-[#DFEFE5] text-[#174A38] inline-flex items-center justify-center gap-1.5 text-[13.5px] font-semibold transition whitespace-nowrap"
+                    className="h-11 px-3 rounded-2xl bg-[#EEF6F1] hover:bg-[#DFEFE5] text-[#174A38] inline-flex items-center justify-center gap-1.5 text-[0.84375rem] font-semibold transition whitespace-nowrap"
                     title="Watch active private browser"
                     aria-label="Watch active private browser"
                   >
@@ -3979,7 +3979,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => setFeedbackOpen(true)}
-                    className="h-11 px-2.5 sm:px-3 rounded-2xl bg-[#F5F4F0] hover:bg-[#EAE8E0] text-[#18181B] inline-flex items-center justify-center gap-1.5 text-[13px] sm:text-[13.5px] font-semibold transition active:scale-[0.96] whitespace-nowrap"
+                    className="h-11 px-2.5 sm:px-3 rounded-2xl bg-[#F5F4F0] hover:bg-[#EAE8E0] text-[#18181B] inline-flex items-center justify-center gap-1.5 text-[0.8125rem] sm:text-[0.84375rem] font-semibold transition active:scale-[0.96] whitespace-nowrap"
                     title="Send feedback or feature request"
                     aria-label="Send feedback or feature request"
                   >
@@ -3992,13 +3992,13 @@ export default function App() {
 
             {serverOffline && (
               <div className="shrink-0 mx-3.5 sm:mx-5 mt-2.5 rounded-[20px] bg-[#FAF8F4] border border-amber-300/70 p-3.5 flex items-center justify-between gap-3 shadow-xs">
-                <div className="text-[14px] font-medium text-[#18181B]">
+                <div className="text-[0.875rem] font-medium text-[#18181B]">
                   Reconnecting to Haven…
                 </div>
                 <button
                   type="button"
                   onClick={() => window.location.reload()}
-                  className="min-h-[44px] px-4 rounded-xl bg-[#146C4B] hover:bg-[#0F553B] text-white text-[14px] font-semibold shrink-0"
+                  className="min-h-[44px] px-4 rounded-xl bg-[#146C4B] hover:bg-[#0F553B] text-white text-[0.875rem] font-semibold shrink-0"
                 >
                   Retry
                 </button>
@@ -4012,7 +4012,7 @@ export default function App() {
                   type="button"
                   onClick={() => setActiveView('privacy')}
                   className={`min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#F7F5F0] hover:bg-[#EAE8E0] text-zinc-700 font-medium transition ${
-                    isLarge ? 'text-[14.5px]' : 'text-[13px]'
+                    isLarge ? 'text-[0.90625rem]' : 'text-[0.8125rem]'
                   }`}
                 >
                   <Lock className="w-3.5 h-3.5 text-[#146C4B] shrink-0" />
@@ -4021,7 +4021,7 @@ export default function App() {
               </div>
 
               <div className="flex justify-center mb-3">
-                <span className={`font-medium text-zinc-600 ${isLarge ? 'text-[14px]' : 'text-[12.5px]'}`}>
+                <span className={`font-medium text-zinc-600 ${isLarge ? 'text-[0.875rem]' : 'text-[0.78125rem]'}`}>
                   Today
                 </span>
               </div>
@@ -4117,7 +4117,7 @@ export default function App() {
                       type="button"
                       onClick={() => sendMessage(s.text)}
                       className={`inline-flex items-center gap-1.5 rounded-full bg-[#F6F5F1] hover:bg-[#ECEAE3] border border-black/[0.07] font-medium text-[#27272A] hover:text-[#18181B] whitespace-nowrap transition active:scale-[0.98] min-h-[44px] px-3.5 sm:min-h-[36px] sm:h-[36px] sm:px-3 ${
-                        isLarge ? 'text-[15px] sm:text-[14px]' : 'text-[13.5px] sm:text-[13px]'
+                        isLarge ? 'text-[0.9375rem] sm:text-[0.875rem]' : 'text-[0.84375rem] sm:text-[0.8125rem]'
                       }`}
                     >
                       <span aria-hidden="true" className="shrink-0 leading-none">{s.emoji}</span>
@@ -4145,7 +4145,7 @@ export default function App() {
                       : `Ask ${assistantName} anything…`
                   }
                   className={`flex-1 min-w-0 w-full bg-transparent text-[#18181B] placeholder:text-zinc-600 focus:outline-none py-2 ${
-                    isLarge ? 'text-[18px]' : 'text-[16px]'
+                    isLarge ? 'text-[1.125rem]' : 'text-[1rem]'
                   }`}
                 />
 
@@ -4169,7 +4169,7 @@ export default function App() {
                   type="submit"
                   disabled={!input.trim() || waitingReply}
                   className={`h-11 rounded-full bg-[#18181B] hover:bg-[#1D6F52] disabled:bg-black/[0.1] disabled:text-zinc-500 text-white flex items-center justify-center gap-1.5 transition shrink-0 ${
-                    isLarge ? 'px-4 font-semibold text-[15px]' : 'w-11'
+                    isLarge ? 'px-4 font-semibold text-[0.9375rem]' : 'w-11'
                   }`}
                   aria-label="Send message"
                 >

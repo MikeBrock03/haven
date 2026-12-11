@@ -119,7 +119,7 @@ export const IdeasView: React.FC<IdeasViewProps> = ({
         <button
           type="button"
           onClick={onBackToChat}
-          className="min-h-[44px] px-3.5 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] text-[#18181B] font-semibold text-[14.5px] inline-flex items-center gap-1.5 transition shrink-0"
+          className="min-h-[44px] px-3.5 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] text-[#18181B] font-semibold text-[0.90625rem] inline-flex items-center gap-1.5 transition shrink-0"
           aria-label={unreadChat ? 'Back to chat — new message waiting' : 'Back to chat'}
         >
           <ArrowLeft className="w-4 h-4 stroke-[2.2]" />
@@ -131,7 +131,7 @@ export const IdeasView: React.FC<IdeasViewProps> = ({
 
         <h1
           className={`font-semibold tracking-[-0.02em] text-[#18181B] text-center truncate px-1 ${
-            largeText ? 'text-[18.5px]' : 'text-[17px]'
+            largeText ? 'text-[1.15625rem]' : 'text-[1.0625rem]'
           }`}
         >
           Ideas
@@ -141,7 +141,7 @@ export const IdeasView: React.FC<IdeasViewProps> = ({
           type="button"
           disabled={ideasLoading}
           onClick={() => void onRefreshIdeas()}
-          className="min-h-[44px] px-3 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] disabled:opacity-50 text-[#18181B] text-[13.5px] font-semibold inline-flex items-center gap-1.5 transition shrink-0"
+          className="min-h-[44px] px-3 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] disabled:opacity-50 text-[#18181B] text-[0.84375rem] font-semibold inline-flex items-center gap-1.5 transition shrink-0"
           aria-label="Refresh ideas"
           title="Refresh ideas"
         >
@@ -151,12 +151,12 @@ export const IdeasView: React.FC<IdeasViewProps> = ({
       </header>
 
       <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 pb-[max(1.75rem,env(safe-area-inset-bottom))] space-y-4">
-        <p className={`text-zinc-600 leading-relaxed px-0.5 ${largeText ? 'text-[15.5px]' : 'text-[14px]'}`}>
+        <p className={`text-zinc-600 leading-relaxed px-0.5 ${largeText ? 'text-[0.96875rem]' : 'text-[0.875rem]'}`}>
           Concrete ways {assistantName} can help right now based on your goals and connected apps.
         </p>
 
         {actionError && (
-          <div className="rounded-2xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 flex items-center justify-between gap-2 text-[13.5px] font-medium text-rose-800">
+          <div className="rounded-2xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 flex items-center justify-between gap-2 text-[0.84375rem] font-medium text-rose-800">
             <span className="break-words min-w-0 flex-1">{actionError}</span>
             <button
               type="button"
@@ -171,11 +171,11 @@ export const IdeasView: React.FC<IdeasViewProps> = ({
 
         {ideasError && (
           <div className="rounded-2xl bg-rose-50 border border-rose-200 px-4 py-3 flex items-center justify-between gap-3 flex-wrap">
-            <p className="text-[13.5px] font-medium text-rose-800 flex-1 min-w-0">{ideasError}</p>
+            <p className="text-[0.84375rem] font-medium text-rose-800 flex-1 min-w-0">{ideasError}</p>
             <button
               type="button"
               onClick={() => void onRefreshIdeas()}
-              className="min-h-[44px] px-3.5 rounded-xl bg-white border border-rose-200 text-rose-800 text-[13.5px] font-semibold hover:bg-rose-100/50 transition"
+              className="min-h-[44px] px-3.5 rounded-xl bg-white border border-rose-200 text-rose-800 text-[0.84375rem] font-semibold hover:bg-rose-100/50 transition"
             >
               Try again
             </button>
@@ -212,7 +212,7 @@ export const IdeasView: React.FC<IdeasViewProps> = ({
                   className="rounded-[22px] bg-white border border-black/[0.09] shadow-[0_2px_10px_rgba(24,24,27,0.03)] p-4 space-y-3"
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-[#174A38] pt-1">
+                    <div className="flex items-center gap-1.5 text-[0.78125rem] font-medium text-[#174A38] pt-1">
                       <AreaIcon className="w-3.5 h-3.5 shrink-0" />
                       <span>{areaDisp.label}</span>
                     </div>
@@ -232,14 +232,14 @@ export const IdeasView: React.FC<IdeasViewProps> = ({
                   <div>
                     <h3
                       className={`font-semibold text-[#18181B] leading-snug break-words ${
-                        largeText ? 'text-[17.5px]' : 'text-[16px]'
+                        largeText ? 'text-[1.09375rem]' : 'text-[1rem]'
                       }`}
                     >
                       {idea.title}
                     </h3>
                     <p
                       className={`text-zinc-600 mt-1 leading-relaxed break-words ${
-                        largeText ? 'text-[15.5px]' : 'text-[14px]'
+                        largeText ? 'text-[0.96875rem]' : 'text-[0.875rem]'
                       }`}
                     >
                       {idea.whyItFits}
@@ -251,14 +251,14 @@ export const IdeasView: React.FC<IdeasViewProps> = ({
                       type="button"
                       disabled={isRunning || ideasLoading}
                       onClick={() => void handleRunClick(idea)}
-                      className="min-h-[44px] px-4 py-2 rounded-xl bg-[#18181B] hover:bg-[#1D6F52] disabled:opacity-60 text-white text-[13.5px] font-semibold inline-flex items-center gap-1.5 transition"
+                      className="min-h-[44px] px-4 py-2 rounded-xl bg-[#18181B] hover:bg-[#1D6F52] disabled:opacity-60 text-white text-[0.84375rem] font-semibold inline-flex items-center gap-1.5 transition"
                     >
                       <span>{isRunning ? 'Opening chat…' : idea.actionLabel}</span>
                       <ArrowUpRight className="w-4 h-4" />
                     </button>
 
                     {alreadySaved ? (
-                      <span className="min-h-[44px] px-3.5 rounded-xl bg-[#EEF6F1] text-[#174A38] text-[13.5px] font-semibold inline-flex items-center gap-1.5">
+                      <span className="min-h-[44px] px-3.5 rounded-xl bg-[#EEF6F1] text-[#174A38] text-[0.84375rem] font-semibold inline-flex items-center gap-1.5">
                         <Check className="w-4 h-4" />
                         <span>In your Goals</span>
                       </span>
@@ -267,7 +267,7 @@ export const IdeasView: React.FC<IdeasViewProps> = ({
                         type="button"
                         disabled={isSaving || ideasLoading}
                         onClick={() => void handleSaveIdeaAsGoal(idea)}
-                        className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#F4F3EE] hover:bg-[#EAE8E0] disabled:opacity-50 text-[#18181B] text-[13.5px] font-semibold inline-flex items-center gap-1.5 transition"
+                        className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#F4F3EE] hover:bg-[#EAE8E0] disabled:opacity-50 text-[#18181B] text-[0.84375rem] font-semibold inline-flex items-center gap-1.5 transition"
                       >
                         <Plus className="w-4 h-4 text-[#1D6F52]" />
                         <span>{isSaving ? 'Saving…' : 'Save as goal'}</span>
@@ -284,10 +284,10 @@ export const IdeasView: React.FC<IdeasViewProps> = ({
               <Lightbulb className="w-5 h-5" />
             </div>
             <div className="space-y-1">
-              <h3 className={`font-semibold text-[#18181B] ${largeText ? 'text-[17px]' : 'text-[15.5px]'}`}>
+              <h3 className={`font-semibold text-[#18181B] ${largeText ? 'text-[1.0625rem]' : 'text-[0.96875rem]'}`}>
                 Fresh ideas are one tap away
               </h3>
-              <p className={`text-zinc-600 leading-relaxed max-w-[340px] mx-auto ${largeText ? 'text-[15px]' : 'text-[13.5px]'}`}>
+              <p className={`text-zinc-600 leading-relaxed max-w-[340px] mx-auto ${largeText ? 'text-[0.9375rem]' : 'text-[0.84375rem]'}`}>
                 Tap Refresh and {assistantName} will look at your goals and connected apps to suggest concrete ways to help.
               </p>
             </div>
@@ -295,7 +295,7 @@ export const IdeasView: React.FC<IdeasViewProps> = ({
               type="button"
               disabled={ideasLoading}
               onClick={() => void onRefreshIdeas()}
-              className="min-h-[44px] px-5 rounded-xl bg-[#18181B] hover:bg-[#1D6F52] disabled:opacity-50 text-white text-[14px] font-semibold inline-flex items-center gap-1.5 transition"
+              className="min-h-[44px] px-5 rounded-xl bg-[#18181B] hover:bg-[#1D6F52] disabled:opacity-50 text-white text-[0.875rem] font-semibold inline-flex items-center gap-1.5 transition"
             >
               <RefreshCw className={`w-4 h-4 ${ideasLoading ? 'animate-spin' : ''}`} />
               <span>Get fresh ideas</span>

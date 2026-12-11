@@ -14,12 +14,21 @@
     -webkit-tap-highlight-color: transparent;
   }
 
-  /* Prevent iOS Safari auto-zoom on form focus while keeping native pinch-zoom enabled */
+  /* Follow iOS/iPadOS Dynamic Type automatically without shrinking macOS Safari (where -apple-system-body is 13px) */
+  @supports (font: -apple-system-body) and (-webkit-touch-callout: none) {
+    html {
+      font: -apple-system-body;
+      font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Roboto, sans-serif;
+      line-height: 1.5;
+    }
+  }
+
+  /* Prevent iOS Safari auto-zoom on form focus while keeping native pinch-zoom & OS text scaling enabled */
   @media (max-width: 640px) {
     input:not([type='checkbox']):not([type='radio']),
     textarea,
     select {
-      font-size: max(16px, 1em);
+      font-size: max(16px, 1rem);
     }
   }
 }

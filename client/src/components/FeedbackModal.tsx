@@ -147,10 +147,10 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
       <div className="animate-modal w-full sm:max-w-[460px] max-h-[90dvh] flex flex-col overflow-hidden rounded-t-[30px] sm:rounded-[30px] bg-white shadow-[0_32px_90px_-16px_rgba(0,0,0,0.34)] border border-black/[0.07]">
         <div className="flex items-start justify-between gap-3 px-6 pt-6 pb-3 sm:px-7 sm:pt-7 shrink-0">
           <div>
-            <h2 className={`font-display font-bold text-[#1C1917] leading-tight ${largeText ? 'text-[23px]' : 'text-[21px]'}`}>
+            <h2 className={`font-display font-bold text-[#1C1917] leading-tight ${largeText ? 'text-[1.4375rem]' : 'text-[1.3125rem]'}`}>
               Send Feedback &amp; Ideas
             </h2>
-            <p className={`text-[#57534E] mt-0.5 ${largeText ? 'text-[15px]' : 'text-[13.5px]'}`}>
+            <p className={`text-[#57534E] mt-0.5 ${largeText ? 'text-[0.9375rem]' : 'text-[0.84375rem]'}`}>
               Something not working or have an idea? Send a note straight to our team.
             </p>
           </div>
@@ -172,8 +172,8 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
               <CheckCircle2 className="w-6 h-6" />
             </div>
             <div>
-              <div className="font-semibold text-[17px] text-[#0F4D36]">Thanks for the feedback!</div>
-              <p className="text-[14px] text-[#174A38] mt-1">
+              <div className="font-semibold text-[1.0625rem] text-[#0F4D36]">Thanks for the feedback!</div>
+              <p className="text-[0.875rem] text-[#174A38] mt-1">
                 Your note was saved directly for review — it really helps make Haven better.
               </p>
             </div>
@@ -181,14 +181,14 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
               <button
                 type="button"
                 onClick={() => setSent(false)}
-                className="min-h-[44px] px-4 rounded-full bg-white border border-[#146C4B]/25 text-[#0F4D36] text-[14px] font-semibold"
+                className="min-h-[44px] px-4 rounded-full bg-white border border-[#146C4B]/25 text-[#0F4D36] text-[0.875rem] font-semibold"
               >
                 Send another
               </button>
               <button
                 type="button"
                 onClick={onClose}
-                className="min-h-[44px] px-5 rounded-full bg-[#146C4B] hover:bg-[#0F553B] text-white text-[14px] font-semibold"
+                className="min-h-[44px] px-5 rounded-full bg-[#146C4B] hover:bg-[#0F553B] text-white text-[0.875rem] font-semibold"
               >
                 Done
               </button>
@@ -197,7 +197,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
         ) : (
           <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3.5">
             {error && (
-              <div className="rounded-2xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-[14px] text-rose-700 flex items-center gap-2">
+              <div className="rounded-2xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-[0.875rem] text-rose-700 flex items-center gap-2">
                 <AlertCircle className="w-4 h-4 shrink-0" />
                 <span>{error}</span>
               </div>
@@ -213,7 +213,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
                     role="radio"
                     aria-checked={selected}
                     onClick={() => setKind(cat.id)}
-                    className={`min-h-[46px] px-2.5 py-2 rounded-2xl border-2 text-[13px] font-semibold flex items-center justify-center gap-1.5 transition ${
+                    className={`min-h-[46px] px-2.5 py-2 rounded-2xl border-2 text-[0.8125rem] font-semibold flex items-center justify-center gap-1.5 transition ${
                       selected
                         ? 'bg-[#EEF6F1] border-[#146C4B] text-[#0F4D36]'
                         : 'bg-[#F6F4EE] border-transparent hover:border-black/[0.12] text-[#44403C]'
@@ -229,7 +229,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
             <div className="space-y-1.5">
               <label
                 htmlFor="haven-feedback-text"
-                className={`block font-semibold text-[#44403C] ${largeText ? 'text-[15px]' : 'text-[13.5px]'}`}
+                className={`block font-semibold text-[#44403C] ${largeText ? 'text-[0.9375rem]' : 'text-[0.84375rem]'}`}
               >
                 Your note
               </label>
@@ -246,7 +246,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
                 }}
                 placeholder={activeCategory.placeholder}
                 className={`w-full px-4 py-3.5 rounded-2xl bg-[#F6F4EE] focus:bg-white border border-black/[0.1] focus:border-[#146C4B] text-[#1C1917] placeholder:text-[#78716C] outline-none resize-none transition ${
-                  largeText ? 'text-[17px]' : 'text-[15.5px]'
+                  largeText ? 'text-[1.0625rem]' : 'text-[0.96875rem]'
                 }`}
               />
             </div>
@@ -254,7 +254,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
             <button
               type="submit"
               disabled={busy || message.trim().length < 3}
-              className="w-full min-h-[52px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[16px] font-semibold shadow-sm flex items-center justify-center gap-2 transition"
+              className="w-full min-h-[52px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[1rem] font-semibold shadow-sm flex items-center justify-center gap-2 transition"
             >
               {busy ? (
                 <>

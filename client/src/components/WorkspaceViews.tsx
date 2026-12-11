@@ -87,7 +87,7 @@ const SubViewHeader: React.FC<{
     <button
       type="button"
       onClick={onBackToChat}
-      className="min-h-[44px] px-3.5 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] text-[#18181B] font-semibold text-[14.5px] inline-flex items-center gap-1.5 transition shrink-0"
+      className="min-h-[44px] px-3.5 rounded-full bg-[#F4F3EE] hover:bg-[#EAE8E0] text-[#18181B] font-semibold text-[0.90625rem] inline-flex items-center gap-1.5 transition shrink-0"
       aria-label={unreadChat ? 'Back to chat — new message waiting' : 'Back to chat'}
     >
       <ArrowLeft className="w-4 h-4 stroke-[2.2]" />
@@ -97,7 +97,7 @@ const SubViewHeader: React.FC<{
       )}
     </button>
 
-    <h1 className={`font-semibold tracking-[-0.02em] text-[#18181B] text-center truncate px-1 ${largeText ? 'text-[18.5px]' : 'text-[17px]'}`}>
+    <h1 className={`font-semibold tracking-[-0.02em] text-[#18181B] text-center truncate px-1 ${largeText ? 'text-[1.15625rem]' : 'text-[1.0625rem]'}`}>
       {title}
     </h1>
 
@@ -141,14 +141,14 @@ export const ConnectedAppsView: React.FC<ConnectedAppsViewProps> = ({
       <SubViewHeader title="Connected Apps" largeText={largeText} unreadChat={unreadChat} onBackToChat={onBackToChat} />
 
       <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-4 pb-[max(2rem,env(safe-area-inset-bottom))] space-y-4">
-        <p className={`text-zinc-700 leading-relaxed ${largeText ? 'text-[16px]' : 'text-[14.5px]'}`}>
+        <p className={`text-zinc-700 leading-relaxed ${largeText ? 'text-[1rem]' : 'text-[0.90625rem]'}`}>
           {integrations.plaidConfigured
             ? 'Connect your calendar, email, or banks securely — everything stays locked in your private space and you can disconnect anytime.'
             : 'Connect your calendar, email, or banks inside your private space — you stay in control and can disconnect anytime.'}
         </p>
 
         {toggleError && (
-          <div className="rounded-2xl bg-rose-50 border border-rose-200/80 px-3.5 py-2.5 text-[14px] font-medium text-rose-800">
+          <div className="rounded-2xl bg-rose-50 border border-rose-200/80 px-3.5 py-2.5 text-[0.875rem] font-medium text-rose-800">
             {toggleError}
           </div>
         )}
@@ -213,10 +213,10 @@ export const ConnectedAppsView: React.FC<ConnectedAppsViewProps> = ({
                       <ConnectorIcon id={c.id} className="w-5 h-5" />
                     </div>
                     <div className="min-w-0 flex-1">
-                      <div className={`font-semibold text-[#18181B] ${largeText ? 'text-[17.5px]' : 'text-[15.5px]'}`}>
+                      <div className={`font-semibold text-[#18181B] ${largeText ? 'text-[1.09375rem]' : 'text-[0.96875rem]'}`}>
                         {displayTitle}
                       </div>
-                      <div className={`text-zinc-600 leading-snug mt-0.5 ${largeText ? 'text-[15px]' : 'text-[13.5px]'}`}>
+                      <div className={`text-zinc-600 leading-snug mt-0.5 ${largeText ? 'text-[0.9375rem]' : 'text-[0.84375rem]'}`}>
                         {displaySubtitle}
                       </div>
                     </div>
@@ -230,7 +230,7 @@ export const ConnectedAppsView: React.FC<ConnectedAppsViewProps> = ({
                         isLive
                           ? 'bg-[#EEF6F1] hover:bg-[#DFEFE5] text-[#0F4D36]'
                           : 'bg-[#18181B] hover:bg-[#146C4B] text-white'
-                      } ${largeText ? 'text-[15px]' : 'text-[13.5px]'}`}
+                      } ${largeText ? 'text-[0.9375rem]' : 'text-[0.84375rem]'}`}
                     >
                       {isLive ? 'Manage' : 'Connect'}
                     </button>
@@ -250,7 +250,7 @@ export const ConnectedAppsView: React.FC<ConnectedAppsViewProps> = ({
                         c.connected
                           ? 'bg-[#EEF6F1] hover:bg-[#DFEFE5] text-[#0F4D36]'
                           : 'bg-[#F4F3EE] hover:bg-[#E8E6DE] text-[#18181B]'
-                      } ${largeText ? 'text-[15px]' : 'text-[13.5px]'}`}
+                      } ${largeText ? 'text-[0.9375rem]' : 'text-[0.84375rem]'}`}
                     >
                       {c.connected ? 'Turn off' : 'Turn on'}
                     </button>
@@ -259,7 +259,7 @@ export const ConnectedAppsView: React.FC<ConnectedAppsViewProps> = ({
 
                 {isConfirmingOff && (
                   <div className="rounded-2xl bg-rose-50/90 border border-rose-200/80 p-3.5 space-y-2.5">
-                    <p className={`text-rose-900 font-medium leading-snug ${largeText ? 'text-[15px]' : 'text-[13.5px]'}`}>
+                    <p className={`text-rose-900 font-medium leading-snug ${largeText ? 'text-[0.9375rem]' : 'text-[0.84375rem]'}`}>
                       {c.id === 'reminders' && c.itemCount > 0
                         ? `Turn off Reminders and clear ${c.itemCount} saved ${c.itemCount === 1 ? 'reminder' : 'reminders'}? This cannot be undone.`
                         : `Turn off ${displayTitle}? You can turn it back on anytime.`}
@@ -270,7 +270,7 @@ export const ConnectedAppsView: React.FC<ConnectedAppsViewProps> = ({
                         disabled={toggleBusyId === c.id}
                         onClick={() => setConfirmTurnOffId(null)}
                         className={`min-h-[44px] px-4 rounded-full bg-white border border-black/[0.08] text-[#18181B] font-semibold transition disabled:opacity-50 ${
-                          largeText ? 'text-[15px]' : 'text-[13.5px]'
+                          largeText ? 'text-[0.9375rem]' : 'text-[0.84375rem]'
                         }`}
                       >
                         Keep
@@ -280,7 +280,7 @@ export const ConnectedAppsView: React.FC<ConnectedAppsViewProps> = ({
                         disabled={toggleBusyId === c.id}
                         onClick={() => void runToggle(false)}
                         className={`min-h-[44px] px-4 rounded-full bg-rose-600 hover:bg-rose-700 text-white font-semibold transition disabled:opacity-50 ${
-                          largeText ? 'text-[15px]' : 'text-[13.5px]'
+                          largeText ? 'text-[0.9375rem]' : 'text-[0.84375rem]'
                         }`}
                       >
                         {c.id === 'reminders' && c.itemCount > 0 ? 'Turn off & clear' : 'Turn off'}
@@ -300,7 +300,7 @@ export const ConnectedAppsView: React.FC<ConnectedAppsViewProps> = ({
             type="button"
             onClick={() => onOpenRealConnect('apple')}
             className={`w-full min-h-[52px] px-4 rounded-[20px] bg-white border border-black/[0.07] hover:border-black/[0.16] font-semibold text-[#18181B] flex items-center justify-between gap-2 transition ${
-              largeText ? 'text-[15.5px]' : 'text-[14px]'
+              largeText ? 'text-[0.96875rem]' : 'text-[0.875rem]'
             }`}
           >
             <span className="inline-flex items-center gap-2.5">
@@ -417,12 +417,12 @@ export const SavedLoginsView: React.FC<SavedLoginsViewProps> = ({
       <SubViewHeader title="Passwords & Logins" largeText={largeText} unreadChat={unreadChat} onBackToChat={onBackToChat} />
 
       <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-4 pb-[max(2rem,env(safe-area-inset-bottom))] space-y-4">
-        <p className={`text-zinc-700 leading-relaxed ${largeText ? 'text-[16px]' : 'text-[14.5px]'}`}>
+        <p className={`text-zinc-700 leading-relaxed ${largeText ? 'text-[1rem]' : 'text-[0.90625rem]'}`}>
           Your website logins stay locked in your private workspace and are only entered on their real website.
         </p>
 
         {deleteError && (
-          <div className="rounded-2xl bg-rose-50 border border-rose-200/80 px-3.5 py-2.5 text-[14px] font-medium text-rose-800">
+          <div className="rounded-2xl bg-rose-50 border border-rose-200/80 px-3.5 py-2.5 text-[0.875rem] font-medium text-rose-800">
             {deleteError}
           </div>
         )}
@@ -432,10 +432,10 @@ export const SavedLoginsView: React.FC<SavedLoginsViewProps> = ({
             <div className="mx-auto h-11 w-11 rounded-2xl bg-[#EEF6F1] text-[#146C4B] flex items-center justify-center">
               <KeyRound className="w-5 h-5" />
             </div>
-            <h3 className={`font-semibold text-[#18181B] ${largeText ? 'text-[18px]' : 'text-[16px]'}`}>
+            <h3 className={`font-semibold text-[#18181B] ${largeText ? 'text-[1.125rem]' : 'text-[1rem]'}`}>
               No saved logins yet
             </h3>
-            <p className={`text-zinc-600 leading-relaxed max-w-[340px] mx-auto ${largeText ? 'text-[15.5px]' : 'text-[14px]'}`}>
+            <p className={`text-zinc-600 leading-relaxed max-w-[340px] mx-auto ${largeText ? 'text-[0.96875rem]' : 'text-[0.875rem]'}`}>
               When you sign into a site with Haven — or add one below — it stays locked here so you don’t have to type it again.
             </p>
           </div>
@@ -456,15 +456,15 @@ export const SavedLoginsView: React.FC<SavedLoginsViewProps> = ({
                       <KeyRound className="w-[18px] h-[18px]" />
                     </div>
                     <div className="min-w-0 flex-1">
-                      <div className={`font-semibold text-[#18181B] ${largeText ? 'text-[17.5px]' : 'text-[15.5px]'}`}>
+                      <div className={`font-semibold text-[#18181B] ${largeText ? 'text-[1.09375rem]' : 'text-[0.96875rem]'}`}>
                         {entry.label}
                       </div>
-                      <div className={`text-zinc-600 flex items-center gap-1.5 flex-wrap mt-0.5 ${largeText ? 'text-[14.5px]' : 'text-[13px]'}`}>
+                      <div className={`text-zinc-600 flex items-center gap-1.5 flex-wrap mt-0.5 ${largeText ? 'text-[0.90625rem]' : 'text-[0.8125rem]'}`}>
                         {entry.pinnedDomains.length > 0 && (
                           <span className="break-words min-w-0">Only for {entry.pinnedDomains.join(', ')}</span>
                         )}
                         {entry.hasSavedSession && (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#EEF6F1] text-[#174A38] text-[12px] font-semibold">
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#EEF6F1] text-[#174A38] text-[0.75rem] font-semibold">
                             <Lock className="w-3 h-3" />
                             Stays signed in
                           </span>
@@ -493,7 +493,7 @@ export const SavedLoginsView: React.FC<SavedLoginsViewProps> = ({
                         type="button"
                         disabled={isDeleting}
                         onClick={() => setConfirmDeleteVaultId(null)}
-                        className="min-h-[44px] px-3 rounded-full bg-[#F4F3EE] text-[13.5px] font-semibold text-zinc-700"
+                        className="min-h-[44px] px-3 rounded-full bg-[#F4F3EE] text-[0.84375rem] font-semibold text-zinc-700"
                       >
                         Keep
                       </button>
@@ -526,7 +526,7 @@ export const SavedLoginsView: React.FC<SavedLoginsViewProps> = ({
                             });
                           }
                         }}
-                        className="min-h-[44px] px-3.5 rounded-full bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-[13.5px] font-semibold"
+                        className="min-h-[44px] px-3.5 rounded-full bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-[0.84375rem] font-semibold"
                       >
                         Remove
                       </button>
@@ -538,7 +538,7 @@ export const SavedLoginsView: React.FC<SavedLoginsViewProps> = ({
                   {Object.entries(entry.fields).map(([k, v]) => (
                     <div
                       key={k}
-                      className={`flex items-baseline justify-between gap-3 ${largeText ? 'text-[15px]' : 'text-[13.5px]'}`}
+                      className={`flex items-baseline justify-between gap-3 ${largeText ? 'text-[0.9375rem]' : 'text-[0.84375rem]'}`}
                     >
                       <span className="text-zinc-600 shrink-0">{formatFieldLabel(k)}</span>
                       {k === 'signIn' ? (
@@ -562,7 +562,7 @@ export const SavedLoginsView: React.FC<SavedLoginsViewProps> = ({
               setShowAddVault(true);
             }}
             className={`w-full min-h-[50px] rounded-[20px] bg-white border border-black/[0.1] hover:border-black/[0.2] font-semibold text-[#18181B] inline-flex items-center justify-center gap-1.5 transition ${
-              largeText ? 'text-[16px]' : 'text-[14.5px]'
+              largeText ? 'text-[1rem]' : 'text-[0.90625rem]'
             }`}
           >
             <Plus className="w-[18px] h-[18px]" />
@@ -573,13 +573,13 @@ export const SavedLoginsView: React.FC<SavedLoginsViewProps> = ({
             onSubmit={handleCreateVault}
             className="rounded-[22px] bg-white border border-black/[0.08] p-4 space-y-3"
           >
-            <div className={`font-semibold text-[#18181B] ${largeText ? 'text-[16.5px]' : 'text-[14.5px]'}`}>
+            <div className={`font-semibold text-[#18181B] ${largeText ? 'text-[1.03125rem]' : 'text-[0.90625rem]'}`}>
               Add a locked website login
             </div>
             <div className="space-y-1">
               <label
                 htmlFor="login-site-name"
-                className={`block font-semibold text-zinc-700 ${largeText ? 'text-[14.5px]' : 'text-[13px]'}`}
+                className={`block font-semibold text-zinc-700 ${largeText ? 'text-[0.90625rem]' : 'text-[0.8125rem]'}`}
               >
                 Website name
               </label>
@@ -590,14 +590,14 @@ export const SavedLoginsView: React.FC<SavedLoginsViewProps> = ({
                 onChange={(e) => setVLabel(e.target.value)}
                 placeholder="e.g. United Airlines"
                 className={`w-full min-w-0 px-3.5 py-3 rounded-xl bg-[#F5F4F0] text-[#18181B] outline-none focus:ring-2 focus:ring-[#146C4B]/20 ${
-                  largeText ? 'text-[17px]' : 'text-[16px]'
+                  largeText ? 'text-[1.0625rem]' : 'text-[1rem]'
                 }`}
               />
             </div>
             <div className="space-y-1">
               <label
                 htmlFor="login-site-domain"
-                className={`block font-semibold text-zinc-700 ${largeText ? 'text-[14.5px]' : 'text-[13px]'}`}
+                className={`block font-semibold text-zinc-700 ${largeText ? 'text-[0.90625rem]' : 'text-[0.8125rem]'}`}
               >
                 Website address
               </label>
@@ -610,14 +610,14 @@ export const SavedLoginsView: React.FC<SavedLoginsViewProps> = ({
                 autoCapitalize="none"
                 autoCorrect="off"
                 className={`w-full min-w-0 px-3.5 py-3 rounded-xl bg-[#F5F4F0] text-[#18181B] outline-none focus:ring-2 focus:ring-[#146C4B]/20 ${
-                  largeText ? 'text-[17px]' : 'text-[16px]'
+                  largeText ? 'text-[1.0625rem]' : 'text-[1rem]'
                 }`}
               />
             </div>
             <div className="space-y-1">
               <label
                 htmlFor="login-username"
-                className={`block font-semibold text-zinc-700 ${largeText ? 'text-[14.5px]' : 'text-[13px]'}`}
+                className={`block font-semibold text-zinc-700 ${largeText ? 'text-[0.90625rem]' : 'text-[0.8125rem]'}`}
               >
                 Username or email
               </label>
@@ -631,14 +631,14 @@ export const SavedLoginsView: React.FC<SavedLoginsViewProps> = ({
                 autoCapitalize="none"
                 autoCorrect="off"
                 className={`w-full min-w-0 px-3.5 py-3 rounded-xl bg-[#F5F4F0] text-[#18181B] outline-none focus:ring-2 focus:ring-[#146C4B]/20 ${
-                  largeText ? 'text-[17px]' : 'text-[16px]'
+                  largeText ? 'text-[1.0625rem]' : 'text-[1rem]'
                 }`}
               />
             </div>
             <div className="space-y-1">
               <label
                 htmlFor="login-password"
-                className={`block font-semibold text-zinc-700 ${largeText ? 'text-[14.5px]' : 'text-[13px]'}`}
+                className={`block font-semibold text-zinc-700 ${largeText ? 'text-[0.90625rem]' : 'text-[0.8125rem]'}`}
               >
                 Password
               </label>
@@ -651,14 +651,14 @@ export const SavedLoginsView: React.FC<SavedLoginsViewProps> = ({
                   placeholder="Enter password"
                   autoComplete="new-password"
                   className={`flex-1 min-w-0 px-3.5 py-3 rounded-xl bg-[#F5F4F0] text-[#18181B] outline-none focus:ring-2 focus:ring-[#146C4B]/20 ${
-                    largeText ? 'text-[17px]' : 'text-[16px]'
+                    largeText ? 'text-[1.0625rem]' : 'text-[1rem]'
                   }`}
                 />
                 <button
                   type="button"
                   onClick={() => setShowPassword((v) => !v)}
                   className={`min-h-[46px] px-3.5 rounded-xl bg-[#F5F4F0] hover:bg-[#EAE8E0] font-semibold text-zinc-700 shrink-0 transition ${
-                    largeText ? 'text-[15px]' : 'text-[13.5px]'
+                    largeText ? 'text-[0.9375rem]' : 'text-[0.84375rem]'
                   }`}
                   aria-label={showPassword ? 'Hide password' : 'Show password'}
                 >
@@ -666,7 +666,7 @@ export const SavedLoginsView: React.FC<SavedLoginsViewProps> = ({
                 </button>
               </div>
             </div>
-            {vaultError && <p className="text-[13.5px] font-medium text-rose-700">{vaultError}</p>}
+            {vaultError && <p className="text-[0.84375rem] font-medium text-rose-700">{vaultError}</p>}
             <div className="flex gap-2 pt-1">
               <button
                 type="button"
@@ -680,14 +680,14 @@ export const SavedLoginsView: React.FC<SavedLoginsViewProps> = ({
                   setShowPassword(false);
                   setVaultError(null);
                 }}
-                className="flex-1 min-h-[46px] rounded-full bg-[#F5F4F0] text-[14.5px] font-semibold text-zinc-700"
+                className="flex-1 min-h-[46px] rounded-full bg-[#F5F4F0] text-[0.90625rem] font-semibold text-zinc-700"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={savingVault}
-                className="flex-1 min-h-[46px] rounded-full bg-[#18181B] hover:bg-[#146C4B] disabled:opacity-60 text-white text-[14.5px] font-semibold"
+                className="flex-1 min-h-[46px] rounded-full bg-[#18181B] hover:bg-[#146C4B] disabled:opacity-60 text-white text-[0.90625rem] font-semibold"
               >
                 {savingVault ? 'Saving…' : 'Save Locked'}
               </button>
@@ -1231,10 +1231,10 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
             }}
           />
           <div className="relative space-y-1.5">
-            <h2 className={`font-display font-bold tracking-[-0.025em] text-white leading-tight ${isLarge ? 'text-[25px]' : 'text-[22px]'}`}>
+            <h2 className={`font-display font-bold tracking-[-0.025em] text-white leading-tight ${isLarge ? 'text-[1.5625rem]' : 'text-[1.375rem]'}`}>
               What happens in {assistantName} stays with you.
             </h2>
-            <p className={`text-white/80 leading-relaxed ${isLarge ? 'text-[15.5px]' : 'text-[14px]'}`}>
+            <p className={`text-white/80 leading-relaxed ${isLarge ? 'text-[0.96875rem]' : 'text-[0.875rem]'}`}>
               No ads. No AI training on your data. Everything stays locked in your private workspace.
             </p>
           </div>
@@ -1249,7 +1249,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                 <span className="h-5 w-5 rounded-full bg-[#1D6F52]/50 text-[#8CD2AF] flex items-center justify-center shrink-0 mt-0.5">
                   <Check className="w-3 h-3 stroke-[2.8]" />
                 </span>
-                <div className={`leading-snug ${isLarge ? 'text-[15px]' : 'text-[13.5px]'}`}>
+                <div className={`leading-snug ${isLarge ? 'text-[0.9375rem]' : 'text-[0.84375rem]'}`}>
                   <strong className="text-white font-semibold">{row.title}:</strong>{' '}
                   <span className="text-white/80">{row.desc}</span>
                 </div>
@@ -1262,10 +1262,10 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
         {vmIsLive && (
           <div className="rounded-[22px] bg-white border border-black/[0.06] p-4 flex items-center justify-between gap-3">
             <div>
-              <div className={`font-semibold text-[#18181B] ${isLarge ? 'text-[16px]' : 'text-[14px]'}`}>
+              <div className={`font-semibold text-[#18181B] ${isLarge ? 'text-[1rem]' : 'text-[0.875rem]'}`}>
                 Private browser is open
               </div>
-              <div className={`text-zinc-600 mt-0.5 ${isLarge ? 'text-[14px]' : 'text-[12.5px]'}`}>
+              <div className={`text-zinc-600 mt-0.5 ${isLarge ? 'text-[0.875rem]' : 'text-[0.78125rem]'}`}>
                 Wipes itself after a few minutes
               </div>
             </div>
@@ -1281,7 +1281,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                   setShreddingVm(false);
                 }
               }}
-              className="min-h-[44px] px-4 rounded-full bg-rose-50 hover:bg-rose-100 disabled:opacity-50 text-rose-700 text-[13.5px] font-semibold transition shrink-0"
+              className="min-h-[44px] px-4 rounded-full bg-rose-50 hover:bg-rose-100 disabled:opacity-50 text-rose-700 text-[0.84375rem] font-semibold transition shrink-0"
             >
               {shreddingVm ? 'Erasing…' : 'Close & erase'}
             </button>
@@ -1293,11 +1293,11 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
           <section className="rounded-[24px] bg-white border border-black/[0.06] p-5 space-y-4 shadow-[0_4px_20px_-10px_rgba(24,24,27,0.06)]">
             <div className="flex items-center justify-between gap-3 flex-wrap">
               <div className="min-w-0">
-                <h3 className={`font-semibold text-[#18181B] ${isLarge ? 'text-[18px]' : 'text-[16px]'}`}>
+                <h3 className={`font-semibold text-[#18181B] ${isLarge ? 'text-[1.125rem]' : 'text-[1rem]'}`}>
                   Account &amp; Passcode
                 </h3>
                 {account && (
-                  <p className={`text-zinc-600 mt-0.5 break-words ${isLarge ? 'text-[15px]' : 'text-[13.5px]'}`}>
+                  <p className={`text-zinc-600 mt-0.5 break-words ${isLarge ? 'text-[0.9375rem]' : 'text-[0.84375rem]'}`}>
                     Signed in as <strong className="text-[#18181B] break-all">{accountEmailDisplay}</strong>
                   </p>
                 )}
@@ -1316,7 +1316,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                     }
                   }}
                   className={`min-h-[44px] px-4 rounded-full bg-[#F4F3EE] hover:bg-[#E8E6DE] disabled:opacity-50 text-[#18181B] font-semibold inline-flex items-center gap-1.5 shrink-0 transition ${
-                    isLarge ? 'text-[15px]' : 'text-[13.5px]'
+                    isLarge ? 'text-[0.9375rem]' : 'text-[0.84375rem]'
                   }`}
                 >
                   <LogOut className="w-4 h-4" />
@@ -1330,19 +1330,19 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <label
                     htmlFor="privacy-new-passcode"
-                    className={`font-semibold text-[#18181B] ${isLarge ? 'text-[15.5px]' : 'text-[13.5px]'}`}
+                    className={`font-semibold text-[#18181B] ${isLarge ? 'text-[0.96875rem]' : 'text-[0.84375rem]'}`}
                   >
                     {isOwner ? 'Your private passcode' : 'Update passcode'}
                   </label>
                   {isOwner && accessPin && (
                     <div className="flex items-center gap-2 min-w-0 max-w-full">
-                      <span className="font-mono text-[15px] font-bold tracking-[0.14em] text-[#146C4B] break-all min-w-0">
+                      <span className="font-mono text-[0.9375rem] font-bold tracking-[0.14em] text-[#146C4B] break-all min-w-0">
                         {showOwnerPin ? accessPin : '••••••'}
                       </span>
                       <button
                         type="button"
                         onClick={() => setShowOwnerPin((v) => !v)}
-                        className="shrink-0 min-h-[44px] px-2.5 rounded-lg text-[13px] font-semibold text-zinc-700 hover:bg-black/[0.05] transition"
+                        className="shrink-0 min-h-[44px] px-2.5 rounded-lg text-[0.8125rem] font-semibold text-zinc-700 hover:bg-black/[0.05] transition"
                         aria-label={showOwnerPin ? 'Hide private passcode' : 'Show private passcode'}
                       >
                         {showOwnerPin ? 'Hide' : 'Show'}
@@ -1392,12 +1392,12 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                       value={newPinInput}
                       onChange={(e) => setNewPinInput(e.target.value)}
                       placeholder="At least 6 characters"
-                      className="flex-1 min-w-0 px-3.5 py-2.5 bg-transparent text-[16px] sm:text-[14px] outline-none"
+                      className="flex-1 min-w-0 px-3.5 py-2.5 bg-transparent text-[1rem] sm:text-[0.875rem] outline-none"
                     />
                     <button
                       type="button"
                       onClick={() => setShowNewPin((v) => !v)}
-                      className="shrink-0 min-h-[44px] px-2.5 rounded-lg text-[13px] font-semibold text-zinc-700 hover:bg-black/[0.05] transition"
+                      className="shrink-0 min-h-[44px] px-2.5 rounded-lg text-[0.8125rem] font-semibold text-zinc-700 hover:bg-black/[0.05] transition"
                       aria-label={showNewPin ? 'Hide new passcode' : 'Show new passcode'}
                     >
                       {showNewPin ? 'Hide' : 'Show'}
@@ -1406,14 +1406,14 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                   <button
                     type="submit"
                     disabled={savingPin || newPinInput.trim().length < 6}
-                    className="min-h-[44px] px-4 rounded-xl bg-[#18181B] hover:bg-[#146C4B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[14px] font-semibold shrink-0 transition"
+                    className="min-h-[44px] px-4 rounded-xl bg-[#18181B] hover:bg-[#146C4B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[0.875rem] font-semibold shrink-0 transition"
                   >
                     {savingPin ? 'Saving…' : 'Save'}
                   </button>
                 </form>
                 {pinSavedMsg && (
                   <div
-                    className={`text-[13.5px] font-medium ${
+                    className={`text-[0.84375rem] font-medium ${
                       pinSavedMsg.ok ? 'text-[#146C4B]' : 'text-rose-700'
                     }`}
                   >
@@ -1432,10 +1432,10 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
               <ShieldCheck className="w-5 h-5" />
             </div>
             <div>
-              <h3 className={`font-semibold text-[#18181B] ${isLarge ? 'text-[18px]' : 'text-[16px]'}`}>
+              <h3 className={`font-semibold text-[#18181B] ${isLarge ? 'text-[1.125rem]' : 'text-[1rem]'}`}>
                 Backup &amp; New Phone
               </h3>
-              <p className={`text-zinc-600 leading-relaxed mt-1 ${isLarge ? 'text-[15.5px]' : 'text-[13.5px]'}`}>
+              <p className={`text-zinc-600 leading-relaxed mt-1 ${isLarge ? 'text-[0.96875rem]' : 'text-[0.84375rem]'}`}>
                 Save a locked copy of your notes, connected apps, and logins so you can move to a new phone anytime.
               </p>
             </div>
@@ -1457,7 +1457,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                 backupMode === 'export'
                   ? 'bg-[#146C4B] text-white'
                   : 'bg-[#18181B] hover:bg-[#146C4B] text-white'
-              } ${isLarge ? 'text-[15px]' : 'text-[14px]'}`}
+              } ${isLarge ? 'text-[0.9375rem]' : 'text-[0.875rem]'}`}
             >
               <Download className="w-4 h-4 shrink-0" />
               <span>Save Backup</span>
@@ -1477,7 +1477,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                 backupMode === 'restore'
                   ? 'bg-[#EEF6F1] text-[#0F4D36] border border-[#146C4B]/30'
                   : 'bg-[#F4F3EE] hover:bg-[#E8E6DE] text-[#18181B]'
-              } ${isLarge ? 'text-[15px]' : 'text-[14px]'}`}
+              } ${isLarge ? 'text-[0.9375rem]' : 'text-[0.875rem]'}`}
             >
               <Upload className="w-4 h-4 shrink-0" />
               <span>Restore</span>
@@ -1486,7 +1486,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
 
           {backupFeedback && (
             <div
-              className={`rounded-2xl px-3.5 py-2.5 text-[14px] flex items-start gap-2 ${
+              className={`rounded-2xl px-3.5 py-2.5 text-[0.875rem] flex items-start gap-2 ${
                 backupFeedback.ok ? 'bg-[#EEF6F1] text-[#0F4D36]' : 'bg-rose-50 text-rose-700'
               }`}
             >
@@ -1503,7 +1503,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
             <form onSubmit={handleExportBackup} className="rounded-2xl bg-[#F5F4F0] p-4 space-y-2.5">
               <label
                 htmlFor="privacy-backup-export-phrase"
-                className={`block font-semibold text-[#18181B] ${isLarge ? 'text-[15.5px]' : 'text-[14px]'}`}
+                className={`block font-semibold text-[#18181B] ${isLarge ? 'text-[0.96875rem]' : 'text-[0.875rem]'}`}
               >
                 Pick a recovery phrase (at least 6 characters)
               </label>
@@ -1517,12 +1517,12 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                   value={backupPhrase}
                   onChange={(e) => setBackupPhrase(e.target.value)}
                   placeholder="e.g. sunny-garden-1958"
-                  className="flex-1 min-w-0 px-3.5 py-2.5 bg-transparent text-[16px] outline-none"
+                  className="flex-1 min-w-0 px-3.5 py-2.5 bg-transparent text-[1rem] outline-none"
                 />
                 <button
                   type="button"
                   onClick={() => setShowBackupPhrase((v) => !v)}
-                  className="shrink-0 min-h-[44px] px-3 rounded-lg text-[13.5px] font-semibold text-zinc-700 hover:bg-black/[0.05] transition"
+                  className="shrink-0 min-h-[44px] px-3 rounded-lg text-[0.84375rem] font-semibold text-zinc-700 hover:bg-black/[0.05] transition"
                   aria-label={showBackupPhrase ? 'Hide recovery phrase' : 'Show recovery phrase'}
                 >
                   {showBackupPhrase ? 'Hide' : 'Show'}
@@ -1531,7 +1531,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
               <button
                 type="submit"
                 disabled={backupBusy || backupPhrase.trim().length < 6}
-                className="w-full min-h-[46px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[14.5px] font-semibold transition"
+                className="w-full min-h-[46px] rounded-full bg-[#146C4B] hover:bg-[#0F553B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[0.90625rem] font-semibold transition"
               >
                 {backupBusy ? 'Locking backup…' : 'Download Backup (.haven)'}
               </button>
@@ -1540,7 +1540,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
 
           {backupMode === 'restore' && (
             <form onSubmit={handleRestoreBackup} className="rounded-2xl bg-[#F5F4F0] p-4 space-y-2.5">
-              <p className={`text-zinc-600 leading-snug ${isLarge ? 'text-[14.5px]' : 'text-[13px]'}`}>
+              <p className={`text-zinc-600 leading-snug ${isLarge ? 'text-[0.90625rem]' : 'text-[0.8125rem]'}`}>
                 Restoring replaces the notes, connected apps, and logins currently on this device.
               </p>
               <input
@@ -1578,13 +1578,13 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                 type="button"
                 disabled={backupBusy}
                 onClick={() => backupFileRef.current?.click()}
-                className="w-full min-h-[44px] px-3 rounded-xl bg-white border border-black/[0.12] disabled:opacity-50 text-[14px] font-semibold text-[#18181B] truncate"
+                className="w-full min-h-[44px] px-3 rounded-xl bg-white border border-black/[0.12] disabled:opacity-50 text-[0.875rem] font-semibold text-[#18181B] truncate"
               >
                 {restoreFileName ? `File: ${restoreFileName}` : 'Choose your .haven backup file'}
               </button>
               <label
                 htmlFor="privacy-backup-restore-phrase"
-                className={`block font-semibold text-[#18181B] ${isLarge ? 'text-[15px]' : 'text-[13.5px]'}`}
+                className={`block font-semibold text-[#18181B] ${isLarge ? 'text-[0.9375rem]' : 'text-[0.84375rem]'}`}
               >
                 Recovery phrase
               </label>
@@ -1597,12 +1597,12 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                   value={backupPhrase}
                   onChange={(e) => setBackupPhrase(e.target.value)}
                   placeholder="Enter your recovery phrase"
-                  className="flex-1 min-w-0 px-3.5 py-2.5 bg-transparent text-[16px] outline-none"
+                  className="flex-1 min-w-0 px-3.5 py-2.5 bg-transparent text-[1rem] outline-none"
                 />
                 <button
                   type="button"
                   onClick={() => setShowBackupPhrase((v) => !v)}
-                  className="shrink-0 min-h-[44px] px-3 rounded-lg text-[13.5px] font-semibold text-zinc-700 hover:bg-black/[0.05] transition"
+                  className="shrink-0 min-h-[44px] px-3 rounded-lg text-[0.84375rem] font-semibold text-zinc-700 hover:bg-black/[0.05] transition"
                   aria-label={showBackupPhrase ? 'Hide recovery phrase' : 'Show recovery phrase'}
                 >
                   {showBackupPhrase ? 'Hide' : 'Show'}
@@ -1611,7 +1611,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
               <button
                 type="submit"
                 disabled={backupBusy || !restoreJson || !backupPhrase.trim()}
-                className="w-full min-h-[46px] rounded-full bg-[#18181B] hover:bg-[#146C4B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[14.5px] font-semibold transition"
+                className="w-full min-h-[46px] rounded-full bg-[#18181B] hover:bg-[#146C4B] disabled:bg-black/[0.12] disabled:text-zinc-500 text-white text-[0.90625rem] font-semibold transition"
               >
                 {backupBusy ? 'Restoring…' : 'Restore to This Device'}
               </button>
@@ -1629,16 +1629,16 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                 </div>
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">
-                    <h3 className={`font-semibold text-[#18181B] ${isLarge ? 'text-[18px]' : 'text-[16px]'}`}>
+                    <h3 className={`font-semibold text-[#18181B] ${isLarge ? 'text-[1.125rem]' : 'text-[1rem]'}`}>
                       Tester Feedback &amp; Ideas
                     </h3>
                     {unreadFeedbackCount > 0 && (
-                      <span className="px-2 py-0.5 rounded-full bg-[#146C4B] text-white text-[11.5px] font-semibold">
+                      <span className="px-2 py-0.5 rounded-full bg-[#146C4B] text-white text-[0.71875rem] font-semibold">
                         {unreadFeedbackCount} new
                       </span>
                     )}
                   </div>
-                  <p className={`text-zinc-600 leading-relaxed mt-0.5 ${isLarge ? 'text-[15px]' : 'text-[13.5px]'}`}>
+                  <p className={`text-zinc-600 leading-relaxed mt-0.5 ${isLarge ? 'text-[0.9375rem]' : 'text-[0.84375rem]'}`}>
                     Bug reports and ideas sent by anyone testing Haven land here.
                   </p>
                 </div>
@@ -1647,7 +1647,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                 type="button"
                 disabled={feedbackLoading}
                 onClick={() => void handleRefreshFeedback()}
-                className="min-h-[44px] px-3 rounded-xl bg-[#F4F3EE] hover:bg-[#E8E6DE] text-[#18181B] inline-flex items-center gap-1.5 text-[13px] font-semibold shrink-0 transition disabled:opacity-50"
+                className="min-h-[44px] px-3 rounded-xl bg-[#F4F3EE] hover:bg-[#E8E6DE] text-[#18181B] inline-flex items-center gap-1.5 text-[0.8125rem] font-semibold shrink-0 transition disabled:opacity-50"
                 aria-label="Refresh feedback"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${feedbackLoading ? 'animate-spin' : ''}`} />
@@ -1656,13 +1656,13 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
             </div>
 
             {feedbackErr && (
-              <div className="rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-[13px] text-rose-700">
+              <div className="rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-[0.8125rem] text-rose-700">
                 {feedbackErr}
               </div>
             )}
 
             {feedbackItems.length === 0 ? (
-              <div className="rounded-2xl bg-[#F5F4F0] px-4 py-4 text-[13.5px] text-zinc-600 text-center">
+              <div className="rounded-2xl bg-[#F5F4F0] px-4 py-4 text-[0.84375rem] text-zinc-600 text-center">
                 No feedback yet — testers can tap <strong>Feedback</strong> at the top right anytime.
               </div>
             ) : (
@@ -1685,23 +1685,23 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                     >
                       <div className="flex items-center justify-between gap-2 flex-wrap">
                         <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11.5px] font-semibold ${kindMeta.cls}`}>
+                          <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[0.71875rem] font-semibold ${kindMeta.cls}`}>
                             {kindMeta.icon}
                             <span>{kindMeta.label}</span>
                           </span>
                           {isDone && (
-                            <span className="px-2 py-0.5 rounded-full bg-zinc-200/80 text-zinc-600 text-[11px] font-semibold">
+                            <span className="px-2 py-0.5 rounded-full bg-zinc-200/80 text-zinc-600 text-[0.6875rem] font-semibold">
                               Done
                             </span>
                           )}
                         </div>
-                        <span className="text-[12px] text-zinc-600">{formatFeedbackTime(item.createdAt)}</span>
+                        <span className="text-[0.75rem] text-zinc-600">{formatFeedbackTime(item.createdAt)}</span>
                       </div>
-                      <p className="text-[14px] text-[#18181B] leading-relaxed whitespace-pre-wrap break-words">
+                      <p className="text-[0.875rem] text-[#18181B] leading-relaxed whitespace-pre-wrap break-words">
                         {item.message}
                       </p>
                       <div className="flex items-center justify-between gap-2 pt-1 border-t border-black/[0.05]">
-                        <span className="text-[12px] text-zinc-600 truncate">
+                        <span className="text-[0.75rem] text-zinc-600 truncate">
                           <strong className="text-[#18181B]">{item.userName}</strong> · {item.userHandle}
                         </span>
                         <div className="flex items-center gap-1 shrink-0">
@@ -1711,7 +1711,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                                 type="button"
                                 disabled={isBusy}
                                 onClick={() => setConfirmDeleteFeedbackId(null)}
-                                className="min-h-[44px] px-3 rounded-lg text-[12.5px] font-semibold text-zinc-700 bg-white border border-black/[0.08] disabled:opacity-50 transition"
+                                className="min-h-[44px] px-3 rounded-lg text-[0.78125rem] font-semibold text-zinc-700 bg-white border border-black/[0.08] disabled:opacity-50 transition"
                               >
                                 Keep
                               </button>
@@ -1722,7 +1722,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                                   setConfirmDeleteFeedbackId(null);
                                   void handleDeleteFeedback(item.id);
                                 }}
-                                className="min-h-[44px] px-3 rounded-lg text-[12.5px] font-semibold text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-50 transition"
+                                className="min-h-[44px] px-3 rounded-lg text-[0.78125rem] font-semibold text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-50 transition"
                               >
                                 Delete
                               </button>
@@ -1733,7 +1733,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                                 type="button"
                                 disabled={isBusy}
                                 onClick={() => void handleToggleFeedbackStatus(item)}
-                                className="min-h-[44px] px-2.5 rounded-lg text-[12.5px] font-semibold text-[#146C4B] hover:bg-[#EEF6F1] disabled:opacity-50 transition"
+                                className="min-h-[44px] px-2.5 rounded-lg text-[0.78125rem] font-semibold text-[#146C4B] hover:bg-[#EEF6F1] disabled:opacity-50 transition"
                               >
                                 {isDone ? 'Reopen' : 'Mark done'}
                               </button>
@@ -1741,7 +1741,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                                 type="button"
                                 disabled={isBusy}
                                 onClick={() => setConfirmDeleteFeedbackId(item.id)}
-                                className="min-h-[44px] px-2.5 rounded-lg text-[12.5px] font-semibold text-rose-600 hover:bg-rose-50 disabled:opacity-50 transition"
+                                className="min-h-[44px] px-2.5 rounded-lg text-[0.78125rem] font-semibold text-rose-600 hover:bg-rose-50 disabled:opacity-50 transition"
                               >
                                 Delete
                               </button>
@@ -1765,38 +1765,38 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                 <Users className="w-5 h-5" />
               </div>
               <div>
-                <h3 className={`font-semibold text-[#18181B] ${isLarge ? 'text-[18px]' : 'text-[16px]'}`}>
+                <h3 className={`font-semibold text-[#18181B] ${isLarge ? 'text-[1.125rem]' : 'text-[1rem]'}`}>
                   Share Haven with anyone
                 </h3>
-                <p className={`text-zinc-600 leading-relaxed mt-1 ${isLarge ? 'text-[15px]' : 'text-[13.5px]'}`}>
+                <p className={`text-zinc-600 leading-relaxed mt-1 ${isLarge ? 'text-[0.9375rem]' : 'text-[0.84375rem]'}`}>
                   Anyone who visits this link gets their own private workspace — they can never see your personal data.
                 </p>
               </div>
             </div>
             <div className="rounded-2xl bg-[#F5F4F0] p-3.5 space-y-2.5">
               <div className="flex items-center gap-2 bg-white rounded-xl border border-black/[0.07] pl-3 pr-1.5 py-1">
-                <span className="font-mono text-[12px] text-[#18181B] truncate flex-1">{friendInviteUrl}</span>
+                <span className="font-mono text-[0.75rem] text-[#18181B] truncate flex-1">{friendInviteUrl}</span>
                 <button
                   type="button"
                   onClick={() => void copyFriendInviteUrl()}
-                  className="shrink-0 min-h-[44px] px-3 rounded-lg bg-[#146C4B] hover:bg-[#0F553B] text-white inline-flex items-center gap-1.5 text-[13px] font-semibold transition"
+                  className="shrink-0 min-h-[44px] px-3 rounded-lg bg-[#146C4B] hover:bg-[#0F553B] text-white inline-flex items-center gap-1.5 text-[0.8125rem] font-semibold transition"
                 >
                   <Copy className="w-3.5 h-3.5" />
                   {copiedInvite ? 'Copied!' : 'Copy link'}
                 </button>
               </div>
               {copyInviteHint && (
-                <p className="text-[12.5px] text-zinc-600 pl-1">{copyInviteHint}</p>
+                <p className="text-[0.78125rem] text-zinc-600 pl-1">{copyInviteHint}</p>
               )}
               {testerError && (
-                <div className="rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-[13.5px] text-rose-700 flex items-center gap-2">
+                <div className="rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-[0.84375rem] text-rose-700 flex items-center gap-2">
                   <AlertCircle className="w-4 h-4 shrink-0" />
                   <span>{testerError}</span>
                 </div>
               )}
               {testers.filter((t) => t.role === 'tester').length > 0 && (
                 <div className="pt-1 space-y-1.5">
-                  <div className="text-[11.5px] font-semibold text-zinc-600 uppercase tracking-wide">
+                  <div className="text-[0.71875rem] font-semibold text-zinc-600 uppercase tracking-wide">
                     Active workspaces ({testers.filter((t) => t.role === 'tester').length})
                   </div>
                   {testers
@@ -1808,7 +1808,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                       return (
                         <div
                           key={t.id}
-                          className="rounded-xl bg-white px-3 py-1.5 border border-black/[0.05] text-[13px] space-y-2"
+                          className="rounded-xl bg-white px-3 py-1.5 border border-black/[0.05] text-[0.8125rem] space-y-2"
                         >
                           <div className="flex items-center justify-between gap-2">
                             <span className="truncate text-[#18181B]">
@@ -1820,7 +1820,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                                   type="button"
                                   disabled={removingTesterIds.has(t.id)}
                                   onClick={() => setConfirmRemoveTesterId(null)}
-                                  className="min-h-[44px] px-2.5 text-[12.5px] font-semibold text-zinc-600 hover:bg-zinc-100 rounded-lg disabled:opacity-50"
+                                  className="min-h-[44px] px-2.5 text-[0.78125rem] font-semibold text-zinc-600 hover:bg-zinc-100 rounded-lg disabled:opacity-50"
                                 >
                                   Keep
                                 </button>
@@ -1828,7 +1828,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                                   type="button"
                                   disabled={removingTesterIds.has(t.id)}
                                   onClick={() => void handleRemoveTester(t.id)}
-                                  className="min-h-[44px] px-2.5 text-[12.5px] font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-lg disabled:opacity-50"
+                                  className="min-h-[44px] px-2.5 text-[0.78125rem] font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-lg disabled:opacity-50"
                                 >
                                   Remove
                                 </button>
@@ -1839,7 +1839,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                                   type="button"
                                   disabled={resetBusy || removingTesterIds.has(t.id)}
                                   onClick={() => void handleGenerateTesterReset(t.id, false)}
-                                  className="min-h-[44px] px-2.5 text-[12.5px] font-semibold text-[#146C4B] hover:bg-[#EEF6F1] rounded-lg disabled:opacity-50"
+                                  className="min-h-[44px] px-2.5 text-[0.78125rem] font-semibold text-[#146C4B] hover:bg-[#EEF6F1] rounded-lg disabled:opacity-50"
                                 >
                                   {resetBusy ? 'Creating…' : 'Reset'}
                                 </button>
@@ -1847,7 +1847,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                                   type="button"
                                   disabled={removingTesterIds.has(t.id)}
                                   onClick={() => setConfirmRemoveTesterId(t.id)}
-                                  className="min-h-[44px] px-2.5 text-[12.5px] font-semibold text-rose-600 hover:bg-rose-50 rounded-lg disabled:opacity-50"
+                                  className="min-h-[44px] px-2.5 text-[0.78125rem] font-semibold text-rose-600 hover:bg-rose-50 rounded-lg disabled:opacity-50"
                                 >
                                   Remove
                                 </button>
@@ -1858,10 +1858,10 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                             <div className="rounded-xl bg-[#FAF9F6] border border-[#146C4B]/20 p-2.5 space-y-2">
                               <div className="flex flex-wrap items-center justify-between gap-2">
                                 <div>
-                                  <div className="text-[11.5px] font-semibold text-zinc-600">
+                                  <div className="text-[0.71875rem] font-semibold text-zinc-600">
                                     One-time reset code (valid {activeReset.expiresInMinutes} min)
                                   </div>
-                                  <div className="font-mono text-[15px] font-bold tracking-[0.14em] text-[#146C4B]">
+                                  <div className="font-mono text-[0.9375rem] font-bold tracking-[0.14em] text-[#146C4B]">
                                     {activeReset.code}
                                   </div>
                                 </div>
@@ -1869,7 +1869,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                                   <button
                                     type="button"
                                     onClick={() => void copyTesterResetLink(t.id, activeReset.resetUrl)}
-                                    className="min-h-[44px] px-3 rounded-lg bg-[#146C4B] hover:bg-[#0F553B] text-white text-[12.5px] font-semibold inline-flex items-center gap-1 transition"
+                                    className="min-h-[44px] px-3 rounded-lg bg-[#146C4B] hover:bg-[#0F553B] text-white text-[0.78125rem] font-semibold inline-flex items-center gap-1 transition"
                                   >
                                     <Copy className="w-3.5 h-3.5" />
                                     <span>{copiedResetId === t.id ? 'Copied!' : 'Copy link'}</span>
@@ -1879,7 +1879,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                                       type="button"
                                       disabled={resetBusy}
                                       onClick={() => void handleGenerateTesterReset(t.id, true)}
-                                      className="min-h-[44px] px-3 rounded-lg bg-white hover:bg-[#EEF6F1] border border-black/[0.1] text-[#18181B] text-[12.5px] font-semibold disabled:opacity-50 transition"
+                                      className="min-h-[44px] px-3 rounded-lg bg-white hover:bg-[#EEF6F1] border border-black/[0.1] text-[#18181B] text-[0.78125rem] font-semibold disabled:opacity-50 transition"
                                     >
                                       {activeReset.emailSent ? 'Resend email' : 'Email link'}
                                     </button>
@@ -1887,19 +1887,19 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                                   <button
                                     type="button"
                                     onClick={() => setTesterResetInfo(null)}
-                                    className="min-h-[44px] px-2 text-[12.5px] font-semibold text-zinc-600 hover:text-zinc-900 rounded-lg"
+                                    className="min-h-[44px] px-2 text-[0.78125rem] font-semibold text-zinc-600 hover:text-zinc-900 rounded-lg"
                                   >
                                     Done
                                   </button>
                                 </div>
                               </div>
                               {activeReset.emailSent && (
-                                <div className="text-[12px] text-[#0F4D36] font-medium">
+                                <div className="text-[0.75rem] text-[#0F4D36] font-medium">
                                   Reset email sent to {activeReset.handle}.
                                 </div>
                               )}
                               {!activeReset.emailSent && activeReset.emailError && (
-                                <div className="text-[12px] text-amber-800">
+                                <div className="text-[0.75rem] text-amber-800">
                                   Email couldn’t be sent automatically — share the copied link or code directly.
                                 </div>
                               )}
@@ -1930,7 +1930,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                   return !v;
                 })
               }
-              className="min-h-[44px] px-4 inline-flex items-center gap-1 text-[13.5px] font-medium text-zinc-600 hover:text-zinc-900 transition"
+              className="min-h-[44px] px-4 inline-flex items-center gap-1 text-[0.84375rem] font-medium text-zinc-600 hover:text-zinc-900 transition"
             >
               <span>Advanced settings</span>
               <ChevronRight className={`w-4 h-4 transition-transform ${showDevPanel ? 'rotate-90' : ''}`} />
@@ -1939,17 +1939,17 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
         )}
 
         {isOwner && showDevPanel && (
-          <div ref={devPanelRef} className="rounded-[22px] bg-white border border-black/[0.06] p-4 space-y-4 text-[13px]">
+          <div ref={devPanelRef} className="rounded-[22px] bg-white border border-black/[0.06] p-4 space-y-4 text-[0.8125rem]">
             {onReplayOnboarding && (
               <div className="pb-3 border-b border-black/[0.06] flex items-center justify-between gap-3">
                 <div>
-                  <div className="font-semibold text-[#17171A] text-[14px]">Welcome setup</div>
-                  <div className="text-[13px] text-zinc-600">Walk through onboarding again</div>
+                  <div className="font-semibold text-[#17171A] text-[0.875rem]">Welcome setup</div>
+                  <div className="text-[0.8125rem] text-zinc-600">Walk through onboarding again</div>
                 </div>
                 <button
                   type="button"
                   onClick={onReplayOnboarding}
-                  className="min-h-[44px] px-4 rounded-full bg-[#F5F4F0] hover:bg-[#EAE8E0] text-[#17171A] text-[13.5px] font-semibold transition"
+                  className="min-h-[44px] px-4 rounded-full bg-[#F5F4F0] hover:bg-[#EAE8E0] text-[#17171A] text-[0.84375rem] font-semibold transition"
                 >
                   Replay
                 </button>
@@ -1965,7 +1965,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                     setProvider('local_ollama');
                     if (!baseUrl.includes('11434')) setBaseUrl('http://127.0.0.1:11434/v1');
                   }}
-                  className={`min-h-[44px] rounded-full text-[13px] font-semibold transition ${
+                  className={`min-h-[44px] rounded-full text-[0.8125rem] font-semibold transition ${
                     provider === 'local_ollama' ? 'bg-white text-[#18181B] shadow-sm' : 'text-zinc-600'
                   }`}
                 >
@@ -1974,7 +1974,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setProvider('private_vpc')}
-                  className={`min-h-[44px] rounded-full text-[13px] font-semibold transition inline-flex items-center justify-center gap-1 ${
+                  className={`min-h-[44px] rounded-full text-[0.8125rem] font-semibold transition inline-flex items-center justify-center gap-1 ${
                     provider === 'private_vpc' ? 'bg-white text-[#18181B] shadow-sm' : 'text-zinc-600'
                   }`}
                 >
@@ -1984,25 +1984,25 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
               </div>
 
               {provider === 'private_vpc' && /api\.groq\.com/i.test(baseUrl) && (
-                <div className="rounded-2xl bg-[#F2F7F4] border border-[#1D6F52]/15 px-3.5 py-3 space-y-1.5 text-[12.5px]">
+                <div className="rounded-2xl bg-[#F2F7F4] border border-[#1D6F52]/15 px-3.5 py-3 space-y-1.5 text-[0.78125rem]">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-semibold text-[#174A38]">Active Groq multi-model routing</span>
-                    <span className="px-2 py-0.5 rounded-full bg-white/80 text-[#1D6F52] text-[11px] font-semibold">
+                    <span className="px-2 py-0.5 rounded-full bg-white/80 text-[#1D6F52] text-[0.6875rem] font-semibold">
                       Auto-split
                     </span>
                   </div>
                   <div className="space-y-1 text-zinc-700">
                     <div className="flex items-center justify-between gap-2">
                       <span>Chat, reasoning &amp; search</span>
-                      <span className="font-mono text-[11.5px] text-[#174A38]">openai/gpt-oss-120b</span>
+                      <span className="font-mono text-[0.71875rem] text-[#174A38]">openai/gpt-oss-120b</span>
                     </div>
                     <div className="flex items-center justify-between gap-2">
                       <span>Browser use (vision) &amp; self-checks</span>
-                      <span className="font-mono text-[11.5px] text-[#174A38]">qwen/qwen3.8-27b</span>
+                      <span className="font-mono text-[0.71875rem] text-[#174A38]">qwen/qwen3.8-27b</span>
                     </div>
                     <div className="flex items-center justify-between gap-2">
                       <span>Background memory &amp; compaction</span>
-                      <span className="font-mono text-[11.5px] text-[#174A38]">openai/gpt-oss-20b</span>
+                      <span className="font-mono text-[0.71875rem] text-[#174A38]">openai/gpt-oss-20b</span>
                     </div>
                   </div>
                 </div>
@@ -2012,11 +2012,11 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                 type="text"
                 value={baseUrl}
                 onChange={(e) => setBaseUrl(e.target.value)}
-                className="w-full px-3.5 py-2.5 text-[16px] sm:text-[13px] font-mono rounded-xl bg-[#F5F4F0] outline-none"
+                className="w-full px-3.5 py-2.5 text-[1rem] sm:text-[0.8125rem] font-mono rounded-xl bg-[#F5F4F0] outline-none"
               />
 
               {provider === 'private_vpc' && /api\.groq\.com/i.test(baseUrl) && (
-                <div className="text-[11.5px] text-zinc-500 px-1">
+                <div className="text-[0.71875rem] text-zinc-500 px-1">
                   Default / fallback model (Groq automatically splits the 3 roles above)
                 </div>
               )}
@@ -2025,7 +2025,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                 <select
                   value={modelChoices.includes(model) ? model : modelChoices[0]}
                   onChange={(e) => setModel(e.target.value)}
-                  className="w-full px-3.5 py-2.5 text-[16px] sm:text-[13px] font-mono rounded-xl bg-[#F5F4F0] outline-none"
+                  className="w-full px-3.5 py-2.5 text-[1rem] sm:text-[0.8125rem] font-mono rounded-xl bg-[#F5F4F0] outline-none"
                 >
                   {modelChoices.map((m) => (
                     <option key={m} value={m}>
@@ -2038,7 +2038,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                   type="text"
                   value={model}
                   onChange={(e) => setModel(e.target.value)}
-                  className="w-full px-3.5 py-2.5 text-[16px] sm:text-[13px] font-mono rounded-xl bg-[#F5F4F0] outline-none"
+                  className="w-full px-3.5 py-2.5 text-[1rem] sm:text-[0.8125rem] font-mono rounded-xl bg-[#F5F4F0] outline-none"
                 />
               )}
 
@@ -2050,12 +2050,12 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                     onChange={(e) => setApiKey(e.target.value)}
                     placeholder={config.hasApiKey ? config.apiKey : 'Optional Bearer token'}
                     aria-label="Private model API key"
-                    className="flex-1 min-w-0 px-3.5 py-2.5 text-[16px] sm:text-[13px] font-mono bg-transparent outline-none"
+                    className="flex-1 min-w-0 px-3.5 py-2.5 text-[1rem] sm:text-[0.8125rem] font-mono bg-transparent outline-none"
                   />
                   <button
                     type="button"
                     onClick={() => setShowApiKey((v) => !v)}
-                    className="shrink-0 min-h-[44px] px-2.5 rounded-lg text-[12.5px] font-semibold text-zinc-700 hover:bg-black/[0.05] transition"
+                    className="shrink-0 min-h-[44px] px-2.5 rounded-lg text-[0.78125rem] font-semibold text-zinc-700 hover:bg-black/[0.05] transition"
                     aria-label={showApiKey ? 'Hide API key' : 'Show API key'}
                   >
                     {showApiKey ? 'Hide' : 'Show'}
@@ -2083,7 +2083,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
 
               {testResult && (
                 <div
-                  className={`flex items-center gap-2 px-3 py-2 rounded-xl text-[12.5px] ${
+                  className={`flex items-center gap-2 px-3 py-2 rounded-xl text-[0.78125rem] ${
                     testResult.ok ? 'bg-[#F2F7F4] text-[#174A38]' : 'bg-rose-50 text-rose-700'
                   }`}
                 >
@@ -2100,7 +2100,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                 <button
                   type="button"
                   onClick={handleTestConfig}
-                  className="flex-1 min-h-[44px] rounded-full bg-[#F5F4F0] text-[13.5px] font-semibold text-zinc-700"
+                  className="flex-1 min-h-[44px] rounded-full bg-[#F5F4F0] text-[0.84375rem] font-semibold text-zinc-700"
                 >
                   Test
                 </button>
@@ -2108,7 +2108,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                   type="button"
                   onClick={handleSaveConfig}
                   disabled={saving}
-                  className="flex-1 min-h-[44px] rounded-full bg-[#18181B] text-white text-[13.5px] font-semibold"
+                  className="flex-1 min-h-[44px] rounded-full bg-[#18181B] text-white text-[0.84375rem] font-semibold"
                 >
                   {saving ? 'Saving…' : 'Save'}
                 </button>
@@ -2123,7 +2123,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                   value={remoteBackendUrl}
                   onChange={(e) => setRemoteBackendUrl(e.target.value)}
                   placeholder="Same device (default) or https://…"
-                  className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-[#F5F4F0] border border-black/[0.08] text-[16px] sm:text-[12.5px] font-mono outline-none"
+                  className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-[#F5F4F0] border border-black/[0.08] text-[1rem] sm:text-[0.78125rem] font-mono outline-none"
                 />
                 <button
                   type="button"
@@ -2131,7 +2131,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                     setApiBase(remoteBackendUrl);
                     window.location.reload();
                   }}
-                  className="min-h-[44px] px-3.5 rounded-lg bg-[#18181B] hover:bg-[#146C4B] text-white text-[13px] font-semibold shrink-0"
+                  className="min-h-[44px] px-3.5 rounded-lg bg-[#18181B] hover:bg-[#146C4B] text-white text-[0.8125rem] font-semibold shrink-0"
                 >
                   Apply
                 </button>
@@ -2177,7 +2177,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
 
               {keyStatusMsg && (
                 <div
-                  className={`rounded-xl px-3 py-2 text-[12.5px] font-medium ${
+                  className={`rounded-xl px-3 py-2 text-[0.78125rem] font-medium ${
                     keyStatusMsg.ok ? 'bg-[#EEF6F1] text-[#0F4D36]' : 'bg-rose-50 text-rose-700'
                   }`}
                 >
@@ -2221,7 +2221,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                   }}
                   className="rounded-xl bg-[#F5F4F0] p-3 space-y-2"
                 >
-                  <div className="text-[11.5px] text-zinc-600">
+                  <div className="text-[0.71875rem] text-zinc-600">
                     Redirect URI:{' '}
                     <code className="font-mono text-[#18181B]">
                       {integrations.googleRedirectUri || 'http://localhost:4310/api/oauth/google/callback'}
@@ -2233,7 +2233,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                     value={devGClientId}
                     onChange={(e) => setDevGClientId(e.target.value)}
                     placeholder="Google OAuth Client ID"
-                    className="w-full px-3 py-2 rounded-lg bg-white border border-black/[0.1] text-[16px] sm:text-[13px] outline-none"
+                    className="w-full px-3 py-2 rounded-lg bg-white border border-black/[0.1] text-[1rem] sm:text-[0.8125rem] outline-none"
                   />
                   <div className="flex items-center rounded-lg bg-white border border-black/[0.1] pr-1">
                     <input
@@ -2243,12 +2243,12 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                       onChange={(e) => setDevGSecret(e.target.value)}
                       placeholder="Google OAuth Client Secret"
                       aria-label="Google OAuth Client Secret"
-                      className="flex-1 min-w-0 px-3 py-2 bg-transparent text-[16px] sm:text-[13px] outline-none"
+                      className="flex-1 min-w-0 px-3 py-2 bg-transparent text-[1rem] sm:text-[0.8125rem] outline-none"
                     />
                     <button
                       type="button"
                       onClick={() => setShowDevGSecret((v) => !v)}
-                      className="shrink-0 min-h-[44px] px-2.5 rounded-lg text-[12.5px] font-semibold text-zinc-700 hover:bg-black/[0.05] transition"
+                      className="shrink-0 min-h-[44px] px-2.5 rounded-lg text-[0.78125rem] font-semibold text-zinc-700 hover:bg-black/[0.05] transition"
                       aria-label={showDevGSecret ? 'Hide Google secret' : 'Show Google secret'}
                     >
                       {showDevGSecret ? 'Hide' : 'Show'}
@@ -2257,7 +2257,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                   <button
                     type="submit"
                     disabled={savingKeys}
-                    className="w-full min-h-[44px] py-2 rounded-full bg-[#146C4B] disabled:opacity-50 text-white text-[13.5px] font-semibold"
+                    className="w-full min-h-[44px] py-2 rounded-full bg-[#146C4B] disabled:opacity-50 text-white text-[0.84375rem] font-semibold"
                   >
                     {savingKeys ? 'Saving…' : 'Save Google OAuth Keys'}
                   </button>
@@ -2307,7 +2307,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                         key={env}
                         type="button"
                         onClick={() => setDevPEnv(env)}
-                        className={`min-h-[44px] py-1 rounded-full text-[13px] font-semibold capitalize ${
+                        className={`min-h-[44px] py-1 rounded-full text-[0.8125rem] font-semibold capitalize ${
                           devPEnv === env ? 'bg-[#18181B] text-white' : 'text-zinc-600'
                         }`}
                       >
@@ -2321,7 +2321,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                     value={devPClientId}
                     onChange={(e) => setDevPClientId(e.target.value)}
                     placeholder="Plaid Client ID"
-                    className="w-full px-3 py-2 rounded-lg bg-white border border-black/[0.1] text-[16px] sm:text-[13px] outline-none"
+                    className="w-full px-3 py-2 rounded-lg bg-white border border-black/[0.1] text-[1rem] sm:text-[0.8125rem] outline-none"
                   />
                   <div className="flex items-center rounded-lg bg-white border border-black/[0.1] pr-1">
                     <input
@@ -2331,12 +2331,12 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                       onChange={(e) => setDevPSecret(e.target.value)}
                       placeholder={`Plaid ${devPEnv} Secret`}
                       aria-label={`Plaid ${devPEnv} Secret`}
-                      className="flex-1 min-w-0 px-3 py-2 bg-transparent text-[16px] sm:text-[13px] outline-none"
+                      className="flex-1 min-w-0 px-3 py-2 bg-transparent text-[1rem] sm:text-[0.8125rem] outline-none"
                     />
                     <button
                       type="button"
                       onClick={() => setShowDevPSecret((v) => !v)}
-                      className="shrink-0 min-h-[44px] px-2.5 rounded-lg text-[12.5px] font-semibold text-zinc-700 hover:bg-black/[0.05] transition"
+                      className="shrink-0 min-h-[44px] px-2.5 rounded-lg text-[0.78125rem] font-semibold text-zinc-700 hover:bg-black/[0.05] transition"
                       aria-label={showDevPSecret ? 'Hide Plaid secret' : 'Show Plaid secret'}
                     >
                       {showDevPSecret ? 'Hide' : 'Show'}
@@ -2345,7 +2345,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
                   <button
                     type="submit"
                     disabled={savingKeys}
-                    className="w-full min-h-[44px] py-2 rounded-full bg-[#146C4B] disabled:opacity-50 text-white text-[13.5px] font-semibold"
+                    className="w-full min-h-[44px] py-2 rounded-full bg-[#146C4B] disabled:opacity-50 text-white text-[0.84375rem] font-semibold"
                   >
                     {savingKeys ? 'Saving…' : 'Save Plaid Keys'}
                   </button>
@@ -2360,7 +2360,7 @@ export const PrivacyAccountView: React.FC<PrivacyAccountViewProps> = ({
               </div>
               <div className="max-h-40 overflow-y-auto space-y-1.5">
                 {audit.slice(0, 10).map((item) => (
-                  <div key={item.id} className="text-[11.5px] text-zinc-600">
+                  <div key={item.id} className="text-[0.71875rem] text-zinc-600">
                     <strong className="text-zinc-800">{item.summary}</strong>
                   </div>
                 ))}
