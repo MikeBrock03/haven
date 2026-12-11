@@ -493,7 +493,7 @@ function buildMergedHistory(
             ? 'email'
             : msg.proactiveSource === 'finance'
               ? 'bank'
-              : msg.proactiveSource === 'reminder' || msg.proactiveSource === 'task'
+              : msg.proactiveSource === 'reminder' || msg.proactiveSource === 'task' || msg.proactiveSource === 'task_resolved'
                 ? 'reminder'
                 : 'alert';
       const title =
@@ -515,7 +515,21 @@ function buildMergedHistory(
                   ? msg.proactiveMeta?.topic
                     ? `Checked in on: ${sanitizeClientHistoryTitle(msg.proactiveMeta.topic, 80)}`
                     : 'Checked in on an active task'
-                  : msg.proactiveSource === 'morning_brief'
+                  : msg.proactiveSource === 'task_resolved'
+                    ? st?.chosenActionId === 'reopen_task' || st?.chosenActionId === 'reopen_reminder'
+                      ? msg.proactiveMeta?.topic
+                        ? `Put back on list: ${sanitizeClientHistoryTitle(msg.proactiveMeta.topic, 80)}`
+                        : msg.proactiveMeta?.reminderId
+                          ? 'Restored a reminder'
+                          : 'Put a task back on your list'
+                      : msg.proactiveMeta?.reminderId
+                        ? msg.proactiveMeta?.topic
+                          ? `Cleared reminder: ${sanitizeClientHistoryTitle(msg.proactiveMeta.topic, 80)}`
+                          : 'Cleared a handled reminder'
+                        : msg.proactiveMeta?.topic
+                          ? `Handled: ${sanitizeClientHistoryTitle(msg.proactiveMeta.topic, 80)}`
+                          : 'Verified a task was already handled'
+                    : msg.proactiveSource === 'morning_brief'
                     ? 'Morning check-in'
                     : msg.proactiveSource === 'correction'
                       ? 'Double-checked & followed up'

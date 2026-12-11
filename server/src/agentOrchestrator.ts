@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { v4 as uuid } from 'uuid';
@@ -20,6 +21,8 @@ import {
   type EmailSnippet,
   type LearnedContact,
   type LocalConnectorsStore,
+  type ReminderItem,
+  type TaskVerificationEvidenceItem,
 } from './connectors.js';
 import {
   classifyShortYesNo,
@@ -53,6 +56,7 @@ import {
   generatePersonalizedIdeas,
   generateProactiveMessage,
   isBroadResearchOrShoppingQuery,
+  isEvidenceTemporallyEligibleForCandidate,
   isPuntOrUnfulfilledShoppingReply,
   planBrowserStep,
   planDeepResearchStrategy,
@@ -60,17 +64,20 @@ import {
   runGroqBrowserSearch,
   sanitizeProactiveSuggestedActions,
   sanitizeQuickReplies,
+  selectPromptBoundedVerificationEvidence,
   syncMemoriesFromTurn,
   synthesizeCitedWebAnswer,
   synthesizeContextPreservingChatReply,
   synthesizeWebAnswer,
   triageProactiveGmail,
+  verifyActiveTasksAndReminders,
   verifyCorrectionWithWebResults,
   type GoogleActionIntent,
   type GuideUpdateIntent,
   type MemorySyncOp,
   type ProactiveSuggestedAction,
   type SiteCheckIntent,
+  type TaskVerificationCandidate,
 } from './llmProviders.js';
 import { analyzeLinkSafety, probeDomainMetadataSafely } from './linkSafety.js';
 import { estimateTravelTime } from './locationService.js';
@@ -2209,10 +2216,12 @@ const REDUNDANT_DONE_OR_SNOOZE_LABEL_RE =
   /^(?:all done!?|mark(?:ed)? done|done!?|remind(?: me)? (?:tomorrow|later|in \d+ ?(?:hr|hour|hours|min|minutes))|check back tomorrow|snooze.*)$/i;
 const REDUNDANT_IGNORE_LABEL_RE =
   /^(?:ignore|dismiss|skip|never ?mind|no thanks|not now|looks fine(?:\s*[·-]\s*ignore|[,. ]+thanks)?|looks good(?:[,. ]+thanks)?)$/i;
+const REDUNDANT_RESOLVED_LABEL_RE =
+  /^(?:got it!?|thanks!?|okay!?|ok!?|undo|put(?: it)? back(?: on(?: my)? list)?|keep(?: on(?: my)? list| reminder| task)?|reopen(?: task| reminder)?)$/i;
 
 /**
  * Builds literal, concrete, self-contained action buttons for the bottom of every proactive message,
- * always ending with a zero-friction Ignore option (and instant Mark done / Snooze buttons for reminders & tasks).
+ * always ending with a zero-friction Ignore option (and instant Mark done / Snooze / Put back on list buttons).
  * All suggested actions AND legacy quickReplies pass through sanitizeProactiveSuggestedActions so prompt-injection
  * verbs and redaction placeholders can never bypass sanitization.
  */
@@ -2238,6 +2247,10 @@ export function buildProactiveActions(params: {
   } else if (params.source === 'task' && params.meta?.taskId) {
     reservedBuiltInLabels.add('mark done');
     reservedBuiltInLabels.add('remind tomorrow');
+  } else if (params.source === 'task_resolved') {
+    reservedBuiltInLabels.add('got it');
+    reservedBuiltInLabels.add('put back on list');
+    reservedBuiltInLabels.add('keep reminder');
   }
 
   const addAction = (act: ProactiveAction, allowReserved = false) => {
@@ -2247,6 +2260,60 @@ export function buildProactiveActions(params: {
     seenLabels.add(key);
     actions.push(act);
   };
+
+  if (params.source === 'task_resolved') {
+    addAction(
+      {
+        id: 'ack_resolved',
+        label: 'Got it',
+        kind: 'acknowledge',
+        style: 'primary',
+      },
+      true
+    );
+    if (params.meta?.taskId) {
+      addAction(
+        {
+          id: 'reopen_task',
+          label: 'Put back on list',
+          kind: 'reopen_task',
+          style: 'secondary',
+        },
+        true
+      );
+    } else if (params.meta?.reminderId) {
+      addAction(
+        {
+          id: 'reopen_reminder',
+          label: 'Keep reminder',
+          kind: 'reopen_reminder',
+          style: 'secondary',
+        },
+        true
+      );
+    }
+    let promptIdx = 0;
+    for (const s of rawSuggested) {
+      if (actions.length >= 3) break;
+      const cleanLabel = s.label.trim().slice(0, 40);
+      if (
+        !cleanLabel ||
+        REDUNDANT_IGNORE_LABEL_RE.test(cleanLabel) ||
+        REDUNDANT_RESOLVED_LABEL_RE.test(cleanLabel)
+      ) {
+        continue;
+      }
+      promptIdx += 1;
+      addAction({
+        id: `prompt_${promptIdx}`,
+        label: cleanLabel,
+        kind: 'prompt',
+        prompt: (s.prompt || cleanLabel).trim().slice(0, 180),
+        style: 'secondary',
+      });
+    }
+    return actions;
+  }
 
   if (params.source === 'reminder' && params.meta?.reminderId) {
     addAction(
@@ -3962,6 +4029,7 @@ export class AgentOrchestrator {
   private pendingReflection: Promise<void> | null = null;
   private lastGentleBootstrapCheckAt = 0;
   private memoryMutationSeq = 0;
+  private connectorsMutationSeq = 0;
   private lastBrainSweepFailureAt = 0;
   private lastBrainSweepStaleAt = 0;
   private lastUiInteractionAt = 0;
@@ -4056,6 +4124,9 @@ export class AgentOrchestrator {
     });
     this.brain.onChange(() => {
       this.memoryMutationSeq++;
+    });
+    this.connectors.onChange(() => {
+      this.connectorsMutationSeq++;
     });
     this.vault.onChange((entries) => {
       const liveDomains = new Set(
@@ -4375,6 +4446,8 @@ export class AgentOrchestrator {
     updateCooldown?: boolean;
     morningBriefDateKey?: string;
     morningBriefEventIds?: string[];
+    taskVerifyResolvedPairs?: string[];
+    taskVerifyFingerprint?: { scope: 'all' | 'due'; hash: string };
     expectedRestoreEpoch?: number;
     now?: Date;
   }): Promise<boolean> {
@@ -4401,7 +4474,7 @@ export class AgentOrchestrator {
       meta: proactiveMeta,
     });
     const nonIgnoreLabels = proactiveActions
-      .filter((a) => a.kind !== 'ignore')
+      .filter((a) => a.kind !== 'ignore' && a.kind !== 'acknowledge')
       .map((a) => a.label);
     const effectiveQuickReplies = params.quickReplies?.length
       ? sanitizeQuickReplies(params.quickReplies, nonIgnoreLabels)
@@ -4438,6 +4511,8 @@ export class AgentOrchestrator {
         updateCooldown: params.updateCooldown,
         morningBriefDateKey: params.morningBriefDateKey,
         morningBriefEventIds: params.morningBriefEventIds,
+        taskVerifyResolvedPairs: params.taskVerifyResolvedPairs,
+        taskVerifyFingerprint: params.taskVerifyFingerprint,
         now: params.now,
       });
     }
@@ -4565,6 +4640,88 @@ export class AgentOrchestrator {
         message: this.messages.find((m) => m.id === msg.id),
         startedTurn: false,
         mutedSender: autoMuted,
+      };
+    }
+
+    if (action.kind === 'acknowledge') {
+      this.updateMessage(msg.id, {
+        proactiveActionState: {
+          status: 'acted',
+          chosenActionId: action.id,
+          chosenLabel: action.label || 'Got it',
+          resolvedAt: nowIso,
+        },
+      });
+      this.flushPendingWrites();
+      return {
+        ok: true,
+        message: this.messages.find((m) => m.id === msg.id),
+        startedTurn: false,
+      };
+    }
+
+    if (action.kind === 'reopen_task') {
+      let restored = false;
+      if (meta.taskId) {
+        const existing = this.memory.getById(meta.taskId);
+        if (existing && existing.category === 'task') {
+          if (existing.status === 'done') {
+            const updated = this.memory.update(meta.taskId, {
+              status: 'active',
+              ...(meta.previousFollowUpAt ? { followUpAt: meta.previousFollowUpAt } : {}),
+              ...(meta.previousNeedsDetail ? { needsDetail: meta.previousNeedsDetail } : {}),
+            });
+            if (updated) {
+              restored = true;
+              this.clearCachedIdeas();
+            }
+          } else {
+            // Already active (e.g. manually reopened earlier) — never clobber user's newer followUpAt/needsDetail!
+            restored = true;
+          }
+        }
+        if (meta.resolvedEvidenceId) {
+          this.connectors.recordTaskVerifyUndo(meta.taskId, meta.resolvedEvidenceId);
+        }
+      }
+      this.updateMessage(msg.id, {
+        proactiveActionState: {
+          status: 'acted',
+          chosenActionId: action.id,
+          chosenLabel: restored ? 'Put back on your list' : 'Already removed',
+          resolvedAt: nowIso,
+        },
+      });
+      this.flushPendingWrites();
+      return {
+        ok: true,
+        message: this.messages.find((m) => m.id === msg.id),
+        startedTurn: false,
+      };
+    }
+
+    if (action.kind === 'reopen_reminder') {
+      let restored = false;
+      if (meta.reminderId) {
+        const reopened = this.connectors.reopenReminderWithUndo(meta.reminderId, meta.resolvedEvidenceId);
+        restored = Boolean(reopened);
+        if (!reopened && meta.resolvedEvidenceId) {
+          this.connectors.recordTaskVerifyUndo(meta.reminderId, meta.resolvedEvidenceId);
+        }
+      }
+      this.updateMessage(msg.id, {
+        proactiveActionState: {
+          status: 'acted',
+          chosenActionId: action.id,
+          chosenLabel: restored ? 'Reminder restored' : 'Already removed',
+          resolvedAt: nowIso,
+        },
+      });
+      this.flushPendingWrites();
+      return {
+        ok: true,
+        message: this.messages.find((m) => m.id === msg.id),
+        startedTurn: false,
       };
     }
 
@@ -4909,6 +5066,290 @@ export class AgentOrchestrator {
     return runPromise;
   }
 
+  private async runProactiveTaskVerification(opts: {
+    scope: 'due' | 'all';
+    candidates: TaskVerificationCandidate[];
+    evidence: TaskVerificationEvidenceItem[];
+    allowNotify: boolean;
+    countTowardDailyBudget: boolean;
+    updateCooldown: boolean;
+    manualTrigger?: boolean;
+    awaitPush?: boolean;
+    expectedRestoreEpoch: number;
+    isRestoreStale: () => boolean;
+    now: Date;
+    userTz: string;
+    userName?: string;
+    assistantName?: string;
+    customGuidance?: string;
+    recentUserLanguageSample?: string;
+    locationLabel?: string;
+  }): Promise<{ resolvedCount: number; notified: boolean; message?: string }> {
+    if (!opts.candidates.length || !opts.evidence.length) {
+      return { resolvedCount: 0, notified: false };
+    }
+
+    const cfg = this.getConfig();
+    const isGroqCloud = cfg.provider !== 'local_ollama' && /api\.groq\.com/i.test(cfg.baseUrl);
+    const suppressedPairs = new Set(this.connectors.getTaskVerifyUndos());
+
+    // Filter candidates & evidence BEFORE prompt packing so suppressed/pre-creation evidence never consumes prompt budget!
+    const rawCandidates = opts.candidates.slice(0, 12);
+    const temporallyRelevantEvidence = opts.evidence.filter((e) =>
+      rawCandidates.some(
+        (c) =>
+          !suppressedPairs.has(`${c.id}:${e.evidenceId}`) &&
+          !this.connectors.hasTaskVerifyResolved(c.id, e.evidenceId) &&
+          isEvidenceTemporallyEligibleForCandidate(c, e)
+      )
+    );
+    if (!temporallyRelevantEvidence.length) {
+      return { resolvedCount: 0, notified: false };
+    }
+
+    // Pack WHOLE evidence lines proportionally across Sent/Inbox/Calendar/Plaid within the exact model char budget
+    // so fpHash and LLM prompt ALWAYS cover the exact same items (zero unseen Calendar/Plaid truncation!).
+    const packed = selectPromptBoundedVerificationEvidence(temporallyRelevantEvidence, {
+      maxItems: isGroqCloud ? 20 : 32,
+      maxChars: isGroqCloud ? 3600 : 10000,
+      maxLineChars: isGroqCloud ? 220 : 320,
+    });
+    const eligibleEvidence = packed.items;
+    const eligibleCandidates = rawCandidates.filter((c) =>
+      eligibleEvidence.some(
+        (e) =>
+          !suppressedPairs.has(`${c.id}:${e.evidenceId}`) &&
+          !this.connectors.hasTaskVerifyResolved(c.id, e.evidenceId) &&
+          isEvidenceTemporallyEligibleForCandidate(c, e)
+      )
+    );
+    if (!eligibleCandidates.length || !eligibleEvidence.length) {
+      return { resolvedCount: 0, notified: false };
+    }
+
+    // Hash includes evidence summary, trust tier, and confirmation signal so title changes ([CANCELLED]) or trust upgrades re-verify!
+    const fpPayload = JSON.stringify({
+      s: opts.scope,
+      c: eligibleCandidates.map(
+        (c) =>
+          `${c.id}|${c.title}|${c.detail || ''}|${c.relevantDate || ''}|${c.dueLabel || ''}|${c.createdAtMs}|${c.isManualOrOverride ? 1 : 0}`
+      ),
+      e: eligibleEvidence.map(
+        (e) =>
+          `${e.evidenceId}|${e.trust}|${e.hasConfirmationSignal ? 1 : 0}|${e.timestampMs ?? e.dateStr ?? ''}|${e.createdOrUpdatedMs ?? ''}|${e.summary}`
+      ),
+      u: Array.from(suppressedPairs)
+        .filter((pair) => eligibleCandidates.some((c) => pair.startsWith(`${c.id}:`)))
+        .sort(),
+    });
+    const fpHash = createHash('sha256').update(fpPayload).digest('hex').slice(0, 16);
+    if (!opts.manualTrigger && this.connectors.hasTaskVerifyFingerprint(opts.scope, fpHash)) {
+      return { resolvedCount: 0, notified: false };
+    }
+
+    const startMemSeq = this.memoryMutationSeq;
+    const startConnSeq = this.connectorsMutationSeq;
+    const outcomes = await verifyActiveTasksAndReminders(cfg, {
+      candidates: eligibleCandidates,
+      evidence: eligibleEvidence,
+      suppressedPairs,
+      userName: opts.userName,
+      assistantName: opts.assistantName,
+      customGuidance: opts.customGuidance,
+      recentUserLanguageSample: opts.recentUserLanguageSample,
+      userTimeZone: opts.userTz,
+      locationLabel: opts.locationLabel,
+    });
+
+    // Abort cleanly without burning fingerprint if backup restore, chat turn, or ANY memory/connector edit occurred mid-flight!
+    if (
+      opts.isRestoreStale() ||
+      (this.isBusy && !opts.manualTrigger) ||
+      this.memoryMutationSeq !== startMemSeq ||
+      this.connectorsMutationSeq !== startConnSeq
+    ) {
+      return { resolvedCount: 0, notified: false };
+    }
+
+    // Re-check live undo & idempotency right before mutating!
+    const isLiveEligibleOutcome = (o: (typeof outcomes)[number]): boolean => {
+      if (this.connectors.hasTaskVerifyUndo(o.itemId, o.evidenceId)) return false;
+      if (this.connectors.hasTaskVerifyResolved(o.itemId, o.evidenceId)) return false;
+      if (o.itemType === 'task') {
+        const live = this.memory.getById(o.itemId);
+        return Boolean(live && live.category === 'task' && live.status !== 'done');
+      }
+      return this.connectors.listActiveReminders().some((r) => r.id === o.itemId);
+    };
+
+    const silentOutcomes = outcomes.filter((o) => !o.shouldNotify && isLiveEligibleOutcome(o));
+    const notifyOutcomes = outcomes.filter((o) => {
+      if (!o.shouldNotify || !o.message) return false;
+      const resolveKey = `real-task-resolved-${o.itemId}-${o.evidenceId}`;
+      if (this.connectors.hasNudged(resolveKey)) return false;
+      return isLiveEligibleOutcome(o);
+    });
+
+    let resolvedCount = 0;
+    const evaluatedInboxIds: string[] = [];
+    const resolvedPairs: string[] = [];
+    const silentTaskIds: string[] = [];
+    const silentReminderIds: string[] = [];
+
+    for (const o of silentOutcomes) {
+      if (o.itemType === 'task') {
+        silentTaskIds.push(o.itemId);
+      } else {
+        silentReminderIds.push(o.itemId);
+      }
+      resolvedPairs.push(`${o.itemId}:${o.evidenceId}`);
+      if (o.evidenceSource === 'inbox_email') {
+        evaluatedInboxIds.push(o.evidenceId.slice('inbox:'.length));
+      }
+    }
+
+    if (silentTaskIds.length > 0) {
+      const doneIds = this.memory.completeTasksBatch(silentTaskIds);
+      if (doneIds.length > 0) {
+        this.clearCachedIdeas();
+        resolvedCount += doneIds.length;
+      }
+    }
+    resolvedCount += silentReminderIds.length;
+
+    if (notifyOutcomes.length > 0 && opts.allowNotify) {
+      if (this.isShutDown || opts.isRestoreStale()) {
+        return { resolvedCount, notified: false };
+      }
+      // Strictly ONE topic per proactive message: deliver the #1 relief update now; leave any 2nd notify-worthy item active for the next scan!
+      const primary = notifyOutcomes[0];
+      const resolveKey = `real-task-resolved-${primary.itemId}-${primary.evidenceId}`;
+      let topic = '';
+      let previousFollowUpAt: string | undefined;
+      let previousNeedsDetail: string | undefined;
+      let markedDone = false;
+
+      if (primary.itemType === 'task') {
+        const live = this.memory.getById(primary.itemId);
+        if (live && live.category === 'task' && live.status !== 'done') {
+          topic = live.title;
+          previousFollowUpAt = live.followUpAt;
+          previousNeedsDetail = live.needsDetail;
+          const updated = this.memory.update(primary.itemId, { status: 'done', followUpAt: null });
+          if (updated) {
+            this.clearCachedIdeas();
+            markedDone = true;
+          }
+        }
+      } else {
+        const liveRem = this.connectors.listActiveReminders().find((r) => r.id === primary.itemId);
+        if (liveRem) {
+          topic = liveRem.title;
+          silentReminderIds.push(primary.itemId);
+          markedDone = true;
+        }
+      }
+
+      if (markedDone) {
+        if (silentReminderIds.length > 0) {
+          this.connectors.commitTaskVerificationBatch({ completeReminderIds: silentReminderIds });
+        }
+        const deliveryEvalIds = [
+          ...evaluatedInboxIds,
+          ...(primary.evidenceSource === 'inbox_email' ? [primary.evidenceId.slice('inbox:'.length)] : []),
+        ];
+        const deliveryResolvedPairs = [...resolvedPairs, `${primary.itemId}:${primary.evidenceId}`];
+        const deliveryFp = notifyOutcomes.length === 1 ? { scope: opts.scope, hash: fpHash } : undefined;
+
+        let sent = false;
+        let deliveryErr: unknown = null;
+        try {
+          sent = await this.deliverProactiveMessage({
+            key: resolveKey,
+            source: 'task_resolved',
+            text: primary.message!,
+            suggestedActions: primary.actions,
+            meta: {
+              ...(primary.itemType === 'task' ? { taskId: primary.itemId } : { reminderId: primary.itemId }),
+              ...(topic ? { topic } : {}),
+              resolvedEvidenceId: primary.evidenceId,
+              resolvedEvidenceSource: primary.evidenceSource,
+              ...(previousFollowUpAt ? { previousFollowUpAt } : {}),
+              ...(previousNeedsDetail ? { previousNeedsDetail } : {}),
+            },
+            evaluatedEmailIds: deliveryEvalIds,
+            taskVerifyResolvedPairs: deliveryResolvedPairs,
+            taskVerifyFingerprint: deliveryFp,
+            countTowardDailyBudget: opts.countTowardDailyBudget,
+            updateCooldown: opts.updateCooldown,
+            awaitPush: opts.awaitPush,
+            expectedRestoreEpoch: opts.expectedRestoreEpoch,
+            now: opts.now,
+          });
+        } catch (err) {
+          deliveryErr = err;
+          sent = false;
+        }
+
+        if (sent) {
+          resolvedCount += 1;
+          return { resolvedCount, notified: true, message: primary.message };
+        }
+
+        // Delivery returned false or threw -> roll back primary task/reminder cleanly (without setting reopenedAt floor!)
+        // and still commit any already-applied silentOutcomes' evaluated/resolved metadata without burning fpHash!
+        if (!opts.isRestoreStale()) {
+          if (primary.itemType === 'task') {
+            this.memory.update(primary.itemId, {
+              status: 'active',
+              ...(previousFollowUpAt ? { followUpAt: previousFollowUpAt } : {}),
+              ...(previousNeedsDetail ? { needsDetail: previousNeedsDetail } : {}),
+              skipReopenFloor: true,
+            });
+            this.clearCachedIdeas();
+          } else {
+            this.connectors.reopenReminder(primary.itemId);
+          }
+          if (evaluatedInboxIds.length > 0 || resolvedPairs.length > 0) {
+            this.connectors.commitTaskVerificationBatch({
+              evaluatedEmailIds: evaluatedInboxIds,
+              resolvedPairs,
+            });
+          }
+        }
+        if (deliveryErr) throw deliveryErr;
+        return { resolvedCount, notified: false };
+      }
+    } else if (notifyOutcomes.length > 0 && !opts.allowNotify && opts.scope === 'due') {
+      // Due reminder is already handled during quiet hours / budget cap — silently clear it in one batch so we don't fire a stale reminder buzz!
+      for (const o of notifyOutcomes) {
+        if (o.itemType === 'reminder') {
+          silentReminderIds.push(o.itemId);
+          resolvedPairs.push(`${o.itemId}:${o.evidenceId}`);
+          if (o.evidenceSource === 'inbox_email') {
+            evaluatedInboxIds.push(o.evidenceId.slice('inbox:'.length));
+          }
+        }
+      }
+      resolvedCount += silentReminderIds.length;
+      this.connectors.commitTaskVerificationBatch({
+        completeReminderIds: silentReminderIds,
+        evaluatedEmailIds: evaluatedInboxIds,
+        resolvedPairs,
+        fingerprint: { scope: opts.scope, hash: fpHash },
+      });
+      return { resolvedCount, notified: false };
+    }
+
+    this.connectors.commitTaskVerificationBatch({
+      completeReminderIds: silentReminderIds,
+      evaluatedEmailIds: evaluatedInboxIds,
+      resolvedPairs,
+      ...(notifyOutcomes.length === 0 ? { fingerprint: { scope: opts.scope, hash: fpHash } } : {}),
+    });
+    return { resolvedCount, notified: false };
+  }
+
   private async executeProactiveScan(opts?: {
     ignoreIdleCooldown?: boolean;
     awaitPush?: boolean;
@@ -4973,38 +5414,94 @@ export class AgentOrchestrator {
         ((streak.count >= 3 && msSinceStreakMsg < 36 * 3_600_000) ||
           (streak.count >= 2 && msSinceStreakMsg < 12 * 3_600_000));
 
-      // 1. PRIORITY 1 — Due user-set Reminders (ALWAYS fires on time, never consumes daily budget or poisons cooldown!)
+      const toLocalDateKey = (ms: number): string => {
+        const zp = getZonedParts(new Date(ms), userTz);
+        return `${zp.year}-${String(zp.month).padStart(2, '0')}-${String(zp.day).padStart(2, '0')}`;
+      };
+      const reminderToVerifyCandidate = (rem: ReminderItem): TaskVerificationCandidate => {
+        const parsedCreated = rem.createdAt ? Date.parse(rem.createdAt) : Number.NaN;
+        const parsedDue = rem.dueAt ? Date.parse(rem.dueAt) : Number.NaN;
+        const fallbackMs = !Number.isNaN(parsedDue)
+          ? Math.min(now.getTime(), parsedDue - 24 * 3_600_000)
+          : now.getTime() - 24 * 3_600_000;
+        const createdAtMs = !Number.isNaN(parsedCreated) ? parsedCreated : fallbackMs;
+        const flatDue = redactSilent(rem.due || '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 60);
+        return {
+          id: rem.id,
+          itemType: 'reminder',
+          title: redactSilent(rem.title).replace(/[\r\n\t]+/g, ' ').trim(),
+          ...(flatDue ? { dueLabel: flatDue } : {}),
+          createdAtMs,
+          createdLocalDate: toLocalDateKey(createdAtMs),
+        };
+      };
+
+      // 1. PRIORITY 1 — Due user-set Reminders (verifies against recent Gmail/Calendar/Plaid first so handled reminders never fire stale buzzes!)
       const remTrigger = this.connectors.findDueReminderTrigger(now);
       if (remTrigger) {
-        const res = await generateProactiveMessage(cfg, {
-          triggerSummary: redact(remTrigger.summary),
-          triggerKind: 'reminder',
-          memoryContext: buildMemCtx(remTrigger.reminder.title),
-          userName: p.userName,
-          assistantName: p.assistantName,
-          customGuidance: proactiveCustomGuidance,
-          recentUserLanguageSample: safeLangSample,
-          userTimeZone: userTz,
-          locationLabel: userLocLabel,
-        });
-        if (isRestoreStale() || (this.isBusy && !opts?.manualTrigger)) return { triggered: false, syncedGoogle };
-        const sent = await this.deliverProactiveMessage({
-          key: remTrigger.key,
-          source: 'reminder',
-          text: res.text,
-          quickReplies: res.quickReplies,
-          suggestedActions: res.actions,
-          meta: {
-            reminderId: remTrigger.reminder.id,
-            topic: remTrigger.reminder.title,
-          },
-          countTowardDailyBudget: false,
-          updateCooldown: false,
-          awaitPush: opts?.awaitPush,
-          expectedRestoreEpoch: startRestoreEpoch,
-          now,
-        });
-        return sent ? { triggered: true, source: 'reminder', message: res.text, syncedGoogle } : { triggered: false, syncedGoogle };
+        const verifyEvidence = this.connectors.collectTaskVerificationEvidence(userTz, now, redactSilent);
+        if (verifyEvidence.length > 0) {
+          try {
+            const dueCheck = await this.runProactiveTaskVerification({
+              scope: 'due',
+              candidates: [reminderToVerifyCandidate(remTrigger.reminder)],
+              evidence: verifyEvidence,
+              allowNotify: Boolean(opts?.manualTrigger || (!inQuietHours && !overDailyBudget && !inStreakBackoff)),
+              countTowardDailyBudget: false,
+              updateCooldown: false,
+              manualTrigger: opts?.manualTrigger,
+              awaitPush: opts?.awaitPush,
+              expectedRestoreEpoch: startRestoreEpoch,
+              isRestoreStale,
+              now,
+              userTz,
+              userName: p.userName,
+              assistantName: p.assistantName,
+              customGuidance: proactiveCustomGuidance,
+              recentUserLanguageSample: safeLangSample,
+              locationLabel: userLocLabel,
+            });
+            if (isRestoreStale() || (this.isBusy && !opts?.manualTrigger)) return { triggered: false, syncedGoogle };
+            if (dueCheck.notified && dueCheck.message) {
+              return { triggered: true, source: 'task_resolved', message: dueCheck.message, syncedGoogle };
+            }
+          } catch (err) {
+            console.warn('[ProactiveTaskVerify] due reminder check skipped:', err);
+          }
+        }
+        // Only fire the due reminder buzz if verification didn't just auto-complete it!
+        const stillOpenRem = this.connectors.listActiveReminders().some((r) => r.id === remTrigger.reminder.id);
+        if (stillOpenRem) {
+          const res = await generateProactiveMessage(cfg, {
+            triggerSummary: redact(remTrigger.summary),
+            triggerKind: 'reminder',
+            memoryContext: buildMemCtx(remTrigger.reminder.title),
+            userName: p.userName,
+            assistantName: p.assistantName,
+            customGuidance: proactiveCustomGuidance,
+            recentUserLanguageSample: safeLangSample,
+            userTimeZone: userTz,
+            locationLabel: userLocLabel,
+          });
+          if (isRestoreStale() || (this.isBusy && !opts?.manualTrigger)) return { triggered: false, syncedGoogle };
+          const sent = await this.deliverProactiveMessage({
+            key: remTrigger.key,
+            source: 'reminder',
+            text: res.text,
+            quickReplies: res.quickReplies,
+            suggestedActions: res.actions,
+            meta: {
+              reminderId: remTrigger.reminder.id,
+              topic: remTrigger.reminder.title,
+            },
+            countTowardDailyBudget: false,
+            updateCooldown: false,
+            awaitPush: opts?.awaitPush,
+            expectedRestoreEpoch: startRestoreEpoch,
+            now,
+          });
+          return sent ? { triggered: true, source: 'reminder', message: res.text, syncedGoogle } : { triggered: false, syncedGoogle };
+        }
       }
 
       // 2. PRIORITY 2 — Imminent Timed Calendar Event (with travel-time awareness & anti-redundancy!)
@@ -5109,6 +5606,80 @@ export class AgentOrchestrator {
           });
           this.connectors.markProactiveDelivered(reauthKey, [], { now });
           return { triggered: true, source: connectorId, message: noticeText, syncedGoogle };
+        }
+      }
+
+      // 2.8 PRIORITY 2.8 — Proactive Task & Reminder Verification (auto-clears already-handled or irrelevant tasks/reminders & sends relief updates when helpful!)
+      const openTasksForVerify = this.memory
+        .listActiveTasksAndGoals()
+        .filter((m) => m.category === 'task')
+        .sort((a, b) => {
+          const aDue = a.followUpAt || a.relevantDate || '9999-99-99';
+          const bDue = b.followUpAt || b.relevantDate || '9999-99-99';
+          if (aDue !== bDue) return aDue.localeCompare(bDue);
+          return (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0);
+        })
+        .slice(0, 8);
+      const openRemindersForVerify = this.connectors
+        .listActiveReminders()
+        .sort((a, b) => (Date.parse(a.dueAt || '') || Number.MAX_SAFE_INTEGER) - (Date.parse(b.dueAt || '') || Number.MAX_SAFE_INTEGER))
+        .slice(0, 4);
+
+      if (openTasksForVerify.length > 0 || openRemindersForVerify.length > 0) {
+        const verifyEvidence = this.connectors.collectTaskVerificationEvidence(userTz, now, redactSilent);
+        if (verifyEvidence.length > 0) {
+          const verifyCandidates: TaskVerificationCandidate[] = [
+            ...openTasksForVerify.map((t) => {
+              const parsedCreated = Date.parse(t.createdAt);
+              const parsedReopened = t.reopenedAt ? Date.parse(t.reopenedAt) : Number.NaN;
+              const baseCreatedAtMs =
+                !Number.isNaN(parsedCreated) && parsedCreated > 0
+                  ? parsedCreated
+                  : now.getTime() - 24 * 3_600_000;
+              const createdAtMs =
+                !Number.isNaN(parsedReopened) && parsedReopened > baseCreatedAtMs
+                  ? parsedReopened
+                  : baseCreatedAtMs;
+              return {
+                id: t.id,
+                itemType: 'task' as const,
+                title: redactSilent(t.title).replace(/[\r\n\t]+/g, ' ').trim(),
+                detail: t.detail ? redactSilent(t.detail).replace(/[\r\n\t]+/g, ' ').trim() : undefined,
+                relevantDate: t.relevantDate,
+                createdAtMs,
+                createdLocalDate: toLocalDateKey(createdAtMs),
+                isManualOrOverride: t.source === 'manual' || this.brain.hasLiveMemoryOverride(t.id),
+              };
+            }),
+            ...openRemindersForVerify.map(reminderToVerifyCandidate),
+          ];
+          try {
+            const verifyRes = await this.runProactiveTaskVerification({
+              scope: 'all',
+              candidates: verifyCandidates,
+              evidence: verifyEvidence,
+              allowNotify: true,
+              countTowardDailyBudget: true,
+              updateCooldown: true,
+              manualTrigger: opts?.manualTrigger,
+              awaitPush: opts?.awaitPush,
+              expectedRestoreEpoch: startRestoreEpoch,
+              isRestoreStale,
+              now,
+              userTz,
+              userName: p.userName,
+              assistantName: p.assistantName,
+              customGuidance: proactiveCustomGuidance,
+              recentUserLanguageSample: safeLangSample,
+              locationLabel: userLocLabel,
+            });
+            if (isRestoreStale() || (this.isBusy && !opts?.manualTrigger)) return { triggered: false, syncedGoogle };
+            if (verifyRes.notified && verifyRes.message) {
+              return { triggered: true, source: 'task_resolved', message: verifyRes.message, syncedGoogle };
+            }
+          } catch (err) {
+            console.warn('[ProactiveTaskVerify] skipped:', err);
+          }
         }
       }
 
@@ -5273,6 +5844,7 @@ export class AgentOrchestrator {
       if (unEvaluatedTaskCandidates.length > 0) {
         const calBrief = this.connectors.getUpcomingCalendarBrief(userTz, 8);
         const inboxBrief = this.connectors.getRecentInboxBrief(8, redact);
+        const sentBrief = this.connectors.getRecentSentBrief(8, redact);
         const decision = await evaluateProactiveTaskOrGoal(cfg, {
           candidates: unEvaluatedTaskCandidates.map((c) => ({
             id: c.item.id,
@@ -5285,6 +5857,7 @@ export class AgentOrchestrator {
           })),
           calendarSummary: redact(calBrief),
           recentInboxSummary: inboxBrief,
+          recentSentSummary: sentBrief || undefined,
           memoryContext: buildMemCtx(
             unEvaluatedTaskCandidates.map((c) => `${c.item.title} ${c.item.subject || ''}`).join(' ')
           ),
@@ -7474,13 +8047,23 @@ export class AgentOrchestrator {
   private deriveProactiveAllowedFeeds(
     proactiveSource: ChatMessage['proactiveSource'] | undefined,
     focusedText: string,
-    userText: string
+    userText: string,
+    resolvedEvidenceSource?: ProactiveMeta['resolvedEvidenceSource']
   ): Set<'calendar' | 'gmail' | 'plaid' | 'reminders'> {
     const feeds = new Set<'calendar' | 'gmail' | 'plaid' | 'reminders'>();
     if (proactiveSource === 'calendar') feeds.add('calendar');
     else if (proactiveSource === 'gmail') feeds.add('gmail');
     else if (proactiveSource === 'finance') feeds.add('plaid');
     else if (proactiveSource === 'reminder') feeds.add('reminders');
+    else if (proactiveSource === 'task_resolved' && resolvedEvidenceSource) {
+      if (resolvedEvidenceSource === 'sent_email' || resolvedEvidenceSource === 'inbox_email') {
+        feeds.add('gmail');
+      } else if (resolvedEvidenceSource === 'calendar') {
+        feeds.add('calendar');
+      } else if (resolvedEvidenceSource === 'transaction') {
+        feeds.add('plaid');
+      }
+    }
 
     const probe = `${focusedText || ''} ${userText || ''}`.trim();
     const inferFromText =
@@ -7488,6 +8071,7 @@ export class AgentOrchestrator {
       proactiveSource === 'morning_brief' ||
       proactiveSource === 'memory' ||
       proactiveSource === 'task' ||
+      proactiveSource === 'task_resolved' ||
       proactiveSource === 'correction';
     if (inferFromText && probe) {
       if (
@@ -7505,7 +8089,7 @@ export class AgentOrchestrator {
         feeds.add('gmail');
       }
       if (
-        /\b(banks?|plaid|balances?|charges?|charged|duplicate|flagged|transactions?|cards?|401\s*\(?k\)?|ira|roth|brokerage|holdings?|portfolio|statements?|spending|subscriptions?|bills?|expenses?|investments?|dividends?|vanguard|fidelity|schwab|chase|amex|citi|capital\s+one)\b|\$\s*[\d,]+/i.test(
+        /\b(banks?|plaid|balances?|charges?|charged|duplicate|flagged|transactions?|cards?|401\s*\(?k\)?|ira|roth|brokerage|holdings?|portfolio|statements?|spending|subscriptions?|bills?|payments?|paid|expenses?|investments?|dividends?|vanguard|fidelity|schwab|chase|amex|citi|capital\s+one)\b|\$\s*[\d,]+/i.test(
           probe
         )
       ) {
@@ -10720,8 +11304,20 @@ export class AgentOrchestrator {
         : lastAssistantIsProactive
           ? lastAssistantMsg?.proactiveSource
           : undefined;
+      const activeProactiveResolvedSource = isProactiveButtonTurn
+        ? (options?.proactiveMessageId
+            ? this.messages.find((m) => m.id === options.proactiveMessageId)?.proactiveMeta?.resolvedEvidenceSource
+            : undefined)
+        : lastAssistantIsProactive
+          ? lastAssistantMsg?.proactiveMeta?.resolvedEvidenceSource
+          : undefined;
       const proactiveAllowedFeeds = scopeStrictlyToProactive
-        ? this.deriveProactiveAllowedFeeds(activeProactiveSource, focusedProactiveText, text)
+        ? this.deriveProactiveAllowedFeeds(
+            activeProactiveSource,
+            focusedProactiveText,
+            text,
+            activeProactiveResolvedSource
+          )
         : undefined;
 
       // 1.7 If user asks a travel/leave-time/distance/nearby question (or follows up with an address right after a leave-time question),
@@ -11641,6 +12237,13 @@ export class AgentOrchestrator {
               ? options?.proactiveSource
               : lastAssistantMsg?.proactiveSource
             : undefined,
+          proactiveResolvedSource: scopeStrictlyToProactive
+            ? isProactiveButtonTurn
+              ? options?.proactiveMessageId
+                ? this.messages.find((m) => m.id === options.proactiveMessageId)?.proactiveMeta?.resolvedEvidenceSource
+                : undefined
+              : lastAssistantMsg?.proactiveMeta?.resolvedEvidenceSource
+            : undefined,
           config,
         }).finally(() => {
           if (this.pendingReflection === reflTask) {
@@ -11671,6 +12274,7 @@ export class AgentOrchestrator {
     scopedToProactive?: boolean;
     proactiveSourceText?: string;
     proactiveSource?: ChatMessage['proactiveSource'];
+    proactiveResolvedSource?: ProactiveMeta['resolvedEvidenceSource'];
     config: EngineConfig;
   }): Promise<void> {
     try {
@@ -11867,8 +12471,18 @@ export class AgentOrchestrator {
         : reflLastAssistantIsProactive
           ? reflLastAssistantMsg?.proactiveSource
           : undefined;
+      const reflProactiveResolvedSource = reflExplicitProactiveScope
+        ? params.proactiveResolvedSource
+        : reflLastAssistantIsProactive
+          ? reflLastAssistantMsg?.proactiveMeta?.resolvedEvidenceSource
+          : undefined;
       const reflAllowedFeeds = reflScopeStrictlyToProactive
-        ? this.deriveProactiveAllowedFeeds(reflProactiveSource, reflFocusedProactiveText, params.userMessage)
+        ? this.deriveProactiveAllowedFeeds(
+            reflProactiveSource,
+            reflFocusedProactiveText,
+            params.userMessage,
+            reflProactiveResolvedSource
+          )
         : undefined;
       const connectorsContext = redact(
         this.connectors.toPromptContext(

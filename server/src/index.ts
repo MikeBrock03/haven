@@ -1303,6 +1303,7 @@ app.post('/api/proactive/:messageId/action', async (req, res) => {
     startedTurn: Boolean(result.startedTurn),
     mutedSender: result.mutedSender ?? null,
     connectors: ws.connectors.getSnapshot(),
+    memories: ws.memory.list(),
   });
   if (result.promptToRun) {
     void ws.agent

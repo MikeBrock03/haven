@@ -29,6 +29,7 @@ export interface MemoryItem {
   status?: MemoryStatus; // for 'task' and 'goal' items ('active' | 'done')
   followUpAt?: string; // ISO-8601 timestamp when Haven should proactively check in on an active task/goal
   lastFollowedUpAt?: string; // ISO-8601 timestamp of last proactive check-in (prevents nagging)
+  reopenedAt?: string; // ISO-8601 timestamp set when a completed task is reopened, preventing older evidence from re-closing it
   needsDetail?: string; // e.g. "Which friend's birthday is Dec 12?" when critical context is missing
   slug?: string; // stable brain note path without .md, e.g. 'tasks/renew-passport' or 'people/jake'
   links?: string[]; // canonical linked .md note paths, e.g. ['plans/tokyo-march-2027.md', 'people/jake.md']
@@ -704,6 +705,7 @@ export class EncryptedMemoryStore {
             const subj = typeof m.subject === 'string' && m.subject.trim() ? m.subject.trim().slice(0, 60) : undefined;
             const followUpAt = isTaskOrGoal ? sanitizeIsoTimestamp(m.followUpAt) : undefined;
             const lastFollowedUpAt = isTaskOrGoal ? sanitizeIsoTimestamp(m.lastFollowedUpAt) : undefined;
+            const reopenedAt = isTaskOrGoal ? sanitizeIsoTimestamp(m.reopenedAt) : undefined;
             const needsDetail =
               typeof m.needsDetail === 'string' && m.needsDetail.trim()
                 ? m.needsDetail.trim().slice(0, 160)
@@ -739,6 +741,7 @@ export class EncryptedMemoryStore {
               ...(status ? { status } : {}),
               ...(followUpAt ? { followUpAt } : {}),
               ...(lastFollowedUpAt ? { lastFollowedUpAt } : {}),
+              ...(reopenedAt ? { reopenedAt } : {}),
               ...(needsDetail ? { needsDetail } : {}),
               slug,
               ...(links ? { links } : {}),
@@ -1065,6 +1068,7 @@ export class EncryptedMemoryStore {
       needsDetail?: string | null;
       links?: string[] | null;
       source?: 'learned' | 'manual';
+      skipReopenFloor?: boolean;
     }
   ): MemoryItem | null {
     const existing = this.items.find((m) => m.id === id);
@@ -1162,7 +1166,9 @@ export class EncryptedMemoryStore {
       delete existing.goalArea;
       delete existing.followUpAt;
       delete existing.lastFollowedUpAt;
+      delete existing.reopenedAt;
     } else {
+      const prevStatus = existing.status;
       if (patch.goalArea === null) {
         existing.goalArea = inferGoalArea(nextTitle, nextDetail);
       } else if (patch.goalArea !== undefined) {
@@ -1182,6 +1188,9 @@ export class EncryptedMemoryStore {
       } else if (!existing.status) {
         existing.status = 'active';
       }
+      if (prevStatus === 'done' && existing.status === 'active' && !patch.skipReopenFloor) {
+        existing.reopenedAt = new Date().toISOString();
+      }
 
       if (patch.followUpAt === null || patch.followUpAt === '') {
         delete existing.followUpAt;
@@ -1199,6 +1208,29 @@ export class EncryptedMemoryStore {
     this.persist();
     this.emit();
     return this.cloneItem(existing);
+  }
+
+  /**
+   * Atomically marks multiple active tasks as done in ONE single encrypted write (respects Cloud Run GCS FUSE!).
+   * Strictly touches only existing `category === 'task'` items whose status is not already `'done'`.
+   */
+  completeTasksBatch(ids: string[]): string[] {
+    const completed: string[] = [];
+    const nowIso = new Date().toISOString();
+    for (const id of ids) {
+      const existing = this.items.find((m) => m.id === id);
+      if (!existing || existing.category !== 'task' || existing.status === 'done') continue;
+      existing.status = 'done';
+      delete existing.followUpAt;
+      delete existing.needsDetail;
+      existing.updatedAt = nowIso;
+      completed.push(existing.id);
+    }
+    if (completed.length > 0) {
+      this.persist();
+      this.emit();
+    }
+    return completed;
   }
 
   /**

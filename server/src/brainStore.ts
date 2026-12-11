@@ -869,6 +869,17 @@ export class EncryptedBrainStore {
     return this.data.lastBrainSweepAt;
   }
 
+  hasLiveMemoryOverride(memoryId: string): boolean {
+    const m = this.memory.getById(memoryId);
+    if (!m) return false;
+    const override = this.data.memoryOverrides[m.id];
+    if (!override) return false;
+    const currentFp = memorySyncFingerprint(m);
+    return override.syncedFingerprint
+      ? override.syncedFingerprint === currentFp
+      : (Date.parse(override.updatedAt) || 0) >= (Date.parse(m.updatedAt) || 0);
+  }
+
   /**
    * Returns true when a workspace has memories to tidy/link AND either has never been swept yet
    * or >= 24 hours have elapsed since its last consolidation sweep.

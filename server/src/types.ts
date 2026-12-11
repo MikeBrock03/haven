@@ -200,10 +200,13 @@ export interface TwoFactorPromptCard {
 export type ProactiveActionKind =
   | 'prompt'
   | 'ignore'
+  | 'acknowledge'
   | 'complete_reminder'
   | 'snooze_reminder'
+  | 'reopen_reminder'
   | 'complete_task'
   | 'snooze_task'
+  | 'reopen_task'
   | 'mute_sender';
 
 export interface ProactiveAction {
@@ -227,6 +230,10 @@ export interface ProactiveMeta {
   reminderId?: string;
   taskId?: string;
   topic?: string;
+  resolvedEvidenceId?: string;
+  resolvedEvidenceSource?: 'sent_email' | 'inbox_email' | 'calendar' | 'transaction';
+  previousFollowUpAt?: string;
+  previousNeedsDetail?: string;
 }
 
 export interface ProactiveActionState {
@@ -276,6 +283,7 @@ export interface ChatMessage {
     | 'morning_brief'
     | 'finance'
     | 'task'
+    | 'task_resolved'
     | 'correction';
   quickReplies?: string[];
   proactiveActions?: ProactiveAction[];

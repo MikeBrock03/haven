@@ -753,6 +753,8 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
         return 'Morning check-in';
       case 'task':
         return 'Task & goal check-in';
+      case 'task_resolved':
+        return 'Taken off your list';
       case 'correction':
         return 'Quick follow-up · Double-checked';
       case 'finance':
@@ -872,6 +874,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
             <div className="flex flex-wrap items-center gap-1.5 pt-0.5" role="group" aria-label="Options for this update">
               {message.proactiveActions!.map((action) => {
                 const isIgnore = action.kind === 'ignore';
+                const isAcknowledge = action.kind === 'acknowledge';
                 const isPrimary = action.style === 'primary';
                 const isBusy = busyActionId === action.id;
                 const styleClass = isIgnore
@@ -895,6 +898,8 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                       <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                     ) : isIgnore ? (
                       <X className="w-3.5 h-3.5 shrink-0" />
+                    ) : isAcknowledge ? (
+                      <Check className="w-3.5 h-3.5 shrink-0" />
                     ) : null}
                     <span>{action.label}</span>
                   </button>

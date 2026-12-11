@@ -41,6 +41,11 @@ export interface CalendarEvent {
   location?: string;
   notes?: string;
   attendees?: Array<{ name?: string; email: string }>;
+  organizerSelf?: boolean;
+  organizerEmail?: string;
+  selfResponseStatus?: 'needsAction' | 'declined' | 'tentative' | 'accepted';
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface EmailSnippet {
@@ -115,6 +120,39 @@ export interface ReminderItem {
   dueAt?: string;
   exactDue?: boolean;
   done: boolean;
+  createdAt?: string;
+}
+
+export type TaskVerificationEvidenceSource =
+  | 'sent_email'
+  | 'inbox_email'
+  | 'calendar'
+  | 'transaction';
+
+export type TaskVerificationEvidenceTrust =
+  | 'first_party'
+  | 'trusted_contact'
+  | 'thread_colleague'
+  | 'unverified_sender';
+
+export interface TaskVerificationEvidenceItem {
+  evidenceId: string;
+  rawId: string;
+  source: TaskVerificationEvidenceSource;
+  trust: TaskVerificationEvidenceTrust;
+  summary: string;
+  /** Epoch milliseconds when this email occurred or when a calendar event starts. */
+  timestampMs?: number;
+  /** For Calendar events (Google OAuth): when the event itself was created or last modified. */
+  createdOrUpdatedMs?: number;
+  /** Calendar date YYYY-MM-DD (used for date-only Plaid transactions). */
+  dateStr?: string;
+  /** For inbox_email: whether full unsliced subject/snippet contains a non-negated transactional confirmation/cancellation signal. */
+  hasConfirmationSignal?: boolean;
+  /** For inbox_email: sender email/name for clean context. */
+  senderEmail?: string;
+  senderName?: string;
+  threadId?: string;
 }
 
 export interface ContactItem {
@@ -161,6 +199,9 @@ interface PersistedConnectorsData {
   proactiveDismissCounts?: Record<string, number>;
   dailyProactiveTimestamps?: string[];
   morningBriefedEventIds?: Record<string, string[]>;
+  taskVerifyFingerprints?: Partial<Record<'all' | 'due', string>>;
+  taskVerifyUndos?: string[];
+  taskVerifyResolvedKeys?: string[];
   lastGoogleBackgroundSyncAt?: string;
   lastIcsBackgroundSyncAt?: string;
   lastPlaidBackgroundSyncAt?: string;
@@ -292,6 +333,9 @@ function createDefaultData(): PersistedConnectorsData {
     proactiveDismissCounts: {},
     dailyProactiveTimestamps: [],
     morningBriefedEventIds: {},
+    taskVerifyFingerprints: {},
+    taskVerifyUndos: [],
+    taskVerifyResolvedKeys: [],
     events: [],
     emails: [],
     sentEmails: [],
@@ -1044,6 +1088,33 @@ export class LocalConnectorsStore {
                     .map(([k, v]) => [k, (v as unknown[]).filter((id): id is string => typeof id === 'string' && id.length > 0).slice(0, 30)])
                 )
               : {},
+          taskVerifyFingerprints:
+            loaded.taskVerifyFingerprints && typeof loaded.taskVerifyFingerprints === 'object'
+              ? {
+                  ...(typeof loaded.taskVerifyFingerprints.all === 'string' && loaded.taskVerifyFingerprints.all.length <= 64
+                    ? { all: loaded.taskVerifyFingerprints.all }
+                    : {}),
+                  ...(typeof loaded.taskVerifyFingerprints.due === 'string' && loaded.taskVerifyFingerprints.due.length <= 64
+                    ? { due: loaded.taskVerifyFingerprints.due }
+                    : {}),
+                }
+              : {},
+          taskVerifyUndos: Array.isArray(loaded.taskVerifyUndos)
+            ? Array.from(
+                new Set(
+                  loaded.taskVerifyUndos.filter((k): k is string => typeof k === 'string' && k.includes(':') && k.length <= 160)
+                )
+              ).slice(-120)
+            : [],
+          taskVerifyResolvedKeys: Array.isArray(loaded.taskVerifyResolvedKeys)
+            ? Array.from(
+                new Set(
+                  loaded.taskVerifyResolvedKeys.filter(
+                    (k): k is string => typeof k === 'string' && k.includes(':') && k.length <= 160
+                  )
+                )
+              ).slice(-120)
+            : [],
           lastGoogleBackgroundSyncAt:
             typeof loaded.lastGoogleBackgroundSyncAt === 'string' ? loaded.lastGoogleBackgroundSyncAt : undefined,
           lastIcsBackgroundSyncAt:
@@ -1163,6 +1234,7 @@ export class LocalConnectorsStore {
       delete this.data.calendarIcsUrl;
       delete this.data.lastIcsBackgroundSyncAt;
       this.data.morningBriefedEventIds = {};
+      this.data.taskVerifyFingerprints = {};
       this.data.nudgedKeys = this.data.nudgedKeys.filter((k) => !k.startsWith('real-cal-'));
       if (!this.data.enabled.gmail) {
         this.data.learnedContacts = [];
@@ -1174,6 +1246,7 @@ export class LocalConnectorsStore {
       this.data.evaluatedEmailIds = [];
       this.data.rejectedNoiseEmailIds = [];
       this.data.proactiveDismissCounts = {};
+      this.data.taskVerifyFingerprints = {};
       this.data.nudgedKeys = this.data.nudgedKeys.filter((k) => !k.startsWith('real-gmail-'));
       if (!this.data.enabled.calendar) {
         this.data.learnedContacts = [];
@@ -1184,9 +1257,11 @@ export class LocalConnectorsStore {
       this.data.transactions = [];
       this.data.holdings = [];
       delete this.data.lastPlaidBackgroundSyncAt;
+      this.data.taskVerifyFingerprints = {};
       this.data.nudgedKeys = this.data.nudgedKeys.filter((k) => !k.startsWith('real-plaid-'));
     } else if (id === 'reminders') {
       this.data.reminders = [];
+      this.data.taskVerifyFingerprints = {};
       this.data.nudgedKeys = this.data.nudgedKeys.filter((k) => !k.startsWith('real-rem-'));
     }
     this.persist();
@@ -1317,6 +1392,11 @@ export class LocalConnectorsStore {
       }
     }
     for (const ev of events) {
+      // Never let unsolicited/unaccepted or declined external calendar invites poison learnedContacts with calendarCount > 0!
+      if (ev.selfResponseStatus === 'declined' || ev.selfResponseStatus === 'needsAction') continue;
+      if (ev.organizerSelf === false && ev.selfResponseStatus !== 'accepted' && ev.selfResponseStatus !== 'tentative') {
+        continue;
+      }
       for (const att of ev.attendees || []) {
         if (att.email) {
           touch(att.email, att.name || '', 'calendar', ev.startIso || ev.start);
@@ -1474,21 +1554,27 @@ export class LocalConnectorsStore {
     this.emit();
   }
 
-  addReminder(title: string, due = 'Soon', dueAt?: string): ReminderItem {
+  addReminder(title: string, due = 'Soon', dueAt?: string, now = new Date()): ReminderItem {
     const item: ReminderItem = {
       id: `rem-${uuid().slice(0, 8)}`,
       title: title.trim(),
       due: due.trim(),
       ...(dueAt ? { dueAt } : {}),
       done: false,
+      createdAt: now.toISOString(),
     };
     this.data.reminders.unshift(item);
     this.data.enabled.reminders = true;
-    this.data.connectedAt.reminders = this.data.connectedAt.reminders || new Date().toISOString();
+    this.data.connectedAt.reminders = this.data.connectedAt.reminders || now.toISOString();
     this.data.sourceLabels = { ...(this.data.sourceLabels || {}), reminders: 'On this device' };
     this.persist();
     this.emit();
     return item;
+  }
+
+  listActiveReminders(): ReminderItem[] {
+    if (!this.data.enabled.reminders || !this.data.reminders.length) return [];
+    return this.data.reminders.filter((r) => !r.done).map((r) => ({ ...r }));
   }
 
   completeReminder(id: string): ReminderItem | null {
@@ -1496,6 +1582,35 @@ export class LocalConnectorsStore {
     if (!target) return null;
     if (!target.done) {
       target.done = true;
+      this.persist();
+      this.emit();
+    }
+    return { ...target };
+  }
+
+  reopenReminder(id: string): ReminderItem | null {
+    return this.reopenReminderWithUndo(id);
+  }
+
+  /**
+   * Reopens a reminder and optionally records a task-verify undo suppression pair in ONE single encrypted write.
+   */
+  reopenReminderWithUndo(id: string, evidenceId?: string): ReminderItem | null {
+    const target = this.data.reminders.find((r) => r.id === id);
+    if (!target) return null;
+    const nudgeKey = `real-rem-${target.id}`;
+    const hadNudge = this.data.nudgedKeys.includes(nudgeKey);
+    const undoPair = evidenceId ? `${id}:${evidenceId}` : '';
+    const existingUndos = this.data.taskVerifyUndos || [];
+    const needUndoAdd = Boolean(undoPair && !existingUndos.includes(undoPair));
+    if (target.done || hadNudge || needUndoAdd) {
+      target.done = false;
+      if (hadNudge) {
+        this.data.nudgedKeys = this.data.nudgedKeys.filter((k) => k !== nudgeKey);
+      }
+      if (needUndoAdd) {
+        this.data.taskVerifyUndos = [...existingUndos, undoPair].slice(-120);
+      }
       this.persist();
       this.emit();
     }
@@ -2066,6 +2181,274 @@ export class LocalConnectorsStore {
   }
 
   /**
+   * Compact recent Sent Gmail summary passed into active task/goal follow-ups so Haven sees
+   * when the user already sent a reply or handled an email task themselves!
+   * Redacts full snippet BEFORE slicing when `redactFn` is provided.
+   */
+  getRecentSentBrief(limit = 8, redactFn?: (s: string) => string): string {
+    if (!this.data.enabled.gmail || !(this.data.sentEmails || []).length) return '';
+    const safe = (v: string) => (redactFn ? redactFn(v) : v);
+    return (this.data.sentEmails || [])
+      .slice(0, limit)
+      .map(
+        (m) =>
+          `- To ${safe(m.to || 'recipient')} (${m.receivedAt}): "${safe(m.subject)}" — ${safe(m.snippet || '').slice(0, 140)}`
+      )
+      .join('\n');
+  }
+
+  /**
+   * Collects structured, PII-redacted, newline-flattened, trust-tagged recent evidence across Sent Gmail,
+   * Inbox Gmail, Google Calendar, and posted Plaid debit transactions so Haven can proactively verify when
+   * an active task or reminder is already handled or no longer relevant.
+   */
+  collectTaskVerificationEvidence(
+    userTimeZone?: string,
+    now = new Date(),
+    redactFn?: (s: string) => string
+  ): TaskVerificationEvidenceItem[] {
+    const items: TaskVerificationEvidenceItem[] = [];
+    const nowMs = now.getTime();
+    const fourteenDaysMs = 14 * 86_400_000;
+    const tz = sanitizeTimeZone(userTimeZone);
+    const safeFlat = (v: string) =>
+      (redactFn ? redactFn(v) : v)
+        .replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const parseEmailMs = (m: EmailSnippet): number | undefined => {
+      if (m.receivedAtIso) {
+        const ms = Date.parse(m.receivedAtIso);
+        if (!Number.isNaN(ms)) return ms;
+      }
+      if (m.receivedAt && /\d{4}-\d{2}-\d{2}|GMT|UTC|T\d{2}:\d{2}/i.test(m.receivedAt)) {
+        const ms = Date.parse(m.receivedAt);
+        if (!Number.isNaN(ms)) return ms;
+      }
+      return undefined;
+    };
+
+    const CONFIRMATION_OR_CANCELLATION_RE =
+      /\b(?:confirm(?:ed|ation)?|scheduled|booked|cancel(?:led|ed|lation)?|rescheduled|receipt|paid|payment\s+(?:received|processed|posted|confirmed)|completed|approved|shipped|delivered|out\s+for\s+delivery|reservation|refund(?:ed)?|all\s+set|renewed|submitted)\b/i;
+    const NEGATED_OR_REQUESTED_CONFIRM_RE =
+      /\b(?:not\s+(?:yet\s+)?(?:confirmed|paid|completed|approved|shipped|delivered|booked|scheduled|cancelled|canceled|renewed|submitted)|unconfirmed|unpaid|incomplete|please\s+confirm|kindly\s+confirm|click\s+(?:here\s+)?to\s+confirm|confirm\s+your|verify\s+your|pre-?approved|pending\s+confirmation|action\s+required|awaiting\s+confirmation)\b/i;
+
+    const knownContactEmails = new Set(
+      (this.data.learnedContacts || [])
+        .filter((c) => c.sentCount > 0 || c.calendarCount > 0 || c.source === 'chat')
+        .map((c) => c.email.trim().toLowerCase())
+        .filter(Boolean)
+    );
+
+    // 1. Sent Gmail (first-party highest trust: what the user themselves already sent within 14d!)
+    // Also record non-consumer-webmail recipient registrable domains per recent threadId for bounded thread_colleague trust.
+    const sentThreadDomainsByThreadId = new Map<string, Set<string>>();
+    if (this.data.enabled.gmail && (this.data.sentEmails || []).length > 0) {
+      let sentCount = 0;
+      for (const m of this.data.sentEmails || []) {
+        const ms = parseEmailMs(m);
+        if (ms === undefined || nowMs - ms > fourteenDaysMs || ms > nowMs + 6 * 3_600_000) {
+          continue;
+        }
+        if (m.threadId && m.to) {
+          const recips = parseAddressHeaderList(m.to);
+          for (const r of recips) {
+            const host = r.email.split('@')[1] || '';
+            const reg = host ? extractRegistrableDomain(host) : '';
+            if (reg && !isConsumerWebmailDomain(reg)) {
+              const set = sentThreadDomainsByThreadId.get(m.threadId) || new Set<string>();
+              set.add(reg);
+              sentThreadDomainsByThreadId.set(m.threadId, set);
+            }
+          }
+        }
+        if (sentCount >= 10) continue;
+        const evidenceId = `sent:${m.id}`;
+        const toLabel = safeFlat(m.to || 'recipient').slice(0, 80);
+        const subj = safeFlat(m.subject || '(no subject)').slice(0, 120);
+        const snip = safeFlat(m.snippet || '').slice(0, 180);
+        items.push({
+          evidenceId,
+          rawId: m.id,
+          source: 'sent_email',
+          trust: 'first_party',
+          timestampMs: ms,
+          threadId: m.threadId,
+          summary: `Sent email to ${toLabel} (${m.receivedAtIso || m.receivedAt}): "${subj}" — ${snip}`,
+        });
+        sentCount += 1;
+      }
+    }
+
+    // 2. Inbox Gmail (strictly filtered for promos/bulk/muted/rejected; explicitly trust-tagged!)
+    if (this.data.enabled.gmail && this.data.emails.length > 0) {
+      const rejectedNoiseSet = new Set(this.data.rejectedNoiseEmailIds || []);
+      const mutedSenders = this.data.mutedProactiveSenders || [];
+      let inboxCount = 0;
+      for (const m of this.data.emails) {
+        if (rejectedNoiseSet.has(m.id)) continue;
+        if (Array.isArray(m.labelIds) && m.labelIds.some((l) => GMAIL_NOISE_CATEGORY_LABELS.has(l))) {
+          continue;
+        }
+        if (mutedSenders.length && isEmailMutedByProactiveFilters(m, mutedSenders)) continue;
+        const ms = parseEmailMs(m);
+        if (ms === undefined || nowMs - ms > fourteenDaysMs || ms > nowMs + 6 * 3_600_000) {
+          continue;
+        }
+        const rawTextBlob = `${m.from || ''} ${m.subject || ''} ${m.snippet || ''}`;
+        const senderEmail = (m.fromEmail || '').trim().toLowerCase();
+        const isAutomated = !senderEmail || isAutomatedContactEmail(senderEmail);
+        const isPureBulkDomain = Boolean(senderEmail && PURE_BULK_OR_TICKETING_DOMAIN_RE.test(senderEmail));
+        const senderHost = senderEmail.includes('@') ? senderEmail.split('@')[1] || '' : '';
+        const senderReg = senderHost ? extractRegistrableDomain(senderHost) : '';
+
+        const isKnownHuman = Boolean(
+          !isAutomated && !isPureBulkDomain && !m.isListOrBulk && senderEmail && knownContactEmails.has(senderEmail)
+        );
+        const threadDomains = m.threadId ? sentThreadDomainsByThreadId.get(m.threadId) : undefined;
+        const isThreadColleague = Boolean(
+          !isKnownHuman &&
+            !isAutomated &&
+            !isPureBulkDomain &&
+            !m.isListOrBulk &&
+            senderReg &&
+            !isConsumerWebmailDomain(senderReg) &&
+            threadDomains?.has(senderReg)
+        );
+
+        // Exclude ticketing/bulk domains and marketing promos for unverified senders
+        if (!isKnownHuman && !isThreadColleague) {
+          if (isPureBulkDomain || HARD_MARKETING_PROMO_RE.test(rawTextBlob) || OBVIOUS_PROMO_OR_NOISE_RE.test(rawTextBlob)) {
+            continue;
+          }
+        }
+
+        const subjectAndSnippet = `${m.subject || ''} ${m.snippet || ''}`;
+        const hasConfirmationSignal =
+          CONFIRMATION_OR_CANCELLATION_RE.test(subjectAndSnippet) &&
+          !NEGATED_OR_REQUESTED_CONFIRM_RE.test(subjectAndSnippet);
+
+        if (m.isListOrBulk && !hasConfirmationSignal) continue;
+
+        const trust: TaskVerificationEvidenceTrust = isKnownHuman
+          ? 'trusted_contact'
+          : isThreadColleague
+            ? 'thread_colleague'
+            : 'unverified_sender';
+        const evidenceId = `inbox:${m.id}`;
+        const fromLabel = safeFlat(m.from || senderEmail || 'sender').slice(0, 80);
+        const subj = safeFlat(m.subject || '(no subject)').slice(0, 120);
+        const snip = safeFlat(m.snippet || '').slice(0, 180);
+        items.push({
+          evidenceId,
+          rawId: m.id,
+          source: 'inbox_email',
+          trust,
+          timestampMs: ms,
+          hasConfirmationSignal,
+          senderEmail: senderEmail || undefined,
+          senderName: m.from ? safeFlat(m.from).slice(0, 80) : undefined,
+          threadId: m.threadId,
+          summary: `Inbox email from ${fromLabel} (${m.receivedAtIso || m.receivedAt}): "${subj}" — ${snip}`,
+        });
+        inboxCount += 1;
+        if (inboxCount >= 10) break;
+      }
+    }
+
+    // 3. Google Calendar (excludes holidays, declined/unaccepted external spam invites, and undated events)
+    if (this.data.enabled.calendar && this.data.events.length > 0) {
+      let calCount = 0;
+      const pastWindowMs = nowMs - 24 * 3_600_000;
+      const futureWindowMs = nowMs + 60 * 86_400_000;
+      for (const ev of this.data.events) {
+        if (isPublicHolidayObservance(ev)) continue;
+        if (ev.selfResponseStatus === 'declined' || ev.selfResponseStatus === 'needsAction') continue;
+        if (ev.organizerSelf === false && ev.selfResponseStatus !== 'accepted' && ev.selfResponseStatus !== 'tentative') {
+          continue;
+        }
+        const parsedStart = parseCalendarEventStart(ev, tz);
+        const startMs = parsedStart?.startMs;
+        if (startMs === undefined || !Number.isFinite(startMs)) continue;
+        if (startMs < pastWindowMs || startMs > futureWindowMs) {
+          continue;
+        }
+        const parsedUpdated = ev.updatedAt ? Date.parse(ev.updatedAt) : Number.NaN;
+        const parsedCreated = ev.createdAt ? Date.parse(ev.createdAt) : Number.NaN;
+        const createdOrUpdatedMs = !Number.isNaN(parsedUpdated)
+          ? parsedUpdated
+          : !Number.isNaN(parsedCreated)
+            ? parsedCreated
+            : undefined;
+
+        const orgEmail = (ev.organizerEmail || '').trim().toLowerCase();
+        const calTrust: TaskVerificationEvidenceTrust =
+          ev.organizerSelf === false
+            ? orgEmail && knownContactEmails.has(orgEmail) && !isAutomatedContactEmail(orgEmail)
+              ? 'trusted_contact'
+              : 'unverified_sender'
+            : 'first_party';
+
+        const evidenceId = `cal:${ev.id}`;
+        const title = safeFlat(ev.title || '').slice(0, 120);
+        const win = formatCalendarEventWindow(ev.startIso || ev.start, ev.end, tz);
+        const loc = ev.location ? ` | ${safeFlat(ev.location).slice(0, 80)}` : '';
+        const attendeeNames = (ev.attendees || [])
+          .map((a) => safeFlat(a.name || ''))
+          .filter((n) => Boolean(n) && !n.includes('@'))
+          .slice(0, 5);
+        const withStr = attendeeNames.length ? ` | With: ${attendeeNames.join(', ').slice(0, 100)}` : '';
+        const notes = ev.notes ? ` | Notes: ${safeFlat(ev.notes).slice(0, 120)}` : '';
+        items.push({
+          evidenceId,
+          rawId: ev.id,
+          source: 'calendar',
+          trust: calTrust,
+          timestampMs: startMs,
+          ...(createdOrUpdatedMs !== undefined ? { createdOrUpdatedMs } : {}),
+          summary: `Calendar event "${title}" (${win})${loc}${withStr}${notes}`,
+        });
+        calCount += 1;
+        if (calCount >= 12) break;
+      }
+    }
+
+    // 4. Posted Plaid debit transactions (first-party: bills/payments actually settled — skip Pending & +$XX refunds!)
+    if (this.data.enabled.plaid && this.data.transactions.length > 0) {
+      let txCount = 0;
+      const isPending = (flag?: string) => /^pending$/i.test((flag || '').trim());
+      for (const tx of this.data.transactions) {
+        if (isPending(tx.flag)) continue;
+        const amtTrim = (tx.amount || '').trim();
+        if (!amtTrim || /^[+-]/.test(amtTrim)) continue; // skip credits/refunds ("+$XX.XX")
+        const dateMatch = (tx.date || '').trim().match(/^(\d{4}-\d{2}-\d{2})$/);
+        if (!dateMatch) continue;
+        const txMs = Date.parse(`${dateMatch[1]}T12:00:00Z`);
+        if (Number.isNaN(txMs) || nowMs - txMs > fourteenDaysMs || txMs > nowMs + 2 * 86_400_000) {
+          continue;
+        }
+        const evidenceId = `tx:${tx.id}`;
+        const merchant = safeFlat(tx.merchant || 'Merchant').slice(0, 80);
+        const account = safeFlat(tx.account || 'account').slice(0, 60);
+        items.push({
+          evidenceId,
+          rawId: tx.id,
+          source: 'transaction',
+          trust: 'first_party',
+          dateStr: dateMatch[1],
+          timestampMs: txMs,
+          summary: `Posted payment to ${merchant} for ${safeFlat(amtTrim).slice(0, 24)} on ${dateMatch[1]} (${account})`,
+        });
+        txCount += 1;
+        if (txCount >= 12) break;
+      }
+    }
+
+    return items;
+  }
+
+  /**
    * Strictly trusted-contact inbox summary for autonomous Brain Consolidation Sweep (task completion check only).
    * Restricts to verified contacts the user has actually emailed, met on Calendar, or mentioned in chat
    * (`sentCount > 0 || calendarCount > 0 || source === 'chat'`) — NEVER cold inbound-only strangers from OAuth sync,
@@ -2122,6 +2505,102 @@ export class LocalConnectorsStore {
     return this.data.nudgedKeys.includes(key);
   }
 
+  getNudgedKeysWithPrefix(prefix: string): string[] {
+    if (!prefix) return [];
+    return this.data.nudgedKeys.filter((k) => k.startsWith(prefix));
+  }
+
+  hasTaskVerifyFingerprint(scope: 'all' | 'due', hash: string): boolean {
+    return Boolean(hash && this.data.taskVerifyFingerprints?.[scope] === hash);
+  }
+
+  setTaskVerifyFingerprint(scope: 'all' | 'due', hash: string): void {
+    if (!hash) return;
+    const map = { ...(this.data.taskVerifyFingerprints || {}) };
+    if (map[scope] === hash) return;
+    map[scope] = hash;
+    this.data.taskVerifyFingerprints = map;
+    this.persist();
+    this.emit();
+  }
+
+  getTaskVerifyUndos(): string[] {
+    return [...(this.data.taskVerifyUndos || [])];
+  }
+
+  hasTaskVerifyUndo(itemId: string, evidenceId: string): boolean {
+    return (this.data.taskVerifyUndos || []).includes(`${itemId}:${evidenceId}`);
+  }
+
+  recordTaskVerifyUndo(itemId: string, evidenceId: string): void {
+    const pair = `${itemId}:${evidenceId}`;
+    const existing = this.data.taskVerifyUndos || [];
+    if (existing.includes(pair)) return;
+    this.data.taskVerifyUndos = [...existing, pair].slice(-120);
+    this.persist();
+    this.emit();
+  }
+
+  hasTaskVerifyResolved(itemId: string, evidenceId: string): boolean {
+    return (this.data.taskVerifyResolvedKeys || []).includes(`${itemId}:${evidenceId}`);
+  }
+
+  /**
+   * Atomically commits reminder completions, evaluated inbox IDs, resolved pairs, and verification fingerprint
+   * in ONE single encrypted write (respecting Cloud Run GCS FUSE's 1-write/sec limit and keeping `nudgedKeys` clean).
+   */
+  commitTaskVerificationBatch(opts: {
+    completeReminderIds?: string[];
+    evaluatedEmailIds?: string[];
+    resolvedPairs?: string[];
+    fingerprint?: { scope: 'all' | 'due'; hash: string };
+  }): void {
+    let changed = false;
+    if (opts.completeReminderIds?.length) {
+      const idSet = new Set(opts.completeReminderIds);
+      for (const r of this.data.reminders) {
+        if (idSet.has(r.id) && !r.done) {
+          r.done = true;
+          changed = true;
+        }
+      }
+    }
+    if (opts.evaluatedEmailIds?.length) {
+      const set = new Set(this.data.evaluatedEmailIds || []);
+      const before = set.size;
+      for (const id of opts.evaluatedEmailIds) {
+        if (id) set.add(id);
+      }
+      if (set.size !== before) {
+        this.data.evaluatedEmailIds = Array.from(set).slice(-250);
+        changed = true;
+      }
+    }
+    if (opts.resolvedPairs?.length) {
+      const set = new Set(this.data.taskVerifyResolvedKeys || []);
+      const before = set.size;
+      for (const pair of opts.resolvedPairs) {
+        if (pair) set.add(pair);
+      }
+      if (set.size !== before) {
+        this.data.taskVerifyResolvedKeys = Array.from(set).slice(-120);
+        changed = true;
+      }
+    }
+    if (opts.fingerprint?.hash) {
+      const map = { ...(this.data.taskVerifyFingerprints || {}) };
+      if (map[opts.fingerprint.scope] !== opts.fingerprint.hash) {
+        map[opts.fingerprint.scope] = opts.fingerprint.hash;
+        this.data.taskVerifyFingerprints = map;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.persist();
+      this.emit();
+    }
+  }
+
   markNudged(key: string) {
     if (!this.data.nudgedKeys.includes(key)) {
       this.data.nudgedKeys.push(key);
@@ -2166,6 +2645,8 @@ export class LocalConnectorsStore {
       updateCooldown?: boolean;
       morningBriefDateKey?: string;
       morningBriefEventIds?: string[];
+      taskVerifyResolvedPairs?: string[];
+      taskVerifyFingerprint?: { scope: 'all' | 'due'; hash: string };
       now?: Date;
     }
   ) {
@@ -2182,6 +2663,19 @@ export class LocalConnectorsStore {
         if (id) set.add(id);
       }
       this.data.evaluatedEmailIds = Array.from(set).slice(-250);
+    }
+    if (opts?.taskVerifyResolvedPairs?.length) {
+      const set = new Set(this.data.taskVerifyResolvedKeys || []);
+      for (const pair of opts.taskVerifyResolvedPairs) {
+        if (pair) set.add(pair);
+      }
+      this.data.taskVerifyResolvedKeys = Array.from(set).slice(-120);
+    }
+    if (opts?.taskVerifyFingerprint?.hash) {
+      this.data.taskVerifyFingerprints = {
+        ...(this.data.taskVerifyFingerprints || {}),
+        [opts.taskVerifyFingerprint.scope]: opts.taskVerifyFingerprint.hash,
+      };
     }
     if (opts?.countTowardDailyBudget !== false) {
       const list = [...(this.data.dailyProactiveTimestamps || []), nowIso];

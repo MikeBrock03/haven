@@ -2404,6 +2404,7 @@ export default function App() {
         message?: ChatMessage;
         startedTurn?: boolean;
         connectors?: ConnectorsSnapshot;
+        memories?: MemoryItem[];
       };
       if (epoch !== sessionEpochRef.current || pinRequiredRef.current) return;
       if (res.status === 429) {
@@ -2418,6 +2419,9 @@ export default function App() {
       }
       if (data.connectors) {
         setConnectors(data.connectors);
+      }
+      if (Array.isArray(data.memories)) {
+        setMemory(data.memories);
       }
       if (!res.ok || data.ok === false) {
         if (isPromptAction) setWaitingReply(false);

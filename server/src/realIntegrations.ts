@@ -272,11 +272,24 @@ async function fetchGoogleCalendarAndGmailWithToken(
           end?: { dateTime?: string; date?: string };
           location?: string;
           description?: string;
-          attendees?: Array<{ email?: string; displayName?: string; self?: boolean; resource?: boolean }>;
+          created?: string;
+          updated?: string;
+          organizer?: { email?: string; displayName?: string; self?: boolean };
+          attendees?: Array<{
+            email?: string;
+            displayName?: string;
+            self?: boolean;
+            resource?: boolean;
+            responseStatus?: 'needsAction' | 'declined' | 'tentative' | 'accepted';
+          }>;
         }>;
       };
       for (const ev of calJson.items || []) {
         const rawStart = ev.start?.dateTime || ev.start?.date || '';
+        const selfAttendee = (ev.attendees || []).find((a) => a.self);
+        const selfResponseStatus = selfAttendee?.responseStatus;
+        const organizerSelf = typeof ev.organizer?.self === 'boolean' ? ev.organizer.self : undefined;
+        const organizerEmail = ev.organizer?.email?.trim().toLowerCase() || undefined;
         const attendees = (ev.attendees || [])
           .filter((a) => a.email && !a.self && !a.resource && !isAutomatedContactEmail(a.email))
           .slice(0, 10)
@@ -293,6 +306,11 @@ async function fetchGoogleCalendarAndGmailWithToken(
           location: ev.location,
           notes: ev.description?.replace(/\s+/g, ' ').trim().slice(0, 220),
           ...(attendees.length ? { attendees } : {}),
+          ...(organizerSelf !== undefined ? { organizerSelf } : {}),
+          ...(organizerEmail ? { organizerEmail } : {}),
+          ...(selfResponseStatus ? { selfResponseStatus } : {}),
+          ...(ev.created ? { createdAt: ev.created } : {}),
+          ...(ev.updated ? { updatedAt: ev.updated } : {}),
         });
       }
       calendarOk = true;

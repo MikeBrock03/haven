@@ -603,6 +603,29 @@ function proactiveTitleAndIcon(msg: ChatMessage): { title: string; icon: Activit
         title: meta?.topic ? `Checked in on: ${meta.topic}` : 'Checked in on an active task',
         icon: 'reminder',
       };
+    case 'task_resolved': {
+      const chosenId = msg.proactiveActionState?.chosenActionId;
+      if (chosenId === 'reopen_task' || chosenId === 'reopen_reminder') {
+        return {
+          title: meta?.topic
+            ? `Put back on list: ${meta.topic}`
+            : meta?.reminderId
+              ? 'Restored a reminder'
+              : 'Put a task back on your list',
+          icon: 'reminder',
+        };
+      }
+      if (meta?.reminderId) {
+        return {
+          title: meta?.topic ? `Cleared reminder: ${meta.topic}` : 'Cleared a handled reminder',
+          icon: 'reminder',
+        };
+      }
+      return {
+        title: meta?.topic ? `Handled: ${meta.topic}` : 'Verified a task was already handled',
+        icon: 'reminder',
+      };
+    }
     case 'correction':
       return {
         title: 'Double-checked & followed up',
