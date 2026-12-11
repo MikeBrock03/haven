@@ -2536,6 +2536,280 @@ printf '%s' "\${CHROME_ARGS[*]:-}"
       /Browse listings on iSeeCars\]\(https:\/\/www\.iseecars\.com\/used_cars-t10497-under-8000-midland-tx\)/,
       'Complete final bullet ending in ([Browse](S17)) on finish_reason=length must NOT be dropped'
     );
+
+    // 8. Round-4 live-run grounding & Turn-2/Turn-3 ordinal/year-veto regressions:
+    //    - exa.ai/search SERPs blocked by sanitizeCitationUrl
+    //    - multi-segment repetition loops (-1-2k-1-2k...) stripped on BOTH finish_reason='stop' and 'length'
+    //    - multi-line, balanced-paren, >140-char unclosed markdown links stripped cleanly
+    //    - numeric ordinals ("2nd car", "2nd Hyundai"), Turn-1 URL-bearing bullets with /2026/ path,
+    //      Turn-3 ordinal after Turn-2 direct-link reply, bolded table headers, out-of-range ordinals, & year veto!
+    assert.equal(
+      sanitizeCitationUrl('https://exa.ai/search?q=Midland+TX+used+car'),
+      null,
+      'Internal Exa SERP URLs must never leak into verified sources'
+    );
+    assert.equal(
+      isDirectItemListingUrl('https://www.toyotaofmidland.com/auto/used-cars-midland-tx/'),
+      false,
+      'Dealer category page /auto/used-cars-midland-tx/ must NOT classify as a direct item link'
+    );
+    assert.equal(
+      isDirectItemListingUrl('https://www.toyotaofmidland.com/inventory/used-vehicles/'),
+      false,
+      'Dealer category page /inventory/used-vehicles/ must NOT classify as a direct item link'
+    );
+    assert.equal(
+      isDirectItemListingUrl('https://www.toyotaofmidland.com/auto/used-2014-toyota-corolla-le/222222/'),
+      true,
+      'Year-specific dealer VDP /auto/used-2014-toyota-corolla-le/222222/ MUST classify as a direct item link'
+    );
+    const longBrokenLabel = 'B'.repeat(155);
+    const strippedUnclosed = buildCitedReplyFromCatalog({
+      rawText:
+        `- **2018 Ford Focus SE** — $8,981\n- [${longBrokenLabel}](https://en.wikipedia.org/wiki/Honda_Civic_(tenth_generation)-1-2k\n- Next valid bullet stays intact.`,
+      sources: [],
+      preserveVerifiedLinks: true,
+    });
+    assert.doesNotMatch(strippedUnclosed.text, /https:\/\/en\.wikipedia\.org/i, 'Multi-line balanced-paren >140-char unclosed URL must be stripped');
+    assert.match(strippedUnclosed.text, /Next valid bullet stays intact\./, 'Healthy following line must survive');
+
+    // P1-1: Verify multi-segment `-1-2k-1-2k-...` repetition loop is stripped on finish_reason='stop' without dropping healthy last line!
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content:
+                  '- **[2013 Hyundai Santa Fe Sport](S1)** — **$7,500**.\n- [CarGurus](https://www.cargurus.com/2019-Corolla-1-2k-1-2k-1-2k-1-2k-1-2k-1-2k)\n- Final healthy bullet stays intact.',
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+    const stopLoopRes = await synthesizeCitedWebAnswer(groqConfig, {
+      goal: 'used cars under $8k Midland TX',
+      listingMode: true,
+      pages: [],
+      extraSources: [
+        {
+          url: 'https://www.iseecars.com/used_cars-t10497-under-8000-midland-tx#id=SANTAFE1',
+          title: '2013 Hyundai Santa Fe Sport — $7,500',
+          snippet: '93,119 mi Odessa TX',
+        },
+      ],
+    });
+    assert.doesNotMatch(stopLoopRes.text, /-1-2k-1-2k/i, 'Multi-segment -1-2k repetition loop MUST be stripped even on finish_reason=stop');
+    assert.match(stopLoopRes.text, /Final healthy bullet stays intact\./, 'Healthy last line must NOT be dropped when an earlier line looped');
+
+    const ordOrch = new AgentOrchestrator({
+      vault,
+      vm: vmMock,
+      memory,
+      profile,
+      connectors,
+      push,
+      dataDir: tmpDir,
+      getConfig: () => groqConfig,
+    });
+    try {
+      (ordOrch as unknown as Record<string, unknown>).recentPublicResearch = {
+        goal: 'used cars under $8k Midland TX',
+        savedAt: Date.now(),
+        pages: [],
+        items: [
+          {
+            title: '2013 Hyundai Santa Fe Sport',
+            url: 'https://www.iseecars.com/used_cars-t10497-under-8000-midland-tx#id=SANTAFE1',
+            sourcePageUrl: 'https://www.iseecars.com/used_cars-t10497-under-8000-midland-tx',
+            summary: '2013 Hyundai Santa Fe Sport $7,500 93,119 mi Odessa TX',
+          },
+          {
+            title: '2014 Hyundai Veloster Base',
+            url: 'https://www.iseecars.com/used_cars-t10497-under-8000-midland-tx#id=VELOSTER2',
+            sourcePageUrl: 'https://www.iseecars.com/used_cars-t10497-under-8000-midland-tx',
+            summary: '2014 Hyundai Veloster Base $6,950 92,736 mi Midland TX',
+          },
+          {
+            title: '2018 Ford Focus SE Sedan',
+            url: 'https://www.autostoday.com/cars-for-sale/used-cars/listing/1FADP3FE9JL229722/2018-ford-focus-se-sedan-midland-tx',
+            sourcePageUrl: 'https://www.autostoday.com/cars-for-sale/used-cars/listing/1FADP3FE9JL229722/2018-ford-focus-se-sedan-midland-tx',
+            summary: '2018 Ford Focus SE $8,981 90,357 mi Midland TX',
+          },
+        ],
+      };
+      // Include real Markdown browse links with /2026/ in URL path to verify URL stripping (P1-3)!
+      const priorListMsg =
+        'Here are the closest verified options:\n\n' +
+        '- **2013 Hyundai Santa Fe Sport** — **$7,500** · 93,119 mi ([Browse on iSeeCars](https://www.iseecars.com/2026/used_cars-midland))\n' +
+        '- **2014 Hyundai Veloster Base** — **$6,950** · 92,736 mi ([Browse on iSeeCars](https://www.iseecars.com/2026/used_cars-midland))\n' +
+        '- **2013 Ford Focus SE** — **$7,500** · 79,300 mi';
+      (ordOrch as unknown as { pushMessage: (m: Record<string, unknown>) => unknown }).pushMessage({
+        sender: 'haven',
+        kind: 'text',
+        text: priorListMsg,
+      });
+      const resolveDirect = (ordOrch as unknown as {
+        resolveDirectLinkFromRecentResearch: (u: string, a: string, c: EngineConfig, o: boolean) => Promise<boolean>;
+      }).resolveDirectLinkFromRecentResearch.bind(ordOrch);
+
+      // Turn 2: numeric ordinal "the 2nd car" + URL containing /2026/ path must resolve to #2 (2014 Veloster)!
+      const picked2nd = await resolveDirect(
+        'what is the actual link to the 2nd car? I am just seeing the general page',
+        priorListMsg,
+        groqConfig,
+        false
+      );
+      assert.equal(picked2nd, true);
+      const reply2nd = ordOrch.getMessages().filter((m) => m.sender === 'haven').at(-1);
+      assert.ok(reply2nd);
+      assert.match(reply2nd.text, /#id=VELOSTER2/, '"the 2nd car" MUST resolve to #2 (2014 Veloster) without /2026/ URL pollution');
+
+      // Turn 3 (RIGHT AFTER Turn-2's 1-item direct-link reply!): "the 1st car" and "the 2nd Hyundai" MUST still see Turn 1's list!
+      const lastDirectReplyText = reply2nd.text;
+      const picked1stAfterTurn2 = await resolveDirect(
+        'what about the 1st car?',
+        lastDirectReplyText,
+        groqConfig,
+        false
+      );
+      assert.equal(picked1stAfterTurn2, true);
+      assert.match(
+        ordOrch.getMessages().filter((m) => m.sender === 'haven').at(-1)!.text,
+        /#id=SANTAFE1/,
+        'Turn-3 "1st car" after Turn-2 direct-link reply MUST resolve to #1 from Turn 1'
+      );
+
+      const picked2ndHyundai = await resolveDirect(
+        'give me the link to the 2nd Hyundai',
+        ordOrch.getMessages().filter((m) => m.sender === 'haven').at(-1)!.text,
+        groqConfig,
+        false
+      );
+      assert.equal(picked2ndHyundai, true);
+      assert.match(
+        ordOrch.getMessages().filter((m) => m.sender === 'haven').at(-1)!.text,
+        /#id=VELOSTER2/,
+        '"the 2nd Hyundai" MUST resolve to 2014 Veloster, not 2013 Santa Fe'
+      );
+
+      // Out-of-range explicit ordinal ("5th car" when only 3 listed) MUST return false!
+      const outOfRange = await resolveDirect(
+        'what is the link to the 5th car?',
+        priorListMsg,
+        groqConfig,
+        false
+      );
+      assert.equal(outOfRange, false, 'Out-of-range ordinal (5th of 3) must NOT fall back to item #1');
+
+      // Asking for the 3rd car (2013 Ford Focus) must NEVER falsely return the 2018 Ford Focus (4-digit year conflict veto!)
+      const wrongYearPicked = await resolveDirect(
+        'what is the actual link to the 3rd car?',
+        priorListMsg,
+        groqConfig,
+        false
+      );
+      assert.equal(wrongYearPicked, false, '2018 Ford Focus MUST be vetoed when user asked for 3rd car (2013 Ford Focus)');
+
+      // P2-1: Bolded Markdown table header (`| **#** | **Vehicle** |`) MUST be skipped so "1st car" resolves to row 1!
+      const boldTableMsg =
+        '| **#** | **Vehicle** | **Price** |\n|---|---|---|\n| 1 | **2014 Hyundai Veloster Base** | $6,950 |\n| 2 | **2013 Hyundai Santa Fe Sport** | $7,500 |';
+      const pickedTable1st = await resolveDirect(
+        'what is the direct link to the 1st car?',
+        boldTableMsg,
+        groqConfig,
+        false
+      );
+      assert.equal(pickedTable1st, true);
+      assert.match(
+        ordOrch.getMessages().filter((m) => m.sender === 'haven').at(-1)!.text,
+        /#id=VELOSTER2/,
+        'Bolded Markdown table header must be skipped so 1st row resolves to Veloster'
+      );
+
+      // Round-5 P1-1: Turn-3 "1st car" after a Chrome-click 1-bullet synthesized reply MUST still see Turn 1's full list!
+      const chromeSynthesizedTurn2 =
+        'Here is the verified direct link for the 2014 Hyundai Veloster:\n\n- **[2014 Hyundai Veloster Base](https://www.iseecars.com/used_cars-t10497-under-8000-midland-tx#id=VELOSTER2)** — **$6,950**';
+      const picked1stAfterChromeClick = await resolveDirect(
+        'what about the 1st car?',
+        chromeSynthesizedTurn2,
+        groqConfig,
+        false
+      );
+      assert.equal(picked1stAfterChromeClick, true);
+      assert.match(
+        ordOrch.getMessages().filter((m) => m.sender === 'haven').at(-1)!.text,
+        /#id=SANTAFE1/,
+        'Turn-3 "1st car" after a 1-bullet Chrome-click reply must NOT return Turn 2 car again'
+      );
+
+      // Round-5 P1-2: "1st Toyota" must strip dealer URLs (toyotaofmidland.com on a Ford listing) & prefer .every() on "1st 2014 Hyundai"!
+      (ordOrch as unknown as Record<string, unknown>).recentPublicResearch = {
+        goal: 'used cars Midland TX',
+        savedAt: Date.now(),
+        pages: [],
+        items: [
+          {
+            title: '2013 Ford Focus SE',
+            url: 'https://www.toyotaofmidland.com/auto/used-2013-ford-focus-se/111111/',
+            sourcePageUrl: 'https://www.toyotaofmidland.com/auto/used-2013-ford-focus-se/111111/',
+            summary: '2013 Ford Focus SE $7,500 79,300 mi Midland TX',
+          },
+          {
+            title: '2014 Toyota Corolla LE',
+            url: 'https://www.toyotaofmidland.com/auto/used-2014-toyota-corolla-le/222222/',
+            sourcePageUrl: 'https://www.toyotaofmidland.com/auto/used-2014-toyota-corolla-le/222222/',
+            summary: '2014 Toyota Corolla LE $7,900 84,000 mi Midland TX',
+          },
+          {
+            title: '2013 Hyundai Santa Fe Sport',
+            url: 'https://www.iseecars.com/used_cars-t10497-under-8000-midland-tx#id=SANTAFE1',
+            sourcePageUrl: 'https://www.iseecars.com/used_cars-t10497-under-8000-midland-tx',
+            summary: '2013 Hyundai Santa Fe Sport $7,500 93,119 mi',
+          },
+          {
+            title: '2014 Hyundai Veloster Base',
+            url: 'https://www.iseecars.com/used_cars-t10497-under-8000-midland-tx#id=VELOSTER2',
+            sourcePageUrl: 'https://www.iseecars.com/used_cars-t10497-under-8000-midland-tx',
+            summary: '2014 Hyundai Veloster Base $6,950 92,736 mi',
+          },
+        ],
+      };
+      const dealerDomainList =
+        'Here are the options:\n\n' +
+        '- **[2013 Ford Focus SE](https://www.toyotaofmidland.com/auto/used-2013-ford-focus-se/111111/)** — **$7,500**\n' +
+        '- **[2014 Toyota Corolla LE](https://www.toyotaofmidland.com/auto/used-2014-toyota-corolla-le/222222/)** — **$7,900**\n' +
+        '- **2013 Hyundai Santa Fe Sport** — **$7,500**\n' +
+        '- **2014 Hyundai Veloster Base** — **$6,950**';
+      const picked1stToyota = await resolveDirect(
+        'what is the direct link to the 1st Toyota?',
+        dealerDomainList,
+        groqConfig,
+        false
+      );
+      assert.equal(picked1stToyota, true);
+      assert.match(
+        ordOrch.getMessages().filter((m) => m.sender === 'haven').at(-1)!.text,
+        /used-2014-toyota-corolla-le\/222222/,
+        '"1st Toyota" must ignore toyotaofmidland.com domain on Ford listing and pick the 2014 Toyota Corolla'
+      );
+      const picked1st2014Hyundai = await resolveDirect(
+        'what is the direct link to the 1st 2014 Hyundai?',
+        dealerDomainList,
+        groqConfig,
+        false
+      );
+      assert.equal(picked1st2014Hyundai, true);
+      assert.match(
+        ordOrch.getMessages().filter((m) => m.sender === 'haven').at(-1)!.text,
+        /#id=VELOSTER2/,
+        '"1st 2014 Hyundai" must prefer .every() and resolve to 2014 Veloster, not 2013 Santa Fe'
+      );
+    } finally {
+      ordOrch.shutdown({ discardPendingWrites: true });
+    }
   } finally {
     for (const w of spawnedWorkers) {
       try {

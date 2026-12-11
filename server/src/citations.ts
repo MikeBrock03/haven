@@ -529,7 +529,8 @@ function isSearchEngineSerpUrl(u: URL): boolean {
     host === 'r.search.yahoo.com' ||
     host.endsWith('.search.yahoo.com') ||
     host === 'mojeek.com' ||
-    host === 'startpage.com'
+    host === 'startpage.com' ||
+    ((host === 'exa.ai' || host.endsWith('.exa.ai')) && (p === '/search' || p.startsWith('/search/') || p === '/'))
   ) {
     return true;
   }
@@ -827,7 +828,7 @@ export function isDirectItemListingUrl(rawUrl: string): boolean {
       '(?=[a-hj-npr-z0-9]{17}(?:[/?&#]|$))(?=[a-hj-npr-z0-9]{0,10}\\d)(?=[a-hj-npr-z0-9]*[a-hj-npr-z])[a-hj-npr-z0-9]{13}\\d{4}';
     if (
       new RegExp(
-        `\\/(?:vehicledetail\\/[^/]+|vehicle\\/details\\/[^/]+|vehicle\\/\\d{5,}|vehicle\\/${isoVinPattern}(?:\\/|$)|[a-z]{3,4}\\/d\\/[^/]+|view\\/d\\/[^/]+|homedetails\\/[^/]+|realestateandhomes-detail\\/[^/]+|home\\/\\d{4,}|dp\\/[a-z0-9]{8,}|ip\\/[^/]+\\/\\d+|itm\\/\\d{6,}|rooms\\/\\d{4,}|inventory\\/(?:used|new|certified)-[^/]+|cars\\/link|classifieds\\/[^/]+\\/\\d+|details\\/\\d+|jobs\\/view\\/\\d+)`,
+        `\\/(?:vehicledetail\\/[^/]+|vehicle\\/details\\/[^/]+|vehicle\\/\\d{5,}|vehicle\\/${isoVinPattern}(?:\\/|$)|[a-z]{3,4}\\/d\\/[^/]+|view\\/d\\/[^/]+|homedetails\\/[^/]+|realestateandhomes-detail\\/[^/]+|home\\/\\d{4,}|dp\\/[a-z0-9]{8,}|ip\\/[^/]+\\/\\d+|itm\\/\\d{6,}|rooms\\/\\d{4,}|(?:inventory|auto)\\/(?:used|new|certified)-(?:19\\d\\d|20\\d\\d)-(?!cars(?:\\/|$)|vehicles(?:\\/|$)|inventory(?:\\/|$))[^/]+|vdp\\/\\d{4,}|cars\\/link|classifieds\\/[^/]+\\/\\d+|details\\/\\d+|jobs\\/view\\/\\d+)`,
         'i'
       ).test(p)
     ) {
@@ -1731,6 +1732,12 @@ export function buildCitedReplyFromCatalog(params: {
   // regardless of label length, whitespace, or single-level balanced parens inside the URI payload!
   working = working.replace(
     /\[([^\]]+)\]\(\s*(?:javascript|data|vbscript|file|blob):(?:[^()\n]|\([^()\n]*\))*\)/gi,
+    (_full, label: string) => label.replace(/[\[\]]/g, '').trim()
+  );
+  // Strip any truncated/unclosed Markdown link `[Label](https://...` or `[Label](S#` (missing closing paren
+  // on any line, supporting balanced parens inside the URL and arbitrary label length!)
+  working = working.replace(
+    /\[([^\]\n]+)\]\(\s*(?:(?:https?|javascript|data|vbscript|file|blob):(?:[^()\n]|\([^()\n]*\))*|\[?S\d{1,2}\]?)$/gim,
     (_full, label: string) => label.replace(/[\[\]]/g, '').trim()
   );
 

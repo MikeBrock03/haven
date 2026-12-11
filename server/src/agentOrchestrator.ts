@@ -16066,7 +16066,8 @@ export class AgentOrchestrator {
       'get', 'getting', 'got', 'has', 'him', 'his', 'how', 'its', 'may', 'new', 'now', 'old', 'see', 'two', 'way',
       'who', 'why', 'did', 'does', 'done', 'from', 'into', 'more', 'some', 'such', 'than', 'them', 'then', 'they',
       'very', 'want', 'were', 'when', 'will', 'would', 'could', 'should', 'about', 'after', 'again', 'also', 'back',
-      'been', 'being', 'both', 'come', 'even', 'find', 'first', 'second', 'third', 'last', 'other', 'over', 'only',
+      'been', 'being', 'both', 'come', 'even', 'find', 'first', 'second', 'third', 'fourth', 'fifth', 'last',
+      '1st', '2nd', '3rd', '4th', '5th', 'top', 'bottom', 'other', 'over', 'only',
       'still', 'there', 'their', 'through', 'where', 'while', 'which', 'what', 'here', 'said', 'showed', 'shared',
       'mentioned', 'earlier', 'before', 'actually', 'really', 'think', 'thought', 'seems', 'looks', 'looking',
       'trying', 'need', 'click', 'open', 'opens', 'opened', 'going', 'goes', 'takes', 'taking', 'brings', 'bringing',
@@ -16090,39 +16091,178 @@ export class AgentOrchestrator {
     };
 
     const userTokens = extractTokens(userText);
-    // Pull bold/linked item titles from the last 3 Haven text messages so even after an intervening
-    // question ("why couldn't you find that the first time?"), "the car" / "that one" still resolves cleanly!
+    // Detect explicit ordinal references ("that first car", "the 2nd one", "the last listing")
+    const ordinalIndex: number | 'last' | null =
+      /\b(?:first|1st|top)\b/i.test(userText)
+        ? 0
+        : /\b(?:second|2nd)\b/i.test(userText)
+          ? 1
+          : /\b(?:third|3rd)\b/i.test(userText)
+            ? 2
+            : /\b(?:fourth|4th)\b/i.test(userText)
+              ? 3
+              : /\b(?:fifth|5th)\b/i.test(userText)
+                ? 4
+                : /\b(?:last|bottom)\b/i.test(userText)
+                  ? 'last'
+                  : null;
+
+    // Pull distinct listed option lines from the last 5 Haven text messages so ordinals ("the first car",
+    // "the 2nd car", "the last car") target ONLY that exact option — even after an intervening question OR
+    // a prior Turn-2 single-link reply ("Here's the direct link to that exact listing:")!
     const recentHavenTexts = this.messages
       .filter((m) => m.sender === 'haven' && m.kind === 'text' && m.text.trim())
-      .slice(-3)
+      .slice(-5)
       .map((m) => m.text)
       .reverse();
-    const combinedHaven = [lastAssistantText, ...recentHavenTexts].filter(Boolean).join('\n');
+    const havenSearchPool = [lastAssistantText, ...recentHavenTexts].filter(Boolean);
+    const isDirectLinkFollowUpReply = (msg: string) => /^here['’]?s the direct link\b/i.test(msg.trim());
+    const stripMdUrls = (s: string): string =>
+      s
+        .replace(/\(\s*\[(?:browse|view|open|see|check)[^\]\n]*\]\((?:[^()\n]|\([^()\n]*\))*\)\s*\)/gi, ' ')
+        .replace(/\[([^\]\n]+)\]\((?:[^()\n]|\([^()\n]*\))*\)/g, '$1')
+        .replace(/https?:\/\/\S+/gi, ' ');
+    // Require a multi-item list (>= 2) whenever ANY ordinal is used so a 1-bullet Turn-2 Chrome-click reply
+    // never shadows Turn 1's full list (falling back to bestFallbackItems if Turn 1 truly only listed 1 item)!
+    const minNeededForOrdinal =
+      ordinalIndex === 'last' ? 2 : typeof ordinalIndex === 'number' ? Math.max(2, ordinalIndex + 1) : 1;
+
+    let listedItems: string[] = [];
+    let bestFallbackItems: string[] = [];
+    for (const msgText of havenSearchPool) {
+      // Skip Haven's own 1-item direct-link follow-up replies so Turn-3 ordinals still see Turn-1's full list!
+      if (isDirectLinkFollowUpReply(msgText)) {
+        continue;
+      }
+      const rawLines = msgText.split('\n');
+      const msgItems: string[] = [];
+      for (let li = 0; li < rawLines.length; li++) {
+        const line = rawLines[li].trim();
+        if (!line || /^\|?\s*[-:]+\s*\|/.test(line)) continue;
+        // Deterministically skip ANY Markdown table header row (followed by a `|---|` separator line!)
+        const nextLine = (rawLines[li + 1] || '').trim();
+        if (/^\|.+\|$/.test(line) && /^\|?\s*[-:]+\s*\|/.test(nextLine)) continue;
+        if (/^\|\s*(?:\*\*)?(?:year|make|model|item|option|title|listing|name|#)\b/i.test(line)) continue;
+        const isBullet = /^(?:[-•*]|\d+[.)])\s+/.test(line);
+        const isTableRow = /^\|.+\|$/.test(line);
+        if (!isBullet && !isTableRow) continue;
+        // Require a real concrete option signal (bold/link title, price, year, or mileage — skip generic advice bullets!)
+        if (!/(?:\*\*[^*\n]{3,}\*\*|\[[^\]\n]{3,}\]\(https?:|\$\d|\b(?:199\d|20[0-2]\d)\b)/i.test(line)) {
+          continue;
+        }
+        // Skip section-heading bullets or boilerplate lines
+        if (/^(?:[-•*]\s*)?(?:\*\*)?(?:exact[- ]match|close[- ]match|next steps?|what i found|here['’]?s)/i.test(line)) {
+          continue;
+        }
+        msgItems.push(line);
+      }
+      if (msgItems.length > bestFallbackItems.length) {
+        bestFallbackItems = msgItems;
+      }
+      if (msgItems.length >= minNeededForOrdinal) {
+        listedItems = msgItems;
+        break;
+      }
+    }
+    if (listedItems.length === 0) {
+      listedItems = bestFallbackItems;
+    }
+
+    let focusedAssistantText = '';
+    if (ordinalIndex !== null) {
+      if (listedItems.length === 0) return false;
+      // Filter on URL-stripped display text (so toyotaofmidland.com on a Ford listing never matches "Toyota"),
+      // preferring .every() for multi-token compound ordinals ("1st 2014 Hyundai") before .some()!
+      let candidatePool = listedItems;
+      if (userTokens.length > 0) {
+        const exactPool = listedItems.filter((l) => {
+          const plain = stripMdUrls(l).toLowerCase();
+          return userTokens.every((t) => plain.includes(t));
+        });
+        candidatePool =
+          exactPool.length > 0
+            ? exactPool
+            : listedItems.filter((l) => {
+                const plain = stripMdUrls(l).toLowerCase();
+                return userTokens.some((t) => plain.includes(t));
+              });
+      }
+      if (candidatePool.length === 0) return false;
+      const idx = ordinalIndex === 'last' ? candidatePool.length - 1 : ordinalIndex;
+      // Out-of-range explicit numeric ordinal (e.g. "the 5th car" when only 2 were listed) must NEVER fall back to item #1!
+      if (idx < 0 || idx >= candidatePool.length) return false;
+      focusedAssistantText = candidatePool[idx];
+    } else if (userTokens.length === 0 && listedItems.length > 0) {
+      focusedAssistantText = listedItems[0];
+    }
+
+    // Strip parenthetical browse/search links & Markdown URLs FIRST so URL slugs/path years never pollute tokens!
+    const cleanedFocusedLine = stripMdUrls(focusedAssistantText)
+      .replace(/\$[0-9,]+(?:\.\d{2})?/g, ' ')
+      .replace(/\b\d{1,3}(?:,\d{3})+\s*(?:mi|miles)\b/gi, ' ')
+      .replace(/\b\d{5,6}\b/g, ' ');
+    const combinedHaven = stripMdUrls(
+      havenSearchPool.filter((m) => !isDirectLinkFollowUpReply(m)).join('\n')
+    );
     const titleMatches = Array.from(
-      combinedHaven.matchAll(/(?:\*\*|\[)([^\]*\n]{6,85})(?:\*\*|\])/g)
-    ).map((m) => m[1]);
-    const assistantTokens = extractTokens(titleMatches.slice(0, 6).join(' ') || combinedHaven.slice(0, 600));
+      (cleanedFocusedLine || combinedHaven).matchAll(/(?:\*\*|\[)([^\]*\n]{4,85})(?:\*\*|\])/g)
+    )
+      .map((m) => m[1])
+      .filter((t) => !/^(?:exact[- ]match|close[- ]match|next steps?|browse|view|open)\b/i.test(t.trim()));
+    const assistantTokens = extractTokens(
+      cleanedFocusedLine || titleMatches.slice(0, 6).join(' ') || combinedHaven.slice(0, 600)
+    );
     const userTokenSet = new Set(userTokens);
-    const targetTerms = (userTokens.length >= 2 ? userTokens : [...userTokens, ...assistantTokens]).slice(0, 8);
+    const usedFocusedOrdinal = ordinalIndex !== null && Boolean(focusedAssistantText);
+    const targetTerms = (
+      usedFocusedOrdinal
+        ? Array.from(new Set([...userTokens, ...assistantTokens]))
+        : userTokens.length >= 2
+          ? userTokens
+          : Array.from(new Set([...userTokens, ...assistantTokens]))
+    ).slice(0, 8);
     if (targetTerms.length === 0) return false;
+    // Derive 4-digit year veto from user-explicit years when present; otherwise from focused ordinal/single-item tokens
+    // (never pulling an unrelated car's year when user explicitly named a different make without an ordinal!).
+    const userExplicitYears = userTokens.filter((t) => /^(?:199\d|20[0-2]\d)$/.test(t));
+    const yearSourceTokens =
+      userExplicitYears.length > 0
+        ? userExplicitYears
+        : usedFocusedOrdinal || userTokens.length === 0
+          ? targetTerms
+          : [];
+    const targetYears = new Set(yearSourceTokens.filter((t) => /^(?:199\d|20[0-2]\d)$/.test(t)));
+    const hasNonYearTarget = targetTerms.some((t) => !/^(?:199\d|20[0-2]\d)$/.test(t));
 
     // Weight explicit user-named tokens 3x higher than prior assistant tokens so "the Hyundai" NEVER gets
-    // outscored by an earlier 3-token car title ("2008 Chrysler Sebring")!
+    // outscored by an earlier 3-token car title ("2008 Chrysler Sebring") — veto 4-digit year conflicts AND
+    // require at least one non-year token match so "2013 Hyundai" never matches "2013 Ford Focus" on year alone!
     const scoreText = (blob: string): number => {
       const lower = blob.toLowerCase();
+      if (targetYears.size > 0) {
+        const blobYears = lower.match(/\b(?:199\d|20[0-2]\d)\b/g) || [];
+        if (blobYears.length > 0 && !blobYears.some((y) => targetYears.has(y))) {
+          return 0;
+        }
+      }
       let score = 0;
       let userHits = 0;
+      let nonYearHits = 0;
       for (const t of targetTerms) {
         if (!lower.includes(t)) continue;
+        const isYear = /^\d{4}$/.test(t);
+        if (!isYear) nonYearHits += 1;
         if (userTokenSet.has(t)) {
-          score += /^\d{4}$/.test(t) ? 5 : 4;
+          score += isYear ? 5 : 4;
           userHits += 1;
         } else {
-          score += /^\d{4}$/.test(t) ? 2 : 1;
+          score += isYear ? 2 : 1;
         }
       }
       // If user explicitly named specific distinguishing terms, require at least one user token match!
       if (userTokens.length > 0 && userHits === 0) return 0;
+      // Never match solely on a 4-digit year when make/model/title words were also present!
+      if (hasNonYearTarget && nonYearHits === 0) return 0;
       return score;
     };
 
@@ -16205,8 +16345,10 @@ export class AgentOrchestrator {
       steps.push({ id: 'direct-click', label: 'Finding exact listing link', status: 'running' });
       syncDirectCard(frame);
 
-      // Prefer user-explicit terms first when matching the card DOM so "the Hyundai" picks Hyundai!
-      const clickTerms = userTokens.length > 0 ? userTokens : targetTerms;
+      // Keep focused ordinal tokens alongside user terms ("the 2nd Hyundai" -> ['hyundai', '2014', 'veloster'])
+      // while still preferring user-explicit terms when no ordinal was given!
+      const clickTerms =
+        usedFocusedOrdinal ? targetTerms.slice(0, 6) : userTokens.length > 0 ? userTokens : targetTerms;
       const clicked = await this.vm.clickMatchingListingCard(clickTerms);
       steps[steps.length - 1] = {
         id: 'direct-click',
@@ -16451,7 +16593,10 @@ export class AgentOrchestrator {
           url: it.url,
           title: safeTitle.slice(0, 120) || safeHostFromUrl(it.url),
           snippet: safeSnip.slice(0, 220),
-          sourcePageUrl: sourcePageUrl || it.url,
+          sourcePageUrl:
+            sourcePageUrl && sourcePageUrl !== 'https://parallel-groq.internal'
+              ? sourcePageUrl
+              : it.url,
         });
         perSourceListingCounts.set(srcKey, perSourceCount + 1);
         added += 1;
@@ -16880,10 +17025,14 @@ export class AgentOrchestrator {
         }
 
         // Collect results from our parallel non-GCP Groq browser_search (already ran concurrently!)
+        // SECURITY & GROUNDING: NEVER feed unlinked/hallucinated LLM prose from parallelGroq.answer into
+        // synthesis! Only pass verified tool-extracted `parallelGroq.sources` plus lines from `parallelGroq.answer`
+        // that literally cite one of those verified source URLs and have no repetition-loop corruption.
         const parallelGroq = await parallelGroqPromise;
         if (parallelGroq?.sources?.length) {
           addCollectedListings(
-            parallelGroq.sources.map((s) => ({ url: s.url, title: s.title, snippet: s.snippet }))
+            parallelGroq.sources.map((s) => ({ url: s.url, title: s.title, snippet: s.snippet })),
+            'https://parallel-groq.internal'
           );
           if (deepValidDirectPages < 2 && Date.now() < deepDeadline + 10_000) {
             let openedFromGroq = 0;
@@ -16895,20 +17044,43 @@ export class AgentOrchestrator {
               if (ok) openedFromGroq += 1;
             }
           }
-        }
-        if (
-          parallelGroq?.answer &&
-          parallelGroq.answer.length >= 60 &&
-          !looksBlockedOrEmpty(parallelGroq.answer) &&
-          !isPuntOrUnfulfilledShoppingReply(parallelGroq.answer, goal)
-        ) {
-          // Use synthetic search.brave.com wrapper so multi-site Groq prose is never misattributed to one URL
-          // or pushed into recentPublicResearch.pages as a visited Chrome page!
-          gatheredPages.push({
-            url: 'https://search.brave.com',
-            title: 'Multi-Source Indexed Listing Findings',
-            text: parallelGroq.answer,
-          });
+          const verifiedGroqUrlKeys = new Set(parallelGroq.sources.map((s) => normalizeUrlForDedup(s.url)));
+          const groundedAnswerLines: string[] = [];
+          if (
+            parallelGroq.answer &&
+            parallelGroq.answer.length >= 40 &&
+            !looksBlockedOrEmpty(parallelGroq.answer) &&
+            !isPuntOrUnfulfilledShoppingReply(parallelGroq.answer, goal)
+          ) {
+            for (const rawLine of parallelGroq.answer.split('\n')) {
+              const line = rawLine.trim();
+              if (!line || /((?:[-_/][a-z0-9]{1,8}){1,3})\1{4,}/i.test(line)) continue;
+              const lineUrls = (line.match(/https?:\/\/(?:[^\s()<>[\]]+|\([^\s()<>[\]]*\))+/gi) || []).map((u) =>
+                u.replace(/[.,;:!?]+$/, '')
+              );
+              if (lineUrls.length > 0 && lineUrls.every((u) => verifiedGroqUrlKeys.has(normalizeUrlForDedup(u)))) {
+                groundedAnswerLines.push(citationRedactFn(line).slice(0, 320));
+              }
+            }
+          }
+          const groundedSourceLines = parallelGroq.sources
+            .slice(0, 12)
+            .map((s) => {
+              const t = citationRedactFn(String(s.title || '').replace(/\s+/g, ' ').trim()).slice(0, 120);
+              const sn = citationRedactFn(String(s.snippet || '').replace(/\s+/g, ' ').trim()).slice(0, 220);
+              return t ? `- ${t}${sn ? `: ${sn}` : ''}` : '';
+            })
+            .filter(Boolean);
+          const groundedGroqText = [...groundedAnswerLines.slice(0, 8), ...groundedSourceLines].join('\n').trim();
+          if (groundedGroqText.length >= 40) {
+            // Use synthetic search.brave.com wrapper so multi-site Groq findings are never misattributed to one URL
+            // or pushed into recentPublicResearch.pages as a visited Chrome page!
+            gatheredPages.push({
+              url: 'https://search.brave.com',
+              title: 'Multi-Source Indexed Listing Findings',
+              text: groundedGroqText,
+            });
+          }
         }
 
         // Phase 3: Synthesize concrete hyperlinked options from ALL browser pages + JSON-LD + direct listing URLs + parallel non-GCP sources!

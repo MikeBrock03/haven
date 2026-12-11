@@ -130,9 +130,10 @@
 ## 6. Live Auto-Synced State
 
 <!-- AUTO-SYNC:START -->
-> Auto-synced from git on `feat/deep-browser-research` (`79eefb2`, 2026-12-10) via `scripts/sync-brain.mjs`.
+> Auto-synced from git on `feat/deep-browser-research` (`c3432f6`, 2026-12-10) via `scripts/sync-brain.mjs`.
 
 ### Recent Shipped Commits (All Tracks)
+- `c3432f6` (2026-12-10) — Harden multi-site browser research, direct-link resolution, and anti-truncation synthesis _[browser-worker, docs, server, tests]_
 - `79eefb2` (2026-12-10) — Add proactive task & reminder verification with auto-clear, relief DMs, and 1-tap undo _[client, server-brain, server, tests]_
 - `df36dce` (2026-12-10) — Launch visible real browser immediately on broad shopping/listing research _[docs, server, tests]_
 - `95c840e` (2026-12-10) — Fix deep browser search query sanitization, failover, and synthesis truncation _[docs, server, tests]_
@@ -147,7 +148,6 @@
 - `570b20e` (2026-12-09) — Add secure self-service password reset, 1-tap reset links, and owner reset codes _[client, server, tests]_
 - `cff93ef` (2026-12-09) — Fix Groq 8,000-TPM 413 errors and surface multi-model routing in Settings _[client, docs, scripts, server]_
 - `c36bc14` (2026-12-08) — Expand Haven build self-awareness, self-question triggers, and Haven Hub menu sync _[docs, server-brain, server, tests]_
-- `67e0749` (2026-12-08) — Harden single-topic focus, multi-turn portal continuity, and pre-slice PII redaction (Rounds 17-19) _[docs, server, tests]_
 
 ### Live Codebase Inventory (Tracked / Staged)
 - **Server (`server/src/`, 24):** `activityStore.ts`, `agentOrchestrator.ts`, `brainStore.ts`, `browserDriver.ts`, `citations.ts`, `connectors.ts`, `conversationCompactor.ts`, `cryptoHelper.ts`, `feedbackStore.ts`, `ideasEngine.ts`, `index.ts`, `linkSafety.ts`, `llmProviders.ts`, `locationService.ts`, `memoryStore.ts`, `passwordResetEmail.ts`, `profileStore.ts`, `pushService.ts`, `realIntegrations.ts`, `timeUtils.ts`, `types.ts`, `vault.ts`, `vmManager.ts`, `workspaceManager.ts`
