@@ -12053,6 +12053,7 @@ export class AgentOrchestrator {
         );
         if (handledDirect) {
           turnUsedWebSearch = true;
+          skipReflection = true;
           return;
         }
       }
@@ -12331,6 +12332,7 @@ export class AgentOrchestrator {
           : '';
 
       turnUsedWebSearch = true;
+      skipReflection = true;
       await this.runRealBrowserTask({
         goal: redactIfExternal(effectiveGoal),
         taskKind: decision.taskKind || 'lookup',
