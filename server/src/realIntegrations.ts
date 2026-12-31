@@ -4,6 +4,7 @@ import path from 'node:path';
 import tls from 'node:tls';
 import {
   isAutomatedContactEmail,
+  isHavenPasswordResetEmail,
   parseAddressHeaderList,
   type BankAccount,
   type BankTransaction,
@@ -646,9 +647,46 @@ export async function updateGoogleCalendarEvent(
   };
 }
 
+function scoreGmailContactMatch(name: string, email: string, qTokens: string[]): number {
+  if (!qTokens.length) return 0;
+  const emailLocal = (email.split('@')[0] || '').toLowerCase();
+  const compactLocal = emailLocal.replace(/[._-]+/g, '');
+  const compactQ = qTokens.join('');
+  const contactWords = `${name} ${emailLocal}`
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+
+  // 1. Exact concatenated handle match (e.g. "Sarah Evan Mitchell" -> "sarahevanmitchell@gmail.com")
+  if (qTokens.length >= 2 && compactQ.length >= 4 && compactLocal === compactQ) {
+    return 110;
+  }
+  // 2. Exact word / word-prefix match across every token ("Al" requires full word so "Walter" never matches)
+  if (qTokens.every((tok) => contactWords.some((w) => (tok.length <= 2 ? w === tok : w.startsWith(tok))))) {
+    return 95;
+  }
+  // 3. Multi-token contiguous handle match (e.g. "Evan Mitchell" inside "sarahevanmitchell")
+  if (qTokens.length >= 2 && compactQ.length >= 5 && compactLocal.includes(compactQ)) {
+    return 90;
+  }
+  // 4. Every token matches either a word/prefix OR a >=4-char segment inside a concatenated email local-part
+  //    (e.g. "Evan" or "Sarah Evan Mitchell" against "Sarah Mitchell <sarahevanmitchell@gmail.com>")
+  if (
+    qTokens.every(
+      (tok) =>
+        contactWords.some((w) => (tok.length <= 2 ? w === tok : w.startsWith(tok))) ||
+        (tok.length >= 4 && compactLocal.includes(tok))
+    )
+  ) {
+    return qTokens.length >= 2 ? 82 : 70;
+  }
+  return 0;
+}
+
 /**
- * Searches the user's wider Gmail history (Sent + Inbox) for a real person's email address
- * when they aren't already in the top cached Learned Contacts.
+ * Searches the user's wider Gmail history (Sent + Inbox + All Mail) for a real person's email address
+ * when they aren't already in the top cached Learned Contacts — including concatenated email handles
+ * like `sarahevanmitchell@gmail.com` that Gmail's prefix-only tokenizer misses on infix queries like "Evan".
  */
 export async function searchGmailForContact(
   personQuery: string,
@@ -660,64 +698,193 @@ export async function searchGmailForContact(
     const token = await getValidGoogleAccessToken(dataDir);
     const selfEmail = (getConnectedGoogleEmail(dataDir) || '').toLowerCase();
     const authHeader = { Authorization: `Bearer ${token}` };
-    const listRes = await fetch(
-      `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=10&q=${encodeURIComponent(cleanQ)}`,
-      { headers: authHeader, signal: AbortSignal.timeout(7000) }
-    );
-    if (!listRes.ok) return [];
-    const listJson = (await listRes.json()) as { messages?: Array<{ id: string }> };
-    const msgs = (listJson.messages || []).slice(0, 8);
-    if (!msgs.length) return [];
+    const qTokens = cleanQ
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter(
+        (t) =>
+          t.length >= 2 &&
+          !['email', 'mail', 'gmail', 'address', 'contact', 'inbox', 'sent', 'from', 'to', 'for', 'the', 'her', 'his', 'their'].includes(
+            t
+          )
+      );
+    if (!qTokens.length) return [];
+
+    const inspectedMsgIds = new Set<string>();
+    const hits = new Map<string, { name: string; email: string; count: number; score: number }>();
+
+    const fetchMessageIds = async (gmailQuery: string | null, maxResults: number): Promise<string[]> => {
+      try {
+        const url = gmailQuery
+          ? `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=${maxResults}&q=${encodeURIComponent(gmailQuery)}`
+          : `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=${maxResults}`;
+        const r = await fetch(url, { headers: authHeader, signal: AbortSignal.timeout(7000) });
+        if (!r.ok) return [];
+        const j = (await r.json()) as { messages?: Array<{ id: string }> };
+        return (j.messages || []).map((m) => m.id).filter(Boolean);
+      } catch {
+        return [];
+      }
+    };
+
+    const inspectBatch = async (rawIds: string[], cap: number): Promise<void> => {
+      const freshIds: string[] = [];
+      for (const id of rawIds) {
+        if (!inspectedMsgIds.has(id) && freshIds.length < cap) {
+          inspectedMsgIds.add(id);
+          freshIds.push(id);
+        }
+      }
+      if (!freshIds.length) return;
+      const details = await Promise.all(
+        freshIds.map(async (id) => {
+          try {
+            const r = await fetch(
+              `https://gmail.googleapis.com/gmail/v1/users/me/messages/${id}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Reply-To`,
+              { headers: authHeader, signal: AbortSignal.timeout(7000) }
+            );
+            if (!r.ok) return null;
+            return (await r.json()) as { payload?: { headers?: Array<{ name: string; value: string }> } };
+          } catch {
+            return null;
+          }
+        })
+      );
+
+      for (const d of details) {
+        if (!d) continue;
+        const hdrs = (d.payload?.headers || []).map((h) => h.value).join(', ');
+        for (const parsed of parseAddressHeaderList(hdrs)) {
+          if (parsed.email === selfEmail || isAutomatedContactEmail(parsed.email)) continue;
+          const matchScore = scoreGmailContactMatch(parsed.name || '', parsed.email, qTokens);
+          if (matchScore <= 0) continue;
+          const prev = hits.get(parsed.email);
+          if (prev) {
+            prev.count += 1;
+            prev.score = Math.max(prev.score, matchScore);
+            if (!prev.name && parsed.name) prev.name = parsed.name;
+          } else {
+            hits.set(parsed.email, {
+              name: parsed.name || parsed.email,
+              email: parsed.email,
+              count: 1,
+              score: matchScore,
+            });
+          }
+        }
+      }
+    };
+
+    // Pass 1: Direct Gmail search (+ joined concatenated handle in parallel for multi-word names like "Sarah Evan Mitchell")
+    const pass1Queries: Array<Promise<string[]>> = [fetchMessageIds(qTokens.join(' '), 14)];
+    if (qTokens.length >= 2) {
+      pass1Queries.push(fetchMessageIds(qTokens.join(''), 10));
+    }
+    const pass1IdLists = await Promise.all(pass1Queries);
+    await inspectBatch(pass1IdLists.flat(), 18);
+
+    // Pass 2 fallback: Gmail's search index does NOT match infix substrings inside concatenated addresses
+    // (e.g. searching "Evan" misses `sarahevanmitchell@gmail.com` if display name is "Sarah Mitchell").
+    // When Pass 1 finds 0 hits, broaden to OR-terms (for multi-word queries) AND scan recent Gmail metadata headers!
+    if (hits.size === 0) {
+      const pass2Queries: Array<Promise<string[]>> = [];
+      if (qTokens.length >= 2) {
+        const orTerms = qTokens.filter((t) => t.length >= 3);
+        if (orTerms.length >= 2) {
+          pass2Queries.push(fetchMessageIds(orTerms.join(' OR '), 15));
+        }
+      }
+      pass2Queries.push(fetchMessageIds(null, 35));
+      const pass2IdLists = await Promise.all(pass2Queries);
+      await inspectBatch(pass2IdLists.flat(), 36);
+    }
+
+    return Array.from(hits.values())
+      .sort((a, b) => b.score - a.score || b.count - a.count)
+      .map(({ name, email, count }) => ({ name, email, count }));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Live read-only Gmail search beyond the recent inbox/sent cache (e.g., searching older threads,
+ * receipts, confirmations, or messages mentioning a specific person or topic).
+ */
+export async function searchGmailMessages(
+  query: string,
+  dataDir: string = process.cwd(),
+  maxResults: number = 8
+): Promise<EmailSnippet[]> {
+  const cleanQ = query.replace(/["'<>]/g, ' ').trim();
+  if (cleanQ.length < 2) return [];
+  try {
+    const token = await getValidGoogleAccessToken(dataDir);
+    const authHeader = { Authorization: `Bearer ${token}` };
+    const fetchList = async (qStr: string): Promise<string[]> => {
+      const r = await fetch(
+        `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=${Math.min(15, Math.max(1, maxResults))}&q=${encodeURIComponent(qStr)}`,
+        { headers: authHeader, signal: AbortSignal.timeout(7000) }
+      );
+      if (!r.ok) return [];
+      const j = (await r.json()) as { messages?: Array<{ id: string }> };
+      return (j.messages || []).map((m) => m.id).filter(Boolean);
+    };
+
+    let ids = await fetchList(cleanQ);
+    const qTokens = cleanQ
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 2);
+    if (ids.length === 0 && qTokens.length >= 2) {
+      ids = await fetchList(qTokens.join(''));
+    }
+    if (!ids.length) return [];
 
     const details = await Promise.all(
-      msgs.map(async (m) => {
+      ids.slice(0, maxResults).map(async (id) => {
         try {
           const r = await fetch(
-            `https://gmail.googleapis.com/gmail/v1/users/me/messages/${m.id}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc`,
+            `https://gmail.googleapis.com/gmail/v1/users/me/messages/${id}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date`,
             { headers: authHeader, signal: AbortSignal.timeout(7000) }
           );
           if (!r.ok) return null;
-          return (await r.json()) as { payload?: { headers?: Array<{ name: string; value: string }> } };
+          return (await r.json()) as {
+            id: string;
+            threadId?: string;
+            snippet?: string;
+            labelIds?: string[];
+            payload?: { headers?: Array<{ name: string; value: string }> };
+          };
         } catch {
           return null;
         }
       })
     );
 
-    const qTokens = cleanQ
-      .toLowerCase()
-      .split(/[^a-z0-9]+/)
-      .filter((t) => t.length >= 2);
-    if (!qTokens.length) return [];
-    const hits = new Map<string, { name: string; email: string; count: number }>();
-
+    const out: EmailSnippet[] = [];
     for (const d of details) {
       if (!d) continue;
-      const hdrs = (d.payload?.headers || []).map((h) => h.value).join(', ');
-      for (const parsed of parseAddressHeaderList(hdrs)) {
-        if (parsed.email === selfEmail || isAutomatedContactEmail(parsed.email)) continue;
-        const emailLocal = parsed.email.split('@')[0] || '';
-        const contactWords = `${parsed.name} ${emailLocal}`
-          .toLowerCase()
-          .split(/[^a-z0-9]+/)
-          .filter(Boolean);
-        // Require EVERY query token to match as a full word (for 2-char names like "Al") or word prefix
-        // so "Al" never matches "Walter" and "Sarah Miller" never matches "Bob Miller"!
-        const allMatch = qTokens.every((tok) =>
-          contactWords.some((w) => (tok.length <= 2 ? w === tok : w.startsWith(tok)))
-        );
-        if (!allMatch) continue;
-        const prev = hits.get(parsed.email);
-        if (prev) {
-          prev.count += 1;
-          if (!prev.name && parsed.name) prev.name = parsed.name;
-        } else {
-          hits.set(parsed.email, { name: parsed.name || parsed.email, email: parsed.email, count: 1 });
-        }
+      const getH = (name: string) =>
+        d.payload?.headers?.find((h) => h.name.toLowerCase() === name.toLowerCase())?.value || '';
+      const rawFrom = getH('From');
+      const fromParsed = parseAddressHeaderList(rawFrom)[0];
+      const item: EmailSnippet = {
+        id: d.id,
+        ...(d.threadId ? { threadId: d.threadId } : {}),
+        from: fromParsed?.name || rawFrom || 'Unknown',
+        ...(fromParsed?.email ? { fromEmail: fromParsed.email } : {}),
+        ...(getH('To') ? { to: getH('To') } : {}),
+        subject: getH('Subject') || '(No subject)',
+        snippet: (d.snippet || '').replace(/\s+/g, ' ').trim().slice(0, 220),
+        receivedAt: getH('Date') || 'Recent',
+        ...(Array.isArray(d.labelIds) ? { isUnread: d.labelIds.includes('UNREAD') } : {}),
+      };
+      if (!isHavenPasswordResetEmail(item)) {
+        out.push(item);
       }
     }
-
-    return Array.from(hits.values()).sort((a, b) => b.count - a.count);
+    return out;
   } catch {
     return [];
   }

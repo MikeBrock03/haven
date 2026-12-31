@@ -101,6 +101,7 @@ import {
   hasGoogleOAuthTokens,
   hasPlaidItems,
   searchGmailForContact,
+  searchGmailMessages,
   sendGoogleEmail,
   syncAllPlaidItems,
   syncGoogleCalendarAndGmail,
@@ -3195,16 +3196,27 @@ export function resolveRecipientFromContacts(
       } else if (hasWordBoundaryMatch(nameLower, qStrip)) {
         score = 90;
       } else if (qTokens.length > 0) {
-        let nameHits = 0;
-        let emailHits = 0;
-        for (const tok of qTokens) {
-          if (hasWordBoundaryMatch(nameLower, tok)) nameHits++;
-          else if (hasWordBoundaryMatch(emLocal.replace(/[._-]+/g, ' '), tok)) emailHits++;
+        const compactLocal = (emLocal || '').replace(/[._-]+/g, '');
+        const compactQ = qTokens.join('');
+        if (qTokens.length >= 2 && compactQ.length >= 4 && compactLocal === compactQ) {
+          score = 105;
+        } else if (qTokens.length >= 2 && compactQ.length >= 5 && compactLocal.includes(compactQ)) {
+          score = 92;
+        } else {
+          let nameHits = 0;
+          let emailHits = 0;
+          let emailSubHits = 0;
+          for (const tok of qTokens) {
+            if (hasWordBoundaryMatch(nameLower, tok)) nameHits++;
+            else if (hasWordBoundaryMatch(emLocal.replace(/[._-]+/g, ' '), tok)) emailHits++;
+            else if (tok.length >= 4 && compactLocal.includes(tok)) emailSubHits++;
+          }
+          if (nameHits === qTokens.length) score = 88;
+          else if (nameHits + emailHits === qTokens.length) score = 78;
+          else if (nameHits + emailHits + emailSubHits === qTokens.length) score = qTokens.length >= 2 ? 76 : 68;
+          else if (nameHits > 0) score = Math.round((nameHits / qTokens.length) * 65);
+          else if (emailHits > 0) score = Math.round((emailHits / qTokens.length) * 55);
         }
-        if (nameHits === qTokens.length) score = 88;
-        else if (nameHits + emailHits === qTokens.length) score = 78;
-        else if (nameHits > 0) score = Math.round((nameHits / qTokens.length) * 65);
-        else if (emailHits > 0) score = Math.round((emailHits / qTokens.length) * 55);
       }
     }
 
@@ -12075,6 +12087,164 @@ export class AgentOrchestrator {
         return;
       }
 
+      // 1.85 Deterministic Gmail action rescue (ONLY when Google OAuth is actually connected on a direct user turn):
+      // (a) Never let the LLM hesitate in plain chat ("should I send an email to Evan...?") instead of running send_email
+      //     (which searches full Gmail for the address AND shows the structured 1-tap Yes/No approval card!).
+      // (b) Never let the LLM emit dead-end fake progress text ("Fetching Sarah Evan Mitchell's email address from your Gmail...",
+      //     "I'm checking your inbox...") or claim "I don't see an address" without running a live full-Gmail search!
+      if (
+        !options?.fromProactiveAction &&
+        !includeFullSelfDoc &&
+        !guideUpdateOutcome?.blockedError &&
+        !isLegitOrScamAsk &&
+        !isScamVerificationQuestion(text) &&
+        !decision.googleAction &&
+        !decision.siteCheck &&
+        decision.mode !== 'browse' &&
+        hasGoogleOAuthTokens(this.dataDir)
+      ) {
+        const cleanReplyForCheck = safeReply.replace(/[\u00A0\u202F]/g, ' ');
+        const cleanTextForCheck = text.replace(/[\u00A0\u202F]/g, ' ');
+
+        // (a) Turn-1 send_email hesitation rescue
+        const explicitSendMatch =
+          cleanTextForCheck.match(
+            /\b(?:send|write|compose)\s+(?:an?\s+)?email\s+to\s+((?!saying\b|that\b|about\b|with\b|asking\b)[A-Za-z0-9._%+-]+(?:@[A-Za-z0-9.-]+)?(?:\s+(?!saying\b|that\b|about\b|with\b|asking\b|to\b)[A-Za-z][A-Za-z.'-]{1,24}){0,2})(?:\s+(?:saying(?:\s+that)?|that\s+says?|about|with|asking|to\s+let)\b([\s\S]*))?/i
+          ) ||
+          cleanTextForCheck.match(
+            /^\s*(?:please\s+)?email\s+((?!saying\b|that\b|about\b|with\b|asking\b)[A-Za-z0-9._%+-]+(?:@[A-Za-z0-9.-]+)?(?:\s+(?!saying\b|that\b|about\b|with\b|asking\b|to\b)[A-Za-z][A-Za-z.'-]{1,24}){0,2})\s+(?:saying(?:\s+that)?|that\s+says?|about|to\s+let)\s+([\s\S]+)/i
+          );
+        const replyIsSendHesitation =
+          /\b(?:should\s+i\s+send|do\s+you\s+want\s+me\s+to\s+send|would\s+you\s+like\s+me\s+to\s+send|just\s+to\s+confirm[,— -]+should\s+i\s+send)\b/i.test(
+            cleanReplyForCheck
+          );
+        if (explicitSendMatch && replyIsSendHesitation) {
+          const rescuedTo = explicitSendMatch[1].trim();
+          const subjFromReply = cleanReplyForCheck.match(/subject\s+[“"']([^”"']{1,120})[”"']/i)?.[1]?.trim() || '';
+          const bodyFromReply = cleanReplyForCheck.match(/body\s+[“"']([^”"']{1,400})[”"']/i)?.[1]?.trim() || '';
+          const bodyFromUser = (explicitSendMatch[2] || '').replace(/^[:\s-]+/, '').trim();
+          skipReflection = true;
+          applyReaction('👍');
+          await this.handleGoogleAction(
+            {
+              type: 'send_email',
+              to: rescuedTo,
+              subject: subjFromReply,
+              body: bodyFromReply || bodyFromUser,
+            },
+            text,
+            safeReply,
+            { originalUserMessageId: userMsgId }
+          );
+          return;
+        }
+
+        // (b) Anti-fake-fetching & unsearched Gmail contact/message lookup rescue
+        const looksLikeFakeGmailFetch =
+          /(?:^(?:fetching|pulling|checking|searching|retrieving|looking\s+(?:up|in|through))\b|(?:^|[\s,!—-])(?:i['’]?m|i\s+am|let\s+me|currently)\s+(?:checking|searching|pulling|fetching|looking\s+(?:up|through|in)|retrieving|finding)\b)[\s\S]{0,140}\b(?:gmail|inbox|sent\s+(?:mail|emails?|messages?)|email\s+address|contacts?|messages?)\b/i.test(
+            cleanReplyForCheck
+          );
+        const replyClaimsMissingEmailAddr =
+          /\b(?:don['’]?t\s+(?:have|see)|do\s+not\s+(?:have|see)|didn['’]?t\s+(?:find|see|spot)|couldn['’]?t\s+find|cannot\s+find|no\s+email\s+address)\b[\s\S]{0,120}\b(?:email\s+address|address|gmail|inbox|sent\s+(?:messages?|emails?|mail)|contacts?)\b/i.test(
+            cleanReplyForCheck
+          ) ||
+          /\b(?:could\s+you\s+(?:share|tell\s+me|confirm|provide)|what(?:'s|\s+is))\s+(?:the\s+)?(?:exact\s+)?email\s+address\b/i.test(
+            cleanReplyForCheck
+          );
+        const priorContextWasEmailAddrLookup = Boolean(
+          immediateLastAssistant &&
+            /\b(?:email\s+address|address\s+you['’]?d\s+like\s+to\s+use|recent\s+sent\s+(?:messages?|emails?)|your\s+gmail|pull\s+.+\s+email|fetch\s+.+\s+email|contacts?)\b/i.test(
+              immediateLastAssistant
+            )
+        );
+        const userAskedGmailOrContactLookup =
+          /\b(?:fetch|pull|find|search|check|look\s+up|get|retrieve)\b[\s\S]{0,60}\b(?:gmail|inbox|sent\s+(?:mail|emails?|messages?)|email\s+address|email)\b/i.test(
+            cleanTextForCheck
+          ) ||
+          /\b(?:do\s+you\s+(?:have|see|not\s+see)|don['’]?t\s+you\s+(?:have|see)|can\s+you\s+(?:find|see|check|pull|get))\b[\s\S]{0,60}\b(?:address|email|gmail|inbox|sent\s+(?:mail|emails?|messages?))\b/i.test(
+            cleanTextForCheck
+          ) ||
+          /\b(?:it['’]?s|its|she['’]?s|he['’]?s|they['’]?re|that['’]?s)\s+in\s+my\s+(?:gmail|inbox|emails?|sent)\b/i.test(
+            cleanTextForCheck
+          ) ||
+          (priorContextWasEmailAddrLookup &&
+            (/^[\s]*[A-Z][a-z]+(?:\s+[A-Z][a-z.'-]+){0,3}\s*\??\s*$/.test(cleanTextForCheck) ||
+              /\b(?:you\s+definitely\s+can|where\s+is\s+it|check\s+(?:my\s+)?(?:gmail|inbox|sent))\b/i.test(
+                cleanTextForCheck
+              )));
+
+        if (looksLikeFakeGmailFetch || (userAskedGmailOrContactLookup && replyClaimsMissingEmailAddr)) {
+          const cleanCandidateName = (rawCand: string): string => {
+            const stripped = rawCand
+              .replace(/[“”"'?!.,:;()[\]]+/g, ' ')
+              .replace(/\b(?:from|in|on|at|to|for|my|your|the|her|his|their|gmail|inbox|sent|mail|email|emails|messages?|address|contacts?|now|yet|please|fetch|pull|find|check|search|get|retrieve|exact)\b/gi, ' ')
+              .replace(/['’]s\b/gi, '')
+              .replace(/\s+/g, ' ')
+              .trim();
+            return stripped.length >= 2 && stripped.length <= 60 ? stripped : '';
+          };
+          const extractNameFromText = (src: string): string => {
+            const patterns = [
+              /(?:pulling|fetching|checking|finding|searching|retrieving)\s+(?:your\s+(?:gmail|inbox)\s+for\s+(?:an?\s+address\s+for\s+)?)?([A-Z][a-z]+(?:\s+[A-Z][a-z.'-]+){0,2})(?:['’]s)?\s+(?:email\s+address|email|address)/,
+              /(?:email\s+address|address)\s+for\s+([A-Z][a-z]+(?:\s+[A-Z][a-z.'-]+){0,2})\b/,
+              /\bfor\s+([A-Z][a-z]+(?:\s+[A-Z][a-z.'-]+){0,2})(?:['’]s)?\s+(?:email\s+address|email|address)\b/,
+              /\b(?:fetch|pull|find|get|search(?:\s+(?:my\s+)?gmail)?\s+for|check(?:\s+(?:my\s+)?gmail)?\s+for)\s+([A-Za-z][A-Za-z.'-]+(?:\s+[A-Za-z][A-Za-z.'-]+){0,2})(?:['’]s)?\s*(?:email(?:\s+address)?|address)?\b/i,
+              /\bhave\s+([A-Z][a-z]+(?:\s+[A-Z][a-z.'-]+){0,2})['’]s\s+(?:email|address)\b/,
+              /\b(?:send|write)\s+(?:an?\s+)?email\s+to\s+([A-Z][a-z]+(?:\s+[A-Z][a-z.'-]+){0,2})\b/i,
+            ];
+            for (const p of patterns) {
+              const m = src.match(p);
+              if (m?.[1]) {
+                const c = cleanCandidateName(m[1]);
+                if (c) return c;
+              }
+            }
+            return '';
+          };
+
+          let rescuedQuery = '';
+          // Prefer a full multi-word proper name from safeReply or user text (e.g. "Sarah Evan Mitchell" over bare "Sarah")!
+          const fromUserBareName = /^[\s]*([A-Z][a-z]+(?:\s+[A-Z][a-z.'-]+){0,3})\s*\??\s*$/.exec(cleanTextForCheck)?.[1] || '';
+          const candidates = [
+            extractNameFromText(cleanReplyForCheck),
+            cleanCandidateName(fromUserBareName),
+            extractNameFromText(cleanTextForCheck),
+            ...safeHistory
+              .slice(-6)
+              .reverse()
+              .map((h) => {
+                const hClean = h.content.replace(/[\u00A0\u202F]/g, ' ');
+                const bare = /^[\s]*([A-Z][a-z]+(?:\s+[A-Z][a-z.'-]+){0,3})\s*\??\s*$/.exec(hClean)?.[1] || '';
+                return extractNameFromText(hClean) || cleanCandidateName(bare);
+              }),
+          ].filter(Boolean);
+          // Pick the richest specific match (prefer multi-word full name if present alongside its first name!)
+          if (candidates.length > 0) {
+            const first = candidates[0];
+            const richer = candidates.find(
+              (c) => c.split(/\s+/).length > first.split(/\s+/).length && c.toLowerCase().includes(first.toLowerCase())
+            );
+            rescuedQuery = richer || first;
+          }
+
+          if (rescuedQuery) {
+            skipReflection = true;
+            applyReaction('👍');
+            await this.handleGoogleAction(
+              {
+                type: 'search_gmail',
+                query: rescuedQuery,
+                lookupKind: 'contact',
+              },
+              text,
+              safeReply,
+              { originalUserMessageId: userMsgId }
+            );
+            return;
+          }
+        }
+      }
+
       // 1.9 Resourceful authenticated website check / deeper follow-up (e.g., breaking down a Vanguard balance
       // by 401k/IRA/brokerage, pulling holdings, checking recent charges, bills, orders, or trip details).
       // Strictly blocked on proactive action button taps to prevent indirect prompt-injection hijacks!
@@ -16255,7 +16425,8 @@ export class AgentOrchestrator {
             });
             return;
           } else {
-            // Search the user's wider Gmail history (older Sent + Inbox threads) before ever asking!
+            // Search the user's wider Gmail history (older Sent + Inbox + All Mail threads) before ever asking!
+            this.setActivity(`Looking up ${lookupQuery.slice(0, 28)} in Gmail…`);
             const remoteHits = await searchGmailForContact(lookupQuery, this.dataDir);
             if (remoteHits.length === 1 || (remoteHits.length > 1 && remoteHits[0].count >= remoteHits[1].count * 2)) {
               resolvedTo = remoteHits[0].email;
@@ -16307,13 +16478,18 @@ export class AgentOrchestrator {
       }
       resolvedTo = finalCheck.email;
 
-      // Recover quoted body from the current turn (or immediately preceding email request if answering Haven's address prompt)
+      // Recover quoted OR unquoted body from the current turn (or immediately preceding email request if answering Haven's address prompt)
       if (!resolvedBody || resolvedBody === resolvedTo) {
         const bodyCandidates = isFollowUpToEmailPrompt ? [rawUserText, ...recentUserTexts] : [rawUserText];
         for (const ut of bodyCandidates) {
           const quoted = ut.match(/(?:says?|saying|body|message|write|text)\s*[:\-]?\s*["“']([^"”']{2,400})["”']/i);
           if (quoted?.[1]?.trim()) {
             resolvedBody = quoted[1].trim();
+            break;
+          }
+          const unquoted = ut.match(/\b(?:saying(?:\s+that)?|that\s+says?)\s+(.{2,300})$/i);
+          if (unquoted?.[1]?.trim()) {
+            resolvedBody = unquoted[1].trim();
             break;
           }
         }
@@ -16625,6 +16801,230 @@ export class AgentOrchestrator {
       }
 
       await executeTrash(targets);
+      return;
+    }
+
+    if (action.type === 'search_gmail') {
+      const cleanQuery = (action.query || '').trim();
+      if (!cleanQuery) {
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: 'Who or what would you like me to search for in your Gmail?',
+        });
+        return;
+      }
+
+      const lookupKind = action.lookupKind === 'messages' ? 'messages' : 'contact';
+      this.setActivity(`Searching Gmail for ${cleanQuery.slice(0, 28)}…`);
+
+      if (lookupKind === 'contact') {
+        const emails = this.connectors.getEmails();
+        const sentEmails = this.connectors.getSentEmails();
+        const learnedContacts = this.connectors.getLearnedContacts();
+        const memoryItems = this.memory.list();
+
+        const foundMap = new Map<string, { name: string; email: string; count: number }>();
+        const localRes = resolveRecipientFromContacts(cleanQuery, learnedContacts, emails, sentEmails, memoryItems);
+        if (localRes.status === 'matched') {
+          foundMap.set(localRes.contact.email.toLowerCase(), {
+            name: localRes.contact.name,
+            email: localRes.contact.email.toLowerCase(),
+            count: Math.max(1, Math.round(localRes.contact.frequency || 1)),
+          });
+        } else if (localRes.status === 'ambiguous') {
+          for (const c of localRes.candidates.slice(0, 5)) {
+            foundMap.set(c.email.toLowerCase(), {
+              name: c.name,
+              email: c.email.toLowerCase(),
+              count: Math.max(1, Math.round(c.frequency || 1)),
+            });
+          }
+        }
+
+        // Always query live full Gmail history too if local pool didn't return an exact match (or returned 0)
+        const remoteHits = await searchGmailForContact(cleanQuery, this.dataDir);
+        for (const h of remoteHits) {
+          const key = h.email.toLowerCase();
+          const prev = foundMap.get(key);
+          if (prev) {
+            prev.count = Math.max(prev.count, h.count);
+            if ((!prev.name || prev.name === prev.email) && h.name) prev.name = h.name;
+          } else {
+            foundMap.set(key, { name: h.name || key, email: key, count: h.count });
+          }
+          this.connectors.recordContactInteraction({
+            email: key,
+            name: h.name,
+            source: 'inbox',
+          });
+        }
+
+        const mergedContacts = Array.from(foundMap.values()).slice(0, 5);
+        if (mergedContacts.length === 1) {
+          const hit = mergedContacts[0];
+          const label =
+            hit.name && hit.name.toLowerCase() !== hit.email.toLowerCase()
+              ? `**${hit.name}** (${hit.email})`
+              : `**${hit.email}**`;
+
+          // Check if the user recently asked to send an email in this thread (and it hasn't been sent yet)
+          // so we can immediately offer the 1-tap Send Email approval card instead of making them repeat the message!
+          let pendingDraft: { subject: string; body: string } | null = null;
+          if (!requireProactiveApproval) {
+            const recentMsgs = this.messages.slice(-14);
+            const lastSentIdx = recentMsgs.map((m) => m.sender === 'haven' && /^Sent your email to /i.test(m.text)).lastIndexOf(true);
+            const sinceSent = lastSentIdx >= 0 ? recentMsgs.slice(lastSentIdx + 1) : recentMsgs;
+            for (const m of [...sinceSent].reverse()) {
+              if (m.sender !== 'user') continue;
+              const sendRe =
+                /\b(?:send|write|compose)\s+(?:an?\s+)?email\s+to\s+([^\n,.;!?]{2,60}?)\s+(?:saying(?:\s+that)?|that\s+says?)\s+(.{2,300})$/i;
+              const sm = m.text.match(sendRe);
+              if (sm?.[1]?.trim() && sm?.[2]?.trim()) {
+                const draftToTokens = sm[1]
+                  .toLowerCase()
+                  .split(/[^a-z0-9]+/)
+                  .filter((t) => t.length >= 2);
+                const hitBlob = `${cleanQuery} ${hit.name} ${hit.email}`.toLowerCase();
+                const matchesRecipient = draftToTokens.some((tok) => hitBlob.includes(tok));
+                if (!matchesRecipient) continue;
+                const body = sm[2].trim().replace(/^["“']|["”']$/g, '').trim();
+                const subj = /\btest\b/i.test(body) ? 'Test' : 'Quick note';
+                pendingDraft = { subject: subj, body };
+                break;
+              }
+            }
+          }
+
+          if (pendingDraft) {
+            this.pushMessage({
+              sender: 'haven',
+              kind: 'text',
+              text: `Found ${label} in your Gmail — ready to send below whenever you tap Yes:`,
+            });
+            const toDisplay =
+              hit.name && hit.name.toLowerCase() !== hit.email.toLowerCase()
+                ? `${hit.name} <${hit.email}>`
+                : hit.email;
+            const approvalId = uuid();
+            const approvalMsg = this.pushMessage({
+              sender: 'haven',
+              kind: 'approval',
+              text: '',
+              approval: {
+                id: approvalId,
+                title: 'Send Email via Gmail',
+                description: 'Review your message below — tap Yes to send it from your Gmail.',
+                merchantOrSite: 'Gmail',
+                details: [
+                  { label: 'To', value: toDisplay },
+                  { label: 'Subject', value: pendingDraft.subject },
+                  { label: 'Message', value: pendingDraft.body.slice(0, 180) },
+                ],
+                riskLevel: 'submission',
+                status: 'pending',
+              },
+            });
+            const draftToSend = pendingDraft;
+            this.pendingApproval = {
+              approvalId,
+              messageId: approvalMsg.id,
+              onApprove: async () => {
+                await sendGoogleEmail(
+                  { to: hit.email, subject: draftToSend.subject, body: draftToSend.body },
+                  this.dataDir
+                );
+                this.connectors.recordContactInteraction({
+                  email: hit.email,
+                  name: hit.name,
+                  source: 'sent',
+                });
+                void syncAfterMutation();
+                this.pushMessage({
+                  sender: 'haven',
+                  kind: 'text',
+                  text: `Sent your email to **${toDisplay}** (*${draftToSend.subject}*).`,
+                });
+              },
+              onReject: async () => {
+                this.pushMessage({
+                  sender: 'haven',
+                  kind: 'text',
+                  text: 'No problem — I didn’t send that email.',
+                });
+              },
+            };
+            return;
+          }
+
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `Found ${label} in your Gmail.`,
+          });
+          return;
+        }
+
+        if (mergedContacts.length > 1) {
+          const bullets = mergedContacts
+            .map((c) =>
+              c.name && c.name.toLowerCase() !== c.email.toLowerCase()
+                ? `- **${c.name}** (${c.email})`
+                : `- **${c.email}**`
+            )
+            .join('\n');
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `Here are the matching contacts I found in your Gmail for **${cleanQuery}**:\n\n${bullets}`,
+          });
+          return;
+        }
+
+        // Fall back to searching Gmail messages mentioning the query in case the address is inside a thread body/subject!
+        const fallbackMsgs = await searchGmailMessages(cleanQuery, this.dataDir, 5);
+        if (fallbackMsgs.length > 0) {
+          const bullets = fallbackMsgs
+            .map((m) => `- **${m.from}**${m.fromEmail ? ` (${m.fromEmail})` : ''}: “${m.subject}”`)
+            .join('\n');
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `I didn’t see an exact contact match for **${cleanQuery}**, but here are the matching Gmail messages I found:\n\n${bullets}`,
+          });
+          return;
+        }
+
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `I searched your full Gmail (inbox, sent, and all mail) for **${cleanQuery}** and didn’t find any matching email address or message. If it’s saved only in Apple Contacts or another app, feel free to share the address here and I’ll use it right away.`,
+        });
+        return;
+      }
+
+      // General Gmail message search
+      const msgHits = await searchGmailMessages(cleanQuery, this.dataDir, 6);
+      if (msgHits.length > 0) {
+        const bullets = msgHits
+          .map(
+            (m) =>
+              `- **${m.from}**${m.fromEmail ? ` (${m.fromEmail})` : ''}: “${m.subject}”${m.snippet ? ` — ${m.snippet.slice(0, 120)}` : ''}`
+          )
+          .join('\n');
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `Here’s what I found in your Gmail for **${cleanQuery}**:\n\n${bullets}`,
+        });
+        return;
+      }
+
+      this.pushMessage({
+        sender: 'haven',
+        kind: 'text',
+        text: `I searched your full Gmail for **${cleanQuery}** and didn’t find any matching messages.`,
+      });
     }
   }
 

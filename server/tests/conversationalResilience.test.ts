@@ -14,6 +14,7 @@ import {
   isWriteOrTransactionalClick,
   looksLikeContextAmnesiaReply,
   resolveEffectiveGoal,
+  resolveRecipientFromContacts,
   sanitizePublicVerifyQuery,
   scrubExternalSearchQuery,
 } from '../src/agentOrchestrator.js';
@@ -39,6 +40,7 @@ import {
 import { EncryptedMemoryStore, isUnsafeSecretMemory } from '../src/memoryStore.js';
 import { LocalProfileStore } from '../src/profileStore.js';
 import { PushNotificationService } from '../src/pushService.js';
+import { searchGmailForContact } from '../src/realIntegrations.js';
 import type { ChatMessage, DOMElementSnapshot, EngineConfig } from '../src/types.js';
 import { EncryptedVault, isSharedMultiTenantDomain, normalizeBaseDomain } from '../src/vault.js';
 import { isAllowedAuthHost, type EphemeralVMManager } from '../src/vmManager.js';
@@ -15024,6 +15026,385 @@ describe('Autonomous resourcefulness — deep read-only navigation, rescue & sec
       const cardMsg = [...agent.getMessages()].reverse().find((m) => m.sender === 'haven');
       assert.equal(cardMsg?.kind, 'approval', 'Uninitiated prior turn + "yes" must pause behind a structured 1-tap approval card instead of looping');
       assert.equal(cardMsg?.approval?.title, 'Remove Calendar Event');
+    } finally {
+      globalThis.fetch = origFetch;
+      agent.shutdown({ discardPendingWrites: true });
+    }
+  });
+
+  it('Gmail live contact/message search matches concatenated handles (sarahevanmitchell@gmail.com), blocks fake "Fetching..." replies, and rescues send_email hesitation across multiple scenarios', async () => {
+    // 1. Unit tests for resolveRecipientFromContacts on concatenated email local-parts & ranking
+    const sarahEvanContact = {
+      name: 'Sarah Mitchell',
+      email: 'sarahevanmitchell@gmail.com',
+      sentCount: 0,
+      receivedCount: 4,
+      calendarCount: 0,
+      source: 'inbox' as const,
+      lastSeenAt: new Date().toISOString(),
+    };
+    const sarahOtherContact = {
+      name: 'Sarah Jones',
+      email: 'sarah.jones@work.example',
+      sentCount: 2,
+      receivedCount: 2,
+      calendarCount: 0,
+      source: 'sent' as const,
+      lastSeenAt: new Date().toISOString(),
+    };
+    const evanExactContact = {
+      name: 'Evan Brooks',
+      email: 'evan.brooks@work.example',
+      sentCount: 1,
+      receivedCount: 1,
+      calendarCount: 0,
+      source: 'sent' as const,
+      lastSeenAt: new Date().toISOString(),
+    };
+    const walterContact = {
+      name: 'Walter Smith',
+      email: 'walter@example.com',
+      sentCount: 1,
+      receivedCount: 1,
+      calendarCount: 0,
+      source: 'sent' as const,
+      lastSeenAt: new Date().toISOString(),
+    };
+
+    const byFirstName = resolveRecipientFromContacts('Evan', [sarahEvanContact, sarahOtherContact, walterContact]);
+    assert.equal(byFirstName.status, 'matched');
+    if (byFirstName.status === 'matched') {
+      assert.equal(byFirstName.contact.email, 'sarahevanmitchell@gmail.com');
+    }
+
+    const byFullName = resolveRecipientFromContacts('Sarah Evan Mitchell', [
+      sarahEvanContact,
+      sarahOtherContact,
+      evanExactContact,
+    ]);
+    assert.equal(byFullName.status, 'matched');
+    if (byFullName.status === 'matched') {
+      assert.equal(byFullName.contact.email, 'sarahevanmitchell@gmail.com');
+    }
+
+    // Exact word match "Evan Brooks" beats concatenated substring "sarahevanmitchell" when searching bare "Evan"
+    const exactWins = resolveRecipientFromContacts('Evan', [sarahEvanContact, evanExactContact]);
+    assert.equal(exactWins.status, 'matched');
+    if (exactWins.status === 'matched') {
+      assert.equal(exactWins.contact.email, 'evan.brooks@work.example');
+    }
+
+    // Short 2-char "Al" must NEVER false-match "Walter"
+    const noShortFalseHit = resolveRecipientFromContacts('Al', [walterContact]);
+    assert.equal(noShortFalseHit.status, 'none');
+
+    // 2. End-to-end live Gmail search + anti-fake-fetching + send_email hesitation rescue
+    const dir = makeTmpDir();
+    const mockVm = makeMockVm({
+      overview: { url: 'https://example.com', title: 'Ex', text: 'Ex', elements: [] },
+    });
+    const { agent, profile } = makeOrchestrator(dir, mockVm.vm);
+    profile.update({ timeZone: 'America/Los_Angeles', onboardingCompleted: true });
+    fs.writeFileSync(
+      path.join(dir, '.haven-google-oauth.enc'),
+      encryptAesGcmJson(
+        {
+          accessToken: 'mock-tok',
+          refreshToken: 'mock-ref',
+          expiresAt: Date.now() + 3_600_000,
+          email: 'mike@gmail.com',
+        },
+        'haven-google-oauth-salt-v1'
+      ),
+      { mode: 0o600 }
+    );
+
+    const activityStatuses: string[] = [];
+    agent.subscribe((ev) => {
+      if (ev.type === 'activity_status' && ev.payload && typeof ev.payload === 'object') {
+        const txt = (ev.payload as { text?: string }).text;
+        if (txt) activityStatuses.push(txt);
+      }
+    });
+
+    type MockScenario =
+      | 'hesitate_send_evan'
+      | 'fake_fetch_sarah'
+      | 'deny_missing_sarah_evan'
+      | 'native_search_messages'
+      | 'native_search_none';
+    let scenario: MockScenario = 'hesitate_send_evan';
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('googleapis.com/oauth2/v2/userinfo')) {
+        return new Response(JSON.stringify({ email: 'mike@gmail.com' }), { status: 200 });
+      }
+      if (url.includes('googleapis.com/calendar/')) {
+        return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      }
+      // Simulate Gmail's REAL non-infix tokenizer: ?q=Evan returns [] (misses sarahevanmitchell),
+      // while ?q=sarahevanmitchell OR unfiltered recent messages scan returns msg-sarah-1!
+      if (url.includes('googleapis.com/gmail/v1/users/me/messages?')) {
+        const u = new URL(url);
+        const q = (u.searchParams.get('q') || '').toLowerCase();
+        if (q === 'in:inbox' || q === 'in:sent') {
+          return new Response(JSON.stringify({ messages: [] }), { status: 200 });
+        }
+        if (q.includes('sarahevanmitchell') || q.includes('sarah') || q === '') {
+          return new Response(JSON.stringify({ messages: [{ id: 'msg-sarah-1' }, { id: 'msg-reset-99' }] }), {
+            status: 200,
+          });
+        }
+        if (q.includes('delta')) {
+          return new Response(JSON.stringify({ messages: [{ id: 'msg-delta-1' }, { id: 'msg-reset-99' }] }), {
+            status: 200,
+          });
+        }
+        return new Response(JSON.stringify({ messages: [] }), { status: 200 });
+      }
+      if (url.includes('googleapis.com/gmail/v1/users/me/messages/msg-sarah-1')) {
+        return new Response(
+          JSON.stringify({
+            id: 'msg-sarah-1',
+            snippet: 'Hey Michael, sounds good for Saturday!',
+            payload: {
+              headers: [
+                { name: 'From', value: 'Sarah Mitchell <sarahevanmitchell@gmail.com>' },
+                { name: 'To', value: 'mike@gmail.com' },
+                { name: 'Subject', value: 'Saturday dinner' },
+                { name: 'Date', value: 'Tue, 29 Dec 2026 18:00:00 -0800' },
+              ],
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('googleapis.com/gmail/v1/users/me/messages/msg-delta-1')) {
+        return new Response(
+          JSON.stringify({
+            id: 'msg-delta-1',
+            snippet: 'Confirmation #DL9821 LAX to SFO',
+            payload: {
+              headers: [
+                { name: 'From', value: 'Delta Air Lines <receipts@delta.com>' },
+                { name: 'Subject', value: 'Your Flight Receipt' },
+                { name: 'Date', value: 'Mon, 28 Dec 2026 10:00:00 -0800' },
+              ],
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('googleapis.com/gmail/v1/users/me/messages/msg-reset-99')) {
+        return new Response(
+          JSON.stringify({
+            id: 'msg-reset-99',
+            snippet: 'Your one-time reset code: 998877 for your Haven passcode',
+            payload: {
+              headers: [
+                { name: 'From', value: 'Haven <no-reply@haven.example>' },
+                { name: 'Subject', value: 'Reset your Haven passcode' },
+                { name: 'Date', value: 'Tue, 29 Dec 2026 19:00:00 -0800' },
+              ],
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/models')) {
+        return new Response(JSON.stringify({ data: [{ id: 'openai/gpt-oss-120b' }] }), { status: 200 });
+      }
+      const body = typeof init?.body === 'string' ? init.body : '';
+      if (body.includes('ROUTING RULES') || body.includes('ROUTING:')) {
+        if (scenario === 'hesitate_send_evan') {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      mode: 'chat',
+                      reply:
+                        'Sure thing! Just to confirm, should I send an email to Evan with the subject “Test” and the body “This is a test (again)”?',
+                      googleAction: null,
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (scenario === 'fake_fetch_sarah') {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      mode: 'chat',
+                      reply: 'Sure, I’m pulling Sarah Evan Mitchell’s email address from your Gmail now…',
+                      googleAction: null,
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (scenario === 'deny_missing_sarah_evan') {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      mode: 'chat',
+                      reply:
+                        'I don’t see an email address for Sarah Evan Mitchell in your recent messages or contacts. Could you share the address you’d like to use?',
+                      googleAction: null,
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (scenario === 'native_search_messages') {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      mode: 'chat',
+                      reply: '',
+                      googleAction: { type: 'search_gmail', query: 'Delta', lookupKind: 'messages' },
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    mode: 'chat',
+                    reply: '',
+                    googleAction: { type: 'search_gmail', query: 'Zaphod Beeblebrox', lookupKind: 'contact' },
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { content: '{"action":"ok","operations":[]}' } }] }), {
+        status: 200,
+      });
+    }) as typeof fetch;
+
+    try {
+      // 2a. Direct searchGmailForContact("Evan") finds sarahevanmitchell@gmail.com via Pass 2 even when ?q=Evan returns []!
+      const liveEvanHits = await searchGmailForContact('Evan', dir);
+      assert.equal(liveEvanHits.length, 1);
+      assert.equal(liveEvanHits[0].email, 'sarahevanmitchell@gmail.com');
+
+      // 2b. Exact Michael Turn-1 repro: LLM hesitates ("should I send an email to Evan...") with googleAction:null
+      //     -> Haven rescues into send_email, shows live Gmail lookup status, resolves sarahevanmitchell@gmail.com, and displays 1-tap Send Email card!
+      scenario = 'hesitate_send_evan';
+      await agent.handleUserMessage('send an email to Evan saying that this is a test (again)');
+      const turn1Card = [...agent.getMessages()].reverse().find((m) => m.sender === 'haven');
+      assert.equal(turn1Card?.kind, 'approval', 'Turn-1 send_email hesitation must be rescued into real Send Email approval card');
+      assert.equal(turn1Card?.approval?.title, 'Send Email via Gmail');
+      assert.equal(
+        turn1Card?.approval?.details.find((d) => d.label === 'To')?.value,
+        'Sarah Mitchell <sarahevanmitchell@gmail.com>'
+      );
+      assert.equal(turn1Card?.approval?.details.find((d) => d.label === 'Message')?.value, 'This is a test (again)');
+      assert.ok(
+        activityStatuses.some((s) => /Looking up Evan in Gmail/i.test(s)),
+        'Must emit live top activity status while searching Gmail'
+      );
+
+      // 2c. Exact fake-fetching repro: user says "Fetch Sarah email", LLM tries to output dead-end "Sure, I'm pulling Sarah Evan Mitchell's email address from your Gmail now…"
+      //     -> Haven intercepts, runs real search_gmail with live status, returns real address (NEVER dead-end "pulling..." text)!
+      scenario = 'fake_fetch_sarah';
+      activityStatuses.length = 0;
+      const beforeFakeFetch = agent.getMessages().length;
+      await agent.handleUserMessage('Fetch Sarah email');
+      const fakeFetchMsgs = agent.getMessages().slice(beforeFakeFetch).filter((m) => m.sender === 'haven');
+      assert.equal(
+        fakeFetchMsgs.some((m) => /pulling .* from your gmail now/i.test(m.text)),
+        false,
+        'Must NEVER output dead-end fake "pulling ... from your Gmail now…" text'
+      );
+      assert.ok(
+        fakeFetchMsgs.some((m) => m.text.includes('sarahevanmitchell@gmail.com')),
+        'Must return real resolved sarahevanmitchell@gmail.com address'
+      );
+      assert.ok(
+        activityStatuses.some((s) => /Searching Gmail/i.test(s)),
+        'Must show real Searching Gmail activity status at top'
+      );
+
+      // 2d. User says "Sarah Evan Mitchell?" after an email-address question and LLM falsely claims "I don't see an email address..."
+      //     -> Haven intercepts, searches Gmail, and returns sarahevanmitchell@gmail.com!
+      scenario = 'deny_missing_sarah_evan';
+      const priv = agent as unknown as { pushMessage: (m: Record<string, unknown>) => unknown };
+      priv.pushMessage({
+        sender: 'haven',
+        kind: 'text',
+        text: 'I don’t have that email address saved — could you share the address you’d like to use?',
+      });
+      const beforeDeny = agent.getMessages().length;
+      await agent.handleUserMessage('Sarah Evan Mitchell?');
+      const denyMsgs = agent.getMessages().slice(beforeDeny).filter((m) => m.sender === 'haven');
+      assert.ok(
+        denyMsgs.some((m) => m.text.includes('sarahevanmitchell@gmail.com')),
+        'Follow-up name query must trigger real Gmail search instead of false "I don’t see an email address" reply'
+      );
+
+      // 2e. Native search_gmail messages mode searches older Gmail & strips Haven passcode reset emails!
+      scenario = 'native_search_messages';
+      const beforeMsgSearch = agent.getMessages().length;
+      await agent.handleUserMessage('Find my Delta flight receipt in Gmail');
+      const msgSearchReply = agent.getMessages().slice(beforeMsgSearch).find((m) => m.sender === 'haven')?.text || '';
+      assert.match(msgSearchReply, /Your Flight Receipt/);
+      assert.doesNotMatch(msgSearchReply, /Haven passcode|998877/, 'Gmail message search must filter Haven passcode reset emails');
+
+      // 2f. Native search_gmail with genuinely missing person gives honest full-Gmail response (never fake "Fetching...")
+      scenario = 'native_search_none';
+      const beforeNone = agent.getMessages().length;
+      await agent.handleUserMessage('Find Zaphod Beeblebrox in my Gmail');
+      const noneReply = agent.getMessages().slice(beforeNone).find((m) => m.sender === 'haven')?.text || '';
+      assert.match(noneReply, /searched your full Gmail/i);
+      assert.doesNotMatch(noneReply, /Fetching|pulling/i);
+
+      // 2g. Cross-recipient draft isolation: an earlier unsent email to "Mom" must NEVER cross-wire onto Sarah Evan Mitchell!
+      scenario = 'fake_fetch_sarah';
+      priv.pushMessage({ sender: 'user', kind: 'text', text: 'send an email to Mom saying happy birthday' });
+      priv.pushMessage({ sender: 'haven', kind: 'text', text: 'Sent your email to **Sarah Mitchell <sarahevanmitchell@gmail.com>** (*Test*).' });
+      priv.pushMessage({ sender: 'user', kind: 'text', text: 'send an email to Mom saying happy birthday again' });
+      const beforeCross = agent.getMessages().length;
+      await agent.handleUserMessage('Fetch Sarah email');
+      const crossMsgs = agent.getMessages().slice(beforeCross).filter((m) => m.sender === 'haven');
+      assert.equal(
+        crossMsgs.some((m) => m.kind === 'approval'),
+        false,
+        'Unsent draft intended for Mom must NEVER attach to Sarah Evan Mitchell approval card'
+      );
+      assert.ok(crossMsgs.some((m) => m.text.includes('sarahevanmitchell@gmail.com')));
     } finally {
       globalThis.fetch = origFetch;
       agent.shutdown({ discardPendingWrites: true });

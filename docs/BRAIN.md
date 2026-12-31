@@ -130,9 +130,10 @@
 ## 6. Live Auto-Synced State
 
 <!-- AUTO-SYNC:START -->
-> Auto-synced from git on `HEAD` (`88ee7f0`, 2026-12-30) via `scripts/sync-brain.mjs`.
+> Auto-synced from git on `fix/gmail-contact-search-and-no-fake-fetch` (`74ef853`, 2026-12-30) via `scripts/sync-brain.mjs`.
 
 ### Recent Shipped Commits (All Tracks)
+- `74ef853` (2026-12-30) — fix(browser): detect 404s, recover to site homepages, and use interactive site search _[docs, server, tests]_
 - `88ee7f0` (2026-12-30) — Fix Google Calendar and Gmail confirmation loop on yes replies _[docs, server, tests]_
 - `6de8699` (2026-12-30) — Enforce pre-delivery anti-hallucination, proactive background research, and auto-broadening shopping search _[docs, server-brain, server, tests]_
 - `15fc421` (2026-12-11) — Skip ungrounded post-turn reflection after live browser & direct-link turns _[docs, server]_
@@ -147,7 +148,6 @@
 - `741a2c1` (2026-12-10) — Relentless multi-site real-browser research with verified clickable hyperlinks _[client, server, tests]_
 - `8a223b1` (2026-12-10) — Remove duplicate sidebar Haven Hub entry and hide People & Pets from frontend UI _[client, docs, server-brain]_
 - `4820fda` (2026-12-09) — Self-heal Groq 429/413 synthesis bursts via compact gpt-oss-20b and clamp qwen3.8 fallback OTPM _[docs, server]_
-- `739f2d1` (2026-12-09) — Harden multi-source web persistence, Cloudflare auto-pivot, and Groq 400 tool_use_failed recovery _[docs, server-brain, server, tests]_
 
 ### Live Codebase Inventory (Tracked / Staged)
 - **Server (`server/src/`, 24):** `activityStore.ts`, `agentOrchestrator.ts`, `brainStore.ts`, `browserDriver.ts`, `citations.ts`, `connectors.ts`, `conversationCompactor.ts`, `cryptoHelper.ts`, `feedbackStore.ts`, `ideasEngine.ts`, `index.ts`, `linkSafety.ts`, `llmProviders.ts`, `locationService.ts`, `memoryStore.ts`, `passwordResetEmail.ts`, `profileStore.ts`, `pushService.ts`, `realIntegrations.ts`, `timeUtils.ts`, `types.ts`, `vault.ts`, `vmManager.ts`, `workspaceManager.ts`
@@ -156,7 +156,7 @@
 - **Desktop Chrome VM Worker (`browser-worker/`):** `package.json`, `provision-vm.sh`, `server.mjs`
 - **Automated Tests (`server/tests/`):** `activityStore.test.ts`, `browserDriver.test.ts`, `citations.test.ts`, `conversationalResilience.test.ts`, `goalsAndIdeas.test.ts`, `memoryAndProactive.test.ts`, `passwordReset.test.ts`, `selfAwarenessAndCompaction.test.ts`
 - **Scripts (`scripts/`):** `deploy-browser-worker.sh`, `deploy-cloud-run.sh`, `dev.mjs`, `haven-supervisor.mjs`, `setup-permanent-tunnel.sh`, `sync-brain.mjs`
-- **Brain Docs (`docs/`):** `BRAIN.md`, `BRAIN.md`, `BRAIN.md`, `BROWSER_EXECUTION_ARCHITECTURE.md`, `LESSONS_LEARNED.md`
+- **Brain Docs (`docs/`):** `BRAIN.md`, `BROWSER_EXECUTION_ARCHITECTURE.md`, `LESSONS_LEARNED.md`
 - **Workspace Skills (`.agents/skills/`):** `haven-blind-review`, `haven-deploy-and-verify`
 - **Lifecycle Sync Hooks (`.agents/hooks/`):** `sync-context.mjs`
 <!-- AUTO-SYNC:END -->

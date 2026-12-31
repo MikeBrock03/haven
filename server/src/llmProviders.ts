@@ -96,6 +96,11 @@ export type GoogleActionIntent =
       type: 'delete_email';
       messageRefs?: string[];
       matchQuery: string;
+    }
+  | {
+      type: 'search_gmail';
+      query: string;
+      lookupKind?: 'contact' | 'messages';
     };
 
 export interface SiteCheckIntent {
@@ -709,6 +714,7 @@ ROUTING:
    - delete_calendar_event: {"type":"delete_calendar_event","eventRefs":["E#"],"matchTitle":""} (emit directly; include all trip legs)
    - send_email: {"type":"send_email","to":"full-email-or-name","subject":"","body":"","replyToQuery":""}
    - delete_email: {"type":"delete_email","messageRefs":["M#"],"matchQuery":""}
+   - search_gmail: {"type":"search_gmail","query":"person or keywords","lookupKind":"contact"|"messages"} (search full Gmail — NEVER say "Fetching/Checking Gmail..." without emitting this)
 2. mode:"browse" for live/checkable public facts & shopping/listings ("lookup": news, scores, weather, prices, hours, cars/rentals/travel/products, official limits/rules/deadlines, medical/nutrition, stats, dates, specs) OR interactive site tasks ("action": forms, bookings, logins, trades) with self-contained "resolvedGoal", crisp "searchQuery", optional safe "startUrl", and emoji "statusLabel".
 3. reaction: "👍"|"😂"|"❤️"|"🎉"|null (only when fitting).
 
@@ -733,12 +739,13 @@ ROUTING RULES (ONLY "chat" OR "browse"):
    - "siteCheck": {"siteName":"Vanguard","domain":"vanguard.com","goal":"full self-contained goal","needsNavigation":true,"isActionIntent":false} (needsNavigation:true for tabs/sub-pages like Balances, Holdings, Accounts, Statements, Activity, Orders, Trips; isActionIntent:true ONLY for writes like buy/sell/trade/pay/transfer/book/cancel).
    - "suggestConnector": "calendar"|"gmail"|"plaid"|"reminders"|"contacts"|"drive"|"pharmacy" (ONLY when personal account is not yet connected/saved; never for public store hours/prices).
    - "saveReminder": {"title":"...","due":"..."} for quick personal reminders.
-   - GOOGLE CALENDAR & GMAIL ACTIONS (emit "googleAction" directly — NEVER ask "do you want me to delete/update it?" with googleAction:null; backend handles safety checks, executes single edits/deletes/Trash immediately, and shows Yes/No for send_email):
-     * Adding a calendar event ("put dentist on my calendar Tuesday at 2pm", "schedule lunch with Sarah tomorrow at noon and invite her"): set googleAction: {"type":"create_calendar_event","title":"...","dateTimeText":"...","durationMinutes":60,"location":"","notes":"","attendees":["email-if-inviting"]} and keep saveReminder: null.
-     * Updating/rescheduling a calendar event ("move my dentist to Thursday at 3pm", "change Friday's meeting location to 525 Guerrero", "add Sarah to tomorrow's lunch"): use the exact [E#] ref from CALENDAR: {"type":"update_calendar_event","eventRef":"E2","matchTitle":"...","newTitle":"","newDateTimeText":"...","newDurationMinutes":null,"newLocation":"","newNotes":"","addAttendees":[]}.
+   - GOOGLE CALENDAR & GMAIL ACTIONS (ALWAYS emit "googleAction" directly — NEVER ask "should I send/delete it?" or write "Fetching/Checking Gmail…" with googleAction:null; backend searches full Gmail, runs single edits/deletes/Trash immediately, and shows Yes/No for send_email):
+     * create_calendar_event: {"type":"create_calendar_event","title":"...","dateTimeText":"...","durationMinutes":60,"location":"","notes":"","attendees":["email"]} (keep saveReminder:null)
+     * update_calendar_event: {"type":"update_calendar_event","eventRef":"E2","matchTitle":"...","newTitle":"","newDateTimeText":"...","newDurationMinutes":null,"newLocation":"","newNotes":"","addAttendees":[]}
      * delete_calendar_event: {"type":"delete_calendar_event","eventRefs":["E2","E3"],"matchTitle":"short summary"} (check ENTIRE CALENDAR; include ALL related legs of a trip/window!)
-     * send_email: {"type":"send_email","to":"full-verified-email-or-person-name","subject":"...","body":"...","replyToQuery":"..."} (resolve names from contacts/emails/memory; ask if 2+ match; never half-formed "@gmail" without ".com"; ONLY email, never SMS!)
+     * send_email: {"type":"send_email","to":"email-or-person-name","subject":"...","body":"...","replyToQuery":"..."} (emit directly even with just a name — backend searches full Gmail & shows Yes/No card; ONLY email, never SMS!)
      * delete_email: {"type":"delete_email","messageRefs":["M1","M3"],"matchQuery":"..."}
+     * search_gmail: {"type":"search_gmail","query":"name or keywords","lookupKind":"contact"|"messages"} (find any email address or search older Gmail threads!)
 2. mode:"browse" for live/checkable external facts & shopping/listings ("lookup": scores, weather, prices, hours, news, counts, cars/rentals/travel/products, explicit sites, official limits/rules/deadlines, medical/nutrition, laws, stats, dates, specs) OR interactive site tasks ("action": forms, bookings, logins, trades):
    - Merge conversation into self-contained "resolvedGoal" and crisp "searchQuery" (zero filler); only set safe explicit "startUrl"; short 2–4 word emoji "statusLabel".
 3. "reaction": "👍" (confirming lookup/task/reminder) | "😂" (joke) | "❤️" (thanks/heartfelt) | "🎉" (celebration) | null (default).
@@ -1452,6 +1459,16 @@ ${safeUserMessage}${langDirective ? `\n\n${langDirective}` : ''}`;
           type: 'delete_email',
           ...(messageRefs.length ? { messageRefs } : {}),
           matchQuery: matchQuery || messageRefs.join(', '),
+        };
+      }
+    } else if (gType === 'search_gmail') {
+      const query = typeof g.query === 'string' ? g.query.trim().slice(0, 160) : '';
+      const rawKind = typeof g.lookupKind === 'string' ? g.lookupKind.trim().toLowerCase() : '';
+      if (query) {
+        googleAction = {
+          type: 'search_gmail',
+          query,
+          lookupKind: rawKind === 'messages' ? 'messages' : 'contact',
         };
       }
     }
@@ -5449,7 +5466,7 @@ CHOOSE ONE OF THREE ACTIONS:
    - Contradicted the user's Calendar, Gmail, active Tasks/Goals, Personal Memories, EARLIER IN THIS CONVERSATION, RECENT CONVERSATION, or HAVEN SELF-STATE (LIVE) (e.g., forgot an amount/fact stated right above, suggested food violating an allergy/diet, told them they're free when they have an event, missed a directly relevant email on the exact topic, confused a pet/family member with the user, claimed an app is connected when HAVEN SELF-STATE says it isn't, or got a date/weekday/timezone/math calculation wrong).
    - RESOURCEFULNESS CHECK (ONLY when USER MESSAGE actually asked about that account/breakdown/data): If USER MESSAGE asked for an account breakdown, holdings, allocation, transactions, schedule, or details that Haven CAN see in CONNECTED APPS, SAVED WEBSITES, or RECENTLY CHECKED WEBSITE AND ASSISTANT REPLY lazily asked the user to provide those numbers manually — NEVER repeat that lazy ask in your correction! Instead, either give the detail directly if already visible in context, or tell them plainly to reply in chat so you can check that site directly (e.g. "Quick follow-up — I can pull your exact breakdown straight from Vanguard instead of having you type it out. Just reply 'check Vanguard breakdown' and I'll look it up!").
    - ONE TOPIC ONLY (CRITICAL): Your correction MUST stay strictly on the single topic of USER MESSAGE and ASSISTANT REPLY JUST SENT! NEVER bring up, volunteer, or tack on an unrelated second topic (such as an unrelated recently checked website, account summary, unrelated calendar event, or separate open thread).
-   - Write "message": 1–2 humble, crisp, high-effort sentences owning the catch naturally (e.g., "Quick correction — I just double-checked your calendar and realized you actually have..." or "Wait, quick follow-up! I realized I assumed..."). NEVER emit an empty promise like "Let me actually go look / search and come back with options" — a correction cannot launch a search on its own (use "verify_web" instead for public facts!). Include 1–2 short "quickReplies".
+   - Write "message": 1–2 humble, crisp sentences owning the catch (e.g. "Quick correction — I checked your calendar and saw..."). NEVER claim you searched full Gmail/contacts (you only see a snippet), NEVER invent phrases like "reply 'fetch X'", and NEVER promise to go look (use "verify_web" for public facts). Include 1–2 short "quickReplies".
 3. "verify_web" (SILENT LIVE FACT-CHECK — ONLY when ALREADY_SEARCHED_WEB is false):
    - Choose this ONLY if ASSISTANT REPLY stated a specific public real-world fact, rule, policy, fee, deadline, date, medical/financial/travel requirement, store/venue hours, or concrete technical claim from memory where there is a genuine risk a key detail is outdated, wrong, or missing an important caveat!
    - NEVER use "verify_web" to look up Haven's own architecture/features (use SELF.md and HAVEN SELF-STATE instead!).
