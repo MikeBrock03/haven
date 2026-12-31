@@ -217,6 +217,8 @@ export class EphemeralVMManager {
   private sessionEphemeral = false;
   private sessionSilentMode = false;
   private forceEphemeral = false;
+  private lastNavigationStatus: number | null = null;
+  private lastNavigationStatusUrl = '';
   private lifecycleChain: Promise<unknown> = Promise.resolve();
   private lifecycleGen = 0;
   private readonly workspaceId: string;
@@ -538,6 +540,20 @@ export class EphemeralVMManager {
         }
 
         const attachPageAudit = (p: Page) => {
+          p.on('response', (res) => {
+            try {
+              if (p !== this.page) return;
+              if (res.frame() !== p.mainFrame() || !res.request().isNavigationRequest()) return;
+              const st = res.status();
+              // Ignore 3xx redirect intermediates so the final response status (200/403/404/429/5xx) sticks
+              if (st < 300 || st >= 400) {
+                this.lastNavigationStatus = st;
+                this.lastNavigationStatusUrl = res.url().split('#')[0];
+              }
+            } catch {
+              // ignore
+            }
+          });
           p.on('framenavigated', (frame) => {
             if (frame !== p.mainFrame()) return;
             try {
@@ -627,6 +643,13 @@ export class EphemeralVMManager {
 
     // Skip slow full-page PNG screenshot capture during invisible read-only lookups!
     if (this.state.silent) {
+      const curBaseUrl = page.url().split('#')[0];
+      const matchedHttpStatus =
+        this.lastNavigationStatus !== null &&
+        this.lastNavigationStatusUrl &&
+        this.lastNavigationStatusUrl === curBaseUrl
+          ? this.lastNavigationStatus
+          : undefined;
       const frame: BrowserFrame = {
         screenshotDataUrl: '',
         url: page.url(),
@@ -635,6 +658,7 @@ export class EphemeralVMManager {
         viewport: this.getActiveViewport(),
         stepLabel,
         redactedCount: 0,
+        ...(matchedHttpStatus !== undefined ? { httpStatus: matchedHttpStatus } : {}),
       };
       this.state.currentUrl = frame.url;
       this.state.currentTitle = frame.title;
@@ -700,6 +724,13 @@ export class EphemeralVMManager {
       }
     }
 
+    const curBaseUrl = page.url().split('#')[0];
+    const matchedHttpStatus =
+      this.lastNavigationStatus !== null &&
+      this.lastNavigationStatusUrl &&
+      this.lastNavigationStatusUrl === curBaseUrl
+        ? this.lastNavigationStatus
+        : undefined;
     const frame: BrowserFrame = {
       screenshotDataUrl: `data:image/jpeg;base64,${buf.toString('base64')}`,
       url: page.url(),
@@ -708,6 +739,7 @@ export class EphemeralVMManager {
       viewport: this.getActiveViewport(),
       stepLabel,
       redactedCount,
+      ...(matchedHttpStatus !== undefined ? { httpStatus: matchedHttpStatus } : {}),
     };
 
     this.emitFrame(frame);
@@ -730,8 +762,17 @@ export class EphemeralVMManager {
     }
     const page = await this.ensureBooted();
     this.touchActivity();
+    this.lastNavigationStatus = null;
+    this.lastNavigationStatusUrl = '';
     try {
-      await page.goto(parsedTarget.toString(), { waitUntil: 'domcontentloaded', timeout: timeoutMs });
+      const resp = await page.goto(parsedTarget.toString(), { waitUntil: 'domcontentloaded', timeout: timeoutMs });
+      if (resp) {
+        const st = resp.status();
+        if (st < 300 || st >= 400) {
+          this.lastNavigationStatus = st;
+          this.lastNavigationStatusUrl = resp.url().split('#')[0];
+        }
+      }
     } catch (err) {
       if (page.url() === 'about:blank') throw err;
     }
@@ -3695,6 +3736,8 @@ export class EphemeralVMManager {
       this.browser = null;
       this.page = null;
       this.context = null;
+      this.lastNavigationStatus = null;
+      this.lastNavigationStatusUrl = '';
       this.state.vmId = null;
       this.state.status = 'sleeping';
       this.state.bootedAt = null;

@@ -2978,8 +2978,36 @@ export async function planDeepResearchStrategy(
     // Reject guessed opaque site IDs like Carfax `_c9684` or CarGurus `-L34365` which frequently 404 or map to the wrong city!
     if (/(?:_c\d{3,6}|-L\d{3,6}|_d\d{3,6})/i.test(safe)) return null;
     try {
-      const host = new URL(safe).hostname.toLowerCase().replace(/^www\./, '');
+      const parsed = new URL(safe);
+      const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+      const pathname = parsed.pathname.toLowerCase();
       if (blockedSet.has(host) || Array.from(blockedSet).some((b) => host.endsWith(`.${b}`))) return null;
+      // Reject brittle LLM-guessed server-action endpoints (e.g. cargurus.com/Cars/UsedCarsSearchResults.action)
+      // which routinely return 404 "Looks like you're lost" or 403!
+      if (/\.(?:action|aspx|jsp|do)(?:$|\/)/i.test(pathname)) return null;
+      // Bare craigslist.org/search/... ALWAYS returns 404 without a real regional subdomain (discover via search instead!)
+      if (host === 'craigslist.org' && pathname.startsWith('/search')) return null;
+      // Reject contradictory min >= max price parameters invented by planners (e.g. _udlo=8000&_udhi=8000 or minPrice=9000&maxPrice=8000)
+      const priceParamPairs: Array<[string, string]> = [
+        ['_udlo', '_udhi'],
+        ['min_price', 'max_price'],
+        ['price_min', 'price_max'],
+        ['minPrice', 'maxPrice'],
+        ['list_price_min', 'list_price_max'],
+      ];
+      for (const [minKey, maxKey] of priceParamPairs) {
+        const minRaw = parsed.searchParams.get(minKey);
+        const maxRaw = parsed.searchParams.get(maxKey);
+        if (minRaw !== null && maxRaw !== null) {
+          const minClean = minRaw.replace(/[^0-9.-]/g, '');
+          const maxClean = maxRaw.replace(/[^0-9.-]/g, '');
+          if (minClean && maxClean) {
+            const minN = Number(minClean);
+            const maxN = Number(maxClean);
+            if (Number.isFinite(minN) && Number.isFinite(maxN) && minN >= maxN) return null;
+          }
+        }
+      }
     } catch {
       return null;
     }
@@ -3008,7 +3036,7 @@ export async function planDeepResearchStrategy(
 Given a user's shopping, listing, rental, travel, or local-service request, output a JSON search strategy:
 1. "exactQueries": 3 distinct PLAIN-KEYWORD search queries (4-9 words each, NO double quotes, NO <= or >= symbols, NO site: operators!) targeting DIFFERENT reputable marketplaces/directories/local sites (e.g. for used cars: "used cars under 8000 Midland TX cargurus", "used cars Midland Odessa TX craigslist", "used cars under 8000 Midland TX carfax"; for apartments: "2br apartments under 1600 Austin TX zillow", etc.).
 2. "flexedQueries": 2 distinct PLAIN-KEYWORD widened/flexed queries (NO quotes, NO <= symbols!) that AUTOMATICALLY relax tight constraints slightly if exact inventory is thin (e.g. widen radius to nearby cities 50-100 mi away, flex price +15-25% for negotiation room, or flex mileage/specs slightly).
-3. "directUrls": 0 to 3 real, well-formed HTTPS search URLs using ONLY clean ZIP/city/query parameters — ALWAYS include open non-WAF local sites when applicable (e.g. local craigslist.org/search/cta?max_price=8000&max_auto_miles=90000&auto_title_status=1 alongside cars.com/shopping/results/?zip=79701&list_price_max=8000&mileage_max=90000&maximum_distance=75&stock_type=used). NEVER guess opaque numeric city/region IDs (like _c9684 or -L34365). If unsure of exact query params, leave directUrls as [].
+3. "directUrls": 0 to 2 real, stable HTTPS URLs — prefer clean site homepages (e.g. https://www.cargurus.com/ or https://www.zillow.com/ — Haven can use their search boxes directly!) OR well-known simple ZIP-param URLs ONLY when 100% certain of exact path & param names. NEVER guess .action/.aspx/.jsp endpoints, bare www.craigslist.org/search URLs, unverified regional subdomains, or opaque city IDs (like _c9684 or -L34365). If unsure, leave directUrls as [] and let exactQueries find live indexed URLs!
 4. "flexRationale": 1 short plain-English phrase describing sensible flexes (e.g. "nearby Odessa/Big Spring/Lubbock, budget up to ~$9.5k negotiable, or mileage up to ~110k").
 ${blockedNote}
 

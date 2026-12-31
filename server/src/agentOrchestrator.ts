@@ -1993,9 +1993,51 @@ function rankSearchResults(
     .map((s) => s.r);
 }
 
-export function looksBlockedOrEmpty(text: string): boolean {
+/**
+ * Detects HTTP 404 / 410 or "page not found / looks like you're lost" error pages across ALL websites.
+ * Deliberately separated from `looksBlockedOrEmpty` because a 404 means the URL path was guessed/stale —
+ * NOT that the domain blocked Haven's IP! Callers recover to the site's homepage without poisoning
+ * `DATACENTER_BLOCKED_HOSTS`.
+ */
+export function looksNotFoundPage(
+  text: string,
+  title?: string,
+  httpStatus?: number | null
+): boolean {
+  if (httpStatus === 404 || httpStatus === 410) return true;
+  const cleanTitle = String(title || '').trim();
+  if (
+    cleanTitle &&
+    /(?:^\s*404\s*(?:$|[-|:—])|\b(?:error\s*404|404\s*(?:error|not\s+found|page))\b|\bpage\s+not\s+found\b|\bnot\s+found\s*[-|—]|\byou\s+must\s+be\s+lost\b|\blooks?\s+like\s+you['’]?re\s+lost\b|\bnothing\s+here\b)/i.test(
+      cleanTitle
+    )
+  ) {
+    return true;
+  }
   const t = String(text || '').trim();
-  if (t.length < 140) return true;
+  if (!t) return false;
+  const strong404Re =
+    /(?:\b404\s*(?:error|not\s+found|page)\b|\berror\s*404\b|\blooks?\s+like\s+you['’]?re\s+lost\b|\byou\s+must\s+be\s+lost\b|\bthere\s+is\s+nothing\s+here\b|\bno\s+web\s+page\s+for\s+this\s+address\b|\bwe\s+couldn['’]?t\s+find\s+(?:the|that)\s+page\b|\bthe\s+page\s+you(?:'re|\s+are)?\s+looking\s+for\s+(?:doesn['’]?t|does\s+not|can['’]?t|cannot)\s+(?:exist|be\s+found)\b|\bthis\s+page\s+(?:doesn['’]?t|does\s+not)\s+exist\b)/i;
+  if (strong404Re.test(t.slice(0, 450))) return true;
+  if (t.length < 2400) {
+    const general404Re =
+      /(?:\bpage\s+not\s+found\b|\bsorry,?\s+we\s+couldn['’]?t\s+find\s+that\b|\boops!?\s*(?:that\s+page|we\s+can['’]?t\s+find)\b)/i;
+    if (strong404Re.test(t.slice(0, 1200)) || general404Re.test(t.slice(0, 1200))) return true;
+  }
+  return false;
+}
+
+export function looksBlockedOrEmpty(
+  text: string,
+  httpStatus?: number | null,
+  hasInteractiveUi = false
+): boolean {
+  if (httpStatus === 403 || httpStatus === 429 || (typeof httpStatus === 'number' && httpStatus >= 500)) {
+    return true;
+  }
+  const t = String(text || '').trim();
+  const minChars = hasInteractiveUi && httpStatus === 200 ? 30 : 140;
+  if (t.length < minChars) return true;
   const head = t.slice(0, 1500);
   // Hard bot/WAF/Cloudflare/PerimeterX/Akamai interstitial signatures (match regardless of trailing boilerplate length)
   const hardBlockRe =
@@ -17398,6 +17440,7 @@ export class AgentOrchestrator {
           snippet: s.snippet,
         }));
         let deepValidDirectPages = 0;
+        let interactiveSitesAttempted = 0;
         const visitedRealChromePages: Array<{ url: string; title: string }> = [];
         const parallelGroqAbort = new AbortController();
 
@@ -17412,16 +17455,58 @@ export class AgentOrchestrator {
           steps.push({ id: stepId, label: `Checking ${displayLabel}`, status: 'running' });
           syncCard();
           try {
-            const frame = await this.vm.navigate(targetUrl, `Opened ${displayLabel}`, 14000);
+            let frame = await this.vm.navigate(targetUrl, `Opened ${displayLabel}`, 14000);
             // Scroll once to hydrate lazy-loaded listing cards (non-fatal)
             await this.vm.scrollPage(700).catch(() => {});
-            const pageCtx = await this.vm.extractPageContext();
-            const { redacted: pageSafe } = config.redactPiiBeforeModel
-              ? this.vault.redactTextForModel(pageCtx.visibleText)
-              : { redacted: pageCtx.visibleText };
-            const safePageTitle = citationRedactFn(pageCtx.title || '');
-            const blocked = looksBlockedOrEmpty(pageSafe);
-            if (blocked) {
+            let pageCtx = await this.vm.extractPageContext();
+            let pageSafe = config.redactPiiBeforeModel
+              ? this.vault.redactTextForModel(pageCtx.visibleText).redacted
+              : pageCtx.visibleText;
+            let safePageTitle = citationRedactFn(pageCtx.title || '');
+
+            // 1. Distinguish 404 / "Looks like you're lost" pages from WAF blocks!
+            //    A 404 means the URL path was stale/guessed — NEVER poison DATACENTER_BLOCKED_HOSTS;
+            //    recover immediately to the site's real homepage so Haven can use its normal search UI!
+            let recoveredFrom404 = false;
+            let recoveredHomeKey = '';
+            if (looksNotFoundPage(pageSafe, safePageTitle, frame.httpStatus)) {
+              let homepageUrl = '';
+              try {
+                homepageUrl = `${new URL(targetUrl).origin}/`;
+              } catch {
+                homepageUrl = '';
+              }
+              const homeKey = homepageUrl ? normalizeUrlForDedup(homepageUrl) : '';
+              if (homepageUrl && homeKey && homeKey !== normKey && !deepVisitedUrls.has(homeKey)) {
+                deepVisitedUrls.add(homeKey);
+                steps[steps.length - 1] = {
+                  id: stepId,
+                  label: `Opening ${displayLabel} search`,
+                  status: 'running',
+                };
+                syncCard();
+                frame = await this.vm.navigate(homepageUrl, `Opened ${displayLabel}`, 14000);
+                pageCtx = await this.vm.extractPageContext();
+                pageSafe = config.redactPiiBeforeModel
+                  ? this.vault.redactTextForModel(pageCtx.visibleText).redacted
+                  : pageCtx.visibleText;
+                safePageTitle = citationRedactFn(pageCtx.title || '');
+                recoveredFrom404 = true;
+                recoveredHomeKey = homeKey;
+              }
+              if (looksNotFoundPage(pageSafe, safePageTitle, frame.httpStatus)) {
+                steps[steps.length - 1] = {
+                  id: stepId,
+                  label: `Skipped dead link on ${displayLabel}`,
+                  status: 'done',
+                  url: frame.url,
+                };
+                syncCard();
+                return false;
+              }
+            }
+
+            if (looksBlockedOrEmpty(pageSafe, frame.httpStatus, (pageCtx.elements || []).length >= 3)) {
               deepBlockedDomains.add(host);
               markDatacenterBlockedHost(host);
               steps[steps.length - 1] = {
@@ -17433,7 +17518,238 @@ export class AgentOrchestrator {
               syncCard();
               return false;
             }
+
+            // 2. Interactive visual site-search sub-loop (strictly read-only, domain-pinned, zero CAPTCHA bypass!):
+            //    When a real 200 OK site loads with < 3 harvested listings (e.g. a site homepage like cargurus.com/
+            //    or after recovering from a 404), use Qwen3.8 vision to fill its real search/location/filter UI just
+            //    like a normal user instead of giving up passively!
+            const unsafePublicActionRe =
+              /\b(sign\s*in|log\s*in|sign\s*up|register|create\s+(?:an?\s+)?account|my\s+account|checkout|check\s*out|place\s+order|buy\s+now|add\s+to\s+cart|apply\s+for\s+financing|get\s+pre-?qualified|contact\s+(?:dealer|seller|us)|check\s+availability|request\s+(?:info|information|quote|more\s+info)|schedule\s+(?:a\s+)?test\s+drive|send\s+message|sell\s+my\s+car|trade[- ]?in|subscribe|advertise|download\s+app|captcha|recaptcha|hcaptcha|turnstile|altcha|not\s+a\s+robot|are\s+you\s+a\s+robot|(?:verify|confirm)\s+(?:you['’]?re|you\s+are|i\s+am)\s+human|\bi\s+am\s+human\b|human\s+verification|press\s*(?:&|and)\s*hold|security\s+check|bot\s+check|cloudflare|(?:begin|start|solve)\s+(?:the\s+)?puzzle)\b/i;
+            const authHrefPathRe = /\/(?:login|signin|sign-in|register|signup|sign-up|auth|oauth|sso|account\/(?:login|register))(?:\/|$|[?#])/i;
+
+            if (
+              !fromProactiveAction &&
+              interactiveSitesAttempted < 2 &&
+              (recoveredFrom404 || (pageCtx.listingLinks || []).length < 3) &&
+              (pageCtx.elements || []).length >= 3 &&
+              isAllowedReadOnlyUrl(pageCtx.url, host) &&
+              Date.now() < deepDeadline - 8_000
+            ) {
+              interactiveSitesAttempted += 1;
+              const subHistory: string[] = [
+                recoveredFrom404
+                  ? `Recovered from 404 to ${displayLabel} homepage`
+                  : `Opened ${displayLabel} (${(pageCtx.listingLinks || []).length} listings visible so far)`,
+              ];
+              let prevActionKey = '';
+              const maxInteractiveSteps = 4;
+              for (let iStep = 1; iStep <= maxInteractiveSteps; iStep++) {
+                if (Date.now() > deepDeadline - 4_000) break;
+                if ((pageCtx.listingLinks || []).length >= 3) break;
+                if (!isAllowedReadOnlyUrl(pageCtx.url, host)) {
+                  steps[steps.length - 1] = {
+                    id: stepId,
+                    label: `Skipped off-domain redirect on ${displayLabel}`,
+                    status: 'done',
+                  };
+                  syncCard();
+                  return false;
+                }
+
+                steps[steps.length - 1] = {
+                  id: stepId,
+                  label: `Searching on ${displayLabel}`,
+                  status: 'running',
+                  url: frame.url,
+                };
+                syncCard(frame);
+
+                const subPlan = await planBrowserStep(config, {
+                  goal: `Search on ${displayLabel} for: ${externalSearchGoal}`,
+                  taskKind: 'lookup',
+                  readOnlyNavigation: true,
+                  navigationHint:
+                    `You are on ${displayLabel}. Use this website's normal search box, location/ZIP input, and price/filter controls to load live matching results, then emit done once listings appear. NEVER log in, NEVER enter personal info, NEVER contact dealers or submit lead forms, NEVER navigate off ${displayLabel}, and NEVER attempt to solve or click through a CAPTCHA or human-verification challenge (emit done immediately if blocked).`,
+                  stepsHistory: subHistory,
+                  url: pageCtx.url,
+                  title: safePageTitle,
+                  visibleText: pageSafe,
+                  elements: pageCtx.elements,
+                  screenshotDataUrl: frame.screenshotDataUrl,
+                  vaultManifest: '(none — public read-only search)',
+                  memoryContext: '',
+                  connectorsContext: '',
+                  stepNumber: iStep,
+                  maxSteps: maxInteractiveSteps,
+                  userTimeZone: this.profile.getTimeZone(),
+                  locationLabel: safeLocationSummary,
+                }).catch(() => null);
+
+                if (!subPlan || subPlan.action.type === 'done') break;
+                const act = subPlan.action;
+                const actionKey = JSON.stringify(act);
+                if (actionKey === prevActionKey) break;
+                prevActionKey = actionKey;
+
+                let actedFrame: BrowserFrame | null = null;
+                try {
+                  if (act.type === 'click' && Number.isFinite(Number(act.elementIndex))) {
+                    const clickIdx = Number(act.elementIndex);
+                    const clickEl = pageCtx.elements.find((e) => e.index === clickIdx);
+                    const clickMeta = `${clickEl?.text || ''} ${clickEl?.ariaLabel || ''} ${clickEl?.placeholder || ''}`;
+                    const clickLabels = [clickEl?.text, clickEl?.ariaLabel, clickEl?.placeholder].filter(
+                      (v): v is string => Boolean(v && v.trim())
+                    );
+                    const unsafePublicClick =
+                      !clickEl ||
+                      (Boolean(clickEl.href) &&
+                        (!isAllowedReadOnlyUrl(clickEl.href!, host) || authHrefPathRe.test(clickEl.href!))) ||
+                      isHighStakesSubmitClick(clickLabels, pageCtx.url, pageSafe) ||
+                      unsafePublicActionRe.test(clickMeta);
+                    if (unsafePublicClick) {
+                      subHistory.push(`Skipped non-search control [${clickIdx}]`);
+                      continue;
+                    }
+                    actedFrame = await this.vm.clickElementByIndex(clickIdx, `Searching on ${displayLabel}`);
+                    subHistory.push(`Clicked [${clickIdx}] ${sanitizeStepText(clickMeta, 48)}`);
+                  } else if (act.type === 'fill' && Number.isFinite(Number(act.elementIndex))) {
+                    const fillIdx = Number(act.elementIndex);
+                    const fillEl = pageCtx.elements.find((e) => e.index === fillIdx);
+                    const fillType = (fillEl?.type || '').toLowerCase();
+                    const fillMeta = `${fillEl?.text || ''} ${fillEl?.placeholder || ''} ${fillEl?.ariaLabel || ''}`;
+                    const isAllowedSearchInput =
+                      Boolean(fillEl) &&
+                      !fillEl!.isSensitive &&
+                      (fillEl!.tag === 'input' || fillEl!.tag === 'textarea') &&
+                      (!fillType ||
+                        /^(?:text|search|number)$/.test(fillType) ||
+                        (fillType === 'tel' && /\b(?:zip|postal)\b/i.test(fillMeta) && !/\b(?:phone|mobile|cell)\b/i.test(fillMeta))) &&
+                      !/\b(password|passcode|pin|otp|2fa|mfa|ssn|card|cvv|cvc|routing|account|email|e-?mail|phone|mobile|cell|first\s*name|last\s*name|full\s*name|street\s*address|billing|birth|dob)\b/i.test(
+                        fillMeta
+                      );
+                    const cleanVal = redactForExternalSearch(String(act.value || ''))
+                      .replace(/\[(?:SEALED::[^\]]*\]?|REDACTED_[A-Z0-9_]+\]?)/gi, '')
+                      .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '')
+                      .replace(/\s+/g, ' ')
+                      .trim()
+                      .slice(0, 80);
+                    if (!isAllowedSearchInput || !cleanVal) {
+                      subHistory.push(`Skipped disallowed/empty input [${fillIdx}]`);
+                      continue;
+                    }
+                    actedFrame = await this.vm.fillElementByIndex(
+                      fillIdx,
+                      cleanVal,
+                      Boolean(act.submit),
+                      `Searching on ${displayLabel}`
+                    );
+                    subHistory.push(`Entered "${sanitizeStepText(cleanVal, 32)}" in [${fillIdx}]`);
+                  } else if (act.type === 'select' && Number.isFinite(Number(act.elementIndex))) {
+                    const selIdx = Number(act.elementIndex);
+                    const selEl = pageCtx.elements.find((e) => e.index === selIdx);
+                    const selVal = redactForExternalSearch(String(act.value || ''))
+                      .replace(/\[(?:SEALED::[^\]]*\]?|REDACTED_[A-Z0-9_]+\]?)/gi, '')
+                      .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '')
+                      .replace(/\s+/g, ' ')
+                      .trim()
+                      .slice(0, 60);
+                    const selMeta = `${selEl?.text || ''} ${selEl?.ariaLabel || ''} ${selVal}`;
+                    const selLabels = [selEl?.text, selEl?.ariaLabel, selVal].filter((v): v is string => Boolean(v));
+                    if (
+                      !selEl ||
+                      selEl.isSensitive ||
+                      selEl.tag !== 'select' ||
+                      !selVal ||
+                      isHighStakesSubmitClick(selLabels, pageCtx.url, pageSafe) ||
+                      unsafePublicActionRe.test(selMeta)
+                    ) {
+                      subHistory.push(`Skipped disallowed select [${selIdx}]`);
+                      continue;
+                    }
+                    actedFrame = await this.vm.selectElementByIndex(selIdx, selVal, `Filtering on ${displayLabel}`);
+                    subHistory.push(`Selected "${sanitizeStepText(selVal, 32)}" in [${selIdx}]`);
+                  } else if (act.type === 'scroll') {
+                    actedFrame = await this.vm.scrollPage(act.direction === 'up' ? -560 : 650);
+                    subHistory.push(`Scrolled ${act.direction || 'down'}`);
+                  } else {
+                    break;
+                  }
+                } catch {
+                  break;
+                }
+
+                if (!actedFrame) continue;
+                frame = actedFrame;
+                try {
+                  pageCtx = await this.vm.extractPageContext();
+                } catch {
+                  // Transient post-click hydration error on a healthy 200 OK site must NEVER poison DATACENTER_BLOCKED_HOSTS!
+                  break;
+                }
+                pageSafe = config.redactPiiBeforeModel
+                  ? this.vault.redactTextForModel(pageCtx.visibleText).redacted
+                  : pageCtx.visibleText;
+                safePageTitle = citationRedactFn(pageCtx.title || '');
+
+                // P0-1: Immediately abort & return false on any off-domain or disallowed redirect so it NEVER gets harvested!
+                if (!isAllowedReadOnlyUrl(pageCtx.url, host)) {
+                  steps[steps.length - 1] = {
+                    id: stepId,
+                    label: `Skipped off-domain redirect on ${displayLabel}`,
+                    status: 'done',
+                  };
+                  syncCard();
+                  return false;
+                }
+                // Immediately respect any CAPTCHA/WAF/403/429 block during interaction (NEVER attempt to bypass!)
+                // Use `frame.httpStatus ?? 200` on already-verified 200 OK SPA pushState transitions so compact filter states aren't falsely flagged!
+                if (looksBlockedOrEmpty(pageSafe, frame.httpStatus ?? 200, (pageCtx.elements || []).length >= 3)) {
+                  deepBlockedDomains.add(host);
+                  markDatacenterBlockedHost(host);
+                  steps[steps.length - 1] = {
+                    id: stepId,
+                    label: `Pivoted past ${displayLabel}`,
+                    status: 'done',
+                    url: frame.url,
+                  };
+                  syncCard();
+                  return false;
+                }
+                if (looksNotFoundPage(pageSafe, safePageTitle, frame.httpStatus)) {
+                  break;
+                }
+              }
+            }
+
+            if (looksNotFoundPage(pageSafe, safePageTitle, frame.httpStatus)) {
+              steps[steps.length - 1] = {
+                id: stepId,
+                label: `Skipped dead link on ${displayLabel}`,
+                status: 'done',
+                url: frame.url,
+              };
+              syncCard();
+              return false;
+            }
+
             const harvestedCount = addCollectedListings(pageCtx.listingLinks, pageCtx.url);
+            // P1-4: If a 404 recovered to the bare homepage and interactive search found 0 listings without
+            // leaving the homepage, do NOT pollute gatheredPages / recentPublicResearch with marketing chrome!
+            if (
+              recoveredFrom404 &&
+              harvestedCount === 0 &&
+              recoveredHomeKey &&
+              normalizeUrlForDedup(pageCtx.url) === recoveredHomeKey
+            ) {
+              steps[steps.length - 1] = {
+                id: stepId,
+                label: `Checked ${displayLabel}`,
+                status: 'done',
+                url: frame.url,
+              };
+              syncCard(frame);
+              return false;
+            }
             // Redact this page's extracted listings directly so Site #2/#3 are NEVER starved by global buffer caps!
             const pageListingLines = (pageCtx.listingLinks || [])
               .slice(0, 14)
@@ -17556,25 +17872,15 @@ export class AgentOrchestrator {
             'Find concrete individual listings with verified asking prices, key specs/mileage, locations, and direct individual URLs — include close ~10-20% flexed near-misses if exact matches are scarce. NEVER confuse market value with asking price and NEVER tell the user to search another site.',
         }).catch(() => null);
 
-        // Phase 1A: If the user explicitly asked for a specific site, try it first; then try planned filtered direct URLs
-        // Security: never open LLM-planned directUrls on proactive button taps (indirect prompt-injection firewall!).
-        const directTargets: string[] = [];
-        if (resolvedStartUrl) directTargets.push(resolvedStartUrl);
-        if (!fromProactiveAction) {
-          for (const u of strategy.directUrls) {
-            if (!directTargets.some((d) => normalizeUrlForDedup(d) === normalizeUrlForDedup(u))) {
-              directTargets.push(u);
-            }
-          }
-        }
-        for (const u of directTargets.slice(0, 3)) {
-          if (Date.now() > deepDeadline) break;
-          await browseAndHarvest(u, safeHostFromUrl(u));
+        // Phase 1A: If the user explicitly requested a specific URL/site, open it first; otherwise run live
+        // search-engine queries FIRST so we open real currently-indexed URLs instead of LLM-guessed 404 paths!
+        if (resolvedStartUrl && Date.now() < deepDeadline) {
+          await browseAndHarvest(resolvedStartUrl, safeHostFromUrl(resolvedStartUrl));
         }
 
-        // Phase 1B: Run exact multi-site web searches and visit diverse non-blocked listing sites (never stop early on 1 site!)
-        const matchingAfterDirect = countLikelyMatchingListings(collectedListingSources, goal);
-        if ((matchingAfterDirect < 4 || deepValidDirectPages < 2) && Date.now() < deepDeadline) {
+        // Phase 1B: Run exact multi-site web searches and visit diverse non-blocked live indexed sites
+        const matchingBeforeSearch = countLikelyMatchingListings(collectedListingSources, goal);
+        if ((matchingBeforeSearch < 4 || deepValidDirectPages < 2) && Date.now() < deepDeadline) {
           for (const eq of strategy.exactQueries.slice(0, 2)) {
             if (Date.now() > deepDeadline) break;
             await runDeepSearchQuery(eq, `Searching “${eq.slice(0, 38)}”`);
@@ -17603,6 +17909,26 @@ export class AgentOrchestrator {
             if (deepBlockedDomains.has(host) || deepVisitedUrls.has(normalizeUrlForDedup(lead.url))) continue;
             const ok = await browseAndHarvest(lead.url, host);
             if (ok) visitedExactSites += 1;
+          }
+        }
+
+        // Phase 1C: Visit planned directUrls (clean site homepages like cargurus.com/ or verified ZIP URLs)
+        // for any high-value site not yet covered — automatically interacting with its search box if needed!
+        // Security: never open LLM-planned directUrls on proactive button taps (indirect prompt-injection firewall!).
+        if (!fromProactiveAction && Date.now() < deepDeadline) {
+          const matchingAfterSearch = countLikelyMatchingListings(collectedListingSources, goal);
+          if (matchingAfterSearch < 4 || deepValidDirectPages < 2) {
+            const visitedHostsNow = new Set(
+              gatheredPages.filter((p) => !isSearchEngineUrl(p.url)).map((p) => safeHostFromUrl(p.url))
+            );
+            for (const u of strategy.directUrls.slice(0, 2)) {
+              if (Date.now() > deepDeadline) break;
+              const uHost = safeHostFromUrl(u);
+              if (visitedHostsNow.has(uHost) || deepBlockedDomains.has(uHost)) continue;
+              const ok = await browseAndHarvest(u, uHost);
+              if (ok) visitedHostsNow.add(uHost);
+              if (countLikelyMatchingListings(collectedListingSources, goal) >= 5 && deepValidDirectPages >= 2) break;
+            }
           }
         }
 

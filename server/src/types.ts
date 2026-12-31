@@ -136,6 +136,7 @@ export interface BrowserFrame {
   viewport: { width: number; height: number };
   stepLabel?: string;
   redactedCount?: number;
+  httpStatus?: number;
 }
 
 export interface ApprovalRequest {

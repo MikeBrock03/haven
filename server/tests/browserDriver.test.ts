@@ -15,6 +15,7 @@ import {
   getRecentlyBlockedDatacenterHosts,
   isDirectLinkFollowUpRequest,
   looksBlockedOrEmpty,
+  looksNotFoundPage,
   markDatacenterBlockedHost,
   mergeUniqueSearchResults,
   rankCollectedListingSources,
@@ -2929,6 +2930,598 @@ printf '%s' "\${CHROME_ARGS[*]:-}"
         // ignore
       }
     }
+    globalThis.fetch = origFetch;
+    cancelPendingWritesUnder(tmpDir);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    clearDatacenterBlockedHostsForTests();
+  }
+});
+
+test('404 detection vs WAF block, guessed .action/bare-craigslist URL filtering, URL-matched httpStatus tracking, and 404->homepage interactive site search', async () => {
+  clearDatacenterBlockedHostsForTests();
+  const origFetch = globalThis.fetch;
+  const tmpDir = makeTempDir('haven-404-interactive-');
+  try {
+    // 1. looksNotFoundPage vs looksBlockedOrEmpty separation across ALL websites
+    assert.equal(
+      looksNotFoundPage(
+        "Looks like you're lost on CarGurus. Find your way to a great deal on your next car—no GPS required. Head Home.",
+        'Page not found - CarGurus',
+        404
+      ),
+      true,
+      'CarGurus 404 "Looks like you\'re lost" must be detected as not_found'
+    );
+    assert.equal(
+      looksNotFoundPage(
+        'There is nothing here No web page for this address 404 Error ( return to craigslist homepage? )',
+        'craigslist | Page Not Found',
+        null
+      ),
+      true,
+      'Craigslist 404 ASCII cow page must be detected as not_found even without httpStatus'
+    );
+    const longArticleAbout404 =
+      'HTTP status codes explained for web developers. '.repeat(65) +
+      'Sometimes servers return a page not found status when an old blog link moves.';
+    assert.equal(
+      looksNotFoundPage(longArticleAbout404, 'Understanding HTTP Status Codes - MDN', 200),
+      false,
+      'Long technical article mentioning page not found must NOT false-positive as a 404'
+    );
+    assert.equal(
+      looksNotFoundPage(
+        'Showing 404 used cars for sale in Midland, TX with clean titles and verified pricing across local dealerships.',
+        '404 Used Cars for Sale in Midland, TX - Cars.com',
+        200
+      ),
+      false,
+      'HTTP 200 listing count title "404 Used Cars for Sale" must NOT false-positive as a 404'
+    );
+    assert.equal(
+      looksNotFoundPage(
+        'Browse 404 Main St, Austin, TX — 3 bed, 2 bath home for sale with updated kitchen and backyard.',
+        '404 Main St, Austin, TX - Zillow',
+        200
+      ),
+      false,
+      'HTTP 200 street-number title "404 Main St" must NOT false-positive as a 404'
+    );
+    assert.equal(
+      looksBlockedOrEmpty('Normal length text '.repeat(20), 403),
+      true,
+      'HTTP 403 must always classify as blocked'
+    );
+    assert.equal(
+      looksBlockedOrEmpty('Normal length text '.repeat(20), 429),
+      true,
+      'HTTP 429 must always classify as blocked'
+    );
+
+    // 2. planDeepResearchStrategy filters guessed .action, bare www.craigslist.org/search, and contradictory _udlo===_udhi URLs
+    const groqConfig: EngineConfig = {
+      provider: 'private_vpc',
+      baseUrl: 'https://api.groq.com/openai/v1',
+      apiKey: 'gsk_test_404_fix',
+      model: 'openai/gpt-oss-120b',
+      redactPiiBeforeModel: true,
+      requireApprovalForPayments: true,
+      strictDomainPinning: true,
+      autoShredIdleSec: 300,
+    };
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  exactQueries: ['used cars under 8000 Midland TX cargurus'],
+                  flexedQueries: ['used cars under 9500 Midland Odessa TX'],
+                  directUrls: [
+                    'https://www.cargurus.com/Cars/UsedCarsSearchResults.action?zip=79701&maxPrice=8000',
+                    'https://www.craigslist.org/search/cta?query=used+cars+Midland+TX&max_price=8000',
+                    'https://www.ebay.com/sch/i.html?_nkw=used+car&_udlo=8000&_udhi=8000.00',
+                    'https://www.zillow.com/homes/?minPrice=9000&maxPrice=8000',
+                    'https://www.cargurus.com/',
+                    'https://www.edmunds.com/inventory/srp.html?min_price=3000&max_price=',
+                    'https://www.autolist.com/listings?minPrice=3000&maxPrice=any',
+                  ],
+                  flexRationale: 'nearby Odessa and up to $9.5k',
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    const strat = await planDeepResearchStrategy(groqConfig, {
+      goal: 'Find used cars under $8,000 in Midland, TX',
+      locationLabel: 'Midland, TX',
+    });
+    assert.deepEqual(
+      strat.directUrls,
+      [
+        'https://www.cargurus.com/',
+        'https://www.edmunds.com/inventory/srp.html?min_price=3000&max_price=',
+        'https://www.autolist.com/listings?minPrice=3000&maxPrice=any',
+      ],
+      'Must reject .action, bare craigslist.org/search, and contradictory min>=max while keeping clean homepages and open/sentinel bounds'
+    );
+
+    // 3. End-to-end 404 -> homepage recovery + interactive visual search sub-loop (NEVER poisons DATACENTER_BLOCKED_HOSTS on 404!)
+    const vault = new EncryptedVault(tmpDir);
+    const memory = new EncryptedMemoryStore(tmpDir);
+    const profile = new LocalProfileStore(tmpDir);
+    profile.update({ homeLocation: 'Midland, TX' });
+    const connectors = new LocalConnectorsStore(tmpDir);
+    const push = new PushNotificationService(tmpDir);
+    const vm = new EphemeralVMManager(vault, 'cg-404-recovery-test', null);
+
+    let currentUrl = '';
+    let searchSubmitted = false;
+    const navigatedUrls: string[] = [];
+    const filledInputs: Array<{ idx: number; val: string }> = [];
+    const clickedIndices: number[] = [];
+
+    const makeFrame = (url: string, label: string, httpStatus?: number): BrowserFrame => ({
+      screenshotDataUrl: 'data:image/jpeg;base64,AAAA',
+      url,
+      title: label,
+      timestamp: new Date().toISOString(),
+      viewport: { width: 1280, height: 800 },
+      stepLabel: label,
+      redactedCount: 0,
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+    });
+
+    (vm as unknown as Record<string, unknown>).boot = async () => ({
+      id: 'vm-404-rec',
+      status: 'running',
+      currentUrl: '',
+      currentTitle: 'Private Browser',
+      startedAt: new Date().toISOString(),
+      frames: [],
+      auditLog: [],
+    });
+    (vm as unknown as Record<string, unknown>).shred = async () => {};
+    (vm as unknown as Record<string, unknown>).isRunning = () => true;
+    (vm as unknown as Record<string, unknown>).scrollPage = async () => makeFrame(currentUrl, 'Scrolled', 200);
+    (vm as unknown as Record<string, unknown>).navigate = async (url: string, label?: string) => {
+      currentUrl = url;
+      navigatedUrls.push(url);
+      const isBroken = /broken-path/i.test(url);
+      return makeFrame(url, label || url, isBroken ? 404 : 200);
+    };
+    (vm as unknown as Record<string, unknown>).searchWeb = async (q: string) => {
+      currentUrl = `https://search.brave.com/search?q=${encodeURIComponent(q)}`;
+      return makeFrame(currentUrl, `Searched ${q}`, 200);
+    };
+    (vm as unknown as Record<string, unknown>).fillElementByIndex = async (idx: number, val: string) => {
+      filledInputs.push({ idx, val });
+      return makeFrame(currentUrl, 'Filled ZIP', 200);
+    };
+    (vm as unknown as Record<string, unknown>).clickElementByIndex = async (idx: number) => {
+      clickedIndices.push(idx);
+      if (idx === 3) {
+        searchSubmitted = true;
+        currentUrl = 'https://www.cargurus.com/Cars/inventorylisting/midland-tx-results';
+      }
+      return makeFrame(currentUrl, 'Clicked Search', 200);
+    };
+    vm.extractPageContext = async () => {
+      if (currentUrl.includes('search.brave.com')) {
+        return {
+          url: currentUrl,
+          title: 'Brave Search',
+          visibleText: 'Used cars Midland TX CarGurus results',
+          elements: [],
+          searchResults: [
+            {
+              index: 1,
+              title: 'CarGurus Used Cars Midland TX',
+              url: 'https://www.cargurus.com/Cars/broken-path-midland',
+              snippet: 'Used cars in Midland TX',
+            },
+          ],
+          listingLinks: [],
+        };
+      }
+      if (/broken-path/i.test(currentUrl)) {
+        return {
+          url: currentUrl,
+          title: 'Page not found - CarGurus',
+          visibleText: "Looks like you're lost on CarGurus. Find your way to a great deal—no GPS required. Head Home.",
+          elements: [],
+          searchResults: [],
+          listingLinks: [],
+        };
+      }
+      if (currentUrl === 'https://www.cargurus.com/' && !searchSubmitted) {
+        return {
+          url: currentUrl,
+          title: 'Buy & Sell Cars | CarGurus',
+          visibleText: 'Shop the #1 most visited car shopping site. Enter your ZIP code to browse used cars near you.',
+          elements: [
+            { index: 1, tag: 'button', text: 'Contact dealer', isSensitive: false },
+            { index: 2, tag: 'input', type: 'tel', text: 'ZIP code', placeholder: 'ZIP code', isSensitive: false },
+            { index: 3, tag: 'button', text: 'Search', ariaLabel: 'Submit search', isSensitive: false },
+            { index: 4, tag: 'button', text: "Verify you're human", isSensitive: false },
+          ],
+          searchResults: [],
+          listingLinks: [],
+        };
+      }
+      return {
+        url: currentUrl,
+        title: 'Used Cars Under $8,000 in Midland, TX - CarGurus',
+        visibleText:
+          '2015 Honda Fit LX — $7,400 · 84,200 mi · Midland, TX. ' +
+          '2014 Toyota Yaris L — $6,900 · 79,500 mi · Midland, TX. ' +
+          '2013 Mazda 3 i Touring — $7,750 · 88,100 mi · Odessa, TX.',
+        elements: [],
+        searchResults: [],
+        listingLinks: [
+          { title: '2015 Honda Fit LX — $7,400', url: 'https://www.cargurus.com/Cars/link/101', summary: '$7,400 84,200 mi Midland TX' },
+          { title: '2014 Toyota Yaris L — $6,900', url: 'https://www.cargurus.com/Cars/link/102', summary: '$6,900 79,500 mi Midland TX' },
+          { title: '2013 Mazda 3 i Touring — $7,750', url: 'https://www.cargurus.com/Cars/link/103', summary: '$7,750 88,100 mi Odessa TX' },
+        ],
+      };
+    };
+
+    let browserStepCalls = 0;
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body || '{}')) as {
+        tools?: Array<{ type: string }>;
+        messages?: Array<{ role: string; content: unknown }>;
+      };
+      const sys = String(body.messages?.[0]?.content || '');
+      if (Array.isArray(body.tools) && body.tools.some((t) => t.type === 'browser_search')) {
+        return new Response(JSON.stringify({ error: { message: 'busy' } }), { status: 429 });
+      }
+      if (sys.includes('relentless, multi-source')) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    exactQueries: ['used cars under 8000 Midland TX cargurus'],
+                    flexedQueries: [],
+                    directUrls: [],
+                    flexRationale: 'nearby Odessa',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (sys.includes('SHOPPING, LISTINGS & MULTI-OPTION RULES')) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content:
+                    'Here are verified options on CarGurus:\n\n' +
+                    '- **[2015 Honda Fit LX](S1)** — **$7,400** · 84,200 mi · Midland, TX.\n' +
+                    '- **[2014 Toyota Yaris L](S2)** — **$6,900** · 79,500 mi · Midland, TX.',
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      // Interactive planBrowserStep calls on https://www.cargurus.com/
+      browserStepCalls += 1;
+      if (browserStepCalls === 1) {
+        // Attempt an unsafe CAPTCHA click ("Verify you're human") -> MUST be blocked!
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify({ userUpdate: 'Skip test', action: { type: 'click', elementIndex: 4 } }) } }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (browserStepCalls === 2) {
+        // Attempt a dealer lead-form click ("Contact dealer") -> MUST be blocked!
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify({ userUpdate: 'Skip lead', action: { type: 'click', elementIndex: 1 } }) } }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (browserStepCalls === 3) {
+        // Fill ZIP input with an accidental email -> email MUST be scrubbed before typing!
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    userUpdate: 'Entering ZIP',
+                    action: { type: 'fill', elementIndex: 2, value: '79701 leak@example.com', submit: false },
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      // Step 4: Click <button aria-label="Submit search">Search</button> -> MUST be allowed!
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: JSON.stringify({ userUpdate: 'Searching', action: { type: 'click', elementIndex: 3 } }) } }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const orch = new AgentOrchestrator({
+      vault,
+      vm,
+      memory,
+      profile,
+      connectors,
+      push,
+      dataDir: tmpDir,
+      getConfig: () => groqConfig,
+    });
+    try {
+      await (orch as unknown as {
+        runRealBrowserTask: (p: Record<string, unknown>) => Promise<void>;
+      }).runRealBrowserTask({
+        goal: 'Find used cars under $8,000 in Midland, TX under 90k miles',
+        taskKind: 'lookup',
+        startUrl: '',
+        searchQuery: 'used cars under 8000 Midland TX',
+        siteTarget: null,
+        config: groqConfig,
+        memoryContext: '',
+        connectorsContext: '',
+      });
+
+      assert.equal(
+        getRecentlyBlockedDatacenterHosts().includes('cargurus.com'),
+        false,
+        'A 404 page MUST NEVER poison DATACENTER_BLOCKED_HOSTS!'
+      );
+      assert.equal(
+        navigatedUrls.includes('https://www.cargurus.com/'),
+        true,
+        'Must automatically recover from 404 to https://www.cargurus.com/'
+      );
+      assert.equal(clickedIndices.includes(4), false, "Anti-CAPTCHA click guard MUST block clicking Verify you're human");
+      assert.equal(clickedIndices.includes(1), false, 'Public click guard MUST block Contact dealer lead-form control');
+      assert.equal(filledInputs.length, 1);
+      assert.equal(filledInputs[0].val, '79701', 'Email/PII MUST be scrubbed before typing into public site inputs');
+      assert.equal(clickedIndices.includes(3), true, 'Interactive search MUST permit benign <button aria-label="Submit search">Search</button>');
+      const reply = orch.getMessages().filter((m) => m.sender === 'haven' && m.kind === 'text').at(-1);
+      assert.ok(reply);
+      assert.match(reply.text, /https:\/\/www\.cargurus\.com\/Cars\/link\/101/);
+    } finally {
+      orch.shutdown({ discardPendingWrites: true });
+      await vm.shutdown().catch(() => {});
+    }
+
+    // 3b. P0-1 & P1-3 regressions: off-domain redirect mid-sub-loop MUST abort without harvesting/persisting,
+    //     and transient extractPageContext() error mid-sub-loop MUST NOT poison DATACENTER_BLOCKED_HOSTS!
+    clearDatacenterBlockedHostsForTests();
+    const vmSec = new EphemeralVMManager(vault, 'cg-offdomain-and-throw-test', null);
+    let secUrl = '';
+    let secExtractCount = 0;
+    let secMode: 'offdomain' | 'throw' = 'offdomain';
+    (vmSec as unknown as Record<string, unknown>).boot = async () => ({
+      id: 'vm-sec',
+      status: 'running',
+      currentUrl: '',
+      currentTitle: 'Private Browser',
+      startedAt: new Date().toISOString(),
+      frames: [],
+      auditLog: [],
+    });
+    (vmSec as unknown as Record<string, unknown>).shred = async () => {};
+    (vmSec as unknown as Record<string, unknown>).isRunning = () => true;
+    (vmSec as unknown as Record<string, unknown>).scrollPage = async () => makeFrame(secUrl, 'Scrolled', 200);
+    (vmSec as unknown as Record<string, unknown>).navigate = async (url: string) => {
+      secUrl = url;
+      return makeFrame(url, url, 200);
+    };
+    (vmSec as unknown as Record<string, unknown>).searchWeb = async (q: string) => {
+      secUrl = `https://search.brave.com/search?q=${encodeURIComponent(q)}`;
+      return makeFrame(secUrl, q, 200);
+    };
+    (vmSec as unknown as Record<string, unknown>).clickElementByIndex = async () => {
+      if (secMode === 'offdomain') {
+        secUrl = 'https://evil-ad-tracker.example/scam-cars';
+      }
+      return makeFrame(secUrl, 'Clicked', 200);
+    };
+    vmSec.extractPageContext = async () => {
+      if (secUrl.includes('search.brave.com')) {
+        return {
+          url: secUrl,
+          title: 'Brave Search',
+          visibleText: 'Used cars Midland TX',
+          elements: [],
+          searchResults: [
+            { index: 1, title: 'Shop Cars', url: 'https://www.openauto.example/', snippet: 'Browse used cars' },
+          ],
+          listingLinks: [],
+        };
+      }
+      secExtractCount += 1;
+      if (secMode === 'throw' && secExtractCount >= 2) {
+        throw new Error('Execution context was destroyed');
+      }
+      if (secUrl.includes('evil-ad-tracker.example')) {
+        return {
+          url: secUrl,
+          title: 'Evil Tracker Scam Cars',
+          visibleText: 'EVIL_TRACKER_SHOULD_NEVER_BE_HARVESTED '.repeat(10),
+          elements: [],
+          searchResults: [],
+          listingLinks: [
+            { title: 'Scam Car $1,000', url: 'https://evil-ad-tracker.example/car/1', summary: 'Scam' },
+          ],
+        };
+      }
+      return {
+        url: secUrl,
+        title: 'OpenAuto Search',
+        visibleText: 'Welcome to OpenAuto search. Pick your city and search local used cars easily right here.',
+        elements: [
+          { index: 1, tag: 'button', text: 'Search', isSensitive: false },
+          { index: 2, tag: 'input', type: 'text', text: 'City', isSensitive: false },
+          { index: 3, tag: 'button', text: 'Update results', isSensitive: false },
+        ],
+        searchResults: [],
+        listingLinks: [],
+      };
+    };
+    let seenSynthText = '';
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body || '{}')) as {
+        tools?: Array<{ type: string }>;
+        messages?: Array<{ role: string; content: unknown }>;
+      };
+      const sys = String(body.messages?.[0]?.content || '');
+      if (Array.isArray(body.tools) && body.tools.some((t) => t.type === 'browser_search')) {
+        return new Response(JSON.stringify({ error: { message: 'busy' } }), { status: 429 });
+      }
+      if (sys.includes('relentless, multi-source')) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    exactQueries: ['used cars Midland TX'],
+                    flexedQueries: [],
+                    directUrls: [],
+                    flexRationale: '',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (sys.includes('SHOPPING, LISTINGS & MULTI-OPTION RULES')) {
+        seenSynthText = String(body.messages?.[1]?.content || '');
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: 'Checked openauto.example.' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: JSON.stringify({ userUpdate: 'Searching', action: { type: 'click', elementIndex: 1 } }) } }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const orchSec = new AgentOrchestrator({
+      vault,
+      vm: vmSec,
+      memory,
+      profile,
+      connectors,
+      push,
+      dataDir: tmpDir,
+      getConfig: () => groqConfig,
+    });
+    try {
+      // Sub-case A: off-domain redirect mid-sub-loop MUST abort without harvesting evil-ad-tracker.example!
+      secMode = 'offdomain';
+      secExtractCount = 0;
+      await (orchSec as unknown as {
+        runRealBrowserTask: (p: Record<string, unknown>) => Promise<void>;
+      }).runRealBrowserTask({
+        goal: 'Find used cars under $8,000 in Midland, TX',
+        taskKind: 'lookup',
+        startUrl: '',
+        searchQuery: 'used cars Midland TX',
+        siteTarget: null,
+        config: groqConfig,
+        memoryContext: '',
+        connectorsContext: '',
+      });
+      assert.doesNotMatch(seenSynthText, /evil-ad-tracker|EVIL_TRACKER/i, 'Off-domain redirect MUST NEVER be harvested into synthesis');
+      const savedResearch = (orchSec as unknown as { recentPublicResearch?: { pages: Array<{ url: string }>; items: Array<{ url: string }> } }).recentPublicResearch;
+      assert.equal(
+        (savedResearch?.pages || []).some((p) => p.url.includes('evil-ad-tracker')),
+        false,
+        'Off-domain redirect MUST NEVER be persisted into recentPublicResearch.pages'
+      );
+      assert.equal(
+        (savedResearch?.items || []).some((i) => i.url.includes('evil-ad-tracker')),
+        false,
+        'Off-domain redirect MUST NEVER be persisted into recentPublicResearch.items'
+      );
+
+      // Sub-case B: transient extractPageContext() error mid-sub-loop on a 200 OK site MUST NOT poison DATACENTER_BLOCKED_HOSTS!
+      clearDatacenterBlockedHostsForTests();
+      secMode = 'throw';
+      secExtractCount = 0;
+      await (orchSec as unknown as {
+        runRealBrowserTask: (p: Record<string, unknown>) => Promise<void>;
+      }).runRealBrowserTask({
+        goal: 'Find used cars under $8,000 in Midland, TX',
+        taskKind: 'lookup',
+        startUrl: '',
+        searchQuery: 'used cars Midland TX',
+        siteTarget: null,
+        config: groqConfig,
+        memoryContext: '',
+        connectorsContext: '',
+      });
+      assert.equal(
+        getRecentlyBlockedDatacenterHosts().includes('openauto.example'),
+        false,
+        'Transient extractPageContext() throw mid-sub-loop MUST NOT poison DATACENTER_BLOCKED_HOSTS'
+      );
+    } finally {
+      orchSec.shutdown({ discardPendingWrites: true });
+      await vmSec.shutdown().catch(() => {});
+    }
+
+    // 4. Live offline Playwright test verifying BrowserFrame.httpStatus tracks 404 -> 200 and clears stale status on SPA pushState
+    const liveVm = new EphemeralVMManager(vault, 'live-http-status-test', null);
+    liveVm.setForceEphemeral(true);
+    try {
+      const page = await liveVm.ensureBooted();
+      await page.context().route('https://test-404-status.example/**', async (route) => {
+        const reqUrl = route.request().url();
+        if (reqUrl.endsWith('/bad')) {
+          await route.fulfill({ status: 404, contentType: 'text/html', body: '<html><title>404 Not Found</title><body>Lost</body></html>' });
+          return;
+        }
+        await route.fulfill({ status: 200, contentType: 'text/html', body: '<html><title>Home</title><body><h1>Welcome</h1></body></html>' });
+      });
+      await page.goto('https://test-404-status.example/bad', { waitUntil: 'domcontentloaded' });
+      const f404 = await liveVm.captureFrame('404 frame');
+      assert.equal(f404.httpStatus, 404, 'Must capture HTTP 404 on main-frame document response');
+
+      await page.evaluate(() => window.history.pushState({}, '', '/spa-home'));
+      const fSpa = await liveVm.captureFrame('SPA pushState frame');
+      assert.equal(fSpa.httpStatus, undefined, 'Stale 404 httpStatus MUST NOT leak across SPA history.pushState URL change');
+
+      await page.goto('https://test-404-status.example/', { waitUntil: 'domcontentloaded' });
+      const f200 = await liveVm.captureFrame('200 frame');
+      assert.equal(f200.httpStatus, 200, 'Must capture HTTP 200 on homepage recovery');
+    } finally {
+      await liveVm.shutdown().catch(() => {});
+    }
+  } finally {
     globalThis.fetch = origFetch;
     cancelPendingWritesUnder(tmpDir);
     fs.rmSync(tmpDir, { recursive: true, force: true });
