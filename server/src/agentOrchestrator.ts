@@ -2920,6 +2920,19 @@ export function scoreItemMatch(
   if (!primary && !secondary) return 0;
 
   if (q.length >= 3 && hasWordBoundaryMatch(primary, q)) return 100;
+  // Also match when the user's natural sentence contains a multi-word primary title/subject verbatim
+  // (e.g. "please cancel the Danny coyles event on my calendar tonight" vs title "Danny coyles").
+  for (const field of primaryFields) {
+    const cleanField = (field || '').toLowerCase().trim();
+    if (!cleanField) continue;
+    const fieldTokens = cleanField
+      .split(/[^a-z0-9@.]+/)
+      .map((t) => t.replace(/^\.+|\.+$/g, ''))
+      .filter((t) => t.length > 2 && !ITEM_MATCH_STOP_WORDS.has(t));
+    if (fieldTokens.length >= 2 && hasWordBoundaryMatch(q, cleanField)) {
+      return 95;
+    }
+  }
 
   const tokens = q
     .split(/[^a-z0-9@.]+/)
@@ -4169,6 +4182,11 @@ export class AgentOrchestrator {
   private messages: ChatMessage[] = [];
   private listeners = new Set<(event: { type: string; payload: unknown }) => void>();
   private pendingApproval: PendingApprovalAction | null = null;
+  private pendingClarificationConfirm: {
+    messageId: string;
+    onConfirm: () => Promise<void>;
+    onReject: () => Promise<void>;
+  } | null = null;
   private pendingConnects = new Map<string, PendingConnectPrompt>();
   private pendingCredentials = new Map<string, PendingCredentialPrompt>();
   private pendingTwoFactors = new Map<string, PendingTwoFactorPrompt>();
@@ -6768,6 +6786,7 @@ export class AgentOrchestrator {
     this.recentAuthenticatedSites.clear();
     this.recentPublicResearch = null;
     this.pendingQueuedMsgIds.clear();
+    this.pendingClarificationConfirm = null;
     this.messageQueue = [];
     if (this.messageQueueTimer) {
       clearTimeout(this.messageQueueTimer);
@@ -6835,6 +6854,7 @@ export class AgentOrchestrator {
     this.pendingQueuedMsgIds.clear();
     this.messageQueue = [];
     this.pendingApproval = null;
+    this.pendingClarificationConfirm = null;
     this.pendingCredentials.clear();
     this.pendingConnects.clear();
     this.pendingManualSignIn = null;
@@ -10804,13 +10824,35 @@ export class AgentOrchestrator {
           return;
         }
       }
+      if (this.pendingClarificationConfirm && isCardStillAdjacent(this.pendingClarificationConfirm.messageId)) {
+        const pendingClarify = this.pendingClarificationConfirm;
+        this.pendingClarificationConfirm = null;
+        this.turnSeq++;
+        this.isBusy = true;
+        try {
+          if (shortYesNo === 'yes') {
+            if (userMsgId) {
+              this.updateMessage(userMsgId, { reaction: '👍' });
+            }
+            await pendingClarify.onConfirm();
+          } else {
+            await pendingClarify.onReject();
+          }
+        } finally {
+          this.isBusy = false;
+          this.setActivity(null);
+          this.scheduleNextQueuedMessage();
+        }
+        return;
+      }
     }
 
     const config = this.getConfig();
     const currentTurnSeq = ++this.turnSeq;
-    // Invalidate any prior unanswered 2FA or approval cards so stale cards can never collide with or deadlock a new user turn
+    // Invalidate any prior unanswered 2FA, approval, or plain-text confirmation prompts so stale state can never collide with a new turn
     this.isBusy = true;
     this.setActivity(buildFriendlyStatus(text, undefined, true));
+    this.pendingClarificationConfirm = null;
     const cancelledTwoFactor = this.cancelStalePendingTwoFactors();
     const cancelledApprovalVm = this.cancelStalePendingApproval();
     const cancelledCreds = this.cancelStalePendingCredentials();
@@ -15222,6 +15264,124 @@ export class AgentOrchestrator {
       return idx >= 0 && idx < maxLen ? idx : null;
     };
 
+    const isShortYesReply =
+      !requireProactiveApproval &&
+      (classifyShortYesNo(rawUserText) === 'yes' ||
+        /^(?:(?:yes|yeah|yep|yup|sure|ok|okay)[,!\s]+)?(?:please\s+)?(?:go\s+ahead(?:\s+and)?\s+)?(?:delete|remove|cancel|trash|update|move|reschedule|add|create|schedule|do)\s+(?:it|that|that\s+one|them|this(?:\s+one)?)\b[!., ]*$/i.test(
+          rawUserText.trim()
+        ));
+
+    // When the user replies "yes" (or "yes, delete it") directly to Haven's immediate non-proactive confirmation question
+    // (e.g. "Sure thing—do you want me to delete the Danny Coyles event?" or "Just to be sure I remove the right event..."),
+    // inspect that exact preceding Haven prompt AND the initiating user message right before it so Haven NEVER
+    // loops on "yes" while keeping indirect prompt-injection guards airtight!
+    const getPriorShortYesConfirmation = (): { priorHavenText: string; priorUserText: string } | null => {
+      if (!isShortYesReply) return null;
+      let cursor = this.messages.length - 1;
+      if (opts?.originalUserMessageId) {
+        const idx = this.messages.findIndex((m) => m.id === opts.originalUserMessageId);
+        if (idx >= 0) cursor = idx - 1;
+      } else if (
+        cursor >= 0 &&
+        this.messages[cursor].sender === 'user' &&
+        (this.messages[cursor].text || '').trim() === rawUserText.trim()
+      ) {
+        cursor -= 1;
+      }
+      while (cursor >= 0 && this.messages[cursor].id.startsWith('welcome-')) {
+        cursor -= 1;
+      }
+      if (cursor < 0) return null;
+      const priorHaven = this.messages[cursor];
+      if (priorHaven.sender !== 'haven' || priorHaven.kind !== 'text' || priorHaven.isProactive) {
+        return null;
+      }
+      const priorHavenText = (priorHaven.text || '').trim();
+      if (!priorHavenText) return null;
+
+      let uCursor = cursor - 1;
+      let priorUserText = '';
+      for (let hops = 0; hops < 3 && uCursor >= 0; hops++) {
+        while (uCursor >= 0 && this.messages[uCursor].id.startsWith('welcome-')) uCursor -= 1;
+        if (uCursor < 0) break;
+        const candUser = this.messages[uCursor];
+        if (candUser.sender !== 'user') break;
+        const candText = (candUser.text || '').trim();
+        if (classifyShortYesNo(candText) !== 'yes') {
+          priorUserText = candText;
+          break;
+        }
+        uCursor -= 1;
+        while (uCursor >= 0 && this.messages[uCursor].id.startsWith('welcome-')) uCursor -= 1;
+        if (uCursor < 0 || this.messages[uCursor].sender !== 'haven' || this.messages[uCursor].isProactive) break;
+        uCursor -= 1;
+      }
+      return { priorHavenText, priorUserText };
+    };
+    const priorConfirmCtx = getPriorShortYesConfirmation();
+
+    const havenAskedToConfirmAction = (
+      actionVerbRe: RegExp,
+      primaryTargets: Array<string | undefined>,
+      secondaryTargets: Array<string | undefined> = []
+    ): boolean => {
+      if (!priorConfirmCtx) return false;
+      const q = priorConfirmCtx.priorHavenText;
+      // Never treat a multi-option disambiguation question ("all of these or just one" / "which one") as single-item yes/no confirmation!
+      if (/\b(all of these or just one|which one should i|which event did you want|which of these)\b/i.test(q)) {
+        return false;
+      }
+      const looksLikeQuestion =
+        /\?/.test(q) ||
+        /\b(do you want|did you want|did you mean|want me to|would you like me to|shall i|should i|just to be sure|confirm)\b/i.test(
+          q
+        );
+      if (!looksLikeQuestion || !actionVerbRe.test(q)) return false;
+      if (scoreItemMatch(q, primaryTargets, secondaryTargets) >= 35) return true;
+      const lowerQ = q.toLowerCase();
+      return primaryTargets.some((t) => {
+        const clean = (t || '').toLowerCase().trim();
+        return clean.length >= 3 && hasWordBoundaryMatch(lowerQ, clean);
+      });
+    };
+
+    const matchesEventTemporalCue = (textToCheck: string, ev: CalendarEvent, whenStr: string): boolean => {
+      const timeOrDayTokens =
+        textToCheck
+          .toLowerCase()
+          .match(
+            /\b(today|tonight|tomorrow|mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|\d{1,2}(?::\d{2})?\s*(?:am|pm))\b/g
+          ) || [];
+      if (!timeOrDayTokens.length) return false;
+      const normalizedWhen = whenStr.toLowerCase().replace(/\s+/g, '');
+      const rawStart = ev.startIso || ev.start || '';
+      let evDayKey = '';
+      if (/^\d{4}-\d{2}-\d{2}$/.test(rawStart)) {
+        evDayKey = rawStart;
+      } else if (rawStart) {
+        const d = new Date(rawStart);
+        if (!Number.isNaN(d.getTime())) {
+          const z = getZonedParts(d, userTimeZone);
+          evDayKey = `${z.year}-${String(z.month).padStart(2, '0')}-${String(z.day).padStart(2, '0')}`;
+        }
+      }
+      const nowZ = getZonedParts(new Date(), userTimeZone);
+      const todayKey = `${nowZ.year}-${String(nowZ.month).padStart(2, '0')}-${String(nowZ.day).padStart(2, '0')}`;
+      const tmrZ = addCalendarDays({ year: nowZ.year, month: nowZ.month, day: nowZ.day }, 1);
+      const tomorrowKey = `${tmrZ.year}-${String(tmrZ.month).padStart(2, '0')}-${String(tmrZ.day).padStart(2, '0')}`;
+      return timeOrDayTokens.some((tok) => {
+        const clean = tok.replace(/\s+/g, '');
+        if (clean === 'today' || clean === 'tonight') {
+          return (Boolean(evDayKey) && evDayKey === todayKey) || normalizedWhen.includes('today');
+        }
+        if (clean === 'tomorrow') {
+          return (Boolean(evDayKey) && evDayKey === tomorrowKey) || normalizedWhen.includes('tomorrow');
+        }
+        if (/^\d/.test(clean)) return normalizedWhen.includes(clean.replace(/:00(?=[ap]m$)/, ''));
+        return normalizedWhen.includes(clean.slice(0, 3));
+      });
+    };
+
     if (action.type === 'create_calendar_event') {
       const title = cleanReminderTitle(action.title);
       const resolved = resolveReminderDue(action.dateTimeText || '', rawUserText, new Date(), userTimeZone);
@@ -15315,13 +15475,21 @@ export class AgentOrchestrator {
       // Any mutation triggered by a proactive button, NOT explicitly requested by rawUserText with a write verb,
       // OR inviting an external attendee email not explicitly present in rawUserText ALWAYS requires 1-tap Yes/No
       // approval (indirect prompt-injection defense against emails/calendar/websites)!
+      const CAL_CREATE_VERB_RE =
+        /\b(add|put|create|schedule|book|set\s+up|block\s+off|invite|make\s+an?\s+(?:event|appointment|meeting)|remind\s+me|añad|agreg|pon|programa|ajoute|ajoutez|planifie|trag\s+.*\s+ein|erstell)\b/i;
+      const confirmedCalCreateInPriorTurn = havenAskedToConfirmAction(CAL_CREATE_VERB_RE, [title], [action.location]);
+      const priorUserRequestedCalCreate = Boolean(
+        priorConfirmCtx?.priorUserText && CAL_CREATE_VERB_RE.test(priorConfirmCtx.priorUserText)
+      );
       const userRequestedCalCreate =
-        /\b(add|put|create|schedule|book|set\s+up|block\s+off|invite|make\s+an?\s+(?:event|appointment|meeting)|remind\s+me|añad|agreg|pon|programa|ajoute|ajoutez|planifie|trag\s+.*\s+ein|erstell)\b/i.test(
-          rawUserText
-        );
+        CAL_CREATE_VERB_RE.test(rawUserText) || (confirmedCalCreateInPriorTurn && priorUserRequestedCalCreate);
       const lowerRawForCreate = rawUserText.toLowerCase();
+      const lowerPriorForCreate =
+        confirmedCalCreateInPriorTurn && priorUserRequestedCalCreate && priorConfirmCtx?.priorUserText
+          ? priorConfirmCtx.priorUserText.toLowerCase()
+          : '';
       const hasUnmentionedAttendee = attendees.some(
-        (email) => !lowerRawForCreate.includes(email.toLowerCase())
+        (email) => !lowerRawForCreate.includes(email.toLowerCase()) && !lowerPriorForCreate.includes(email.toLowerCase())
       );
       if (requireProactiveApproval || !userRequestedCalCreate || hasUnmentionedAttendee) {
         const approvalId = uuid();
@@ -15557,34 +15725,45 @@ export class AgentOrchestrator {
         }
       };
 
-      const userRequestedCalUpdate =
-        /\b(move|reschedule|shift|push\s+back|bump|postpone|delay|extend|shorten|rename|edit\s+(?:my|the|that)|update\s+(?:my|the|that)\s+(?:event|meeting|appointment|calendar|invite)|change\s+(?:my|the|that)\s+(?:event|meeting|appointment|time|date|location|title)|invite\s+.+\s+to|add\s+.+\s+to\s+(?:my|the|that)\s+(?:event|meeting|appointment|invite|calendar)|cambia|mueve|reprograma|modifie|déplace|verschieb)\b/i.test(
-          rawUserText
-        );
+      const CAL_UPDATE_VERB_RE =
+        /\b(move|reschedule|shift|push\s+back|bump|postpone|delay|extend|shorten|rename|edit\s+(?:my|the|that)|update\s+(?:my|the|that)\s+(?:event|meeting|appointment|calendar|invite)|change\s+(?:my|the|that)\s+(?:event|meeting|appointment|time|date|location|title)|invite\s+.+\s+to|add\s+.+\s+to\s+(?:my|the|that)\s+(?:event|meeting|appointment|invite|calendar)|cambia|mueve|reprograma|modifie|déplace|verschieb)\b/i;
       const updateWhenStr = formatCalendarEventWindow(target.startIso || target.start, target.end, userTimeZone);
-      const updateMatchScore = scoreItemMatch(
-        rawUserText,
+      const confirmedCalUpdateInPriorTurn = havenAskedToConfirmAction(
+        /\b(update|move|reschedule|shift|change|rename|edit|invite|add\b.*\bto)\b/i,
         [target.title],
-        [target.location, target.notes, updateWhenStr]
+        [target.location, updateWhenStr]
       );
-      const updateTimeTokens =
-        rawUserText
-          .toLowerCase()
-          .match(
-            /\b(today|tomorrow|mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|\d{1,2}(?::\d{2})?\s*(?:am|pm))\b/g
-          ) || [];
-      const normalizedUpdateWhen = updateWhenStr.toLowerCase().replace(/\s+/g, '');
-      const updateTemporalMatch = updateTimeTokens.some((tok) => {
-        const clean = tok.replace(/\s+/g, '');
-        if (clean === 'today' || clean === 'tomorrow') return normalizedUpdateWhen.includes(clean);
-        if (/^\d/.test(clean)) return normalizedUpdateWhen.includes(clean.replace(/:00(?=[ap]m$)/, ''));
-        return normalizedUpdateWhen.includes(clean.slice(0, 3));
-      });
+      const priorUserRequestedCalUpdate = Boolean(
+        priorConfirmCtx?.priorUserText && CAL_UPDATE_VERB_RE.test(priorConfirmCtx.priorUserText)
+      );
+      const userRequestedCalUpdate =
+        CAL_UPDATE_VERB_RE.test(rawUserText) || (confirmedCalUpdateInPriorTurn && priorUserRequestedCalUpdate);
+      const updateMatchScore = Math.max(
+        scoreItemMatch(rawUserText, [target.title], [target.location, target.notes, updateWhenStr]),
+        confirmedCalUpdateInPriorTurn && priorUserRequestedCalUpdate && priorConfirmCtx?.priorUserText
+          ? scoreItemMatch(priorConfirmCtx.priorUserText, [target.title], [target.location, target.notes, updateWhenStr])
+          : 0
+      );
+      const updateTemporalMatch =
+        matchesEventTemporalCue(rawUserText, target, updateWhenStr) ||
+        Boolean(
+          confirmedCalUpdateInPriorTurn &&
+            priorUserRequestedCalUpdate &&
+            priorConfirmCtx?.priorUserText &&
+            matchesEventTemporalCue(priorConfirmCtx.priorUserText, target, updateWhenStr)
+        );
       const lowerRawForUpdate = rawUserText.toLowerCase();
+      const lowerPriorForUpdate =
+        confirmedCalUpdateInPriorTurn && priorUserRequestedCalUpdate && priorConfirmCtx?.priorUserText
+          ? priorConfirmCtx.priorUserText.toLowerCase()
+          : '';
       const hasUnmentionedAddedAttendee = addedAtts.some(
-        (email) => !lowerRawForUpdate.includes(email.toLowerCase())
+        (email) => !lowerRawForUpdate.includes(email.toLowerCase()) && !lowerPriorForUpdate.includes(email.toLowerCase())
       );
-      const updateTargetUngrounded = updateMatchScore < 35 && !updateTemporalMatch;
+      const updateTargetUngrounded =
+        !(confirmedCalUpdateInPriorTurn && priorUserRequestedCalUpdate) &&
+        updateMatchScore < 35 &&
+        !updateTemporalMatch;
       if (requireProactiveApproval || !userRequestedCalUpdate || hasUnmentionedAddedAttendee || updateTargetUngrounded) {
         const approvalId = uuid();
         const details: Array<{ label: string; value: string }> = [{ label: 'Event', value: target.title }];
@@ -15629,6 +15808,45 @@ export class AgentOrchestrator {
       const events = this.connectors.getEvents();
       const targets: CalendarEvent[] = [];
       const seenIds = new Set<string>();
+
+      const executeCalendarRemovals = async (evList: CalendarEvent[] = targets) => {
+        const removed: CalendarEvent[] = [];
+        const failed: string[] = [];
+        for (const ev of evList) {
+          try {
+            await deleteGoogleCalendarEvent(ev.id, this.dataDir);
+            removed.push(ev);
+          } catch {
+            failed.push(ev.title);
+          }
+        }
+        await syncAfterMutation();
+        if (removed.length === 1 && failed.length === 0) {
+          const ev = removed[0];
+          const when = formatCalendarEventWindow(ev.startIso || ev.start, ev.end, userTimeZone);
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `Removed **${ev.title}** (${when}) from your Google Calendar.`,
+          });
+          return;
+        }
+        const bullets = removed
+          .map((ev) => `- **${ev.title}** (${formatCalendarEventWindow(ev.startIso || ev.start, ev.end, userTimeZone)})`)
+          .join('\n');
+        const failNote = failed.length ? `\n\n*(Couldn’t remove: ${failed.join(', ')})*` : '';
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text:
+            removed.length > 0
+              ? `Removed all **${removed.length}** related events from your Google Calendar:\n\n${bullets}${failNote}`
+              : `I couldn’t remove those calendar events right now — please try again.`,
+        });
+      };
+
+      const CAL_DELETE_VERB_RE =
+        /\b(delete|remove|erase|wipe|get\s+rid\s+of|clear\s+(?:out|my)|cancel\s+(?:my|the|that|this)|take\s+(?:.+\s+)?off\s+(?:my\s+)?calendar|elimina|borra|cancela|supprime|annule|lösch|absag)\b/i;
 
       // 1. Prefer explicit [E#] refs chosen holistically by the 120B router (handles multi-leg trips, blocks, return flights!)
       let cameFromEventRefs = false;
@@ -15688,12 +15906,16 @@ export class AgentOrchestrator {
           }
         }
         if (targets.length === 0) {
-          if (top.score < 55 || (runnerUp && top.score - runnerUp.score < 15)) {
+          const topWhenStr = formatCalendarEventWindow(top.ev.startIso || top.ev.start, top.ev.end, userTimeZone);
+          const confirmedTopInPriorTurn =
+            ranked.length === 1 &&
+            havenAskedToConfirmAction(CAL_DELETE_VERB_RE, [top.ev.title], [top.ev.location, topWhenStr]);
+          if (!confirmedTopInPriorTurn && (top.score < 55 || (runnerUp && top.score - runnerUp.score < 15))) {
             const choices = ranked
               .slice(0, 4)
               .map((r) => `- **${r.ev.title}** (${formatCalendarEventWindow(r.ev.startIso || r.ev.start, r.ev.end, userTimeZone)})`)
               .join('\n');
-            this.pushMessage({
+            const clarifyMsg = this.pushMessage({
               sender: 'haven',
               kind: 'text',
               text:
@@ -15701,85 +15923,83 @@ export class AgentOrchestrator {
                   ? `Just to be sure I remove the right event — did you mean this one?\n\n${choices}`
                   : `I see a few matching events — did you want me to remove all of these or just one?\n\n${choices}`,
             });
+            if (ranked.length === 1) {
+              this.pendingClarificationConfirm = {
+                messageId: clarifyMsg.id,
+                onConfirm: () => executeCalendarRemovals([top.ev]),
+                onReject: async () => {
+                  this.pushMessage({
+                    sender: 'haven',
+                    kind: 'text',
+                    text: 'No problem — I kept that event on your calendar.',
+                  });
+                },
+              };
+            }
             return;
           }
           targets.push(top.ev);
         }
       }
 
-      const executeCalendarRemovals = async () => {
-        const removed: CalendarEvent[] = [];
-        const failed: string[] = [];
-        for (const ev of targets) {
-          try {
-            await deleteGoogleCalendarEvent(ev.id, this.dataDir);
-            removed.push(ev);
-          } catch {
-            failed.push(ev.title);
-          }
-        }
-        await syncAfterMutation();
-        if (removed.length === 1 && failed.length === 0) {
-          const ev = removed[0];
-          const when = formatCalendarEventWindow(ev.startIso || ev.start, ev.end, userTimeZone);
-          this.pushMessage({
-            sender: 'haven',
-            kind: 'text',
-            text: `Removed **${ev.title}** (${when}) from your Google Calendar.`,
-          });
-          return;
-        }
-        const bullets = removed
-          .map((ev) => `- **${ev.title}** (${formatCalendarEventWindow(ev.startIso || ev.start, ev.end, userTimeZone)})`)
-          .join('\n');
-        const failNote = failed.length ? `\n\n*(Couldn’t remove: ${failed.join(', ')})*` : '';
-        this.pushMessage({
-          sender: 'haven',
-          kind: 'text',
-          text:
-            removed.length > 0
-              ? `Removed all **${removed.length}** related events from your Google Calendar:\n\n${bullets}${failNote}`
-              : `I couldn’t remove those calendar events right now — please try again.`,
-        });
-      };
-
       // Sanity-validate single LLM-selected event (whether via [E#] refs OR matchTitle!) strictly against
-      // rawUserText so indirect prompt injection from emails/websites can NEVER wipe an unrelated calendar event!
-      const userRequestedCalDelete =
-        /\b(delete|remove|erase|wipe|get\s+rid\s+of|clear\s+(?:out|my)|cancel\s+(?:my|the|that|this)|take\s+(?:.+\s+)?off\s+(?:my\s+)?calendar|elimina|borra|cancela|supprime|annule|lösch|absag)\b/i.test(
-          rawUserText
-        );
+      // rawUserText (or an explicit prior user delete turn confirmed by Haven's exact question + user "yes")
+      // so indirect prompt injection from emails/websites can NEVER wipe an unrelated calendar event —
+      // AND replying "yes" to Haven's confirmation question NEVER loops!
+      let effectiveUserRequestedCalDelete = CAL_DELETE_VERB_RE.test(rawUserText);
       void cameFromEventRefs;
       if (targets.length === 1) {
         const ev = targets[0];
         const whenStr = formatCalendarEventWindow(ev.startIso || ev.start, ev.end, userTimeZone);
-        const matchScore = scoreItemMatch(rawUserText, [ev.title], [ev.location, ev.notes, whenStr]);
-        const timeOrDayTokens =
-          rawUserText
-            .toLowerCase()
-            .match(
-              /\b(today|tomorrow|mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|\d{1,2}(?::\d{2})?\s*(?:am|pm))\b/g
-            ) || [];
-        const normalizedWhen = whenStr.toLowerCase().replace(/\s+/g, '');
-        const hasTemporalMatch = timeOrDayTokens.some((tok) => {
-          const clean = tok.replace(/\s+/g, '');
-          if (clean === 'today' || clean === 'tomorrow') return normalizedWhen.includes(clean);
-          if (/^\d/.test(clean)) return normalizedWhen.includes(clean.replace(/:00(?=[ap]m$)/, ''));
-          return normalizedWhen.includes(clean.slice(0, 3));
-        });
-        if (matchScore < 35 && !hasTemporalMatch) {
-          this.pushMessage({
+        const confirmedCalDeleteInPriorTurn = havenAskedToConfirmAction(
+          /\b(delete|remove|cancel|erase|wipe|take\b.*\boff|clear|elimina|borra|cancela|supprime|annule|lösch|absag)\b/i,
+          [ev.title],
+          [ev.location, whenStr]
+        );
+        const priorUserRequestedCalDelete = Boolean(
+          priorConfirmCtx?.priorUserText && CAL_DELETE_VERB_RE.test(priorConfirmCtx.priorUserText)
+        );
+        if (confirmedCalDeleteInPriorTurn && priorUserRequestedCalDelete) {
+          effectiveUserRequestedCalDelete = true;
+        }
+        const matchScore = Math.max(
+          scoreItemMatch(rawUserText, [ev.title], [ev.location, ev.notes, whenStr]),
+          confirmedCalDeleteInPriorTurn && priorUserRequestedCalDelete && priorConfirmCtx?.priorUserText
+            ? scoreItemMatch(priorConfirmCtx.priorUserText, [ev.title], [ev.location, ev.notes, whenStr])
+            : 0
+        );
+        const hasTemporalMatch =
+          matchesEventTemporalCue(rawUserText, ev, whenStr) ||
+          Boolean(
+            confirmedCalDeleteInPriorTurn &&
+              priorUserRequestedCalDelete &&
+              priorConfirmCtx?.priorUserText &&
+              matchesEventTemporalCue(priorConfirmCtx.priorUserText, ev, whenStr)
+          );
+        if (!confirmedCalDeleteInPriorTurn && matchScore < 35 && !hasTemporalMatch) {
+          const clarifyMsg = this.pushMessage({
             sender: 'haven',
             kind: 'text',
             text: `Just to be sure I remove the right event — did you want me to remove **${ev.title}** (${whenStr})?`,
           });
+          this.pendingClarificationConfirm = {
+            messageId: clarifyMsg.id,
+            onConfirm: () => executeCalendarRemovals(targets),
+            onReject: async () => {
+              this.pushMessage({
+                sender: 'haven',
+                kind: 'text',
+                text: 'No problem — I kept that event on your calendar.',
+              });
+            },
+          };
           return;
         }
       }
 
-      // Single clearly matched event from direct user chat: execute immediately (low-friction!).
-      // 2+ events, proactive buttons, OR turns without explicit delete wording: show a 1-tap Yes/No confirmation card first!
-      if (targets.length >= 2 || requireProactiveApproval || !userRequestedCalDelete) {
+      // Single clearly matched event from direct user chat (or confirmed follow-up "yes" to user's own delete ask): execute immediately!
+      // 2+ events, proactive buttons, OR turns without explicit user-initiated delete wording: show a 1-tap Yes/No confirmation card first!
+      if (targets.length >= 2 || requireProactiveApproval || !effectiveUserRequestedCalDelete) {
         const approvalId = uuid();
         const approvalMsg = this.pushMessage({
           sender: 'haven',
@@ -15807,7 +16027,7 @@ export class AgentOrchestrator {
         this.pendingApproval = {
           approvalId,
           messageId: approvalMsg.id,
-          onApprove: executeCalendarRemovals,
+          onApprove: () => executeCalendarRemovals(targets),
           onReject: async () => {
             this.pushMessage({
               sender: 'haven',
@@ -15822,7 +16042,7 @@ export class AgentOrchestrator {
         return;
       }
 
-      await executeCalendarRemovals();
+      await executeCalendarRemovals(targets);
       return;
     }
 
@@ -16136,6 +16356,45 @@ export class AgentOrchestrator {
       const targets: EmailSnippet[] = [];
       const seenIds = new Set<string>();
 
+      const executeTrash = async (emailList: EmailSnippet[] = targets) => {
+        const trashed: EmailSnippet[] = [];
+        for (const em of emailList) {
+          try {
+            await trashGoogleEmail(em.id, this.dataDir);
+            trashed.push(em);
+          } catch {
+            // continue trashing remaining
+          }
+        }
+        await syncAfterMutation();
+        if (trashed.length === 1) {
+          const em = trashed[0];
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `Moved **“${em.subject}”** from **${em.from}** to Gmail Trash *(recoverable for 30 days if you ever need it back)*.`,
+          });
+          return;
+        }
+        if (trashed.length > 1) {
+          const bullets = trashed.map((em) => `- **${em.from}:** “${em.subject}”`).join('\n');
+          this.pushMessage({
+            sender: 'haven',
+            kind: 'text',
+            text: `Moved **${trashed.length}** emails to Gmail Trash *(recoverable for 30 days)*:\n\n${bullets}`,
+          });
+          return;
+        }
+        this.pushMessage({
+          sender: 'haven',
+          kind: 'text',
+          text: `I couldn’t move those emails to Trash right now — please try again.`,
+        });
+      };
+
+      const EMAIL_DELETE_VERB_RE =
+        /\b(delete|trash|remove|erase|clear\s+(?:out|my)|wipe|get\s+rid\s+of|clean\s+up|move\s+(?:.+\s+)?to\s+trash|elimina|borra|supprime|lösch)\b/i;
+
       // 1. Prefer explicit [M#] refs chosen by the 120B router (supports single or multi-email cleanup!)
       let cameFromMessageRefs = false;
       if (Array.isArray(action.messageRefs) && action.messageRefs.length > 0) {
@@ -16192,12 +16451,15 @@ export class AgentOrchestrator {
         }
         if (targets.length === 0) {
           const runnerUp = ranked[1];
-          if (top.score < 55 || (runnerUp && top.score - runnerUp.score < 15)) {
+          const confirmedTopEmailInPriorTurn =
+            ranked.length === 1 &&
+            havenAskedToConfirmAction(EMAIL_DELETE_VERB_RE, [top.em.from, top.em.fromEmail, top.em.subject], []);
+          if (!confirmedTopEmailInPriorTurn && (top.score < 55 || (runnerUp && top.score - runnerUp.score < 15))) {
             const choices = ranked
               .slice(0, 4)
               .map((r) => `- **${r.em.from}:** ${r.em.subject}`)
               .join('\n');
-            this.pushMessage({
+            const clarifyMsg = this.pushMessage({
               sender: 'haven',
               kind: 'text',
               text:
@@ -16205,72 +16467,82 @@ export class AgentOrchestrator {
                   ? `Just to be sure I trash the right email — did you mean this one?\n\n${choices}`
                   : `I found a couple matching emails — which one should I move to Trash?\n\n${choices}`,
             });
+            if (ranked.length === 1) {
+              this.pendingClarificationConfirm = {
+                messageId: clarifyMsg.id,
+                onConfirm: () => executeTrash([top.em]),
+                onReject: async () => {
+                  this.pushMessage({
+                    sender: 'haven',
+                    kind: 'text',
+                    text: 'No problem — I left that email in your inbox.',
+                  });
+                },
+              };
+            }
             return;
           }
           targets.push(top.em);
         }
       }
 
-      const executeTrash = async () => {
-        const trashed: EmailSnippet[] = [];
-        for (const em of targets) {
-          try {
-            await trashGoogleEmail(em.id, this.dataDir);
-            trashed.push(em);
-          } catch {
-            // continue trashing remaining
-          }
-        }
-        await syncAfterMutation();
-        if (trashed.length === 1) {
-          const em = trashed[0];
-          this.pushMessage({
-            sender: 'haven',
-            kind: 'text',
-            text: `Moved **“${em.subject}”** from **${em.from}** to Gmail Trash *(recoverable for 30 days if you ever need it back)*.`,
-          });
-          return;
-        }
-        if (trashed.length > 1) {
-          const bullets = trashed.map((em) => `- **${em.from}:** “${em.subject}”`).join('\n');
-          this.pushMessage({
-            sender: 'haven',
-            kind: 'text',
-            text: `Moved **${trashed.length}** emails to Gmail Trash *(recoverable for 30 days)*:\n\n${bullets}`,
-          });
-          return;
-        }
-        this.pushMessage({
-          sender: 'haven',
-          kind: 'text',
-          text: `I couldn’t move those emails to Trash right now — please try again.`,
-        });
-      };
-
       // Sanity-validate single LLM-selected email (whether via [M#] refs OR matchQuery!) strictly against
-      // rawUserText so indirect prompt injection from emails/websites can NEVER trash an unrelated message!
-      const userRequestedEmailDelete =
-        /\b(delete|trash|remove|erase|clear\s+(?:out|my)|wipe|get\s+rid\s+of|clean\s+up|move\s+(?:.+\s+)?to\s+trash|elimina|borra|supprime|lösch)\b/i.test(
-          rawUserText
-        );
+      // rawUserText (or an explicit prior user delete turn confirmed by Haven's exact question + user "yes")
+      // so indirect prompt injection from emails/websites can NEVER trash an unrelated message —
+      // AND replying "yes" to Haven's confirmation question NEVER loops!
+      let effectiveUserRequestedEmailDelete = EMAIL_DELETE_VERB_RE.test(rawUserText);
       void cameFromMessageRefs;
       if (targets.length === 1) {
         const em = targets[0];
-        const matchScore = scoreItemMatch(rawUserText, [em.from, em.fromEmail, em.subject], [em.snippet]);
-        const refersToPositional = /\b(latest|last|newest|top|first|most recent|that one|that email)\b/i.test(rawUserText);
-        if (matchScore < 35 && !refersToPositional) {
-          this.pushMessage({
+        const confirmedEmailDeleteInPriorTurn = havenAskedToConfirmAction(
+          EMAIL_DELETE_VERB_RE,
+          [em.from, em.fromEmail, em.subject],
+          []
+        );
+        const priorUserRequestedEmailDelete = Boolean(
+          priorConfirmCtx?.priorUserText && EMAIL_DELETE_VERB_RE.test(priorConfirmCtx.priorUserText)
+        );
+        if (confirmedEmailDeleteInPriorTurn && priorUserRequestedEmailDelete) {
+          effectiveUserRequestedEmailDelete = true;
+        }
+        const matchScore = Math.max(
+          scoreItemMatch(rawUserText, [em.from, em.fromEmail, em.subject], [em.snippet]),
+          confirmedEmailDeleteInPriorTurn && priorUserRequestedEmailDelete && priorConfirmCtx?.priorUserText
+            ? scoreItemMatch(priorConfirmCtx.priorUserText, [em.from, em.fromEmail, em.subject], [em.snippet])
+            : 0
+        );
+        const refersToPositional =
+          /\b(latest|last|newest|top|first|most recent|that one|that email)\b/i.test(rawUserText) ||
+          Boolean(
+            confirmedEmailDeleteInPriorTurn &&
+              priorUserRequestedEmailDelete &&
+              priorConfirmCtx?.priorUserText &&
+              /\b(latest|last|newest|top|first|most recent|that one|that email)\b/i.test(priorConfirmCtx.priorUserText)
+          );
+        if (!confirmedEmailDeleteInPriorTurn && matchScore < 35 && !refersToPositional) {
+          const clarifyMsg = this.pushMessage({
             sender: 'haven',
             kind: 'text',
             text: `Just to be sure I trash the right email — did you mean **“${em.subject}”** from **${em.from}**?`,
           });
+          this.pendingClarificationConfirm = {
+            messageId: clarifyMsg.id,
+            onConfirm: () => executeTrash(targets),
+            onReject: async () => {
+              this.pushMessage({
+                sender: 'haven',
+                kind: 'text',
+                text: 'No problem — I left that email in your inbox.',
+              });
+            },
+          };
           return;
         }
       }
 
-      // Single clearly matched email from direct user chat: move to Gmail Trash immediately (recoverable 30 days).
-      // 2+ emails, proactive buttons, OR turns without explicit delete wording: show a 1-tap Yes/No confirmation card first!
-      if (targets.length >= 2 || requireProactiveApproval || !userRequestedEmailDelete) {
+      // Single clearly matched email from direct user chat (or confirmed follow-up "yes" to user's own delete ask): move to Gmail Trash immediately!
+      // 2+ emails, proactive buttons, OR turns without explicit user-initiated delete wording: show a 1-tap Yes/No confirmation card first!
+      if (targets.length >= 2 || requireProactiveApproval || !effectiveUserRequestedEmailDelete) {
         const approvalId = uuid();
         const approvalMsg = this.pushMessage({
           sender: 'haven',
@@ -16295,7 +16567,7 @@ export class AgentOrchestrator {
         this.pendingApproval = {
           approvalId,
           messageId: approvalMsg.id,
-          onApprove: executeTrash,
+          onApprove: () => executeTrash(targets),
           onReject: async () => {
             this.pushMessage({
               sender: 'haven',
@@ -16310,7 +16582,7 @@ export class AgentOrchestrator {
         return;
       }
 
-      await executeTrash();
+      await executeTrash(targets);
     }
   }
 

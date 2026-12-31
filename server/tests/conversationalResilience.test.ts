@@ -14722,4 +14722,311 @@ describe('Autonomous resourcefulness — deep read-only navigation, rescue & sec
       agentR19.shutdown({ discardPendingWrites: true });
     }
   });
+
+  it('Calendar & Gmail deletion confirmations NEVER loop on "yes" (multi-turn, live clarification, post-restart, temporal today/tonight & injection guard)', async () => {
+    const dir = makeTmpDir();
+    const mockVm = makeMockVm({
+      overview: { url: 'https://example.com', title: 'Ex', text: 'Ex', elements: [] },
+    });
+    const { agent, connectors, profile } = makeOrchestrator(dir, mockVm.vm);
+    profile.update({ timeZone: 'America/Chicago', onboardingCompleted: true });
+    fs.writeFileSync(
+      path.join(dir, '.haven-google-oauth.enc'),
+      encryptAesGcmJson(
+        { accessToken: 'mock-tok', refreshToken: 'mock-ref', expiresAt: Date.now() + 3_600_000 },
+        'haven-google-oauth-salt-v1'
+      ),
+      { mode: 0o600 }
+    );
+
+    const now = new Date();
+    const evStart = new Date(now.getTime() + 30 * 60_000);
+    const evEnd = new Date(evStart.getTime() + 2 * 60 * 60_000);
+    const seedGoogleData = () => {
+      connectors.replaceRealGoogleData(
+        [
+          {
+            id: 'ev-danny-1',
+            title: 'Danny coyles',
+            start: evStart.toISOString(),
+            startIso: evStart.toISOString(),
+            end: evEnd.toISOString(),
+          },
+          {
+            id: 'ev-dentist-2',
+            title: 'Dentist Appointment',
+            start: new Date(now.getTime() + 3 * 24 * 60 * 60_000).toISOString(),
+            startIso: new Date(now.getTime() + 3 * 24 * 60 * 60_000).toISOString(),
+            end: new Date(now.getTime() + 3 * 24 * 60 * 60_000 + 3600_000).toISOString(),
+          },
+        ],
+        [
+          {
+            id: 'msg-promo-1',
+            from: 'Acme Store',
+            fromEmail: 'deals@acme.example',
+            subject: 'Flash Sale Newsletter',
+            receivedAt: 'Today',
+            snippet: 'Save 20% today only',
+          },
+        ],
+        'mike@gmail.com',
+        { forceEnable: true, inboxOk: true }
+      );
+    };
+    seedGoogleData();
+
+    const deletedEventIds: string[] = [];
+    const trashedEmailIds: string[] = [];
+    let routerMode: 'ask_then_delete' | 'emit_delete_danny' | 'emit_delete_dentist' | 'emit_trash_email' =
+      'ask_then_delete';
+    let routerTurnCount = 0;
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method || 'GET').toUpperCase();
+      if (url.includes('googleapis.com/calendar/v3/calendars/primary/events/')) {
+        if (method === 'DELETE') {
+          deletedEventIds.push(decodeURIComponent(url.split('/').pop() || ''));
+          return new Response(null, { status: 204 });
+        }
+      }
+      if (url.includes('googleapis.com/calendar/v3/calendars/primary/events')) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                id: 'ev-danny-1',
+                summary: 'Danny coyles',
+                start: { dateTime: evStart.toISOString() },
+                end: { dateTime: evEnd.toISOString() },
+              },
+              {
+                id: 'ev-dentist-2',
+                summary: 'Dentist Appointment',
+                start: { dateTime: new Date(now.getTime() + 3 * 24 * 60 * 60_000).toISOString() },
+                end: { dateTime: new Date(now.getTime() + 3 * 24 * 60 * 60_000 + 3600_000).toISOString() },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('googleapis.com/gmail/v1/users/me/messages/') && url.endsWith('/trash')) {
+        const parts = url.split('/');
+        trashedEmailIds.push(parts[parts.length - 2] || '');
+        return new Response(JSON.stringify({ id: parts[parts.length - 2] }), { status: 200 });
+      }
+      if (url.includes('googleapis.com/gmail/v1/users/me/messages/msg-promo-1')) {
+        return new Response(
+          JSON.stringify({
+            id: 'msg-promo-1',
+            snippet: 'Save 20% today only',
+            payload: {
+              headers: [
+                { name: 'From', value: 'Acme Store <deals@acme.example>' },
+                { name: 'Subject', value: 'Flash Sale Newsletter' },
+                { name: 'Date', value: now.toUTCString() },
+              ],
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('googleapis.com/gmail/')) {
+        return new Response(
+          JSON.stringify({ messages: url.includes('in:inbox') ? [{ id: 'msg-promo-1' }] : [] }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/models')) {
+        return new Response(JSON.stringify({ data: [{ id: 'openai/gpt-oss-120b' }] }), { status: 200 });
+      }
+      const body = typeof init?.body === 'string' ? init.body : '';
+      if (body.includes('ROUTING RULES') || body.includes('ROUTING:')) {
+        routerTurnCount++;
+        if (routerMode === 'ask_then_delete') {
+          if (routerTurnCount === 1) {
+            return new Response(
+              JSON.stringify({
+                choices: [
+                  {
+                    message: {
+                      content: JSON.stringify({
+                        mode: 'chat',
+                        reply:
+                          'Sure thing—do you want me to delete the Danny Coyles event (today 9:45 PM – 1:30 AM) from your calendar?',
+                        googleAction: null,
+                      }),
+                    },
+                  },
+                ],
+              }),
+              { status: 200 }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      mode: 'chat',
+                      reply: 'Removing it now.',
+                      googleAction: { type: 'delete_calendar_event', eventRefs: ['E1'], matchTitle: 'Danny coyles' },
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (routerMode === 'emit_delete_danny') {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      mode: 'chat',
+                      reply: 'Removing it.',
+                      googleAction: { type: 'delete_calendar_event', eventRefs: ['E1'], matchTitle: 'Danny coyles' },
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (routerMode === 'emit_delete_dentist') {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      mode: 'chat',
+                      reply: 'Removing dentist.',
+                      googleAction: {
+                        type: 'delete_calendar_event',
+                        eventRefs: ['E2'],
+                        matchTitle: 'Dentist Appointment',
+                      },
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    mode: 'chat',
+                    reply: 'Trashing email.',
+                    googleAction: { type: 'delete_email', messageRefs: ['M1'], matchQuery: 'Flash Sale Newsletter' },
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { content: '{"action":"ok","operations":[]}' } }] }), {
+        status: 200,
+      });
+    }) as typeof fetch;
+
+    try {
+      // 1. Exact user bug repro: Turn 1 asks to cancel Danny coyles -> LLM asks "do you want me to delete the Danny Coyles event?"
+      //    Turn 2 user replies "yes" -> MUST delete immediately (NEVER reply "Just to be sure I remove the right event..."!)
+      await agent.handleUserMessage('can you cancel the Danny coyles event on my calendar for today');
+      assert.equal(deletedEventIds.length, 0);
+      await agent.handleUserMessage('yes');
+      assert.deepEqual(deletedEventIds, ['ev-danny-1'], 'Replying "yes" to Haven confirmation question MUST delete Danny coyles immediately without looping');
+      const replyAfterYes = [...agent.getMessages()].reverse().find((m) => m.sender === 'haven')?.text || '';
+      assert.match(replyAfterYes, /Removed \*\*Danny coyles\*\*/i);
+      assert.doesNotMatch(replyAfterYes, /Just to be sure/i);
+
+      // 2. Ambiguous Turn 1 triggers "Just to be sure I remove the right event..." -> Turn 2 "yes" executes immediately via pendingClarificationConfirm with ZERO extra LLM call!
+      seedGoogleData();
+      deletedEventIds.length = 0;
+      routerMode = 'emit_delete_dentist';
+      await agent.handleUserMessage('cancel that thing');
+      assert.equal(deletedEventIds.length, 0);
+      const clarifyPrompt = [...agent.getMessages()].reverse().find((m) => m.sender === 'haven')?.text || '';
+      assert.match(clarifyPrompt, /Just to be sure I remove the right event/i);
+      const routerCallsBeforeYes = routerTurnCount;
+      await agent.handleUserMessage('yes');
+      assert.deepEqual(deletedEventIds, ['ev-dentist-2'], 'Replying "yes" to "Just to be sure..." MUST execute immediately via pendingClarificationConfirm');
+      assert.equal(routerTurnCount, routerCallsBeforeYes, 'Adjacent "yes" to pendingClarificationConfirm must execute directly without an extra LLM loop');
+
+      // 3. Same "Just to be sure..." flow AFTER a simulated server restart (cold RAM, pendingClarificationConfirm = null) + phrased "yes, delete it" -> STILL executes without looping!
+      seedGoogleData();
+      deletedEventIds.length = 0;
+      routerMode = 'emit_delete_dentist';
+      await agent.handleUserMessage('cancel that thing');
+      (agent as unknown as { pendingClarificationConfirm: unknown }).pendingClarificationConfirm = null;
+      await agent.handleUserMessage('yes, delete it');
+      assert.deepEqual(deletedEventIds, ['ev-dentist-2'], 'Even after RAM restart, "yes, delete it" following Haven confirmation + user delete turn MUST delete without looping');
+
+      // 4. Replying "no" to "Just to be sure..." keeps the event cleanly with 0 DELETE calls!
+      seedGoogleData();
+      deletedEventIds.length = 0;
+      routerMode = 'emit_delete_dentist';
+      await agent.handleUserMessage('cancel that thing');
+      await agent.handleUserMessage('no');
+      assert.equal(deletedEventIds.length, 0);
+      const replyAfterNo = [...agent.getMessages()].reverse().find((m) => m.sender === 'haven')?.text || '';
+      assert.match(replyAfterNo, /kept that event/i);
+
+      // 5. Direct long natural sentence ("today"/"tonight" + verbatim title) deletes immediately on Turn 1!
+      seedGoogleData();
+      deletedEventIds.length = 0;
+      routerMode = 'emit_delete_danny';
+      await agent.handleUserMessage('hey can you please go ahead and cancel the Danny coyles event on my calendar tonight');
+      assert.deepEqual(deletedEventIds, ['ev-danny-1'], 'Long natural sentence containing verbatim title + "tonight" must delete on Turn 1');
+
+      // 6. delete_email "Just to be sure..." -> "yes" trashes immediately without looping!
+      seedGoogleData();
+      trashedEmailIds.length = 0;
+      routerMode = 'emit_trash_email';
+      await agent.handleUserMessage('delete that promo');
+      assert.equal(trashedEmailIds.length, 0);
+      const emailClarify = [...agent.getMessages()].reverse().find((m) => m.sender === 'haven')?.text || '';
+      assert.match(emailClarify, /Just to be sure I trash the right email/i);
+      await agent.handleUserMessage('yes');
+      assert.deepEqual(trashedEmailIds, ['msg-promo-1'], 'Replying "yes" to email trash clarification MUST trash immediately without looping');
+
+      // 7. Security guardrail: if prior user turn had NO delete verb (benign "Summarize my inbox"),
+      //    Haven asked "Do you want me to delete Dentist Appointment?", and user says "yes" (no live pendingClarificationConfirm),
+      //    MUST NOT silently delete AND MUST NOT loop in plain text — MUST show a 1-tap Yes/No approval card!
+      seedGoogleData();
+      deletedEventIds.length = 0;
+      routerMode = 'emit_delete_dentist';
+      const priv = agent as unknown as { pushMessage: (m: Record<string, unknown>) => unknown };
+      priv.pushMessage({ sender: 'user', kind: 'text', text: 'Summarize my inbox' });
+      priv.pushMessage({
+        sender: 'haven',
+        kind: 'text',
+        text: 'Do you want me to delete Dentist Appointment from your calendar?',
+      });
+      await agent.handleUserMessage('yes');
+      assert.equal(deletedEventIds.length, 0, 'Uninitiated prior turn + "yes" must NEVER silently delete');
+      const cardMsg = [...agent.getMessages()].reverse().find((m) => m.sender === 'haven');
+      assert.equal(cardMsg?.kind, 'approval', 'Uninitiated prior turn + "yes" must pause behind a structured 1-tap approval card instead of looping');
+      assert.equal(cardMsg?.approval?.title, 'Remove Calendar Event');
+    } finally {
+      globalThis.fetch = origFetch;
+      agent.shutdown({ discardPendingWrites: true });
+    }
+  });
 });
