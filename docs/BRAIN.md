@@ -130,9 +130,10 @@
 ## 6. Live Auto-Synced State
 
 <!-- AUTO-SYNC:START -->
-> Auto-synced from git on `feat/deep-browser-research` (`13423ad`, 2026-12-11) via `scripts/sync-brain.mjs`.
+> Auto-synced from git on `fix/verified-proactive-research` (`15fc421`, 2026-12-11) via `scripts/sync-brain.mjs`.
 
 ### Recent Shipped Commits (All Tracks)
+- `15fc421` (2026-12-11) — Skip ungrounded post-turn reflection after live browser & direct-link turns _[docs, server]_
 - `13423ad` (2026-12-11) — Preserve explicit citation-grounded parallelGroq prices and prioritize priced listings _[docs, server, tests]_
 - `423ab54` (2026-12-10) — Ground parallelGroq synthesis, strip truncated/looped links, and add ordinal + year-veto direct-link matching _[docs, server, tests]_
 - `c3432f6` (2026-12-10) — Harden multi-site browser research, direct-link resolution, and anti-truncation synthesis _[browser-worker, docs, server, tests]_
@@ -147,7 +148,6 @@
 - `739f2d1` (2026-12-09) — Harden multi-source web persistence, Cloudflare auto-pivot, and Groq 400 tool_use_failed recovery _[docs, server-brain, server, tests]_
 - `037dfab` (2026-12-09) — Refine Goals & Ideas side-menu views, chat-first goal sheet, better groupings, and single big-avatar Haven Hub _[client, docs, server-brain, server]_
 - `d538b1f` (2026-12-09) — Haven Hub v2 polish: plain-text goals, relevant ideas, approvals history, conversational How I Think _[client, docs, server-brain, server]_
-- `570b20e` (2026-12-09) — Add secure self-service password reset, 1-tap reset links, and owner reset codes _[client, server, tests]_
 
 ### Live Codebase Inventory (Tracked / Staged)
 - **Server (`server/src/`, 24):** `activityStore.ts`, `agentOrchestrator.ts`, `brainStore.ts`, `browserDriver.ts`, `citations.ts`, `connectors.ts`, `conversationCompactor.ts`, `cryptoHelper.ts`, `feedbackStore.ts`, `ideasEngine.ts`, `index.ts`, `linkSafety.ts`, `llmProviders.ts`, `locationService.ts`, `memoryStore.ts`, `passwordResetEmail.ts`, `profileStore.ts`, `pushService.ts`, `realIntegrations.ts`, `timeUtils.ts`, `types.ts`, `vault.ts`, `vmManager.ts`, `workspaceManager.ts`

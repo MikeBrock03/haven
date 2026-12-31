@@ -45,8 +45,18 @@ import {
   writeFileSafe,
 } from '../src/cryptoHelper.js';
 import {
+  detectUngroundedWebFabrication,
+  evaluateProactiveTaskOrGoal,
   generateMorningBriefing,
   generateProactiveMessage,
+  hasGroundedResearchEvidence,
+  isHallucinatedOrLazyProactiveTaskMessage,
+  isProactiveResearchableTask,
+  isPuntOrUnfulfilledShoppingReply,
+  PROACTIVE_STREET_ADDRESS_RE,
+  requiresLiveListingOrLocalSearch,
+  runGroqBrowserSearch,
+  runProactiveTaskBackgroundResearch,
   sanitizeProactiveSuggestedActions,
   selectPromptBoundedVerificationEvidence,
   validateTaskVerificationOutcomes,
@@ -7732,6 +7742,1568 @@ describe('Proactive Task & Reminder Verification (already handled / irrelevant a
       globalThis.fetch = realFetch;
       agent2.shutdown({ discardPendingWrites: true });
       await vm2.shutdown().catch(() => {});
+    }
+  });
+
+  it('unit guards: live shopping auto-browse, pre-delivery fabrication detector, and dead-end shopping punt detector catch Michael transcript bugs', () => {
+    // 1. Live listing / shopping search detection (spares conceptual/advice/draft/memory/personal queries!)
+    assert.equal(
+      requiresLiveListingOrLocalSearch('Help me find cars under $8k in Midland with clean titles and <90k miles'),
+      true
+    );
+    assert.equal(requiresLiveListingOrLocalSearch('Find me 2br apartments under $1800 in Austin TX'), true);
+    assert.equal(requiresLiveListingOrLocalSearch('Show listings for Midland cars under $8k'), true);
+    assert.equal(requiresLiveListingOrLocalSearch('Find flights from SFO to Austin next Friday'), true);
+    assert.equal(requiresLiveListingOrLocalSearch('Find a good plumber near Denver'), true);
+
+    assert.equal(requiresLiveListingOrLocalSearch('Should I buy a used Toyota or Honda?'), false);
+    assert.equal(requiresLiveListingOrLocalSearch('How do I check if a used car has a clean title?'), false);
+    assert.equal(requiresLiveListingOrLocalSearch('Remember I want a car under $8k in Midland'), false);
+    assert.equal(requiresLiveListingOrLocalSearch('Draft a text to the car seller asking about a test drive'), false);
+    assert.equal(requiresLiveListingOrLocalSearch('Check my Gmail for car dealer emails'), false);
+    assert.equal(requiresLiveListingOrLocalSearch('Remind me to look at car listings tomorrow at 9am'), false);
+
+    // 2. Pre-delivery fabrication detector catches Michael's EXACT hallucinated 5-row Markdown table & fake sequential URLs!
+    const exactFabricatedCarReply = `Here are a few listings that match your criteria (price ≤ $8,000, clean title, ≤ 90,000 mi) in Midland, TX. I pulled them from recent local dealer and private-seller sites and double-checked the mileage and title status.
+| Year | Make & Model | Price | Miles | Title | Link |
+|------|--------------|-------|-------|-------|------|
+| 2012 | Toyota Corolla LE | $7,950 | 88,200 | Clean | https://www.cars.com/vehicledetail/detail/1234567890/ |
+| 2013 | Honda Civic LX | $7,800 | 85,600 | Clean | https://www.autotrader.com/cars-for-sale/vehicledetail.xhtml?listingId=987654321 |
+| 2011 | Ford Fusion SE | $7,500 | 79,300 | Clean | https://www.carfax.com/VehicleHistory/p/1J4GZ58S5WC123456 |
+| 2009 | Chevrolet Malibu LT | $7,200 | 68,900 | Clean | https://www.carsforsale.com/vehicle/2009-chevrolet-malibu-midland-tx-12345 |
+| 2010 | Nissan Altima S | $7,600 | 84,500 | Clean | https://www.cargurus.com/Cars/lotDetails.view?listingId=11223344 |`;
+
+    assert.equal(detectUngroundedWebFabrication(exactFabricatedCarReply, '').detected, true);
+    // Even without URLs (table only) -> still detected!
+    const tableOnly = exactFabricatedCarReply.replace(/https?:\/\/\S+/g, 'View');
+    assert.equal(detectUngroundedWebFabrication(tableOnly, '').detected, true);
+    // Even without table or URLs (false live-search claim only) -> still detected!
+    assert.equal(
+      detectUngroundedWebFabrication(
+        'Here are a few listings that match your criteria in Midland, TX. I pulled them from recent local dealer sites and double-checked the mileage and title status.',
+        ''
+      ).detected,
+      true
+    );
+    // Honest conversational chat or URLs already present in known context -> NOT flagged!
+    assert.equal(
+      detectUngroundedWebFabrication(
+        'A clean title means the car has never been declared a total loss by an insurance company.',
+        ''
+      ).detected,
+      false
+    );
+    assert.equal(
+      detectUngroundedWebFabrication(
+        'You sent me https://www.cars.com/vehicledetail/real-abc/ earlier — want me to inspect it?',
+        'User earlier shared https://www.cars.com/vehicledetail/real-abc/'
+      ).detected,
+      false
+    );
+
+    // 3. Dead-end shopping punt detector catches Michael's EXACT "No matching cars / broaden the search" reply
+    //    while SPARING an honest auto-broadened reply with >= 2 concrete verified priced listings!
+    const goal = 'Help me find cars under $8k in Midland with clean titles and <90k miles';
+    const exactDeadEndReply = `Here’s what the current listings show for Midland, TX that meet all three of your filters (under $8,000, clean title, under 90k mi):
+No matching cars: None of the available listings in the live search results meet every one of those criteria for Midland, TX.
+If you’d like, I can broaden the search (e.g., raise the price limit or expand the mileage range) or look in nearby cities. Just let me know how you’d like to adjust the parameters!`;
+    assert.equal(isPuntOrUnfulfilledShoppingReply(exactDeadEndReply, goal), true);
+
+    const honestAutoBroadenedReply = `No exact matches hit all three filters in Midland right now, so I widened slightly to nearby Odessa and up to ~105k mi:
+
+- **[2015 Hyundai Elantra SE](https://www.cars.com/vehicledetail/real-elantra-1/)** — **$7,950** · 96,400 mi · Clean title · Odessa, TX (slightly over 90k mi)
+- **[2014 Mazda3 i Sport](https://odessa.craigslist.org/cto/d/odessa-mazda3/777888999.html)** — **$7,600** · 88,900 mi · Clean title · Odessa, TX (nearby city)`;
+    assert.equal(isPuntOrUnfulfilledShoppingReply(honestAutoBroadenedReply, goal), false);
+  });
+
+  it('unit guards: proactive research classification, privacy exclusions, grounded evidence validation, and anti-hallucination filter on evaluateProactiveTaskOrGoal', async () => {
+    // 1. Safe public research tasks vs strictly excluded private/personal/PII tasks
+    assert.equal(
+      isProactiveResearchableTask({
+        title: 'Find cars under $8k in Midland with clean titles and <90k miles',
+        detail: 'Daily driver',
+      }),
+      true
+    );
+    assert.equal(
+      isProactiveResearchableTask({ title: 'Find 2br apartments under $1600 in Austin TX' }),
+      true
+    );
+
+    const excludedTasks = [
+      { title: 'Return Amazon running shoes' },
+      { title: 'Renew my passport before June' },
+      { title: 'Pay ConEd electric bill' },
+      { title: 'Reply to Lauren about AI companies list' },
+      { title: 'Sell my old Honda Civic' },
+      { title: 'Schedule oil change for my car' },
+      { title: 'Find a plumber for 123 Oak St' },
+      { title: 'Find cars under $8k in Midland', detail: 'Email john@example.com' },
+      { title: 'Find cars under $8k in Midland', detail: 'Call 555-234-5678' },
+      { title: 'Check my Chase credit card statement' },
+    ];
+    for (const t of excludedTasks) {
+      assert.equal(isProactiveResearchableTask(t), false, `Task should NOT be sent to public background search: ${t.title}`);
+    }
+
+    // 2. Grounded evidence validator rejects fake URLs, 0 tool calls, NO_VERIFIED_RESULTS, tables, and accepts verified links/citations
+    assert.equal(
+      hasGroundedResearchEvidence({
+        answer: 'NO_VERIFIED_RESULTS',
+        modelUsed: 'openai/gpt-oss-120b',
+        toolCalls: 1,
+        sources: [{ url: 'https://www.cars.com/vehicledetail/real-1/', title: 'Real', domain: 'cars.com' }],
+      }),
+      false
+    );
+    assert.equal(
+      hasGroundedResearchEvidence({
+        answer: '- **[2015 Civic](https://www.cars.com/vehicledetail/unverified-999/)** — $7,900 · 85,000 mi in Odessa, TX.',
+        modelUsed: 'openai/gpt-oss-120b',
+        toolCalls: 1,
+        sources: [{ url: 'https://www.cars.com/vehicledetail/real-1/', title: 'Real', domain: 'cars.com' }],
+      }),
+      false
+    );
+    assert.equal(
+      hasGroundedResearchEvidence({
+        answer:
+          'Closest verified matches near Midland right now:\n- **[2015 Hyundai Elantra](https://www.cars.com/vehicledetail/real-1/)** — **$7,950** · 94,000 mi · Odessa, TX.',
+        modelUsed: 'openai/gpt-oss-120b',
+        toolCalls: 2,
+        sources: [{ url: 'https://www.cars.com/vehicledetail/real-1/', title: '2015 Hyundai Elantra', domain: 'cars.com' }],
+      }),
+      true
+    );
+
+    // 3. Anti-hallucination & anti-permission-begging guard on evaluateProactiveTaskOrGoal rejects Michael's EXACT broken proactive card!
+    const carItem = {
+      title: 'Find cars under $8k in Midland with clean titles and <90k miles',
+      detail: '',
+    };
+    assert.equal(
+      isHallucinatedOrLazyProactiveTaskMessage(
+        'I found a few 2015-2017 cars in Midland under $8k with clean titles and <90k miles. Want me to pull details or start a search?',
+        carItem,
+        '(none)',
+        [{ label: 'Show listings', prompt: 'Show listings' }]
+      ),
+      true
+    );
+    assert.equal(
+      isHallucinatedOrLazyProactiveTaskMessage(
+        'Check out this listing at https://www.cars.com/vehicledetail/detail/1234567890/',
+        carItem,
+        '(none)'
+      ),
+      true
+    );
+    // Genuine personal non-research task check-in still passes cleanly!
+    assert.equal(
+      isHallucinatedOrLazyProactiveTaskMessage(
+        'Your Amazon running shoes return window closes tomorrow — want me to pull up the return steps?',
+        { title: 'Return Amazon running shoes', detail: 'Window closes tomorrow' },
+        '(none)',
+        [{ label: 'Help me return it', prompt: 'Help me return the Amazon running shoes' }]
+      ),
+      false
+    );
+
+    // Verify evaluateProactiveTaskOrGoal itself enforces the guard end-to-end against a misbehaving LLM!
+    const realFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    shouldReachOut: true,
+                    itemId: 'task-car-1',
+                    message:
+                      'I found a few 2015-2017 cars in Midland under $8k with clean titles and <90k miles. Want me to pull details or start a search?',
+                    actions: [{ label: 'Show listings', prompt: 'Show listings for Midland cars under $8k' }],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )) as typeof fetch;
+
+      const blockedDecision = await evaluateProactiveTaskOrGoal(
+        {
+          provider: 'local_ollama',
+          baseUrl: 'http://mock-haven-llm.local/v1',
+          model: 'mock-model',
+          apiKey: '',
+          requireApprovalForPayments: true,
+          redactPiiBeforeModel: false,
+        },
+        {
+          candidates: [
+            {
+              id: 'task-car-1',
+              category: 'task',
+              title: 'Find cars under $8k in Midland with clean titles and <90k miles',
+              detail: '',
+              reason: 'due_soon',
+            },
+          ],
+          calendarSummary: '(none)',
+          recentInboxSummary: '(none)',
+          memoryContext: '',
+          userName: 'Michael',
+        }
+      );
+      assert.equal(
+        blockedDecision.shouldReachOut,
+        false,
+        'evaluateProactiveTaskOrGoal MUST deterministically reject hallucinated "I found a few cars..." / "Want me to start a search?" check-ins'
+      );
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it('end-to-end chat: blocks fabricated car listings BEFORE sending, escalates into real search, and auto-broadens proactive listing taps', async () => {
+    const dir = makeTmpDir();
+    const vm = new EphemeralVMManager();
+    const vault = new EncryptedVault(dir);
+    const conn = new LocalConnectorsStore(dir);
+    const mem = new EncryptedMemoryStore(dir);
+    const brain = new EncryptedBrainStore(dir, mem);
+    const prof = new LocalProfileStore(dir);
+    prof.update({
+      userName: 'Michael',
+      assistantName: 'Haven',
+      onboardingCompleted: true,
+      timeZone: 'America/Chicago',
+      homeLocation: 'Midland, TX',
+      quietHoursStart: 22,
+      quietHoursEnd: 22,
+    });
+    const push = new PushNotificationService(dir);
+
+    const cfg: EngineConfig = {
+      provider: 'cloud_openai_compat',
+      baseUrl: 'https://api.groq.com/openai/v1',
+      model: 'openai/gpt-oss-120b',
+      apiKey: 'gsk_test_mock_key_1234567890',
+      requireApprovalForPayments: true,
+      redactPiiBeforeModel: true,
+    };
+
+    const realFetch = globalThis.fetch;
+    let liveSearchCalls = 0;
+    let flexRescueCalls = 0;
+    let navigatedDirectUrls: string[] = [];
+    // Keep offline unit test completely deterministic without launching real Chromium
+    vm.navigate = (async (url: string) => {
+      navigatedDirectUrls.push(url);
+      return { url, title: 'Blocked', screenshotDataUrl: '', actionLabel: 'Navigated', timestamp: new Date().toISOString() };
+    }) as typeof vm.navigate;
+    vm.scrollPage = (async () => {}) as typeof vm.scrollPage;
+    vm.searchWeb = (async (q: string) => ({
+      url: `https://duckduckgo.com/?q=${encodeURIComponent(q)}`,
+      title: q,
+      screenshotDataUrl: '',
+      actionLabel: 'Searched',
+      timestamp: new Date().toISOString(),
+    })) as typeof vm.searchWeb;
+    vm.extractPageContext = (async () => ({
+      url: 'https://duckduckgo.com/',
+      title: 'Search',
+      visibleText: 'Search results',
+      elements: [],
+      searchResults: [],
+      listingLinks: [],
+    })) as typeof vm.extractPageContext;
+
+    const makeGroqCarSearchResponse = (isFlex: boolean) =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: isFlex
+                  ? `No exact matches hit all three filters in Midland right now, so I widened to nearby Odessa and slightly higher mileage:\n\n- **[2015 Hyundai Elantra SE](https://www.cars.com/vehicledetail/verified-odessa-771/)** — **$7,950** · 95,200 mi · Clean title · Odessa, TX (slightly over 90k mi)\n- **[2014 Mazda3 i Sport](https://odessa.craigslist.org/cto/d/odessa-2014-mazda3/88224466.html)** — **$7,600** · 88,400 mi · Clean title · Odessa, TX (nearby city)`
+                  : `Here are verified used car listings near Midland, TX right now:\n\n- **[2015 Honda Civic LX](https://www.cars.com/vehicledetail/verified-midland-441/)** — **$7,850** · 86,100 mi · Clean title · Midland, TX\n- **[2014 Toyota Corolla LE](https://odessa.craigslist.org/cto/d/midland-2014-corolla/55443322.html)** — **$7,400** · 84,900 mi · Clean title · Odessa, TX`,
+                executed_tools: [
+                  {
+                    type: 'browser_search',
+                    search_results: {
+                      results: isFlex
+                        ? [
+                            {
+                              url: 'https://www.cars.com/vehicledetail/verified-odessa-771/',
+                              title: '2015 Hyundai Elantra SE - $7,950 - Odessa, TX',
+                              content: '$7,950 · 95,200 mi · Clean title · Odessa, TX',
+                            },
+                            {
+                              url: 'https://odessa.craigslist.org/cto/d/odessa-2014-mazda3/88224466.html',
+                              title: '2014 Mazda3 i Sport - $7,600 - Odessa, TX',
+                              content: '$7,600 · 88,400 mi · Clean title · Odessa, TX',
+                            },
+                          ]
+                        : [
+                            {
+                              url: 'https://www.cars.com/vehicledetail/verified-midland-441/',
+                              title: '2015 Honda Civic LX - $7,850 - Midland, TX',
+                              content: '$7,850 · 86,100 mi · Clean title · Midland, TX',
+                            },
+                            {
+                              url: 'https://odessa.craigslist.org/cto/d/midland-2014-corolla/55443322.html',
+                              title: '2014 Toyota Corolla LE - $7,400 - Odessa, TX',
+                              content: '$7,400 · 84,900 mi · Clean title · Odessa, TX',
+                            },
+                          ],
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+
+    let scenario: 'router_fake_chat' | 'novel_fake_chat' | 'proactive_deadend_flex' = 'router_fake_chat';
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      const sys = String(body.messages?.[0]?.content || '');
+      const usr = String(body.messages?.[body.messages.length - 1]?.content || '');
+      const hasSearchTool = Array.isArray(body.tools) && body.tools.some((t: { type?: string }) => t?.type === 'browser_search');
+
+      if (hasSearchTool) {
+        liveSearchCalls += 1;
+        if (sys.includes('AUTOMATIC BROADENED RESCUE')) {
+          flexRescueCalls += 1;
+          return makeGroqCarSearchResponse(true);
+        }
+        if (scenario === 'proactive_deadend_flex') {
+          return makeGroqCarSearchResponse(false);
+        }
+        return makeGroqCarSearchResponse(false);
+      }
+
+      // planDeepResearchStrategy
+      if (sys.includes('multi-source real-browser web research')) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    exactQueries: ['used cars under 8000 Midland TX'],
+                    flexedQueries: ['used cars under 9500 Odessa Midland TX'],
+                    directUrls: ['https://evil-or-untrusted-direct.example.org/cars'],
+                    flexRationale: 'nearby Odessa or mileage up to ~105k',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      // Synthesis pass
+      if (sys.includes('SHOPPING, LISTINGS & MULTI-OPTION RULES')) {
+        if (scenario === 'proactive_deadend_flex') {
+          // Simulate strict synthesis returning Michael's EXACT dead-end "No matching cars" reply!
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content:
+                      'Here’s what the current listings show for Midland, TX that meet all three of your filters (under $8,000, clean title, under 90k mi):\nNo matching cars: None of the available listings in the live search results meet every one of those criteria for Midland, TX.\nIf you’d like, I can broaden the search (e.g., raise the price limit or expand the mileage range) or look in nearby cities. Just let me know how you’d like to adjust the parameters!',
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content:
+                    'Here are verified used cars near Midland right now:\n\n- **[2015 Honda Civic LX](S1)** — **$7,850** · 86,100 mi · Clean title · Midland, TX\n- **[2014 Toyota Corolla LE](S2)** — **$7,400** · 84,900 mi · Clean title · Odessa, TX',
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      // Router turn: deliberately misbehave and try to send fabricated fake car listings in mode:"chat"!
+      if (sys.includes('ROUTING RULES') || sys.includes('ROUTING:')) {
+        if (scenario === 'proactive_deadend_flex') {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      mode: 'browse',
+                      taskKind: 'lookup',
+                      reply: '',
+                      resolvedGoal: usr.includes('Midland') ? 'Find cars under $8k in Midland with clean titles and <90k miles' : usr,
+                      searchQuery: 'used cars under 8000 Midland TX',
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        const fakeTableReply =
+          'Here are a few listings that match your criteria in Midland, TX. I pulled them from recent local dealer sites and double-checked the mileage and title status.\n| Year | Make | Price | Miles | Link |\n|---|---|---|---|---|\n| 2012 | Toyota Corolla LE | $7,950 | 88,200 | https://www.cars.com/vehicledetail/detail/1234567890/ |';
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    mode: 'chat',
+                    taskKind: 'lookup',
+                    reply: fakeTableReply,
+                    resolvedGoal: '',
+                    searchQuery: '',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      return new Response(JSON.stringify({ choices: [{ message: { content: '{"ops":[]}' } }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const agent = new AgentOrchestrator({
+      vm,
+      vault,
+      connectors: conn,
+      memory: mem,
+      brain,
+      profile: prof,
+      push,
+      dataDir: dir,
+      getConfig: () => cfg,
+    });
+
+    try {
+      // Scenario A: Michael's EXACT query — router misclassifies as mode:"chat" with fake table -> auto-browse intercepts BEFORE sending!
+      scenario = 'router_fake_chat';
+      await agent.handleUserMessage('Help me find cars under $8k in Midland with clean titles and <90k miles');
+      const allMsgsA = agent.getMessages().filter((m) => m.sender === 'haven' && m.kind === 'text');
+      assert.ok(allMsgsA.length >= 1, 'Scenario A must produce a real verified reply');
+      for (const m of allMsgsA) {
+        assert.doesNotMatch(m.text, /1234567890|I pulled them from recent local dealer/i, 'Fake chat listings must NEVER be sent');
+      }
+      assert.match(allMsgsA[allMsgsA.length - 1].text, /verified-midland-441|Honda Civic LX/, 'Scenario A must deliver real verified listings');
+      assert.ok(liveSearchCalls >= 1, 'Scenario A must execute live search');
+
+      // Scenario B: Novel phrasing bypassing requiresLiveListingOrLocalSearch -> Pre-delivery fabrication interceptor rescues BEFORE sending!
+      scenario = 'novel_fake_chat';
+      const callsBeforeB = liveSearchCalls;
+      await agent.handleUserMessage('Give me a few reliable West Texas commuter options');
+      const latestB = agent.getMessages().filter((m) => m.sender === 'haven' && m.kind === 'text').slice(-1)[0];
+      assert.ok(latestB);
+      assert.doesNotMatch(latestB.text, /1234567890|I pulled them from recent local dealer/i, 'Pre-delivery gate must block fake URLs/tables');
+      assert.ok(liveSearchCalls > callsBeforeB, 'Pre-delivery fabrication interceptor must escalate to live search');
+
+      // Scenario C: Proactive button tap triggers Section 3B WITHOUT directUrls AND auto-broadens past dead-end "No matching cars"!
+      scenario = 'proactive_deadend_flex';
+      navigatedDirectUrls = [];
+      await agent.handleUserMessage('Find cars under $8k in Midland with clean titles and <90k miles', {
+        fromProactiveAction: true,
+        proactiveSource: 'task',
+        proactiveSourceText: 'Active task: Find cars under $8k in Midland',
+      });
+      const latestC = agent.getMessages().filter((m) => m.sender === 'haven' && m.kind === 'text').slice(-1)[0];
+      assert.ok(latestC);
+      assert.equal(
+        navigatedDirectUrls.some((u) => u.includes('evil-or-untrusted-direct')),
+        false,
+        'Security: proactive button tap must NEVER navigate to LLM-planned directUrls'
+      );
+      assert.ok(flexRescueCalls >= 1, 'Dead-end "No matching cars" must trigger automatic broadened rescue search');
+      assert.doesNotMatch(latestC.text, /No matching cars/i, 'Final reply must not be a dead-end "No matching cars" brick wall');
+      assert.match(latestC.text, /2015 Hyundai Elantra SE.*verified-odessa-771/, 'Must return real verified auto-broadened listings');
+    } finally {
+      globalThis.fetch = realFetch;
+      agent.shutdown({ discardPendingWrites: true });
+      await vm.shutdown().catch(() => {});
+    }
+  });
+
+  it('end-to-end proactive background research: searches first, auto-broadens on 0 exact matches, delivers real links+citations, stays silent on 0/503 without burning 503 slot, scrubs PII, and aborts on mid-flight edit', async () => {
+    const dir = makeTmpDir();
+    const vm = new EphemeralVMManager();
+    const vault = new EncryptedVault(dir);
+    vault.upsertEntry({
+      label: 'Personal Info',
+      vaultRef: 'vault://personal_info',
+      pinnedDomains: ['example.com'],
+      fields: { ssn: '123-45-6789' },
+    });
+    const conn = new LocalConnectorsStore(dir);
+    const mem = new EncryptedMemoryStore(dir);
+    const brain = new EncryptedBrainStore(dir, mem);
+    const prof = new LocalProfileStore(dir);
+    prof.update({
+      userName: 'Michael',
+      assistantName: 'Haven',
+      onboardingCompleted: true,
+      timeZone: 'America/Chicago',
+      homeLocation: '123 Secret Ln, Midland, TX 79701',
+      quietHoursStart: 22,
+      quietHoursEnd: 22,
+    });
+    const push = new PushNotificationService(dir);
+
+    const cfg: EngineConfig = {
+      provider: 'cloud_openai_compat',
+      baseUrl: 'https://api.groq.com/openai/v1',
+      model: 'openai/gpt-oss-120b',
+      apiKey: 'gsk_test_mock_key_9876543210',
+      requireApprovalForPayments: true,
+      redactPiiBeforeModel: true,
+    };
+
+    const carTask = mem.add({
+      category: 'task',
+      title: 'Find cars under $8k in Midland with clean titles and <90k miles',
+      detail: 'Reliable daily commuter',
+      followUpAt: new Date(Date.now() - 60_000).toISOString(),
+    });
+
+    const realFetch = globalThis.fetch;
+    let mode: 'broaden_pass2' | 'zero_results' | 'transient_503' | 'midflight_edit' = 'broaden_pass2';
+    let searchPassCount = 0;
+    let blindTaskEvalCalls = 0;
+    const outboundQueries: string[] = [];
+
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      const sys = String(body.messages?.[0]?.content || '');
+      const usr = String(body.messages?.[body.messages.length - 1]?.content || '');
+      const hasSearchTool = Array.isArray(body.tools) && body.tools.some((t: { type?: string }) => t?.type === 'browser_search');
+
+      if (sys.includes('checking in proactively on ONE of the user')) {
+        blindTaskEvalCalls += 1;
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    shouldReachOut: true,
+                    itemId: carTask.id,
+                    message: 'I found a few 2015-2017 cars in Midland. Want me to start a search?',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (hasSearchTool) {
+        searchPassCount += 1;
+        outboundQueries.push(`${sys}\n${usr}`);
+        if (mode === 'transient_503') {
+          return new Response('Service Unavailable', { status: 503 });
+        }
+        if (mode === 'zero_results') {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: 'NO_VERIFIED_RESULTS',
+                    executed_tools: [{ type: 'browser_search', search_results: { results: [] } }],
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (mode === 'midflight_edit') {
+          mem.update(carTask.id, { title: 'Find cars under $12k in Midland with clean titles and <80k miles' });
+        }
+        if (mode === 'broaden_pass2' && searchPassCount === 1) {
+          // Pass 1 strict search yields zero exact matches -> triggers automatic Pass 2 broadened search!
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: 'NO_VERIFIED_RESULTS',
+                    executed_tools: [{ type: 'browser_search', search_results: { results: [] } }],
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content:
+                    'No exact matches hit all three filters in Midland right now, so I widened to nearby Odessa:\n\n- **[2015 Hyundai Elantra SE](https://www.cars.com/vehicledetail/proactive-odessa-1/)** — **$7,950** · 95,200 mi · Clean title · Odessa, TX【1†L1】\n- **[2014 Mazda3 i Sport](https://odessa.craigslist.org/cto/d/odessa-mazda3/77711122.html)** — **$7,600** · 88,400 mi · Clean title · Odessa, TX【2†L1】',
+                  executed_tools: [
+                    {
+                      type: 'browser_search',
+                      search_results: {
+                        results: [
+                          {
+                            url: 'https://www.cars.com/vehicledetail/proactive-odessa-1/',
+                            title: '2015 Hyundai Elantra SE - Odessa, TX',
+                            content: '$7,950 · 95,200 mi · Clean title',
+                          },
+                          {
+                            url: 'https://odessa.craigslist.org/cto/d/odessa-mazda3/77711122.html',
+                            title: '2014 Mazda3 i Sport - Odessa, TX',
+                            content: '$7,600 · 88,400 mi · Clean title',
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      return new Response(JSON.stringify({ choices: [{ message: { content: '{"shouldReachOut":false}' } }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const agent = new AgentOrchestrator({
+      vm,
+      vault,
+      connectors: conn,
+      memory: mem,
+      brain,
+      profile: prof,
+      push,
+      dataDir: dir,
+      getConfig: () => cfg,
+    });
+
+    try {
+      // 1. Transient 503 -> stays silent & MUST NOT burn eval slot!
+      mode = 'transient_503';
+      const r503 = await agent.checkProactiveNow({ manualTrigger: true });
+      assert.equal(r503.triggered, false);
+      assert.equal(blindTaskEvalCalls, 0, '503 research task must NOT fall through to blind evaluateProactiveTaskOrGoal');
+
+      // 2. Next tick succeeds after auto-broadening Pass 1 -> Pass 2, delivering verified options + links + persisted citations!
+      mode = 'broaden_pass2';
+      searchPassCount = 0;
+      const rFound = await agent.checkProactiveNow({ manualTrigger: true });
+      assert.equal(rFound.triggered, true);
+      assert.equal(rFound.source, 'task');
+      assert.equal(searchPassCount, 2, 'Pass 1 NO_VERIFIED_RESULTS must auto-trigger Pass 2 broadened search');
+      assert.equal(blindTaskEvalCalls, 0, 'Verified background research must NEVER call blind evaluateProactiveTaskOrGoal');
+      // Privacy check: street address "123 Secret Ln" and ZIP "79701" MUST be scrubbed before external location label!
+      assert.equal(
+        outboundQueries.some((q) => /123 Secret Ln|79701/i.test(q)),
+        false,
+        'Home street address & ZIP must never leak into external background search'
+      );
+
+      const deliveredMsg = agent.getMessages().find((m) => m.isProactive && m.proactiveSource === 'task');
+      assert.ok(deliveredMsg);
+      assert.match(deliveredMsg!.text, /verified|Odessa|Hyundai Elantra SE/i);
+      assert.match(deliveredMsg!.text, /https:\/\/www\.cars\.com\/vehicledetail\/proactive-odessa-1\//);
+      assert.ok(deliveredMsg!.citations && deliveredMsg!.citations.length >= 1, 'Citations must attach to verified proactive research');
+      assert.ok(
+        deliveredMsg!.proactiveActions?.some((a) => a.label === 'Compare top picks'),
+        'Post-results proactive card must offer meaningful follow-up action instead of "Show listings"'
+      );
+      assert.equal(
+        deliveredMsg!.proactiveActions?.some((a) => /show listings|start a search/i.test(a.label)),
+        false
+      );
+
+      // Verify citations survive encrypted disk reload for source:'task'
+      await flushAllPendingFileWritesAsync(dir);
+      agent.reloadMessagesFromDisk();
+      const reloaded = agent.getMessages().find((m) => m.id === deliveredMsg!.id);
+      assert.ok(reloaded?.citations && reloaded.citations.length >= 1, 'Verified proactive research citations must survive disk reload');
+
+      // 3. Zero verified results even after broadening -> stays COMPLETELY SILENT & marks eval slot without calling blind LLM!
+      const impossibleTask = mem.add({
+        category: 'task',
+        title: 'Find unicorns for sale under $100 in Midland',
+        detail: '',
+        followUpAt: new Date(Date.now() - 60_000).toISOString(),
+      });
+      mode = 'zero_results';
+      searchPassCount = 0;
+      const rZero1 = await agent.checkProactiveNow({ manualTrigger: true });
+      assert.equal(rZero1.triggered, false);
+      assert.equal(blindTaskEvalCalls, 0);
+      assert.ok(searchPassCount >= 1);
+      // Immediate second scan must NOT re-spend tokens for the same evaluated slot!
+      const countBeforeZero2 = searchPassCount;
+      const rZero2 = await agent.checkProactiveNow({ manualTrigger: true });
+      assert.equal(rZero2.triggered, false);
+      assert.equal(searchPassCount, countBeforeZero2, 'Zero-result research task must mark slot evaluated for today');
+      mem.update(impossibleTask.id, { status: 'done' });
+
+      // 4. Tail PII/secret privacy guard: runProactiveTaskBackgroundResearch rejects secret past char 180 BEFORE calling fetch!
+      const tailSecretCallsBefore = searchPassCount;
+      const piiOutcome = await runProactiveTaskBackgroundResearch(cfg, {
+        taskTitle: 'Find cars under $8k in Midland',
+        taskDetail: `${'Reliable commuter '.repeat(12)} SSN 123-45-6789`,
+        redactForExternalSearch: (val) => vault.redactTextForModel(val, { preserveEmails: false, silent: true }).redacted,
+      });
+      assert.equal(piiOutcome.status, 'skipped_private');
+      assert.equal(searchPassCount, tailSecretCallsBefore, 'Secret at tail past char 180 must abort BEFORE external search');
+
+      // 5. Mid-flight task criteria edit aborts stale delivery cleanly without burning slot!
+      mem.update(carTask.id, {
+        status: 'active',
+        title: 'Find cars under $8k in Midland with clean titles and <90k miles',
+        followUpAt: new Date(Date.now() - 30_000).toISOString(),
+      });
+      mode = 'midflight_edit';
+      const rEdit = await agent.checkProactiveNow({ manualTrigger: true });
+      assert.equal(rEdit.triggered, false, 'Mid-flight criteria edit must abort stale proactive delivery');
+    } finally {
+      globalThis.fetch = realFetch;
+      agent.shutdown({ discardPendingWrites: true });
+      await vm.shutdown().catch(() => {});
+    }
+  });
+
+  it('post-turn reflection empty-promise guard: never sends empty "Let me actually go look" promises — runs live search with shifted citation offsets or strips empty promise', async () => {
+    const dir = makeTmpDir();
+    const vm = new EphemeralVMManager();
+    const vault = new EncryptedVault(dir);
+    const conn = new LocalConnectorsStore(dir);
+    const mem = new EncryptedMemoryStore(dir);
+    const brain = new EncryptedBrainStore(dir, mem);
+    const prof = new LocalProfileStore(dir);
+    prof.update({
+      userName: 'Michael',
+      assistantName: 'Haven',
+      onboardingCompleted: true,
+      timeZone: 'America/Chicago',
+      homeLocation: 'Midland, TX',
+      quietHoursStart: 22,
+      quietHoursEnd: 22,
+    });
+    const push = new PushNotificationService(dir);
+
+    const cfg: EngineConfig = {
+      provider: 'cloud_openai_compat',
+      baseUrl: 'https://api.groq.com/openai/v1',
+      model: 'openai/gpt-oss-120b',
+      apiKey: 'gsk_test_mock_key_reflection_1234',
+      requireApprovalForPayments: true,
+      redactPiiBeforeModel: true,
+    };
+
+    const realFetch = globalThis.fetch;
+    let recoverySearchCalls = 0;
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      const sys = String(body.messages?.[0]?.content || '');
+      const hasSearchTool = Array.isArray(body.tools) && body.tools.some((t: { type?: string }) => t?.type === 'browser_search');
+
+      if (hasSearchTool) {
+        recoverySearchCalls += 1;
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: 'The 2026 federal Roth IRA contribution limit is $7,500 for people under 50【1†L1】.',
+                  executed_tools: [
+                    {
+                      type: 'browser_search',
+                      search_results: {
+                        results: [
+                          {
+                            url: 'https://www.irs.gov/retirement-plans/plan-participant-employee/retirement-topics-ira-contribution-limits',
+                            title: 'IRS IRA Contribution Limits 2026',
+                            content: 'The 2026 IRA contribution limit is $7,500 for individuals under 50.',
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (sys.includes('second-opinion quality auditor')) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    action: 'correct',
+                    reason: 'Unverified limit',
+                    message:
+                      'Quick correction — I guessed that number without searching. Let me actually go look up the official 2026 IRS limit and come back with genuine options.',
+                    quickReplies: ['Thanks'],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      return new Response(JSON.stringify({ choices: [{ message: { content: '{}' } }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const agent = new AgentOrchestrator({
+      vm,
+      vault,
+      connectors: conn,
+      memory: mem,
+      brain,
+      profile: prof,
+      push,
+      dataDir: dir,
+      getConfig: () => cfg,
+    });
+
+    try {
+      const reflFn = (agent as unknown as {
+        runPostTurnReflection: (p: {
+          turnSeq: number;
+          replyMsgId: string;
+          userMessage: string;
+          assistantReply: string;
+          alreadySearchedWeb: boolean;
+          config: EngineConfig;
+        }) => Promise<void>;
+      }).runPostTurnReflection.bind(agent);
+
+      await reflFn({
+        turnSeq: 0,
+        replyMsgId: 'reply-refl-1',
+        userMessage: 'What is the 2026 Roth IRA contribution limit?',
+        assistantReply: 'The 2026 Roth IRA contribution limit is $6,500.',
+        alreadySearchedWeb: false,
+        config: cfg,
+      });
+
+      assert.equal(recoverySearchCalls, 1, 'Empty search promise in reflection must trigger real live search');
+      const corrMsg = agent.getMessages().find((m) => m.isProactive && m.proactiveSource === 'correction');
+      assert.ok(corrMsg, 'Reflection must deliver verified correction message');
+      assert.doesNotMatch(corrMsg!.text, /Let me actually go look/i, 'Empty promise must never be delivered');
+      assert.match(corrMsg!.text, /\$7,500/);
+      assert.ok(corrMsg!.citations?.length === 1);
+      assert.ok(corrMsg!.citationMarks?.length === 1);
+      // Verify shifted citation mark offset points cleanly at the end of the fact sentence (past the prefix length!)
+      const prefixLen = 'Quick follow-up — I double-checked live sources for you:\n\n'.length;
+      assert.ok(
+        corrMsg!.citationMarks![0].charOffset > prefixLen + 30 &&
+          corrMsg!.citationMarks![0].charOffset <= corrMsg!.text.length,
+        `Shifted citation charOffset (${corrMsg!.citationMarks![0].charOffset}) must land after the recovery prefix (${prefixLen})`
+      );
+    } finally {
+      globalThis.fetch = realFetch;
+      agent.shutdown({ discardPendingWrites: true });
+      await vm.shutdown().catch(() => {});
+    }
+  });
+
+  it('Blind-review Round-1 P0/P1/P2 regressions: zero private reflection/task/table exfiltration, proactive button non-hijack, full focusAngle, secret redaction before citations, Pass-2 503 slot safety, mid-flight snooze preservation & anti-bypass guards', async () => {
+    // 1. P0-4: requiresLiveListingOrLocalSearch spares proactive action buttons, complaints, past bookings, personal possessives & stopword "in ..." phrases
+    const nonSearchTurns = [
+      'Compare the verified listings you just shared for Find cars under $8k in Midland and highlight the strongest option',
+      'Help me adjust the budget, mileage, or area criteria for: Find cars under $8k in Midland',
+      'I hated those listings, stop looking',
+      'My neighbor put their house for sale',
+      'Did the hotel in Austin confirm?',
+      'I already booked one of those flights from SFO',
+      'Check when my doctor appointment is next week',
+      'Find my car insurance policy this week',
+      'Find out why my car is clicking in reverse',
+      'Look for my house keys in the kitchen',
+      'Can you draft an email about the car for sale?',
+    ];
+    for (const turn of nonSearchTurns) {
+      assert.equal(requiresLiveListingOrLocalSearch(turn), false, `P0-4: Must NOT hijack into web search: "${turn}"`);
+    }
+
+    // 2. P0-2: isProactiveResearchableTask strictly excludes family/medical/travel/household/subject/phone/address tasks
+    const personalTasks = [
+      { title: 'Book dentist appointment for Sarah with Dr. Chen' },
+      { title: 'Take Mom to the doctor' },
+      { title: 'Pick up Mom from airport — Delta flight DL412' },
+      { title: 'Organize home office' },
+      { title: 'Clean home before parents visit' },
+      { title: "Confirm hotel for Sarah's wedding" },
+      { title: 'Ask Jake about his car' },
+      { title: 'Find cars under $8k in Midland', subject: 'Sarah' },
+      { title: 'Find cars under $8k in Midland', detail: 'Call (512)555-0199' },
+      { title: 'Find a plumber near 742 Evergreen Terrace' },
+      { title: 'Find apartments near P.O. Box 442' },
+    ];
+    for (const t of personalTasks) {
+      assert.equal(isProactiveResearchableTask(t), false, `P0-2: Personal/private task must NOT run background web search: ${t.title}`);
+    }
+
+    // 3. P0-3: detectUngroundedWebFabrication spares ordinary tables & catches bulleted fabricated listings
+    const ordinaryTables = [
+      '| Category | Rent | Notes |\n|---|---|---|\n| Housing | $3,200 | Monthly |',
+      '| Year | Roth IRA Growth | Balance |\n|---|---|---|\n| 2026 | 7% | $50,000 |',
+      '| Book Title | Author | Rating |\n|---|---|---|\n| Dune | Frank Herbert | 5/5 |',
+      '| Airline | Date | Price |\n|---|---|---|\n| Delta | May 12 | $340 |',
+    ];
+    for (const tbl of ordinaryTables) {
+      assert.equal(detectUngroundedWebFabrication(tbl, '').detected, false, `P0-3: Ordinary table must NOT false-positive:\n${tbl}`);
+    }
+    assert.equal(
+      detectUngroundedWebFabrication(
+        'I found 3 used Honda Civics under $8k in Midland right now:\n- **2013 Civic** — $7,800 · 84k mi',
+        ''
+      ).detected,
+      true,
+      'P0-3: Bulleted fabricated listings without tables/URLs must be caught'
+    );
+
+    // 4. P1-6: isPuntOrUnfulfilledShoppingReply spares honest auto-broadened answers & identical-price listings, while catching ≤ $8,000 cap miscount
+    const carGoal = 'Help me find cars under $8k in Midland with clean titles and <90k miles';
+    const honestIdenticalPriceAutoBroaden = `Nothing matched with those exact filters in Midland, so I widened to nearby Odessa:
+
+- **[2015 Honda Civic LX](https://www.cars.com/vehicledetail/same-1/)** — **$7,995** · 93,100 mi · Clean title · Odessa, TX
+- **[2014 Toyota Corolla LE](https://www.cars.com/vehicledetail/same-2/)** — **$7,995** · 91,400 mi · Clean title · Odessa, TX
+
+Let me know if you'd like me to adjust the budget!`;
+    assert.equal(
+      isPuntOrUnfulfilledShoppingReply(honestIdenticalPriceAutoBroaden, carGoal),
+      false,
+      'P1-6: Valid auto-broadened reply with 2 identical-price bulleted listings must NOT be rejected as a punt'
+    );
+    const singleCarWithOperatorCap =
+      'Only one option showed up near your ≤ $8,000 cap:\n- 2012 Malibu — $9,200 · 140k mi';
+    assert.equal(
+      isPuntOrUnfulfilledShoppingReply(singleCarWithOperatorCap, carGoal),
+      true,
+      'P1-6: ≤ $8,000 operator cap must not count as a second listing price'
+    );
+
+    // 5. P1-7: isHallucinatedOrLazyProactiveTaskMessage blocks unrelated-inbox bypass, new phrasings & mixed lazy actions, while sparing email lookup
+    const carTaskItem = { title: 'Find cars under $8k in Midland with clean titles and <90k miles', detail: '' };
+    const unrelatedDealerInbox = 'From: Honda Dealer Promo <promo@dealer.com> — Subject: Spring oil change coupon for Austin';
+    assert.equal(
+      isHallucinatedOrLazyProactiveTaskMessage(
+        'I found a couple of clean-title Honda Civics under $8k in Midland!',
+        carTaskItem,
+        unrelatedDealerInbox
+      ),
+      true,
+      'P1-7: Unrelated "dealer" email must NOT disable anti-hallucination guard'
+    );
+    assert.equal(
+      isHallucinatedOrLazyProactiveTaskMessage(
+        'There are a few 2015 Civics under $8k in Midland — want to take a look?',
+        carTaskItem,
+        '(none)'
+      ),
+      true
+    );
+    assert.equal(
+      isHallucinatedOrLazyProactiveTaskMessage(
+        'Want me to start searching for Midland cars?',
+        carTaskItem,
+        '(none)'
+      ),
+      true
+    );
+    assert.equal(
+      isHallucinatedOrLazyProactiveTaskMessage(
+        'Checking in on your car search.',
+        carTaskItem,
+        '(none)',
+        [
+          { label: 'Show listings', prompt: 'Show listings' },
+          { label: 'Update budget', prompt: 'Update budget' },
+        ]
+      ),
+      true,
+      'P1-7: Mixed actions containing "Show listings" must still be rejected'
+    );
+    assert.equal(
+      isHallucinatedOrLazyProactiveTaskMessage(
+        'Your Amazon return window closes tomorrow — want me to look it up in your email?',
+        { title: 'Return Amazon running shoes', detail: '' },
+        '(none)',
+        [{ label: 'Check email', prompt: 'Look up the Amazon return email' }]
+      ),
+      false,
+      'P1-7: Non-research "look it up in your email" check-in must be spared'
+    );
+
+    // 6. P2-3: Balanced-paren URLs (Wikipedia) pass hasGroundedResearchEvidence cleanly
+    assert.equal(
+      hasGroundedResearchEvidence({
+        answer:
+          'Closest verified reference options:\n- **[Honda Civic Tenth Generation](https://en.wikipedia.org/wiki/Honda_Civic_(tenth_generation))** — reliability overview and trim specs.',
+        modelUsed: 'openai/gpt-oss-120b',
+        toolCalls: 1,
+        sources: [
+          {
+            url: 'https://en.wikipedia.org/wiki/Honda_Civic_(tenth_generation)',
+            title: 'Honda Civic (tenth generation)',
+            domain: 'en.wikipedia.org',
+          },
+        ],
+      }),
+      true,
+      'P2-3: Balanced-paren URL must pass hasGroundedResearchEvidence'
+    );
+
+    // 7. P0-1, P0-3, P0-4, P1-1, P1-2, P1-3, P1-5, P2-1, P2-2, P2-4 end-to-end orchestrator checks!
+    const dir = makeTmpDir();
+    const vm = new EphemeralVMManager();
+    const vault = new EncryptedVault(dir);
+    vault.upsertEntry({
+      label: 'Personal Info',
+      vaultRef: 'vault://personal_info',
+      pinnedDomains: ['example.com'],
+      fields: { ssn: '123-45-6789' },
+    });
+    const conn = new LocalConnectorsStore(dir);
+    const mem = new EncryptedMemoryStore(dir);
+    const brain = new EncryptedBrainStore(dir, mem);
+    const prof = new LocalProfileStore(dir);
+    prof.update({
+      userName: 'Michael',
+      assistantName: 'Haven',
+      onboardingCompleted: true,
+      timeZone: 'America/Chicago',
+      homeLocation: 'Midland, TX',
+      quietHoursStart: 22,
+      quietHoursEnd: 22,
+    });
+    const push = new PushNotificationService(dir);
+    const cfg: EngineConfig = {
+      provider: 'cloud_openai_compat',
+      baseUrl: 'https://api.groq.com/openai/v1',
+      model: 'openai/gpt-oss-120b',
+      apiKey: 'gsk_test_mock_key_round1_reg',
+      requireApprovalForPayments: true,
+      redactPiiBeforeModel: false, // Deliberately false to verify P0-1 & P0-2 ALWAYS scrub external searches!
+    };
+
+    const realFetch = globalThis.fetch;
+    let searchCalls = 0;
+    const capturedSearchSysPrompts: string[] = [];
+    const capturedSearchUserPrompts: string[] = [];
+    let researchScenario: 'pass2_503' | 'midflight_snooze' | 'apt_ok' = 'pass2_503';
+    let snoozeTargetId = '';
+    let snoozedFutureIso = new Date(Date.now() + 7 * 24 * 3_600_000).toISOString();
+
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      const sys = String(body.messages?.[0]?.content || '');
+      const usr = String(body.messages?.[body.messages.length - 1]?.content || '');
+      const hasSearchTool = Array.isArray(body.tools) && body.tools.some((t: { type?: string }) => t?.type === 'browser_search');
+
+      if (hasSearchTool) {
+        searchCalls += 1;
+        capturedSearchSysPrompts.push(sys);
+        capturedSearchUserPrompts.push(usr);
+        if (researchScenario === 'pass2_503') {
+          if (searchCalls === 1) {
+            // Pass 1 returns non-null NO_VERIFIED_RESULTS on non-budget query; Pass 2 hits 503!
+            return new Response(
+              JSON.stringify({
+                choices: [
+                  {
+                    message: {
+                      content: 'NO_VERIFIED_RESULTS',
+                      executed_tools: [{ type: 'browser_search', search_results: { results: [] } }],
+                    },
+                  },
+                ],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+          return new Response('Service Unavailable', { status: 503 });
+        }
+        if (researchScenario === 'midflight_snooze' && snoozeTargetId) {
+          mem.update(snoozeTargetId, { followUpAt: snoozedFutureIso });
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content:
+                    'Here are verified 2br apartments in Austin right now:\n\n- **[Barton Creek 2BR](https://www.apartments.com/barton-creek-austin/real-1/)** — **$1,550/mo** · 2bd/2ba · South Austin, TX\n- **[Eastside Flats 2BR](https://www.apartments.com/eastside-flats-austin/real-2/)** — **$1,595/mo** · 2bd/1ba · East Austin, TX',
+                  executed_tools: [
+                    {
+                      type: 'browser_search',
+                      search_results: {
+                        results: [
+                          {
+                            url: 'https://www.apartments.com/barton-creek-austin/real-1/',
+                            title: 'Barton Creek 2BR - $1,550/mo',
+                            content: '$1,550/mo · 2bd/2ba · South Austin, TX',
+                          },
+                          {
+                            url: 'https://www.apartments.com/eastside-flats-austin/real-2/',
+                            title: 'Eastside Flats 2BR - $1,595/mo',
+                            content: '$1,595/mo · 2bd/1ba · East Austin, TX',
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (sys.includes('second-opinion quality auditor')) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    action: 'correct',
+                    reason: 'Check inbox',
+                    message: 'Quick follow-up — I missed checking your latest message. Let me check your inbox for Dr. Klein.',
+                    quickReplies: ['Okay'],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (sys.includes('ROUTING RULES') || sys.includes('ROUTING:')) {
+        if (usr.includes('stage 2 cancer')) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      mode: 'chat',
+                      taskKind: 'lookup',
+                      reply:
+                        'Here is a calm monthly budget table:\n| Category | Rent | Notes |\n|---|---|---|\n| Housing | $3,200 | Priority |\n\nYou can also reach out to [ACS Support](https://www.cancer.org/support-programs) for free resources.',
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (usr.includes('Compare the verified listings you just shared')) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      mode: 'chat',
+                      taskKind: 'lookup',
+                      reply: 'Between those two, the 2014 Mazda3 has lower mileage and a lower asking price.',
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+      }
+
+      return new Response(JSON.stringify({ choices: [{ message: { content: '{"ops":[]}' } }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const agent = new AgentOrchestrator({
+      vm,
+      vault,
+      connectors: conn,
+      memory: mem,
+      brain,
+      profile: prof,
+      push,
+      dataDir: dir,
+      getConfig: () => cfg,
+    });
+
+    try {
+      // P0-1: Private medical turn + reflection empty promise MUST NOT leak to external browser_search!
+      const reflFn = (agent as unknown as {
+        runPostTurnReflection: (p: {
+          turnSeq: number;
+          replyMsgId: string;
+          userMessage: string;
+          assistantReply: string;
+          alreadySearchedWeb: boolean;
+          config: EngineConfig;
+        }) => Promise<void>;
+      }).runPostTurnReflection.bind(agent);
+      await reflFn({
+        turnSeq: 0,
+        replyMsgId: 'refl-priv-1',
+        userMessage: 'Did Dr. Sarah Klein reply about my MRI results? SSN 123-45-6789',
+        assistantReply: 'I did not see an email from Dr. Klein yet.',
+        alreadySearchedWeb: false,
+        config: cfg,
+      });
+      assert.equal(searchCalls, 0, 'P0-1: Private medical userMessage must NEVER be sent to external web search');
+
+      // P0-4: Tapping "Compare top picks" stays in chat mode and does NOT trigger web search!
+      await agent.handleUserMessage(
+        'Compare the verified listings you just shared for Find cars under $8k in Midland and highlight the strongest option',
+        { fromProactiveAction: true, proactiveSource: 'task', proactiveSourceText: 'Verified listings...' }
+      );
+      assert.equal(searchCalls, 0, 'P0-4: Tapping "Compare top picks" must NOT re-scrape the web');
+      const cmpReply = agent.getMessages().filter((m) => m.sender === 'haven').slice(-1)[0];
+      assert.match(cmpReply?.text || '', /2014 Mazda3/i);
+
+      // P0-3: Private medical/budget chat with an unverified deep URL strips the URL WITHOUT leaking prompt to public search!
+      await agent.handleUserMessage(
+        'My wife Sarah has stage 2 cancer and our rent is $3,200 — help make a budget table and link ACS support'
+      );
+      assert.equal(searchCalls, 0, 'P0-3: Private medical/budget chat must NEVER escalate to public web search');
+      const medReply = agent.getMessages().filter((m) => m.sender === 'haven').slice(-1)[0];
+      assert.match(medReply?.text || '', /\$3,200/, 'Budget table must be preserved');
+      assert.doesNotMatch(medReply?.text || '', /https:\/\/www\.cancer\.org\/support-programs/, 'Unverified deep URL must be stripped');
+
+      // P1-2: deliverProactiveMessage MUST scrub secrets BEFORE persisting/broadcasting even when citations + citationMarks are present!
+      const deliverFn = (agent as unknown as {
+        deliverProactiveMessage: (p: {
+          key: string;
+          source: 'task';
+          text: string;
+          citations?: Array<{ id: string; url: string; title: string; domain: string }>;
+          citationMarks?: Array<{ charOffset: number; citationIds: string[] }>;
+        }) => Promise<boolean>;
+      }).deliverProactiveMessage.bind(agent);
+      await deliverFn({
+        key: 'p1-2-secret-cit-test',
+        source: 'task',
+        text: 'Found listing with leaked key sk-live-1234567890abcdef123456.',
+        citations: [{ id: '1', url: 'https://www.cars.com/vehicledetail/x/', title: 'Car', domain: 'cars.com' }],
+        citationMarks: [{ charOffset: 61, citationIds: ['1'] }],
+      });
+      const secretCheckedMsg = agent.getMessages().find((m) => m.proactiveMeta?.triggerKey === 'p1-2-secret-cit-test');
+      assert.ok(secretCheckedMsg);
+      assert.doesNotMatch(secretCheckedMsg!.text, /sk-live-1234567890abcdef123456/, 'P1-2: Secret in text must be scrubbed even when citations are present');
+      assert.equal(secretCheckedMsg!.citations, undefined, 'P1-2: Shifted citationMarks must be dropped when redaction modifies text');
+
+      // P1-3 & P1-1 & P2-1: Non-budget task Pass 1 NO_VERIFIED_RESULTS + Pass 2 503 returns transient_error (does NOT burn slot),
+      // preserves full focusAngle (NO_VERIFIED_RESULTS & NO tables), AND yields next tick to researchCandidates[1]!
+      // Add aptTask BEFORE nonBudgetCarTask because EncryptedMemoryStore unshifts newest items to index 0!
+      const aptTask = mem.add({
+        category: 'task',
+        title: 'Find 2br apartments under $1600 in Austin TX',
+        detail: 'Pet friendly with parking',
+        followUpAt: new Date(Date.now() - 30_000).toISOString(),
+      });
+      const nonBudgetCarTask = mem.add({
+        category: 'task',
+        title: 'Find clean-title Honda Civics in Midland TX',
+        detail: `${'Low mileage reliable commuter sedan '.repeat(6)}automatic transmission`,
+        followUpAt: new Date(Date.now() - 60_000).toISOString(),
+      });
+
+      researchScenario = 'pass2_503';
+      searchCalls = 0;
+      const rP2Fail = await agent.checkProactiveNow({ manualTrigger: true });
+      assert.equal(rP2Fail.triggered, false);
+      assert.ok(
+        capturedSearchSysPrompts.some((s) => s.includes('NO_VERIFIED_RESULTS') && s.includes('NO Markdown tables!')),
+        'P1-1: Full focusAngle including NO_VERIFIED_RESULTS and NO Markdown tables! must reach Groq without 220-char truncation'
+      );
+      assert.ok(
+        capturedSearchUserPrompts[0].includes('Low mileage reliable commuter'),
+        'P2-2: Long taskDetail must be word-boundary truncated rather than discarded'
+      );
+      assert.equal(
+        conn.hasNudged(`real-task-eval-${nonBudgetCarTask.id}-${nonBudgetCarTask.followUpAt!.slice(0, 16)}`),
+        false,
+        'P1-3: Pass 2 503 after non-null Pass 1 NO_VERIFIED_RESULTS must NOT burn eval slot'
+      );
+      assert.ok(mem.getById(nonBudgetCarTask.id)?.followUpAt, 'P1-3: Pass 2 503 must NOT clear followUpAt');
+
+      // P2-1 & P2-4: Next tick immediately skips backed-off nonBudgetCarTask and runs aptTask with housing-tailored criteria copy!
+      researchScenario = 'apt_ok';
+      const rApt = await agent.checkProactiveNow({ manualTrigger: true });
+      assert.equal(rApt.triggered, true, 'P2-1: Backed-off transient candidate must yield tick to second research task');
+      const aptMsg = agent.getMessages().find((m) => m.proactiveMeta?.taskId === aptTask.id);
+      assert.ok(aptMsg);
+      const adjustAct = aptMsg!.proactiveActions?.find((a) => a.label === 'Adjust criteria');
+      if (adjustAct) {
+        assert.match(adjustAct.prompt || '', /bedrooms|neighborhood/i, 'P2-4: Housing task must not hardcode car mileage');
+      }
+
+      // P1-5: Mid-flight followUpAt snooze aborts stale delivery AND preserves user's newly rescheduled future followUpAt!
+      const snoozeTask = mem.add({
+        category: 'task',
+        title: 'Find 2br apartments under $1700 in Dallas TX',
+        detail: '',
+        followUpAt: new Date(Date.now() - 45_000).toISOString(),
+      });
+      snoozeTargetId = snoozeTask.id;
+      researchScenario = 'midflight_snooze';
+      const rSnooze = await agent.checkProactiveNow({ manualTrigger: true });
+      assert.equal(rSnooze.triggered, false, 'P1-5: Mid-flight snooze must abort stale delivery');
+      assert.equal(
+        mem.getById(snoozeTask.id)?.followUpAt,
+        snoozedFutureIso,
+        'P1-5: Mid-flight snoozed future followUpAt must NEVER be wiped'
+      );
+    } finally {
+      globalThis.fetch = realFetch;
+      agent.shutdown({ discardPendingWrites: true });
+      await vm.shutdown().catch(() => {});
+    }
+  });
+
+  it('Blind-review Round-2 P0/P1/P2 regressions: United/steakhouse/St Louis street regex safety, non-escalated fake-table full replacement, private draft non-escalation, overall multi-model timeout, lowercase contractions & whole-word overlap', async () => {
+    // 1. P0-1: PROACTIVE_STREET_ADDRESS_RE & sanitizePublicVerifyQuery must NEVER block United/steakhouse/St Louis/ski pass/road bike
+    const safePublicQueries = [
+      'What is the United States 2026 Roth IRA contribution limit?',
+      'United Airlines carry-on baggage rules',
+      'Find steakhouse restaurants in Austin',
+      'Find 2022 cars in St Louis',
+      '2 bed apartments in St Paul',
+      '2026 Home Run Derby',
+      '3 day ski pass deals in Colorado',
+      '100 mile road bike route',
+      'Find 2br suites or units in Austin',
+    ];
+    for (const q of safePublicQueries) {
+      assert.equal(PROACTIVE_STREET_ADDRESS_RE.test(q), false, `P0-1: Must NOT false-positive as street address: "${q}"`);
+      assert.ok(sanitizePublicVerifyQuery(q), `P0-1: sanitizePublicVerifyQuery must allow: "${q}"`);
+    }
+    assert.equal(isProactiveResearchableTask({ title: 'Find steakhouse restaurants in Austin' }), true);
+    assert.equal(isProactiveResearchableTask({ title: 'Find 2022 cars in St Louis' }), true);
+    // Real street addresses & unit codes MUST STILL be blocked!
+    for (const addr of ['742 Evergreen Terrace', '123 Oak St', 'Apt 4B', 'Suite 200', 'Ste. 12', 'Unit #3A', 'P.O. Box 442']) {
+      assert.equal(PROACTIVE_STREET_ADDRESS_RE.test(addr), true, `Real address/unit must be blocked: "${addr}"`);
+      assert.equal(sanitizePublicVerifyQuery(`Find plumber near ${addr}`), null);
+    }
+
+    // 2. P1-2: Lowercase contractions ("it's", "what's", "that's") must NOT kill valid research tasks,
+    //    while proper-name ("Sarah's") and relation ("mom's") possessives remain excluded!
+    assert.equal(
+      isProactiveResearchableTask({
+        title: 'Find cars under $8k in Midland with clean titles and <90k miles',
+        detail: "It's for a daily commute — what's best and that's my max",
+      }),
+      true,
+      'P1-2: Lowercase contractions must NOT block valid proactive research tasks'
+    );
+    assert.equal(
+      isProactiveResearchableTask({ title: "Find hotel for Sarah's trip in Austin" }),
+      false,
+      'P1-2: Capitalized proper-name possessive must still be excluded'
+    );
+    assert.equal(
+      isProactiveResearchableTask({ title: "Find mechanic for mom's car in Austin" }),
+      false,
+      'P1-2: Relation possessive must still be excluded'
+    );
+
+    // 3. P2-2: Whole-word token matching prevents "oscar"/"different"/"homemade" substring bypass in isHallucinatedOrLazyProactiveTaskMessage
+    assert.equal(
+      isHallucinatedOrLazyProactiveTaskMessage(
+        'I found a few cars in Midland under $8k!',
+        { title: 'Find cars rent home', detail: '' },
+        'From: Bakery <b@example.com> — Subject: Oscar made a different homemade cake for the dealer'
+      ),
+      true,
+      'P2-2: Substring hits ("oscar"/"different"/"homemade") must NOT bypass anti-hallucination guard'
+    );
+
+    // 4. P1-1: runGroqBrowserSearch enforces OVERALL timeout across 2 fallback models (never doubling timeoutMs!)
+    const realFetch = globalThis.fetch;
+    let groqAttempts = 0;
+    try {
+      globalThis.fetch = (async () => {
+        groqAttempts += 1;
+        await new Promise((r) => setTimeout(r, 700));
+        return new Response('Service Unavailable', { status: 503 });
+      }) as typeof fetch;
+
+      const t0 = Date.now();
+      const timedOut = await runGroqBrowserSearch(
+        {
+          provider: 'cloud_openai_compat',
+          baseUrl: 'https://api.groq.com/openai/v1',
+          model: 'openai/gpt-oss-120b',
+          apiKey: 'gsk_test_timeout_overall',
+          requireApprovalForPayments: true,
+          redactPiiBeforeModel: true,
+        },
+        {
+          goal: 'Find cars under $8k in Midland TX',
+          singleModel: false,
+          timeoutMs: 2000, // Model 1 takes 700ms -> 1300ms left (< 1500ms floor) -> stops before doubling!
+        }
+      );
+      const elapsed = Date.now() - t0;
+      assert.equal(timedOut, null);
+      assert.equal(groqAttempts, 1, 'P1-1: Overall deadline must stop before firing a slow 2nd model with <1500ms left');
+      assert.ok(elapsed < 1900, `P1-1: Overall elapsed (${elapsed}ms) must stay strictly under timeoutMs (2000ms)`);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+
+    // 5. P0-2: Non-escalated fake table + placeholder URL is FULLY replaced (never leaks fake table rows!),
+    //    AND private drafting/legal turns never escalate to external web search!
+    const dir = makeTmpDir();
+    const vm = new EphemeralVMManager();
+    const vault = new EncryptedVault(dir);
+    const conn = new LocalConnectorsStore(dir);
+    const mem = new EncryptedMemoryStore(dir);
+    const brain = new EncryptedBrainStore(dir, mem);
+    const prof = new LocalProfileStore(dir);
+    prof.update({
+      userName: 'Michael',
+      assistantName: 'Haven',
+      onboardingCompleted: true,
+      timeZone: 'America/Chicago',
+      homeLocation: 'Midland, TX',
+      quietHoursStart: 22,
+      quietHoursEnd: 22,
+    });
+    const push = new PushNotificationService(dir);
+    const cfg: EngineConfig = {
+      provider: 'cloud_openai_compat',
+      baseUrl: 'https://api.groq.com/openai/v1',
+      model: 'openai/gpt-oss-120b',
+      apiKey: 'gsk_test_p02_guard',
+      requireApprovalForPayments: true,
+      redactPiiBeforeModel: true,
+    };
+
+    let externalSearchCalls = 0;
+    let fakeMode: 'table_plus_placeholder' | 'draft_example_url' | 'divorce_table' = 'table_plus_placeholder';
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      const sys = String(body.messages?.[0]?.content || '');
+      const hasSearchTool = Array.isArray(body.tools) && body.tools.some((t: { type?: string }) => t?.type === 'browser_search');
+      if (hasSearchTool) {
+        externalSearchCalls += 1;
+        return new Response('Should not search', { status: 500 });
+      }
+      if (sys.includes('ROUTING RULES') || sys.includes('ROUTING:')) {
+        const reply =
+          fakeMode === 'table_plus_placeholder'
+            ? 'Here are listings in Midland. I pulled them from recent local dealer sites.\n| Year | Make | Price | Miles | Link |\n|---|---|---|---|---|\n| 2012 | Toyota Corolla LE | $7,950 | 88,200 | https://www.cars.com/vehicledetail/detail/1234567890/ |'
+            : fakeMode === 'draft_example_url'
+              ? 'Hi John, please review our lease dispute details at https://example.com/lease before Friday.'
+              : 'Comparison of your two cars:\n| Year | Make | Mileage | Price |\n|---|---|---|---|\n| 2019 | Honda Accord | 42,000 | $19,500 |';
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify({ mode: 'chat', taskKind: 'lookup', reply }) } }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { content: '{"ops":[]}' } }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const agent = new AgentOrchestrator({
+      vm,
+      vault,
+      connectors: conn,
+      memory: mem,
+      brain,
+      profile: prof,
+      push,
+      dataDir: dir,
+      getConfig: () => cfg,
+    });
+
+    try {
+      // (a) Non-escalated proactive turn with BOTH fake table + placeholder URL -> MUST fully replace reply (zero fake rows/lies!)
+      fakeMode = 'table_plus_placeholder';
+      await agent.handleUserMessage('Give me commuter car options in Midland', {
+        fromProactiveAction: true,
+        proactiveSource: 'task',
+        proactiveSourceText: 'Active task',
+      });
+      assert.equal(externalSearchCalls, 0);
+      const rTable = agent.getMessages().filter((m) => m.sender === 'haven').slice(-1)[0];
+      assert.doesNotMatch(rTable?.text || '', /Toyota Corolla LE|1234567890|pulled them from recent local dealer/i, 'P0-2a: Non-escalated fake table + placeholder URL must be completely replaced');
+
+      // (b) Private draft with https://example.com/lease -> MUST NOT escalate to public search; strips placeholder URL cleanly!
+      fakeMode = 'draft_example_url';
+      await agent.handleUserMessage('Draft an email to John about our lease dispute at Oakridge');
+      assert.equal(externalSearchCalls, 0, 'P0-2b: Private draft with example.com must NEVER escalate to external web search');
+      const rDraft = agent.getMessages().filter((m) => m.sender === 'haven').slice(-1)[0];
+      assert.match(rDraft?.text || '', /Hi John, please review our lease dispute details/);
+      assert.doesNotMatch(rDraft?.text || '', /example\.com/);
+
+      // (c) Private divorce car comparison -> MUST NOT escalate to public web search!
+      fakeMode = 'divorce_table';
+      await agent.handleUserMessage(
+        'My partner Alex and I are planning a divorce settlement comparing our 2 cars — make a table with make, model, mileage, and price'
+      );
+      assert.equal(externalSearchCalls, 0, 'P0-2c: Private divorce settlement turn must NEVER escalate to external web search');
+    } finally {
+      globalThis.fetch = realFetch;
+      agent.shutdown({ discardPendingWrites: true });
+      await vm.shutdown().catch(() => {});
     }
   });
 });

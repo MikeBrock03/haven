@@ -53,20 +53,28 @@ import {
   buildFallbackChatMessages,
   compactConversationSegment,
   consolidateBrainMemories,
+  detectUngroundedWebFabrication,
   evaluateProactiveTaskOrGoal,
   generateMorningBriefing,
   generatePersonalizedIdeas,
   generateProactiveMessage,
+  hasGroundedResearchEvidence,
   isBroadResearchOrShoppingQuery,
   isEvidenceTemporallyEligibleForCandidate,
+  isProactiveResearchableTask,
   isPuntOrUnfulfilledShoppingReply,
   planBrowserStep,
   planDeepResearchStrategy,
+  PROACTIVE_RAW_PHONE_OR_SSN_RE,
+  PROACTIVE_STREET_ADDRESS_RE,
+  requiresLiveListingOrLocalSearch,
   routeUserTurn,
   runGroqBrowserSearch,
+  runProactiveTaskBackgroundResearch,
   sanitizeProactiveSuggestedActions,
   sanitizeQuickReplies,
   selectPromptBoundedVerificationEvidence,
+  stripUnverifiedExternalLinks,
   syncMemoriesFromTurn,
   synthesizeCitedWebAnswer,
   synthesizeContextPreservingChatReply,
@@ -2338,6 +2346,8 @@ export function sanitizePublicVerifyQuery(
   const scrubbed = (redactNoEmails ? redactNoEmails(rawQuery) : rawQuery).replace(/\s+/g, ' ').trim();
   if (scrubbed.length < 4 || scrubbed.length > 180) return null;
   if (/\[SEALED::[^\]]*\]?|\[REDACTED_[A-Z0-9_]+\]?/i.test(scrubbed)) return null;
+  if (PROACTIVE_RAW_PHONE_OR_SSN_RE.test(scrubbed)) return null;
+  if (PROACTIVE_STREET_ADDRESS_RE.test(scrubbed)) return null;
   if (/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i.test(scrubbed)) return null;
   if (/(?:https?:\/\/|www\.)\S+/i.test(scrubbed)) return null;
   if (isUnsafeSecretMemory(scrubbed, '')) return null;
@@ -4210,6 +4220,7 @@ export class AgentOrchestrator {
   private turnSeq = 0;
   private isShutDown = false;
   private reflectedMsgIds = new Set<string>();
+  private researchTransientBackoffUntil = new Map<string, number>();
   private supersededProactiveIds = new Set<string>();
   private pendingReflection: Promise<void> | null = null;
   private lastGentleBootstrapCheckAt = 0;
@@ -4409,7 +4420,7 @@ export class AgentOrchestrator {
             const allowsCitations =
               copy.sender === 'haven' &&
               (!copy.kind || copy.kind === 'text') &&
-              (!copy.isProactive || copy.proactiveSource === 'correction');
+              (!copy.isProactive || copy.proactiveSource === 'correction' || copy.proactiveSource === 'task');
             const sanitized = allowsCitations
               ? sanitizeMessageCitations(
                   copy.text || '',
@@ -4671,12 +4682,14 @@ export class AgentOrchestrator {
       ? sanitizeQuickReplies(params.quickReplies, nonIgnoreLabels)
       : nonIgnoreLabels;
 
+    // Always scrub secrets on params.text FIRST; only attach citationMarks when redaction did not shift offsets!
+    const safeRawText = this.vault.redactSecretsForPersistence(params.text);
     const sanitizedCited =
-      params.citations?.length && params.citationMarks?.length
-        ? sanitizeMessageCitations(params.text, params.citations, params.citationMarks, (val) =>
+      safeRawText === params.text && params.citations?.length && params.citationMarks?.length
+        ? sanitizeMessageCitations(safeRawText, params.citations, params.citationMarks, (val) =>
             this.vault.redactSecretsForPersistence(val)
           )
-        : { text: this.vault.redactSecretsForPersistence(params.text) };
+        : { text: safeRawText };
     const safeProactiveText = sanitizedCited.text;
 
     this.pushMessage({
@@ -4708,16 +4721,21 @@ export class AgentOrchestrator {
       });
     }
 
+    const pushPreviewText = safeProactiveText
+      .replace(/\[([^\]\n]+)\]\(\s*https?:\/\/(?:[^()\n]|\([^()\n]*\))*\)/g, '$1')
+      .replace(/\*\*([^*\n]+)\*\*/g, '$1')
+      .trim();
+
     this.broadcast('notification', {
       title: assistantName,
-      body: safeProactiveText,
+      body: pushPreviewText,
       kind: 'proactive',
       source: params.source,
     });
 
     const pushPromise = this.push.sendAll({
       title: assistantName,
-      body: safeProactiveText,
+      body: pushPreviewText,
       tag: `haven-proactive-${params.key}`,
     });
     if (params.awaitPush) {
@@ -5548,6 +5566,7 @@ export class AgentOrchestrator {
     manualTrigger?: boolean;
   }): Promise<{ triggered: boolean; source?: string; message?: string; syncedGoogle?: boolean }> {
     const startRestoreEpoch = this.restoreEpoch;
+    const scanStartedMs = Date.now();
     const isRestoreStale = () => this.isShutDown || this.restoreEpoch !== startRestoreEpoch;
     try {
       const p = this.profile.get();
@@ -6017,7 +6036,10 @@ export class AgentOrchestrator {
         return sent ? { triggered: true, source: 'memory', message: res.text, syncedGoogle } : { triggered: false, syncedGoogle };
       }
 
-      // 6. PRIORITY 6 — Proactive Follow-Ups on Active Tasks & Goals (cross-checks Calendar & Gmail!)
+      // 6. PRIORITY 6 — Proactive Follow-Ups on Active Tasks & Goals
+      // For searchable public research/shopping goals (e.g., cars, rentals, flights, local services),
+      // DO THE REAL LIVE BACKGROUND SEARCH FIRST (with automatic parameter broadening) and message the user
+      // ONLY with verified real options + links — NEVER hallucinate findings and NEVER beg permission to search!
       const localZ = getZonedParts(now, userTz);
       const todayKey = `${localZ.year}-${String(localZ.month).padStart(2, '0')}-${String(localZ.day).padStart(2, '0')}`;
       const rawTaskCandidates = this.memory.findProactiveTaskOrGoalCandidates(userTz, now);
@@ -6033,71 +6055,180 @@ export class AgentOrchestrator {
         );
       });
       if (unEvaluatedTaskCandidates.length > 0) {
-        const calBrief = this.connectors.getUpcomingCalendarBrief(userTz, 8);
-        const inboxBrief = this.connectors.getRecentInboxBrief(8, redact);
-        const sentBrief = this.connectors.getRecentSentBrief(8, redact);
-        const decision = await evaluateProactiveTaskOrGoal(cfg, {
-          candidates: unEvaluatedTaskCandidates.map((c) => ({
-            id: c.item.id,
-            category: c.item.category === 'goal' ? 'goal' : 'task',
-            title: redact(c.item.title),
-            detail: redact(c.item.detail),
-            reason: c.reason,
-            relevantDate: c.item.relevantDate,
-            needsDetail: c.item.needsDetail ? redact(c.item.needsDetail) : undefined,
-          })),
-          calendarSummary: redact(calBrief),
-          recentInboxSummary: inboxBrief,
-          recentSentSummary: sentBrief || undefined,
-          memoryContext: buildMemCtx(
-            unEvaluatedTaskCandidates.map((c) => `${c.item.title} ${c.item.subject || ''}`).join(' ')
-          ),
-          userName: p.userName,
-          assistantName: p.assistantName,
-          customGuidance: proactiveCustomGuidance,
-          recentUserLanguageSample: safeLangSample,
-          userTimeZone: userTz,
-          locationLabel: userLocLabel,
-        });
+        const canRunCloudBackgroundResearch =
+          cfg.provider !== 'local_ollama' && /api\.groq\.com/i.test(cfg.baseUrl) && Boolean(cfg.apiKey.trim());
+        const researchCandidates = unEvaluatedTaskCandidates.filter((c) => isProactiveResearchableTask(c.item));
+        const nonResearchCandidates = unEvaluatedTaskCandidates.filter((c) => !isProactiveResearchableTask(c.item));
+        const evalCandidates: typeof unEvaluatedTaskCandidates = [...nonResearchCandidates];
 
-        if (isRestoreStale() || (this.isBusy && !opts?.manualTrigger)) return { triggered: false, syncedGoogle };
-        if (decision.shouldReachOut && decision.itemId && decision.message) {
-          const matched = unEvaluatedTaskCandidates.find((c) => c.item.id === decision.itemId);
-          const slot = matched ? taskSlotFor(matched) : todayKey;
-          const checkinKey = `real-task-checkin-${decision.itemId}-${slot}`;
-          const sent = await this.deliverProactiveMessage({
-            key: checkinKey,
-            source: 'task',
-            text: decision.message,
-            quickReplies: decision.quickReplies,
-            suggestedActions: decision.actions,
-            meta: {
-              taskId: decision.itemId,
-              topic: matched?.item.title,
-            },
-            awaitPush: opts?.awaitPush,
-            expectedRestoreEpoch: startRestoreEpoch,
-            now,
-          });
-          if (isRestoreStale()) return { triggered: false, syncedGoogle };
-          if (sent) {
-            this.memory.markFollowedUp(decision.itemId, undefined, now);
-            return { triggered: true, source: 'task', message: decision.message, syncedGoogle };
-          }
-          // Defensive: prevent any infinite retry loop if key was already nudged concurrently
-          this.connectors.markNudgedBatch([`real-task-eval-${decision.itemId}-${slot}`]);
-          return { triggered: false, syncedGoogle };
+        // Dynamic Cloud Run 22s tick budget: leave >= 6.5s for delivery + awaitPush + GCS flush!
+        const nowMs = Date.now();
+        for (const [tid, untilMs] of this.researchTransientBackoffUntil.entries()) {
+          if (untilMs <= nowMs) this.researchTransientBackoffUntil.delete(tid);
         }
-        // None warranted reaching out in this slot -> batch-mark evaluated in ONE write so we don't re-spend tokens every 5 minutes,
-        // and clear past-due scheduled followUpAt so future deadline/progress check-ins aren't permanently blocked!
-        for (const c of unEvaluatedTaskCandidates) {
-          if (c.reason === 'scheduled_followup' && c.item.followUpAt) {
-            this.memory.update(c.item.id, { followUpAt: null });
-          }
-        }
-        this.connectors.markNudgedBatch(
-          unEvaluatedTaskCandidates.map((c) => `real-task-eval-${c.item.id}-${taskSlotFor(c)}`)
+        const unbackedOffResearchCandidates = researchCandidates.filter(
+          (c) => (this.researchTransientBackoffUntil.get(c.item.id) || 0) <= nowMs
         );
+        // Prefer non-backed-off candidates (preventing head-of-line starvation on transient errors),
+        // while allowing an explicit manualTrigger to retry a sole backed-off task immediately!
+        const eligibleResearchCandidates =
+          unbackedOffResearchCandidates.length > 0
+            ? unbackedOffResearchCandidates
+            : opts?.manualTrigger
+              ? researchCandidates
+              : [];
+        const remainingForResearchMs = Math.min(11_000, Math.max(0, 15_500 - (Date.now() - scanStartedMs)));
+
+        if (eligibleResearchCandidates.length > 0 && canRunCloudBackgroundResearch && remainingForResearchMs >= 5_000) {
+          // Run at most ONE background research task per proactive scan tick so Cloud Run's 22s tick stays crisp!
+          const primaryResearch = eligibleResearchCandidates[0];
+          const researchSlot = taskSlotFor(primaryResearch);
+          // Autonomous background external search ALWAYS scrubs full vault/PII secrets even if redactPiiBeforeModel is off!
+          const redactForExternalSearch = (val: string) =>
+            this.vault.redactTextForModel(val, { preserveEmails: false, silent: true }).redacted;
+          const redactForCitations = (val: string) =>
+            this.vault.redactTextForModel(val, { silent: true }).redacted;
+
+          const researchOutcome = await runProactiveTaskBackgroundResearch(cfg, {
+            taskTitle: primaryResearch.item.title,
+            taskDetail: primaryResearch.item.detail,
+            userTimeZone: userTz,
+            locationLabel: this.profile.getLocationSummary(),
+            redactForExternalSearch,
+            redactForCitations,
+            timeoutMs: remainingForResearchMs,
+          });
+
+          if (isRestoreStale() || (this.isBusy && !opts?.manualTrigger)) return { triggered: false, syncedGoogle };
+          const liveResearchItem = this.memory.getById(primaryResearch.item.id);
+          const stillActiveAndUnchanged = Boolean(
+            liveResearchItem &&
+              liveResearchItem.status !== 'done' &&
+              (liveResearchItem.category === 'task' || liveResearchItem.category === 'goal') &&
+              liveResearchItem.title === primaryResearch.item.title &&
+              liveResearchItem.detail === primaryResearch.item.detail &&
+              (liveResearchItem.followUpAt || null) === (primaryResearch.item.followUpAt || null)
+          );
+
+          if (researchOutcome.status === 'found' && stillActiveAndUnchanged) {
+            this.researchTransientBackoffUntil.delete(primaryResearch.item.id);
+            const checkinKey = `real-task-checkin-${primaryResearch.item.id}-${researchSlot}`;
+            const sent = await this.deliverProactiveMessage({
+              key: checkinKey,
+              source: 'task',
+              text: researchOutcome.message,
+              citations: researchOutcome.citations,
+              citationMarks: researchOutcome.citationMarks,
+              quickReplies: researchOutcome.quickReplies,
+              suggestedActions: researchOutcome.actions,
+              meta: {
+                taskId: primaryResearch.item.id,
+                topic: primaryResearch.item.title,
+              },
+              awaitPush: opts?.awaitPush,
+              expectedRestoreEpoch: startRestoreEpoch,
+              now,
+            });
+            if (isRestoreStale()) return { triggered: false, syncedGoogle };
+            if (sent) {
+              this.memory.markFollowedUp(primaryResearch.item.id, undefined, now);
+              return { triggered: true, source: 'task', message: researchOutcome.message, syncedGoogle };
+            }
+            this.connectors.markNudgedBatch([`real-task-eval-${primaryResearch.item.id}-${researchSlot}`]);
+            return { triggered: false, syncedGoogle };
+          }
+
+          if (researchOutcome.status === 'no_results' && stillActiveAndUnchanged) {
+            this.researchTransientBackoffUntil.delete(primaryResearch.item.id);
+            // Live search completed with zero worthwhile verified options even after broadening -> stay silent & mark slot evaluated!
+            if (primaryResearch.reason === 'scheduled_followup' && primaryResearch.item.followUpAt) {
+              this.memory.update(primaryResearch.item.id, { followUpAt: null });
+            }
+            this.connectors.markNudgedBatch([`real-task-eval-${primaryResearch.item.id}-${researchSlot}`]);
+          } else if (researchOutcome.status === 'skipped_private' && stillActiveAndUnchanged) {
+            // Contained private PII -> never sent externally; allow non-web check-in evaluation (still protected by anti-hallucination guard!)
+            evalCandidates.push(primaryResearch);
+          } else if (researchOutcome.status === 'transient_error') {
+            // Do NOT burn daily eval slot! Short in-memory backoff prevents head-of-line starvation of other research tasks.
+            this.researchTransientBackoffUntil.set(primaryResearch.item.id, Date.now() + 10 * 60_000);
+          }
+        } else if (researchCandidates.length > 0 && !canRunCloudBackgroundResearch) {
+          // Local-only mode without Groq cloud search: allow Calendar/Inbox-backed evaluation only (anti-hallucination guard blocks fake findings!)
+          evalCandidates.push(...researchCandidates);
+        }
+
+        // Only run evaluateProactiveTaskOrGoal in the same tick if ample Cloud Run 22s tick budget remains!
+        if (evalCandidates.length > 0 && Date.now() - scanStartedMs < 11_000) {
+          const calBrief = this.connectors.getUpcomingCalendarBrief(userTz, 8);
+          const inboxBrief = this.connectors.getRecentInboxBrief(8, redact);
+          const sentBrief = this.connectors.getRecentSentBrief(8, redact);
+          const decision = await evaluateProactiveTaskOrGoal(cfg, {
+            candidates: evalCandidates.map((c) => ({
+              id: c.item.id,
+              category: c.item.category === 'goal' ? 'goal' : 'task',
+              title: redact(c.item.title),
+              detail: redact(c.item.detail),
+              reason: c.reason,
+              relevantDate: c.item.relevantDate,
+              needsDetail: c.item.needsDetail ? redact(c.item.needsDetail) : undefined,
+            })),
+            calendarSummary: redact(calBrief),
+            recentInboxSummary: inboxBrief,
+            recentSentSummary: sentBrief || undefined,
+            memoryContext: buildMemCtx(
+              evalCandidates.map((c) => `${c.item.title} ${c.item.subject || ''}`).join(' ')
+            ),
+            userName: p.userName,
+            assistantName: p.assistantName,
+            customGuidance: proactiveCustomGuidance,
+            recentUserLanguageSample: safeLangSample,
+            userTimeZone: userTz,
+            locationLabel: userLocLabel,
+            timeoutMs: Math.max(4_000, 15_500 - (Date.now() - scanStartedMs)),
+          });
+
+          if (isRestoreStale() || (this.isBusy && !opts?.manualTrigger)) return { triggered: false, syncedGoogle };
+          if (decision.shouldReachOut && decision.itemId && decision.message) {
+            const matched = evalCandidates.find((c) => c.item.id === decision.itemId);
+            const slot = matched ? taskSlotFor(matched) : todayKey;
+            const checkinKey = `real-task-checkin-${decision.itemId}-${slot}`;
+            const sent = await this.deliverProactiveMessage({
+              key: checkinKey,
+              source: 'task',
+              text: decision.message,
+              quickReplies: decision.quickReplies,
+              suggestedActions: decision.actions,
+              meta: {
+                taskId: decision.itemId,
+                topic: matched?.item.title,
+              },
+              awaitPush: opts?.awaitPush,
+              expectedRestoreEpoch: startRestoreEpoch,
+              now,
+            });
+            if (isRestoreStale()) return { triggered: false, syncedGoogle };
+            if (sent) {
+              this.memory.markFollowedUp(decision.itemId, undefined, now);
+              return { triggered: true, source: 'task', message: decision.message, syncedGoogle };
+            }
+            // Defensive: prevent any infinite retry loop if key was already nudged concurrently
+            this.connectors.markNudgedBatch([`real-task-eval-${decision.itemId}-${slot}`]);
+            return { triggered: false, syncedGoogle };
+          }
+          // None warranted reaching out in this slot -> batch-mark evaluated in ONE write so we don't re-spend tokens every 5 minutes,
+          // and clear past-due scheduled followUpAt ONLY if the user did NOT reschedule it mid-flight!
+          for (const c of evalCandidates) {
+            if (c.reason === 'scheduled_followup' && c.item.followUpAt) {
+              const live = this.memory.getById(c.item.id);
+              if (live && (live.followUpAt || null) === (c.item.followUpAt || null)) {
+                this.memory.update(c.item.id, { followUpAt: null });
+              }
+            }
+          }
+          this.connectors.markNudgedBatch(
+            evalCandidates.map((c) => `real-task-eval-${c.item.id}-${taskSlotFor(c)}`)
+          );
+        }
       }
 
       // 7. PRIORITY 7 — Smart Daily Morning Check-In (between 7–10 AM or quietHoursEnd and 11:30 AM local time — NEVER midnight!)
@@ -6698,6 +6829,7 @@ export class AgentOrchestrator {
     this.turnSeq++;
     this.restoreEpoch++;
     this.reflectedMsgIds.clear();
+    this.researchTransientBackoffUntil.clear();
     this.recentPublicResearch = null;
     this.supersededProactiveIds.clear();
     this.pendingQueuedMsgIds.clear();
@@ -12008,6 +12140,26 @@ export class AgentOrchestrator {
         /\b(my\s+(?:inbox|email|emails|mail|gmail|messages?|texts?|notes?|reminders?|tasks?|calendar|schedule|meetings?|appointments?|account|accounts|balance|balances|401\s*\(?k\)?|ira|roth|holdings?|portfolio|transactions?|statements?|card|cards|bank|flight|trip|itinerary|seat|boarding|bill|bills|utility|order|orders|package)|check\s+(?:my\s+)?(?:inbox|gmail|mail|email|emails|calendar|schedule|messages?|orders?|bills?)|unread\s+emails?|did\s+[a-z0-9\s,'-]{1,40}\s+(?:reply|respond|email|text|message|get\s+back))\b/i.test(
           text
         );
+      // Deterministic shopping/listing auto-browse override: NEVER allow the router to answer a live
+      // vehicle/rental/flight/hotel/listing search in `mode: "chat"` with fabricated tables or fake URLs,
+      // while strictly sparing proactive action taps, proactive follow-ups, and recent authenticated site chats!
+      const mustBrowseShoppingOrListings =
+        !isScamCheck &&
+        !isLegitOrScamAsk &&
+        !includeFullSelfDoc &&
+        !guideUpdateOutcome &&
+        !resolvedReminderNote &&
+        !isPersonalAppQuery &&
+        !options?.fromProactiveAction &&
+        !scopeStrictlyToProactive &&
+        !recentSiteContext &&
+        !rejectedSiteCheck &&
+        !decision.siteCheck &&
+        !decision.googleAction &&
+        !decision.suggestConnector &&
+        !options?.internalPrompt &&
+        !isExplicitMemoryCommand(text) &&
+        requiresLiveListingOrLocalSearch(decision.mode === 'browse' ? effectiveGoal : text);
       // NEVER open a suspicious phishing link, search the public web for self-awareness questions about Haven,
       // or browse when a rejected siteCheck left reply blank on a personal inbox/calendar/account/order query!
       const shouldBrowse =
@@ -12017,13 +12169,16 @@ export class AgentOrchestrator {
         (decision.mode === 'browse' ||
           ignoredConnectorForPublic ||
           mustVerifyLiveFact ||
+          mustBrowseShoppingOrListings ||
           (!rejectedSiteCheck &&
             (refusedLiveData || !safeReply || looksLikeUnfinishedHeadsUp) &&
             this.needsLiveWeb(effectiveGoal) &&
             !isPersonalAppQuery));
 
+      const forcedBrowseShopping = mustBrowseShoppingOrListings && decision.mode !== 'browse';
       const askingClarifyingQuestion =
         shouldBrowse &&
+        !forcedBrowseShopping &&
         decision.taskKind === 'action' &&
         safeReply.endsWith('?') &&
         !this.needsLiveWeb(effectiveGoal);
@@ -12263,6 +12418,98 @@ export class AgentOrchestrator {
         if (this.turnSeq !== currentTurnSeq) {
           return;
         }
+
+        // Pre-delivery anti-hallucination gate ("think slower before sending"):
+        // If chat mode drafted unverified external listing URLs, placeholder IDs/VINs, a fabricated listing table,
+        // or claimed "I pulled/searched/found/double-checked listings" when ZERO web search actually ran this turn,
+        // NEVER send fabricated URLs or fake tables — escalate ONLY safe standalone public queries to live search,
+        // and cleanly strip unverified URLs on private/personal/follow-up turns without leaking context externally!
+        if (
+          !turnUsedWebSearch &&
+          !isScamCheck &&
+          !isLegitOrScamAsk &&
+          !includeFullSelfDoc &&
+          !resolvedReminderNote &&
+          !guideUpdateOutcome &&
+          !decision.fallbackFailed
+        ) {
+          const knownContextForGuard = [
+            text,
+            ...safeHistory.map((h) => h.content),
+            immediateLastAssistant || '',
+            recentSiteContext || '',
+            connectorsContext || '',
+            memoryContext || '',
+            compactedSummary || '',
+          ].join('\n');
+          const fabrication = detectUngroundedWebFabrication(finalChatReply, knownContextForGuard);
+          if (fabrication.detected) {
+            const redactGuardExternal = (val: string) =>
+              this.vault.redactTextForModel(val, { preserveEmails: false, silent: true }).redacted;
+            const looksPrivateOrDraftTurn =
+              /\b(?:draft|compose|write\s+(?:an?\s+)?(?:email|text|message|letter)|divorce|settlement|lawsuit|dispute|attorney|lawyer|my\s+\w+|our\s+\w+|i['’]m\b|we['’]re\b|stage\s+\d\s+cancer)\b/i.test(
+                text
+              ) && !requiresLiveListingOrLocalSearch(text);
+            const safePublicTurnText = sanitizePublicVerifyQuery(text, redactGuardExternal);
+            const safePublicEffectiveGoal = sanitizePublicVerifyQuery(effectiveGoal, redactGuardExternal);
+            // Only auto-escalate standalone public research/fact turns — NEVER escalate drafting/personal/legal turns
+            // or solely on a placeholder URL (e.g. example.com in a draft) or unvalidated prior-turn private context!
+            const isExplicitPublicResearchCandidate =
+              requiresLiveListingOrLocalSearch(text) ||
+              isBroadResearchOrShoppingQuery(text) ||
+              isVerifiablePublicFactQuery(text) ||
+              (!looksPrivateOrDraftTurn && (fabrication.hasFabricatedTable || fabrication.hasFalseSearchClaim));
+            const safeToEscalatePublicSearch =
+              !isPersonalAppQuery &&
+              !options?.internalPrompt &&
+              !options?.fromProactiveAction &&
+              !scopeStrictlyToProactive &&
+              !recentSiteContext &&
+              !isExplicitMemoryCommand(text) &&
+              !isShortFollowUpMessage(text) &&
+              !looksPrivateOrDraftTurn &&
+              Boolean(safePublicTurnText) &&
+              isExplicitPublicResearchCandidate;
+
+            if (safeToEscalatePublicSearch && safePublicTurnText) {
+              applyReaction('👍');
+              turnUsedWebSearch = true;
+              skipReflection = true;
+              this.setActivity(friendlyStatus);
+              await this.runRealBrowserTask({
+                goal: safePublicEffectiveGoal || safePublicTurnText,
+                taskKind: 'lookup',
+                intro: '',
+                startUrl: '',
+                searchQuery: decision.searchQuery || '',
+                friendlyStatus,
+                config,
+                memoryContext,
+                connectorsContext,
+                offerLocationPrompt: shouldOfferLocationPrompt,
+                fromProactiveAction: Boolean(options?.fromProactiveAction),
+              });
+              return;
+            }
+            // Only strip unverified links while keeping surrounding prose when NO fabricated listing table
+            // and NO false live-search claim ("I pulled them from local dealers...") are present!
+            if (
+              !fabrication.hasFabricatedTable &&
+              !fabrication.hasFalseSearchClaim &&
+              (fabrication.hasUnverifiedExternalUrls || fabrication.hasPlaceholderId)
+            ) {
+              const stripped = stripUnverifiedExternalLinks(finalChatReply, knownContextForGuard);
+              finalChatReply =
+                stripped.length >= 20
+                  ? stripped
+                  : "I removed unverified external links before replying — tell me if you'd like me to search live sources directly.";
+            } else {
+              finalChatReply =
+                "I caught myself before sending unverified listings — I haven't searched external sites for that yet. Tell me if you'd like me to run a live search right now.";
+            }
+          }
+        }
+
         this.pushMessage({
           sender: 'haven',
           kind: 'text',
@@ -12274,7 +12521,8 @@ export class AgentOrchestrator {
 
       this.setActivity(friendlyStatus);
 
-      const isLookup = (decision.taskKind || 'lookup') === 'lookup';
+      const effectiveTaskKind = forcedBrowseShopping ? 'lookup' : decision.taskKind || 'lookup';
+      const isLookup = effectiveTaskKind === 'lookup';
       // Indirect prompt-injection guard: a proactive button tap must NEVER launch autonomous browser `action` automation without explicit user confirmation!
       if (options?.fromProactiveAction && !isLookup) {
         skipReflection = true;
@@ -12335,7 +12583,7 @@ export class AgentOrchestrator {
       skipReflection = true;
       await this.runRealBrowserTask({
         goal: redactIfExternal(effectiveGoal),
-        taskKind: decision.taskKind || 'lookup',
+        taskKind: effectiveTaskKind,
         intro: introLine,
         startUrl: options?.fromProactiveAction ? '' : decision.startUrl || '',
         searchQuery: decision.searchQuery || '',
@@ -12502,6 +12750,7 @@ export class AgentOrchestrator {
     proactiveResolvedSource?: ProactiveMeta['resolvedEvidenceSource'];
     config: EngineConfig;
   }): Promise<void> {
+    const startRestoreEpoch = this.restoreEpoch;
     try {
       if (this.isShutDown || this.turnSeq !== params.turnSeq) return;
       if (this.reflectedMsgIds.has(params.replyMsgId)) return;
@@ -12763,13 +13012,88 @@ export class AgentOrchestrator {
 
       if (this.isShutDown || this.isBusy || this.turnSeq !== params.turnSeq) return;
 
+      // Unconditionally scrub full vault/PII secrets (including OAuth/API tokens & Markdown-split secrets) before ANY external search!
+      const redactExternalAlways = (val: string) =>
+        this.vault.redactTextForModel(val, { preserveEmails: false, silent: true }).redacted;
+
       if (audit.action === 'correct' && audit.message) {
+        // Never ship an empty unacted promise ("Let me actually go look / search and come back with genuine options")!
+        // Only escalate to third-party web search on verified standalone public fact/listing turns (ZERO private chat leaks!).
+        const emptySearchPromiseRe =
+          /\b(?:let\s+me\s+(?:actually\s+)?(?:go\s+)?(?:look|search|check|find|pull)\b|i['’]ll\s+(?:actually\s+)?(?:go\s+)?(?:look|search|check|find|pull)\b|come\s+back\s+with\s+(?:genuine|real|verified)\s+(?:options|listings|results))\b/i;
+        if (emptySearchPromiseRe.test(audit.message)) {
+          const reflIsPersonalAppQuery =
+            this.isInboxOrCalendarQueryText(params.userMessage) ||
+            /\b(my\s+(?:inbox|email|emails|mail|gmail|messages?|texts?|notes?|reminders?|tasks?|calendar|schedule|meetings?|appointments?|account|accounts|balance|balances|401\s*\(?k\)?|ira|roth|holdings?|portfolio|transactions?|statements?|card|cards|bank|flight|trip|itinerary|seat|boarding|bill|bills|utility|order|orders|package|doctor|mri|lab|prescription|mom|dad|wife|husband)|check\s+(?:my\s+)?(?:inbox|gmail|mail|email|emails|calendar|schedule|messages?|orders?|bills?)|did\s+[a-z0-9\s,'-]{1,40}\s+(?:reply|respond|email|text|message|get\s+back))\b/i.test(
+              params.userMessage
+            );
+          const canRecoverWithPublicSearch =
+            !params.alreadySearchedWeb &&
+            !includeFullSelfForAudit &&
+            !params.fromProactiveAction &&
+            !reflScopeStrictlyToProactive &&
+            !recentSiteContext &&
+            !reflIsPersonalAppQuery &&
+            !isScamVerificationQuestion(params.userMessage) &&
+            !isExplicitMemoryCommand(params.userMessage) &&
+            !isShortFollowUpMessage(params.userMessage) &&
+            (isVerifiablePublicFactQuery(params.userMessage) || requiresLiveListingOrLocalSearch(params.userMessage));
+          const safePublicRecoveryQuery = canRecoverWithPublicSearch
+            ? sanitizePublicVerifyQuery(params.userMessage, redactExternalAlways)
+            : null;
+          if (safePublicRecoveryQuery) {
+            const recoveredSearch = await runGroqBrowserSearch(params.config, {
+              goal: safePublicRecoveryQuery,
+              userTimeZone: userTz,
+              locationLabel: sanitizeExternalLocationLabel(safeLocLabel, redactExternalAlways),
+              redactFn: (val) =>
+                shouldRedact
+                  ? this.vault.redactTextForModel(val, { silent: true }).redacted
+                  : this.vault.redactSecretsForPersistence(val),
+              thorough: true,
+              singleModel: true,
+              allowFallbackCitations: false,
+            });
+            if (this.isShutDown || this.isBusy || this.turnSeq !== params.turnSeq || this.restoreEpoch !== startRestoreEpoch) return;
+            if (
+              recoveredSearch &&
+              hasGroundedResearchEvidence(recoveredSearch) &&
+              !isPuntOrUnfulfilledShoppingReply(recoveredSearch.answer, safePublicRecoveryQuery)
+            ) {
+              const recoveryPrefix = 'Quick follow-up — I double-checked live sources for you:\n\n';
+              const shiftedMarks = recoveredSearch.citationMarks?.map((mk) => ({
+                ...mk,
+                charOffset: mk.charOffset + recoveryPrefix.length,
+              }));
+              await this.deliverProactiveMessage({
+                key: `reflect-corr-${params.replyMsgId}`,
+                source: 'correction',
+                text: `${recoveryPrefix}${recoveredSearch.answer}`,
+                citations: recoveredSearch.citations,
+                citationMarks: shiftedMarks,
+                quickReplies: ['Thanks for double-checking'],
+                skipCooldown: true,
+                expectedRestoreEpoch: startRestoreEpoch,
+              });
+              return;
+            }
+          }
+          // Remove any trailing empty-promise sentence so Haven never pretends a background search is running when it isn't
+          const strippedPromise = audit.message
+            .split(/(?<=[.!?])\s+/)
+            .filter((sent) => !emptySearchPromiseRe.test(sent))
+            .join(' ')
+            .trim();
+          if (strippedPromise.length < 24) return;
+          audit.message = strippedPromise;
+        }
         await this.deliverProactiveMessage({
           key: `reflect-corr-${params.replyMsgId}`,
           source: 'correction',
           text: audit.message,
           quickReplies: audit.quickReplies,
           skipCooldown: true,
+          expectedRestoreEpoch: startRestoreEpoch,
         });
         return;
       }
@@ -12781,7 +13105,7 @@ export class AgentOrchestrator {
         !includeFullSelfForAudit
       ) {
         // Strictly scrub & validate verifyQuery before sending to third-party web search (zero PII/emails/URLs/tokens!)
-        const safeVerifyQuery = sanitizePublicVerifyQuery(audit.verifyQuery, shouldRedact ? redactNoEmails : undefined);
+        const safeVerifyQuery = sanitizePublicVerifyQuery(audit.verifyQuery, redactExternalAlways);
         if (!safeVerifyQuery) return;
 
         const searchRes = await runGroqBrowserSearch(params.config, {
@@ -16787,7 +17111,8 @@ export class AgentOrchestrator {
       // datacenter-blocked domains using our 30-min adaptive block cache while querying those exact sites
       // IN PARALLEL via Groq's non-GCP browser_search edge, harvests JSON-LD + direct/deep item links,
       // and automatically flexes tight numeric constraints whenever strict matches are scarce!
-      if (taskKind === 'lookup' && isBroadResearch && !fromProactiveAction) {
+      // Also runs cleanly on proactive lookup taps (keeping directUrls disabled & browser silent for safety!).
+      if (taskKind === 'lookup' && isBroadResearch && Boolean(externalSearchGoal)) {
         promoteToVisibleBrowserCard('');
         const deepDeadline = Date.now() + 75_000;
         const recentlyBlocked = getRecentlyBlockedDatacenterHosts();
@@ -16960,11 +17285,14 @@ export class AgentOrchestrator {
         }).catch(() => null);
 
         // Phase 1A: If the user explicitly asked for a specific site, try it first; then try planned filtered direct URLs
+        // Security: never open LLM-planned directUrls on proactive button taps (indirect prompt-injection firewall!).
         const directTargets: string[] = [];
         if (resolvedStartUrl) directTargets.push(resolvedStartUrl);
-        for (const u of strategy.directUrls) {
-          if (!directTargets.some((d) => normalizeUrlForDedup(d) === normalizeUrlForDedup(u))) {
-            directTargets.push(u);
+        if (!fromProactiveAction) {
+          for (const u of strategy.directUrls) {
+            if (!directTargets.some((d) => normalizeUrlForDedup(d) === normalizeUrlForDedup(u))) {
+              directTargets.push(u);
+            }
           }
         }
         for (const u of directTargets.slice(0, 3)) {
@@ -17167,6 +17495,55 @@ export class AgentOrchestrator {
             deepFinalText = citedDeep.text;
             deepFinalCitations = citedDeep.citations;
             deepFinalMarks = citedDeep.citationMarks;
+          }
+        }
+
+        // Zero-dead-end automatic parameter-broadening rescue: if strict synthesis still returned empty
+        // or a dead-end "No matching cars / If you'd like, I can broaden..." punt, automatically execute
+        // a focused broadened live search (nearby area / flexed budget or mileage) right now!
+        if (!deepFinalText || isPuntOrUnfulfilledShoppingReply(deepFinalText, goal)) {
+          const flexQueryBase = strategy.flexedQueries[0] || externalSearchGoal;
+          const flexRescueGoal = `${flexQueryBase}${
+            strategy.flexRationale ? ` (${strategy.flexRationale})` : ''
+          } — original request: ${externalSearchGoal}`.slice(0, 260);
+          const flexRescue = await runGroqBrowserSearch(config, {
+            goal: flexRescueGoal,
+            userTimeZone: this.profile.getTimeZone(),
+            locationLabel: safeLocationSummary,
+            redactFn: citationRedactFn,
+            thorough: true,
+            singleModel: false,
+            allowPartialResults: false,
+            allowFallbackCitations: false,
+            timeoutMs: 18_000,
+            focusAngle:
+              'AUTOMATIC BROADENED RESCUE: Exact strict filters had 0 verified live matches. Search nearby cities (50-100 mi) and ~15-25% flexed price or mileage right now. State plainly in 1 short sentence that exact filters had no live matches and note what was widened, then present 2-5 concrete verified "- " bullet options with asking prices, specs/mileage, city, and clickable links (NO tables). NEVER ask the user to broaden or adjust parameters themselves.',
+          }).catch(() => null);
+          if (
+            flexRescue &&
+            hasGroundedResearchEvidence(flexRescue) &&
+            !isPuntOrUnfulfilledShoppingReply(flexRescue.answer, goal)
+          ) {
+            deepFinalText = flexRescue.answer;
+            deepFinalCitations = flexRescue.citations;
+            deepFinalMarks = flexRescue.citationMarks;
+            if (flexRescue.sources?.length) {
+              addCollectedListings(
+                flexRescue.sources.map((s) => ({ url: s.url, title: s.title, snippet: s.snippet })),
+                'https://parallel-groq.internal'
+              );
+              this.recentPublicResearch = {
+                goal,
+                savedAt: Date.now(),
+                pages: visitedRealChromePages.slice(-6),
+                items: rankCollectedListingSources(collectedListingSources, goal, 24).map((it) => ({
+                  title: it.title,
+                  url: it.url,
+                  sourcePageUrl: it.sourcePageUrl,
+                  summary: it.snippet,
+                })),
+              };
+            }
           }
         }
 
